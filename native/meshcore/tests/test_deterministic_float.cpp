@@ -45,11 +45,11 @@ const std::vector<ScalarVector> kScalarVectors = {
 #undef PHX_DF_EIGEN
 
 #define PHX_DF_SCALAR(kernel, input, output)
-#define PHX_DF_EIGEN(a00, a01, a02, a11, a12, a22, converged, l0, l1, l2, v0, v1, v2, v3, \
-                     v4, v5, v6, v7, v8)                                                  \
-  {{a00##ULL, a01##ULL, a02##ULL, a11##ULL, a12##ULL, a22##ULL},                          \
-   converged,                                                                             \
-   {l0##ULL, l1##ULL, l2##ULL},                                                           \
+#define PHX_DF_EIGEN(a00, a01, a02, a11, a12, a22, converged, l0, l1, l2, v0, v1, v2, v3, v4, v5, \
+                     v6, v7, v8)                                                                  \
+  {{a00##ULL, a01##ULL, a02##ULL, a11##ULL, a12##ULL, a22##ULL},                                  \
+   converged,                                                                                     \
+   {l0##ULL, l1##ULL, l2##ULL},                                                                   \
    {v0##ULL, v1##ULL, v2##ULL, v3##ULL, v4##ULL, v5##ULL, v6##ULL, v7##ULL, v8##ULL}},
 const std::vector<EigenVector> kEigenVectors = {
 #include "deterministic_float_vectors.inc"
@@ -84,14 +84,13 @@ std::vector<double> exp_inputs() {
   std::vector<double> inputs = {
       0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 0x1p-1074, -0x1p-1074, 0x1p-54, -0x1p-54,
       // Around ln 2 / 2, where the reduction changes k.
-      0x1.62e42fefa39eep-2, 0x1.62e42fefa39efp-2, 0x1.62e42fefa39f0p-2,
-      -0x1.62e42fefa39eep-2, -0x1.62e42fefa39efp-2, -0x1.62e42fefa39f0p-2,
+      0x1.62e42fefa39eep-2, 0x1.62e42fefa39efp-2, 0x1.62e42fefa39f0p-2, -0x1.62e42fefa39eep-2,
+      -0x1.62e42fefa39efp-2, -0x1.62e42fefa39f0p-2,
       // Around the overflow and underflow thresholds and the subnormal range.
       0x1.62e42fefa39eep+9, 0x1.62e42fefa39efp+9, 0x1.62e42fefa39f0p+9, 709.0, 710.0,
       -0x1.74910d52d3051p+9, -0x1.74910d52d3052p+9, -0x1.74910d52d3053p+9, -708.0,
-      -0x1.6232bdd7abcd2p+9, -0x1.6232bdd7abcd3p+9, -720.0, -744.0, -745.0, -746.0,
-      88.7, -88.7, 1.0e-8, -1.0e-8, value_of(kNaN), value_of(kInfinity),
-      -value_of(kInfinity)};
+      -0x1.6232bdd7abcd2p+9, -0x1.6232bdd7abcd3p+9, -720.0, -744.0, -745.0, -746.0, 88.7, -88.7,
+      1.0e-8, -1.0e-8, value_of(kNaN), value_of(kInfinity), -value_of(kInfinity)};
   Generator generator{0x243f6a8885a308d3ULL};
   for (int exponent = -60; exponent <= 9; ++exponent) {
     for (int repeat = 0; repeat < 3; ++repeat) {
@@ -105,10 +104,9 @@ std::vector<double> log_inputs() {
   std::vector<double> inputs = {
       0.0, -0.0, 1.0, 0x1.fffffffffffffp-1, 0x1.0000000000001p+0, 2.0, 0.5, 10.0,
       // Around sqrt 2 and sqrt(1/2), where the significand is halved.
-      0x1.6a09e667f3bccp+0, 0x1.6a09e667f3bcdp+0, 0x1.6a09e667f3bcep+0,
-      0x1.6a09e667f3bccp-1, 0x1.6a09e667f3bcdp-1, 0x1.6a09e667f3bcep-1,
-      0x1p-1074, 0x1.ffffffffffffep-1023, 0x1p-1022, 0x1.fffffffffffffp+1023,
-      value_of(kInfinity), -1.0, -0x1p-1074, value_of(kNaN)};
+      0x1.6a09e667f3bccp+0, 0x1.6a09e667f3bcdp+0, 0x1.6a09e667f3bcep+0, 0x1.6a09e667f3bccp-1,
+      0x1.6a09e667f3bcdp-1, 0x1.6a09e667f3bcep-1, 0x1p-1074, 0x1.ffffffffffffep-1023, 0x1p-1022,
+      0x1.fffffffffffffp+1023, value_of(kInfinity), -1.0, -0x1p-1074, value_of(kNaN)};
   Generator generator{0x13198a2e03707344ULL};
   for (int exponent = -1022; exponent <= 1023; exponent += 7) {
     inputs.push_back(generator.with_exponent(exponent, false));
@@ -124,9 +122,18 @@ std::vector<double> log_inputs() {
 }
 
 std::vector<double> pow_two_thirds_inputs() {
-  std::vector<double> inputs = {0.0,     -0.0,    1.0,     8.0,       27.0,
-                                0x1p-128, 0x1p+128, 0x1p-1074, 0x1.fffffffffffffp+1023,
-                                value_of(kInfinity), -1.0, value_of(kNaN)};
+  std::vector<double> inputs = {0.0,
+                                -0.0,
+                                1.0,
+                                8.0,
+                                27.0,
+                                0x1p-128,
+                                0x1p+128,
+                                0x1p-1074,
+                                0x1.fffffffffffffp+1023,
+                                value_of(kInfinity),
+                                -1.0,
+                                value_of(kNaN)};
   Generator generator{0xa4093822299f31d0ULL};
   for (int exponent = -128; exponent <= 128; exponent += 2) {
     inputs.push_back(generator.with_exponent(exponent, false));
@@ -157,8 +164,7 @@ std::vector<std::array<double, 6>> eigen_inputs() {
       // have one beyond it and are refused.
       {0x1.fffffffffffffp+1022, 0x1.fffffffffffffp+1021, 0.0, 0x1.fffffffffffffp+1022,
        0x1.fffffffffffffp+1021, 0x1.fffffffffffffp+1022},
-      {-0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023, 0.0, 0x1.fffffffffffffp+1023, 0.0,
-       1.0},
+      {-0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023, 0.0, 0x1.fffffffffffffp+1023, 0.0, 1.0},
       {0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023,
        0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023},
       // Subnormal entries, and the largest and smallest magnitudes together.
@@ -171,7 +177,8 @@ std::vector<std::array<double, 6>> eigen_inputs() {
   for (int exponent = -12; exponent <= 12; exponent += 2) {
     for (int repeat = 0; repeat < 3; ++repeat) {
       std::array<double, 6> matrix{};
-      for (double& entry : matrix) entry = generator.with_exponent(exponent, true);
+      for (double& entry : matrix)
+        entry = generator.with_exponent(exponent, true);
       inputs.push_back(matrix);
     }
   }
@@ -233,10 +240,13 @@ Evaluated evaluate() {
                                                   converged.data()) == PHX_MC_OK);
   for (std::size_t row = 0; row < count; ++row) {
     EigenVector vector{};
-    for (std::size_t k = 0; k < 6; ++k) vector.input[k] = bits_of(symmetric[row][k]);
+    for (std::size_t k = 0; k < 6; ++k)
+      vector.input[k] = bits_of(symmetric[row][k]);
     vector.converged = converged[row];
-    for (std::size_t k = 0; k < 3; ++k) vector.values[k] = bits_of(values[3 * row + k]);
-    for (std::size_t k = 0; k < 9; ++k) vector.vectors[k] = bits_of(vectors[9 * row + k]);
+    for (std::size_t k = 0; k < 3; ++k)
+      vector.values[k] = bits_of(values[3 * row + k]);
+    for (std::size_t k = 0; k < 9; ++k)
+      vector.vectors[k] = bits_of(vectors[9 * row + k]);
     evaluated.eigen.push_back(vector);
     std::array<double, 3> alone_values{};
     std::array<double, 9> alone_vectors{};
@@ -256,22 +266,26 @@ Evaluated evaluate() {
 }
 
 void emit(const Evaluated& evaluated) {
-  std::printf("// Bit vectors of the deterministic binary64 kernels, written by\n"
-              "// `test_deterministic_float --emit`. One row per input, in the order the\n"
-              "// test generates them; every field is the IEEE 754 binary64 bit pattern.\n"
-              "// PHX_DF_SCALAR(kernel, input, output)\n"
-              "// PHX_DF_EIGEN(a00, a01, a02, a11, a12, a22, converged, three eigenvalues,\n"
-              "//              nine row-major eigenvector entries)\n");
+  std::printf(
+      "// Bit vectors of the deterministic binary64 kernels, written by\n"
+      "// `test_deterministic_float --emit`. One row per input, in the order the\n"
+      "// test generates them; every field is the IEEE 754 binary64 bit pattern.\n"
+      "// PHX_DF_SCALAR(kernel, input, output)\n"
+      "// PHX_DF_EIGEN(a00, a01, a02, a11, a12, a22, converged, three eigenvalues,\n"
+      "//              nine row-major eigenvector entries)\n");
   for (const ScalarVector& row : evaluated.scalars) {
-    std::printf("PHX_DF_SCALAR(%s, 0x%016" PRIx64 ", 0x%016" PRIx64 ")\n",
-                kKernelNames[row.kernel], row.input, row.output);
+    std::printf("PHX_DF_SCALAR(%s, 0x%016" PRIx64 ", 0x%016" PRIx64 ")\n", kKernelNames[row.kernel],
+                row.input, row.output);
   }
   for (const EigenVector& row : evaluated.eigen) {
     std::printf("PHX_DF_EIGEN(");
-    for (const std::uint64_t value : row.input) std::printf("0x%016" PRIx64 ", ", value);
+    for (const std::uint64_t value : row.input)
+      std::printf("0x%016" PRIx64 ", ", value);
     std::printf("%d", row.converged);
-    for (const std::uint64_t value : row.values) std::printf(", 0x%016" PRIx64, value);
-    for (const std::uint64_t value : row.vectors) std::printf(", 0x%016" PRIx64, value);
+    for (const std::uint64_t value : row.values)
+      std::printf(", 0x%016" PRIx64, value);
+    for (const std::uint64_t value : row.vectors)
+      std::printf(", 0x%016" PRIx64, value);
     std::printf(")\n");
   }
 }
@@ -280,8 +294,7 @@ void compare(const Evaluated& evaluated) {
   PHX_CHECK(evaluated.scalars.size() == kScalarVectors.size());
   PHX_CHECK(evaluated.eigen.size() == kEigenVectors.size());
   int reported = 0;
-  for (std::size_t row = 0; row < evaluated.scalars.size() && row < kScalarVectors.size();
-       ++row) {
+  for (std::size_t row = 0; row < evaluated.scalars.size() && row < kScalarVectors.size(); ++row) {
     const ScalarVector& got = evaluated.scalars[row];
     const ScalarVector& expected = kScalarVectors[row];
     const bool same = got.kernel == expected.kernel && got.input == expected.input &&
@@ -314,8 +327,7 @@ void guards_arguments() {
   PHX_CHECK(phx_mc_deterministic_exp(-1, &value, &result) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_deterministic_exp(1, nullptr, &result) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_deterministic_log(1, &value, nullptr) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_deterministic_pow_two_thirds(1, nullptr, nullptr) ==
-            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_deterministic_pow_two_thirds(1, nullptr, nullptr) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_deterministic_symmetric_eigen3(1, nullptr, nullptr, nullptr, nullptr) ==
             PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_deterministic_symmetric_eigen3(0, nullptr, nullptr, nullptr, nullptr) ==

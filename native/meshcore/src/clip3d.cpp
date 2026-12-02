@@ -71,8 +71,10 @@ struct PowerPlaneSource {
 template <class T>
 T power_coordinate(const double* raw, const ExactPowerCoordinates* source, int axis) {
   if (source == nullptr) return clip::lift<T>(raw[axis]);
-  if constexpr (std::is_same_v<T, Approx>) return source->approximate[axis];
-  else return source->exact[axis];
+  if constexpr (std::is_same_v<T, Approx>)
+    return source->approximate[axis];
+  else
+    return source->exact[axis];
 }
 
 template <class T>
@@ -296,8 +298,7 @@ class PolytopeClipper {
   }
 
   void add_power_plane(const double* site, double weight, const double* neighbor,
-                       double neighbor_weight, int label,
-                       const ExactPowerCoordinates* exact_site,
+                       double neighbor_weight, int label, const ExactPowerCoordinates* exact_site,
                        const ExactPowerCoordinates* exact_neighbor) {
     Plane plane;
     plane.is_power = true;
@@ -469,9 +470,9 @@ class PolytopeClipper {
     const int first_vertex = segments_[0].from;
     int current = first_vertex;
     for (std::size_t step = 0; step < segments_.size(); ++step) {
-      const auto found = std::lower_bound(
-          segments_.begin(), segments_.end(), current,
-          [](const Segment& segment, int value) { return segment.from < value; });
+      const auto found =
+          std::lower_bound(segments_.begin(), segments_.end(), current,
+                           [](const Segment& segment, int value) { return segment.from < value; });
       if (found == segments_.end() || found->from != current ||
           (step > 0 && current == first_vertex)) {
         return PHX_MC_INTERNAL_ERROR;
@@ -573,18 +574,19 @@ class PolytopeClipper {
       Homogeneous& value = exact_vertices[index];
       if (vertex.kind == Kind::kPoint) {
         value.denominator = Dyadic(1.0);
-        for (int k = 0; k < 3; ++k) value.numerator[k] = Dyadic(points[vertex.a][k]);
+        for (int k = 0; k < 3; ++k)
+          value.numerator[k] = Dyadic(points[vertex.a][k]);
       } else {
         const Dyadic a = exact::to_dyadic(exact_value(vertex.plane[0], vertex.a));
         const Dyadic b = exact::to_dyadic(exact_value(vertex.plane[0], vertex.b));
         value.denominator = a - b;
         for (int k = 0; k < 3; ++k) {
-          value.numerator[k] = a * Dyadic(points[vertex.b][k]) -
-                               b * Dyadic(points[vertex.a][k]);
+          value.numerator[k] = a * Dyadic(points[vertex.b][k]) - b * Dyadic(points[vertex.a][k]);
         }
         if (value.denominator.sign() < 0) {
           value.denominator.negate();
-          for (Dyadic& coordinate : value.numerator) coordinate.negate();
+          for (Dyadic& coordinate : value.numerator)
+            coordinate.negate();
         }
       }
     }
@@ -598,19 +600,19 @@ class PolytopeClipper {
         const int indices[3] = {loops[face.start], loops[face.start + i],
                                 loops[face.start + i + 1]};
         if (indices[0] == origin || indices[1] == origin || indices[2] == origin) continue;
-        const Homogeneous* v[4] = {&o, &exact_vertices[indices[0]],
-                                   &exact_vertices[indices[1]], &exact_vertices[indices[2]]};
+        const Homogeneous* v[4] = {&o, &exact_vertices[indices[0]], &exact_vertices[indices[1]],
+                                   &exact_vertices[indices[2]]};
         Dyadic edge[3][3];
         for (int j = 0; j < 3; ++j) {
           for (int k = 0; k < 3; ++k) {
-            edge[j][k] = v[j + 1]->numerator[k] * o.denominator -
-                         o.numerator[k] * v[j + 1]->denominator;
+            edge[j][k] =
+                v[j + 1]->numerator[k] * o.denominator - o.numerator[k] * v[j + 1]->denominator;
           }
         }
         const Dyadic determinant = exact::det3(edge[0], edge[1], edge[2]);
         if (determinant.is_zero()) continue;
-        const Dyadic common = o.denominator * v[1]->denominator *
-                              v[2]->denominator * v[3]->denominator;
+        const Dyadic common =
+            o.denominator * v[1]->denominator * v[2]->denominator * v[3]->denominator;
         const Dyadic determinant_denominator = common * o.denominator * o.denominator;
         six.add(exact::rounded_quotient(determinant, determinant_denominator));
         for (int k = 0; k < 3; ++k) {
@@ -619,15 +621,14 @@ class PolytopeClipper {
               v[1]->numerator[k] * v[0]->denominator * v[2]->denominator * v[3]->denominator +
               v[2]->numerator[k] * v[0]->denominator * v[1]->denominator * v[3]->denominator +
               v[3]->numerator[k] * v[0]->denominator * v[1]->denominator * v[2]->denominator;
-          sum[k].add(exact::rounded_quotient(determinant * centroid,
-                                              determinant_denominator * common));
+          sum[k].add(
+              exact::rounded_quotient(determinant * centroid, determinant_denominator * common));
         }
         if constexpr (kQuadratic) {
-          const Dyadic factors[4] = {
-              v[1]->denominator * v[2]->denominator * v[3]->denominator,
-              v[0]->denominator * v[2]->denominator * v[3]->denominator,
-              v[0]->denominator * v[1]->denominator * v[3]->denominator,
-              v[0]->denominator * v[1]->denominator * v[2]->denominator};
+          const Dyadic factors[4] = {v[1]->denominator * v[2]->denominator * v[3]->denominator,
+                                     v[0]->denominator * v[2]->denominator * v[3]->denominator,
+                                     v[0]->denominator * v[1]->denominator * v[3]->denominator,
+                                     v[0]->denominator * v[1]->denominator * v[2]->denominator};
           Dyadic coordinates[4][3];
           Dyadic total[3];
           for (int row = 0; row < 4; ++row) {
@@ -643,15 +644,16 @@ class PolytopeClipper {
               for (int row = 0; row < 4; ++row) {
                 polynomial = polynomial + coordinates[row][j] * coordinates[row][k];
               }
-              quadratic[j][k].add(exact::rounded_quotient(
-                  determinant * polynomial, quadratic_denominator));
+              quadratic[j][k].add(
+                  exact::rounded_quotient(determinant * polynomial, quadratic_denominator));
             }
           }
         }
       }
     }
     volume = six.value() / 6.0;
-    for (int k = 0; k < 3; ++k) first_moment[k] = sum[k].value() / 24.0;
+    for (int k = 0; k < 3; ++k)
+      first_moment[k] = sum[k].value() / 24.0;
     if constexpr (kQuadratic) {
       for (int j = 0; j < 3; ++j) {
         for (int k = j; k < 3; ++k) {
@@ -701,8 +703,7 @@ class PolytopeClipper {
         if (!determinant.is_zero()) {
           six = six + determinant;
           for (int k = 0; k < 3; ++k) {
-            const Dyadic centroid_sum =
-                points[0][k] + points[1][k] + points[2][k] + points[3][k];
+            const Dyadic centroid_sum = points[0][k] + points[1][k] + points[2][k] + points[3][k];
             sum[k] = sum[k] + determinant * centroid_sum;
           }
         }
@@ -723,9 +724,8 @@ class PolytopeClipper {
 
   int symbolic_side(int vertex, int plane) { return classify(vertex, plane); }
 
-  int symbolic_power_side(int vertex, const double* site, double weight,
-                          const double* neighbor, double neighbor_weight,
-                          const ExactPowerCoordinates* exact_site,
+  int symbolic_power_side(int vertex, const double* site, double weight, const double* neighbor,
+                          double neighbor_weight, const ExactPowerCoordinates* exact_site,
                           const ExactPowerCoordinates* exact_neighbor) {
     const int plane = static_cast<int>(planes.size());
     add_power_plane(site, weight, neighbor, neighbor_weight, -1, exact_site, exact_neighbor);
@@ -870,29 +870,25 @@ class PolytopeClipper {
             const double* a = points[plane.a];
             const double* b = points[plane.b];
             const double* d = points[plane.c];
-            const T ab[3] = {diff<T>(b[0], a[0]), diff<T>(b[1], a[1]),
-                             diff<T>(b[2], a[2])};
-            const T ad[3] = {diff<T>(d[0], a[0]), diff<T>(d[1], a[1]),
-                             diff<T>(d[2], a[2])};
+            const T ab[3] = {diff<T>(b[0], a[0]), diff<T>(b[1], a[1]), diff<T>(b[2], a[2])};
+            const T ad[3] = {diff<T>(d[0], a[0]), diff<T>(d[1], a[1]), diff<T>(d[2], a[2])};
             normal[0] = ab[1] * ad[2] - ab[2] * ad[1];
             normal[1] = ab[2] * ad[0] - ab[0] * ad[2];
             normal[2] = ab[0] * ad[1] - ab[1] * ad[0];
           }
           const T origin_value = plane_value<T>(plane_id, vertex.a);
           if (!plane.is_explicit && !plane.is_power) {
-            return c[3] * origin_value - c[0] * normal[0] - c[1] * normal[1] -
-                   c[2] * normal[2];
+            return c[3] * origin_value - c[0] * normal[0] - c[1] * normal[1] - c[2] * normal[2];
           }
-          return c[0] * normal[0] + c[1] * normal[1] + c[2] * normal[2] +
-                 c[3] * origin_value;
+          return c[0] * normal[0] + c[1] * normal[1] + c[2] * normal[2] + c[3] * origin_value;
         };
         const Approx filtered = value(cofactors_.data() + vertex.cofactors);
         return vertex.denominator * clip::exact_sign(filtered, [&] {
-          if (vertex.exact_cofactors < 0) {
-            vertex.exact_cofactors = store_exact_cofactors(vertex);
-          }
-          return value(exact_cofactors_.data() + vertex.exact_cofactors);
-        });
+                 if (vertex.exact_cofactors < 0) {
+                   vertex.exact_cofactors = store_exact_cofactors(vertex);
+                 }
+                 return value(exact_cofactors_.data() + vertex.exact_cofactors);
+               });
       }
     }
     return kInvalidSide;
@@ -901,11 +897,11 @@ class PolytopeClipper {
   int cut_vertex(int a, int b) const {
     const int lo = std::min(a, b);
     const int hi = std::max(a, b);
-    const auto found = std::lower_bound(cuts_.begin(), cuts_.end(), std::make_pair(lo, hi),
-                                        [](const Cut& cut, const std::pair<int, int>& key) {
-                                          return cut.lo != key.first ? cut.lo < key.first
-                                                                     : cut.hi < key.second;
-                                        });
+    const auto found =
+        std::lower_bound(cuts_.begin(), cuts_.end(), std::make_pair(lo, hi),
+                         [](const Cut& cut, const std::pair<int, int>& key) {
+                           return cut.lo != key.first ? cut.lo < key.first : cut.hi < key.second;
+                         });
     if (found == cuts_.end() || found->lo != lo || found->hi != hi) {
       return -1;
     }
@@ -1010,8 +1006,7 @@ class PolytopeClipper {
           const double t = clip::clamp(su / denominator, 0.0, 1.0);
           const double r = clip::clamp(-sw / denominator, 0.0, 1.0);
           for (int k = 0; k < 3; ++k) {
-            vertex.x[k] =
-                t <= 0.5 ? pu[k] + t * (pw[k] - pu[k]) : pw[k] + r * (pu[k] - pw[k]);
+            vertex.x[k] = t <= 0.5 ? pu[k] + t * (pw[k] - pu[k]) : pw[k] + r * (pu[k] - pw[k]);
           }
         }
         break;
@@ -1095,8 +1090,7 @@ class PolytopeClipper {
 // Loads a tetrahedron (4, 3) into points[offset..offset + 3], positively
 // oriented (the first two vertices swapped when orient3d < 0).
 bool load_tetrahedron(const double* tetrahedron, int offset, PolytopeClipper& clipper) {
-  const int orientation =
-      orient3d(tetrahedron, tetrahedron + 3, tetrahedron + 6, tetrahedron + 9);
+  const int orientation = orient3d(tetrahedron, tetrahedron + 3, tetrahedron + 6, tetrahedron + 9);
   if (orientation == 0) {
     return false;
   }
@@ -1120,8 +1114,8 @@ int32_t run_clips(PolytopeClipper& clipper, bool& empty) {
   return PHX_MC_OK;
 }
 
-int32_t clip_tetrahedron_pair(const double* first, const double* second,
-                              PolytopeClipper& clipper, bool& empty) {
+int32_t clip_tetrahedron_pair(const double* first, const double* second, PolytopeClipper& clipper,
+                              bool& empty) {
   int32_t status = clip::check_finite(first, 12);
   if (status == PHX_MC_OK) {
     status = clip::check_finite(second, 12);
@@ -1148,9 +1142,9 @@ int32_t clip_tetrahedron_pair(const double* first, const double* second,
 }
 
 // `simplices` (optional) receives the cone partition of a nonempty intersection.
-int32_t intersect_tetrahedra(const double* first, const double* second,
-                             PolytopeClipper& clipper, double& volume, double* first_moment,
-                             clip::SimplexOutput* simplices, double* second_moment) {
+int32_t intersect_tetrahedra(const double* first, const double* second, PolytopeClipper& clipper,
+                             double& volume, double* first_moment, clip::SimplexOutput* simplices,
+                             double* second_moment) {
   bool empty = false;
   int32_t status = clip_tetrahedron_pair(first, second, clipper, empty);
   if (status == PHX_MC_OK && !empty) {
@@ -1310,11 +1304,10 @@ int32_t clip_box(const double* lower, const double* upper, const double* normals
 // Batched tetrahedron-pair intersections; `simplex_counts == nullptr` selects
 // the moments-only variant.
 int32_t tetrahedron_batch(int64_t count, const double* first, const double* second,
-                          int32_t simplex_capacity, double* simplices,
-                          int32_t* simplex_counts, double* volumes, double* first_moments,
-                          int32_t* item_status, double* second_moments) {
-  if (count < 0 || simplex_capacity < 0 ||
-      !addressable(count, 12, sizeof(double)) ||
+                          int32_t simplex_capacity, double* simplices, int32_t* simplex_counts,
+                          double* volumes, double* first_moments, int32_t* item_status,
+                          double* second_moments) {
+  if (count < 0 || simplex_capacity < 0 || !addressable(count, 12, sizeof(double)) ||
       !addressable(count, 12 * static_cast<int64_t>(simplex_capacity), sizeof(double))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -1332,11 +1325,11 @@ int32_t tetrahedron_batch(int64_t count, const double* first, const double* seco
     double* quadratic = second_moments == nullptr ? nullptr : second_moments + 9 * item;
     if (quadratic != nullptr) std::fill(quadratic, quadratic + 9, 0.0);
     clip::SimplexOutput out{
-        simplex_capacity,
-        simplices == nullptr ? nullptr : simplices + 12 * item * simplex_capacity, 0};
-    const int32_t status = intersect_tetrahedra(
-        first + 12 * item, second + 12 * item, clipper, volume, moment,
-        simplex_counts == nullptr ? nullptr : &out, quadratic);
+        simplex_capacity, simplices == nullptr ? nullptr : simplices + 12 * item * simplex_capacity,
+        0};
+    const int32_t status =
+        intersect_tetrahedra(first + 12 * item, second + 12 * item, clipper, volume, moment,
+                             simplex_counts == nullptr ? nullptr : &out, quadratic);
     if (status != PHX_MC_OK) {
       volume = 0.0;
       moment[0] = moment[1] = moment[2] = 0.0;
@@ -1381,35 +1374,34 @@ int TetrahedronClipper::vertex_base_side(int32_t vertex, int32_t face) {
   return impl_->work.clipper.symbolic_side(impl_->work.sorted_live[vertex], face);
 }
 
-int TetrahedronClipper::vertex_power_side(
-    int32_t vertex, const double* site, double weight, const double* neighbor,
-    double neighbor_weight, const ExactPowerCoordinates* exact_site,
-    const ExactPowerCoordinates* exact_neighbor) {
+int TetrahedronClipper::vertex_power_side(int32_t vertex, const double* site, double weight,
+                                          const double* neighbor, double neighbor_weight,
+                                          const ExactPowerCoordinates* exact_site,
+                                          const ExactPowerCoordinates* exact_neighbor) {
   if (vertex < 0 || static_cast<std::size_t>(vertex) >= impl_->work.sorted_live.size()) {
     return kInvalidSide;
   }
-  return impl_->work.clipper.symbolic_power_side(
-      impl_->work.sorted_live[vertex], site, weight, neighbor, neighbor_weight, exact_site,
-      exact_neighbor);
+  return impl_->work.clipper.symbolic_power_side(impl_->work.sorted_live[vertex], site, weight,
+                                                 neighbor, neighbor_weight, exact_site,
+                                                 exact_neighbor);
 }
 
-int TetrahedronClipper::point_power_side(
-    const double* point, const double* site, double weight, const double* neighbor,
-    double neighbor_weight, const ExactPowerCoordinates* exact_site,
-    const ExactPowerCoordinates* exact_neighbor) {
+int TetrahedronClipper::point_power_side(const double* point, const double* site, double weight,
+                                         const double* neighbor, double neighbor_weight,
+                                         const ExactPowerCoordinates* exact_site,
+                                         const ExactPowerCoordinates* exact_neighbor) {
   if (point == nullptr || (site == nullptr && exact_site == nullptr) ||
       (neighbor == nullptr && exact_neighbor == nullptr)) {
     return kInvalidSide;
   }
-  const PowerPlaneSource source{site, neighbor, weight, neighbor_weight, exact_site,
-                                exact_neighbor};
+  const PowerPlaneSource source{site,       neighbor,      weight, neighbor_weight,
+                                exact_site, exact_neighbor};
   return clip::exact_sign(power_plane_value<Approx>(source, point),
                           [&] { return power_plane_value<Expansion>(source, point); });
 }
 
 int32_t TetrahedronClipper::clip(const double* tetrahedron, const double* normals,
-                                 const double* offsets, int32_t plane_count,
-                                 ClippedPolytope& out) {
+                                 const double* offsets, int32_t plane_count, ClippedPolytope& out) {
   out.vertices.clear();
   out.face_offsets.assign(1, 0);
   out.face_labels.clear();
@@ -1437,10 +1429,11 @@ int32_t TetrahedronClipper::clip(const double* tetrahedron, const double* normal
   return finish_clip(out);
 }
 
-int32_t TetrahedronClipper::clip_power(
-    const double* tetrahedron, const double* sites, const double* weights, int32_t site,
-    const int32_t* neighbors, int32_t plane_count, ClippedPolytope& out,
-    const ExactPowerCoordinates* exact_coordinates) {
+int32_t TetrahedronClipper::clip_power(const double* tetrahedron, const double* sites,
+                                       const double* weights, int32_t site,
+                                       const int32_t* neighbors, int32_t plane_count,
+                                       ClippedPolytope& out,
+                                       const ExactPowerCoordinates* exact_coordinates) {
   out.vertices.clear();
   out.face_offsets.assign(1, 0);
   out.face_labels.clear();
@@ -1460,8 +1453,8 @@ int32_t TetrahedronClipper::clip_power(
   }
   const auto validate_site = [&](int32_t index) -> int32_t {
     if (index < 0) return PHX_MC_INVALID_INPUT;
-    if (exact_coordinates != nullptr &&
-        (exact_coordinates[index].approximate == nullptr || exact_coordinates[index].exact == nullptr))
+    if (exact_coordinates != nullptr && (exact_coordinates[index].approximate == nullptr ||
+                                         exact_coordinates[index].exact == nullptr))
       return PHX_MC_INVALID_ARGUMENT;
     if (sites != nullptr) {
       int32_t site_status = clip::check_finite(sites + 3 * static_cast<int64_t>(index), 3);
@@ -1538,9 +1531,11 @@ int32_t phx_mc_tetrahedron_intersection_moments(int64_t count, const double* fir
   });
 }
 
-int32_t phx_mc_tetrahedron_intersection_quadratic_moments(
-    int64_t count, const double* first, const double* second, double* volumes,
-    double* first_moments, double* second_moments, int32_t* item_status) {
+int32_t phx_mc_tetrahedron_intersection_quadratic_moments(int64_t count, const double* first,
+                                                          const double* second, double* volumes,
+                                                          double* first_moments,
+                                                          double* second_moments,
+                                                          int32_t* item_status) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -1569,11 +1564,10 @@ int32_t phx_mc_tetrahedron_intersection_simplices(int64_t count, const double* f
   });
 }
 
-int32_t phx_mc_polyhedron_clip_moments(int64_t count, int32_t plane_capacity,
-                                       const double* normals, const double* offsets,
-                                       const int32_t* plane_counts, const double* tetrahedra,
-                                       double* volumes, double* first_moments,
-                                       int32_t* item_status) {
+int32_t phx_mc_polyhedron_clip_moments(int64_t count, int32_t plane_capacity, const double* normals,
+                                       const double* offsets, const int32_t* plane_counts,
+                                       const double* tetrahedra, double* volumes,
+                                       double* first_moments, int32_t* item_status) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -1598,8 +1592,8 @@ int32_t phx_mc_polyhedron_clip_moments(int64_t count, int32_t plane_capacity,
       double volume = 0.0;
       double moment[3] = {0.0, 0.0, 0.0};
       const int32_t status = phx::mc::clip_tetrahedron(
-          normals + 3 * item * plane_capacity, offsets + item * plane_capacity,
-          plane_counts[item], tetrahedra + 12 * item, clipper, volume, moment);
+          normals + 3 * item * plane_capacity, offsets + item * plane_capacity, plane_counts[item],
+          tetrahedra + 12 * item, clipper, volume, moment);
       if (status != PHX_MC_OK) {
         volume = 0.0;
         moment[0] = moment[1] = moment[2] = 0.0;
@@ -1614,15 +1608,12 @@ int32_t phx_mc_polyhedron_clip_moments(int64_t count, int32_t plane_capacity,
   });
 }
 
-int32_t phx_mc_clip_box_halfspaces(int64_t count, const double* box_lower,
-                                   const double* box_upper, int32_t plane_capacity,
-                                   const double* normals, const double* offsets,
-                                   const int32_t* plane_counts, int32_t vertex_capacity,
-                                   int32_t face_capacity, int32_t face_vertex_capacity,
-                                   double* vertices, int32_t* vertex_counts,
-                                   int32_t* face_offsets, int32_t* face_labels,
-                                   int32_t* face_vertices, int32_t* face_counts, double* volumes,
-                                   double* first_moments, int32_t* item_status) {
+int32_t phx_mc_clip_box_halfspaces(
+    int64_t count, const double* box_lower, const double* box_upper, int32_t plane_capacity,
+    const double* normals, const double* offsets, const int32_t* plane_counts,
+    int32_t vertex_capacity, int32_t face_capacity, int32_t face_vertex_capacity, double* vertices,
+    int32_t* vertex_counts, int32_t* face_offsets, int32_t* face_labels, int32_t* face_vertices,
+    int32_t* face_counts, double* volumes, double* first_moments, int32_t* item_status) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -1665,10 +1656,9 @@ int32_t phx_mc_clip_box_halfspaces(int64_t count, const double* box_lower,
       out.face_offsets[0] = 0;
       double volume = 0.0;
       double moment[3] = {0.0, 0.0, 0.0};
-      const int32_t status =
-          phx::mc::clip_box(box_lower, box_upper, normals + 3 * item * plane_capacity,
-                            offsets + item * plane_capacity, plane_counts[item], work, out,
-                            volume, moment);
+      const int32_t status = phx::mc::clip_box(
+          box_lower, box_upper, normals + 3 * item * plane_capacity,
+          offsets + item * plane_capacity, plane_counts[item], work, out, volume, moment);
       if (status != PHX_MC_OK) {
         out.vertex_count = 0;
         out.face_count = 0;

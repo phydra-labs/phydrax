@@ -37,7 +37,8 @@ std::vector<Point> vertex_directions(const std::vector<Point>& points,
     const double length =
         std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
     if (!(length > 0)) continue;
-    for (double& x : normal) x /= length;
+    for (double& x : normal)
+      x /= length;
     for (size_t k = 0; k < 3; ++k) {
       const Point& p = points[static_cast<size_t>(f[k])];
       const Point& q = points[static_cast<size_t>(f[(k + 1) % 3])];
@@ -48,24 +49,26 @@ std::vector<Point> vertex_directions(const std::vector<Point>& points,
                             std::sqrt((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]) *
                                       (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
       const double angle = std::acos(std::clamp(cosine, -1.0, 1.0));
-      for (size_t d = 0; d < 3; ++d) sums[static_cast<size_t>(f[k])][d] += angle * normal[d];
+      for (size_t d = 0; d < 3; ++d)
+        sums[static_cast<size_t>(f[k])][d] += angle * normal[d];
     }
   }
   for (Point& s : sums) {
     const double length = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
-    for (double& x : s) x = length > 0 ? orientation * x / length : 0.0;
+    for (double& x : s)
+      x = length > 0 ? orientation * x / length : 0.0;
   }
   return sums;
 }
 
 // The per-triangle quantities of the certificate (zero_set_tube.hpp).
 struct Prism {
-  double g = 0;          // min over pieces of lower(G . w) over T x [-1, 1]
-  double near = 0;       // the same over T x [-tau, tau], tau = R_T / g (>= g)
-  double residual = 0;   // R_T >= |f| over T
-  double reach = 0;      // r = max_k |w_k| (upper)
-  double clearance = 0;  // q: cap clearance decided within q of each cap
-  double lipschitz = 0;  // |grad f| over the cap boxes widened by q (upper)
+  double g = 0;                      // min over pieces of lower(G . w) over T x [-1, 1]
+  double near = 0;                   // the same over T x [-tau, tau], tau = R_T / g (>= g)
+  double residual = 0;               // R_T >= |f| over T
+  double reach = 0;                  // r = max_k |w_k| (upper)
+  double clearance = 0;              // q: cap clearance decided within q of each cap
+  double lipschitz = 0;              // |grad f| over the cap boxes widened by q (upper)
   Point wide_lower{}, wide_upper{};  // hull of the cap boxes widened by q
 };
 
@@ -119,8 +122,8 @@ std::vector<double> local_residuals(const std::vector<Point>& points,
     for (int64_t i = clamp(index(prism.wide_lower[0], 0)); i <= index(prism.wide_upper[0], 0); ++i)
       for (int64_t j = clamp(index(prism.wide_lower[1], 1)); j <= index(prism.wide_upper[1], 1);
            ++j)
-        for (int64_t k = clamp(index(prism.wide_lower[2], 2));
-             k <= index(prism.wide_upper[2], 2); ++k) {
+        for (int64_t k = clamp(index(prism.wide_lower[2], 2)); k <= index(prism.wide_upper[2], 2);
+             ++k) {
           const uint64_t at = key(i, j, k);
           auto it = std::lower_bound(buckets.begin(), buckets.end(),
                                      std::pair<uint64_t, int64_t>{at, -1});
@@ -155,16 +158,18 @@ struct Piece {
 std::array<Piece, 8> children_of(const Piece& piece) {
   const auto middle = [](const IntervalVector& a, const IntervalVector& b) {
     IntervalVector m{};
-    for (size_t d = 0; d < 3; ++d) m[d] = multiply(add(a[d], b[d]), point(0.5));
+    for (size_t d = 0; d < 3; ++d)
+      m[d] = multiply(add(a[d], b[d]), point(0.5));
     return m;
   };
   const auto& c = piece.corner;
   const auto& w = piece.along;
-  const std::array<IntervalVector, 6> corners{c[0], c[1], c[2], middle(c[0], c[1]),
-                                              middle(c[1], c[2]), middle(c[2], c[0])};
-  const std::array<IntervalVector, 6> alongs{w[0], w[1], w[2], middle(w[0], w[1]),
-                                             middle(w[1], w[2]), middle(w[2], w[0])};
-  constexpr std::array<std::array<size_t, 3>, 4> kChildren{{{0, 3, 5}, {3, 1, 4}, {5, 4, 2}, {3, 4, 5}}};
+  const std::array<IntervalVector, 6> corners{
+      c[0], c[1], c[2], middle(c[0], c[1]), middle(c[1], c[2]), middle(c[2], c[0])};
+  const std::array<IntervalVector, 6> alongs{
+      w[0], w[1], w[2], middle(w[0], w[1]), middle(w[1], w[2]), middle(w[2], w[0])};
+  constexpr std::array<std::array<size_t, 3>, 4> kChildren{
+      {{0, 3, 5}, {3, 1, 4}, {5, 4, 2}, {3, 4, 5}}};
   const double split = 0.5 * piece.t.lower + 0.5 * piece.t.upper;
   std::array<Piece, 8> out{};
   size_t next = 0;
@@ -205,7 +210,8 @@ double swept_bound(const Piece& piece, const IntervalBoxProgram& gradient, doubl
       !finite(field_gradient[1]) || !finite(field_gradient[2]))
     return -kInfinity;
   double g = kInfinity;
-  for (size_t k = 0; k < 3; ++k) g = std::min(g, dot(field_gradient, piece.along[k]).lower);
+  for (size_t k = 0; k < 3; ++k)
+    g = std::min(g, dot(field_gradient, piece.along[k]).lower);
   if (g >= target || levels == 0) return g;
   double lowest = kInfinity;
   for (const Piece& child : children_of(piece)) {
@@ -227,8 +233,7 @@ bool oriented_over(const Piece& piece, const IntervalVector& e1, const IntervalV
     ds[d] = add(e1[d], multiply(piece.t, dw1[d]));
     dr[d] = add(e2[d], multiply(piece.t, dw2[d]));
     hull[d] = {least(piece.along[0][d].lower, piece.along[1][d].lower, piece.along[2][d].lower),
-               greatest(piece.along[0][d].upper, piece.along[1][d].upper,
-                        piece.along[2][d].upper)};
+               greatest(piece.along[0][d].upper, piece.along[1][d].upper, piece.along[2][d].upper)};
   }
   const Interval determinant = dot(cross(ds, dr), hull);
   if (finite(determinant) && (orientation > 0 ? determinant.lower > 0 : determinant.upper < 0))
@@ -292,10 +297,9 @@ double residual_bound(const Piece& piece, const IntervalBoxProgram& value,
 }
 
 // Decides the prism of T and fills `prism`; the global rho is decided after.
-Verdict decide(const Point& p0, const Point& p1, const Point& p2, const Point& w0,
-               const Point& w1, const Point& w2, const IntervalBoxProgram& value,
-               const IntervalBoxProgram& gradient, int orientation, double tolerance,
-               Prism& prism) {
+Verdict decide(const Point& p0, const Point& p1, const Point& p2, const Point& w0, const Point& w1,
+               const Point& w2, const IntervalBoxProgram& value, const IntervalBoxProgram& gradient,
+               int orientation, double tolerance, Prism& prism) {
   const std::array<const Point*, 3> corner{&p0, &p1, &p2};
   const std::array<const Point*, 3> along{&w0, &w1, &w2};
   // The cap boxes: outward boxes of p_k + w_k and of p_k - w_k.
@@ -318,7 +322,8 @@ Verdict decide(const Point& p0, const Point& p1, const Point& p2, const Point& w
   // The monotonicity bound, refined toward half of its value at the
   // centroid (a point enclosure of grad f there against the corners' w).
   Point centroid{};
-  for (int d = 0; d < 3; ++d) centroid[d] = (p0[d] + p1[d] + p2[d]) / 3;
+  for (int d = 0; d < 3; ++d)
+    centroid[d] = (p0[d] + p1[d] + p2[d]) / 3;
   IntervalVector at_centroid{};
   if (!gradient.evaluate(centroid, centroid, at_centroid.data()) || !finite(at_centroid[0]) ||
       !finite(at_centroid[1]) || !finite(at_centroid[2]))
@@ -370,7 +375,7 @@ Verdict decide(const Point& p0, const Point& p1, const Point& p2, const Point& w
   }
   prism = {g, g_slab, residual, reach, clearance, lipschitz, lower, upper};
   return std::isfinite(prism.lipschitz) && prism.lipschitz > 0 ? Verdict::kAccepted
-                                                                : Verdict::kLong;
+                                                               : Verdict::kLong;
 }
 }  // namespace
 
@@ -391,16 +396,17 @@ int32_t certify_tube(const std::vector<Point>& points, const std::vector<Triangl
     certificate.rounds = round + 1;
     std::vector<Point> w(points.size());
     for (size_t v = 0; v < points.size(); ++v)
-      for (size_t d = 0; d < 3; ++d) w[v][d] = lengths[v] * directions[v][d];
+      for (size_t d = 0; d < 3; ++d)
+        w[v][d] = lengths[v] * directions[v][d];
     int64_t failed = 0;
     for (size_t t = 0; t < triangles.size(); ++t) {
       const Triangle& f = triangles[t];
       const auto at = [](const std::vector<Point>& values, int64_t i) -> const Point& {
         return values[static_cast<size_t>(i)];
       };
-      verdicts[t] = decide(at(points, f[0]), at(points, f[1]), at(points, f[2]), at(w, f[0]),
-                           at(w, f[1]), at(w, f[2]), value, gradient, orientation, tolerance,
-                           prisms[t]);
+      verdicts[t] =
+          decide(at(points, f[0]), at(points, f[1]), at(points, f[2]), at(w, f[0]), at(w, f[1]),
+                 at(w, f[2]), value, gradient, orientation, tolerance, prisms[t]);
       if (verdicts[t] != Verdict::kAccepted) ++failed;
     }
     // rho needs each cap's clearance from the residual of the triangles it
@@ -432,10 +438,13 @@ int32_t certify_tube(const std::vector<Point>& points, const std::vector<Triangl
     for (size_t t = 0; t < triangles.size(); ++t)
       for (const int64_t v : triangles[t]) {
         double& s = scale[static_cast<size_t>(v)];
-        if (verdicts[t] == Verdict::kLong) s = 0.5;
-        else if (verdicts[t] == Verdict::kShort && s == 1.0) s = 2.0;
+        if (verdicts[t] == Verdict::kLong)
+          s = 0.5;
+        else if (verdicts[t] == Verdict::kShort && s == 1.0)
+          s = 2.0;
       }
-    for (size_t v = 0; v < points.size(); ++v) lengths[v] *= scale[v];
+    for (size_t v = 0; v < points.size(); ++v)
+      lengths[v] *= scale[v];
   }
   return PHX_MC_UNRESOLVED;
 }

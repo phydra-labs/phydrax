@@ -21,10 +21,9 @@
 #include <locale.h>
 #endif
 
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && \
-    (!defined(__APPLE__) ||                                          \
-     (defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) &&      \
-      __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 260000))
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L &&                    \
+    (!defined(__APPLE__) || (defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && \
+                             __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 260000))
 #define PHX_MC_CODEC_HAS_DOUBLE_FROM_CHARS 1
 #else
 #define PHX_MC_CODEC_HAS_DOUBLE_FROM_CHARS 0
@@ -55,9 +54,7 @@ constexpr bool is_ascii_space(unsigned char c) noexcept {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
 }
 
-constexpr bool is_ascii_digit(unsigned char c) noexcept {
-  return c >= '0' && c <= '9';
-}
+constexpr bool is_ascii_digit(unsigned char c) noexcept { return c >= '0' && c <= '9'; }
 
 inline bool parse_int64_strict(const char* first, const char* last, int64_t& out) noexcept {
   if (first >= last) {
@@ -104,13 +101,11 @@ inline bool parse_double_fallback(const char* first, const char* last, double& o
   char* end = nullptr;
   errno = 0;
 #if defined(_WIN32)
-  static const _locale_t c_loc = _create_locale(LC_NUMERIC, "C");
-  const double value =
-      (c_loc != nullptr) ? _strtod_l(cstr, &end, c_loc) : std::strtod(cstr, &end);
+  static _locale_t c_loc = _create_locale(LC_NUMERIC, "C");
+  const double value = (c_loc != nullptr) ? _strtod_l(cstr, &end, c_loc) : std::strtod(cstr, &end);
 #elif defined(__APPLE__) || defined(__unix__) || defined(__linux__) || defined(_POSIX_VERSION)
-  static const locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(0));
-  const double value =
-      (c_loc != nullptr) ? strtod_l(cstr, &end, c_loc) : std::strtod(cstr, &end);
+  static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(nullptr));
+  const double value = (c_loc != nullptr) ? strtod_l(cstr, &end, c_loc) : std::strtod(cstr, &end);
 #else
   const double value = std::strtod(cstr, &end);
 #endif
@@ -125,9 +120,9 @@ inline bool parse_double_fallback(const char* first, const char* last, double& o
 // mantissa <= 2^53 - 1 and |exp10| <= 22 are both exact in binary64, so one
 // multiply or divide produces the exact correctly-rounded binary64 value.
 inline bool try_parse_double_clinger(const char* first, const char* last, double& out) noexcept {
-  static constexpr double kPow10[23] = {
-      1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
-      1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+  static constexpr double kPow10[23] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                        1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                        1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
   const char* p = first;
   bool neg = false;
   if (p < last && *p == '-') {

@@ -82,8 +82,7 @@ enum class NumericClassify : uint8_t {
 };
 
 // Classify and parse a trimmed non-Hollerith IGES token (handling Fortran D/d).
-NumericClassify classify_and_parse_token(std::string_view tok, int64_t& out_int,
-                                         double& out_real) {
+NumericClassify classify_and_parse_token(std::string_view tok, int64_t& out_int, double& out_real) {
   if (tok.empty()) {
     return NumericClassify::kNotNumeric;
   }
@@ -149,7 +148,7 @@ NumericClassify classify_and_parse_token(std::string_view tok, int64_t& out_int,
       std::memcpy(stack_buf, tok.data(), n);
       buf = stack_buf;
     } else {
-      heap_buf.assign(tok.data(), n);
+      heap_buf.assign(tok);
       buf = heap_buf.data();
     }
     buf[exp_pos] = 'E';
@@ -159,7 +158,7 @@ NumericClassify classify_and_parse_token(std::string_view tok, int64_t& out_int,
     return NumericClassify::kReal;
   }
 
-  if (!parse_double_normalized(tok.data(), tok.data() + n, out_real)) {
+  if (!parse_double_normalized(tok.data(), tok.data() + tok.size(), out_real)) {
     return NumericClassify::kMalformedNumeric;
   }
   return NumericClassify::kReal;
@@ -184,9 +183,9 @@ int section_rank(char letter) noexcept {
 
 // Split free-format IGES parameters from doc.param_arena[base .. base + len)
 // until record_delimiter, pushing parsed IgesParam records into doc.params.
-bool split_iges_parameters(IgesDocument& doc, uint32_t base, uint32_t len,
-                           char param_delim, char record_delim, int32_t de_pointer,
-                           uint32_t line_hint, IgesParseError& error) {
+bool split_iges_parameters(IgesDocument& doc, uint32_t base, uint32_t len, char param_delim,
+                           char record_delim, int32_t de_pointer, uint32_t line_hint,
+                           IgesParseError& error) {
   const char* arena = doc.param_arena.data();
   uint32_t pos = 0;
 
@@ -220,8 +219,7 @@ bool split_iges_parameters(IgesDocument& doc, uint32_t base, uint32_t len,
       }
     } else {
       pos = start;
-      while (pos < len && arena[base + pos] != param_delim &&
-             arena[base + pos] != record_delim) {
+      while (pos < len && arena[base + pos] != param_delim && arena[base + pos] != record_delim) {
         ++pos;
       }
       uint32_t tok_start = start;
@@ -292,9 +290,8 @@ bool split_iges_parameters(IgesDocument& doc, uint32_t base, uint32_t len,
   }
 }
 
-bool get_param_int(const IgesDocument& doc, const IgesEntry& entry, uint32_t idx,
-                   int64_t& out, bool has_default, int64_t default_val,
-                   IgesParseError& error) {
+bool get_param_int(const IgesDocument& doc, const IgesEntry& entry, uint32_t idx, int64_t& out,
+                   bool has_default, int64_t default_val, IgesParseError& error) {
   if (idx >= entry.param_count) {
     if (has_default) {
       out = default_val;
@@ -321,16 +318,16 @@ bool get_param_int(const IgesDocument& doc, const IgesEntry& entry, uint32_t idx
   if (p.kind != IgesParamKind::kInt) {
     error.kind = IgesErrorKind::kMalformedParameterData;
     error.de_pointer = entry.de_pointer;
-    error.message = "Expected integer parameter in IGES entity D" +
-                    std::to_string(entry.de_pointer) + ".";
+    error.message =
+        "Expected integer parameter in IGES entity D" + std::to_string(entry.de_pointer) + ".";
     return false;
   }
   out = p.int_val;
   return true;
 }
 
-bool get_param_count(const IgesDocument& doc, const IgesEntry& entry, uint32_t idx,
-                     uint32_t& out, IgesParseError& error) {
+bool get_param_count(const IgesDocument& doc, const IgesEntry& entry, uint32_t idx, uint32_t& out,
+                     IgesParseError& error) {
   int64_t raw = 0;
   if (!get_param_int(doc, entry, idx, raw, false, 0, error)) {
     return false;
@@ -338,8 +335,8 @@ bool get_param_count(const IgesDocument& doc, const IgesEntry& entry, uint32_t i
   if (raw < 0 || static_cast<uint64_t>(raw) > static_cast<uint64_t>(entry.param_count)) {
     error.kind = IgesErrorKind::kMalformedParameterData;
     error.de_pointer = entry.de_pointer;
-    error.message = "Invalid parameter count in IGES entity D" +
-                    std::to_string(entry.de_pointer) + ".";
+    error.message =
+        "Invalid parameter count in IGES entity D" + std::to_string(entry.de_pointer) + ".";
     return false;
   }
   out = static_cast<uint32_t>(raw);
@@ -354,10 +351,8 @@ uint32_t de_to_row(const IgesDocument& doc, int32_t de_pointer) noexcept {
   return (row < doc.entries.size()) ? row : kIgesInvalidRow;
 }
 
-void push_unique_de(const IgesDocument& doc, uint32_t gen,
-                    std::vector<uint32_t>& seen_gen,
-                    std::unordered_set<int32_t>& dangling_seen,
-                    std::vector<uint32_t>& out_rows,
+void push_unique_de(const IgesDocument& doc, uint32_t gen, std::vector<uint32_t>& seen_gen,
+                    std::unordered_set<int32_t>& dangling_seen, std::vector<uint32_t>& out_rows,
                     std::vector<int32_t>& out_des, int64_t ptr) {
   int32_t de = -1;
   if (ptr >= static_cast<int64_t>(std::numeric_limits<int32_t>::min()) &&
@@ -380,18 +375,16 @@ void push_unique_de(const IgesDocument& doc, uint32_t gen,
 // Collect all outgoing DE pointer references for one IGES entry (DE header
 // transform/structure/color pointers + entity-type-specific PD pointers) in
 // O(1) deduplication per valid or dangling reference.
-bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
-                        uint32_t gen, std::vector<uint32_t>& seen_gen,
-                        std::unordered_set<int32_t>& dangling_seen,
-                        std::vector<uint32_t>& out_rows,
-                        std::vector<int32_t>& out_des, IgesParseError& error) {
+bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry, uint32_t gen,
+                        std::vector<uint32_t>& seen_gen, std::unordered_set<int32_t>& dangling_seen,
+                        std::vector<uint32_t>& out_rows, std::vector<int32_t>& out_des,
+                        IgesParseError& error) {
   dangling_seen.clear();
 
   // DE header pointers: transformation matrix, negated structure pointer, and
   // negated color number (Type 314 Color Definition DE pointer).
   if (entry.transform_ptr != 0) {
-    push_unique_de(doc, gen, seen_gen, dangling_seen, out_rows, out_des,
-                   entry.transform_ptr);
+    push_unique_de(doc, gen, seen_gen, dangling_seen, out_rows, out_des, entry.transform_ptr);
   }
   if (entry.structure_ptr < 0) {
     const int64_t target = -static_cast<int64_t>(entry.structure_ptr);
@@ -554,7 +547,8 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
       }
       break;
     }
-    case 144: {  // Trimmed Parametric Surface: P0 = surf, P1 = N1, P2 = N2, P3 = outer, P4.. = inner
+    case 144: {  // Trimmed Parametric Surface: P0 = surf, P1 = N1, P2 = N2, P3 = outer, P4.. =
+                 // inner
       if (!add_req_ptr(0U)) {
         return false;
       }
@@ -661,7 +655,8 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
             return false;
           }
         }
-      } else if (entry.form == 9) {  // Single Parent: P0 = NP (1), P1 = NC, P2 = parent, P3.. = children
+      } else if (entry.form ==
+                 9) {  // Single Parent: P0 = NP (1), P1 = NC, P2 = parent, P3.. = children
         uint32_t np = 0;
         uint32_t nc = 0;
         if (!get_count64(0U, np) || !get_count64(1U, nc)) {
@@ -865,8 +860,7 @@ bool parse_iges(const char* data, int64_t length, IgesDocument& out, IgesParseEr
     error.message = "Invalid IGES input buffer pointer or negative length.";
     return false;
   }
-  if (static_cast<uint64_t>(length) >
-      static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+  if (static_cast<uint64_t>(length) > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
     error.kind = IgesErrorKind::kInvalidInput;
     error.message = "IGES input exceeds 4 GiB Span addressing limit.";
     return false;
@@ -919,8 +913,8 @@ bool parse_iges(const char* data, int64_t length, IgesDocument& out, IgesParseEr
     if (raw_len != 80U) {
       error.kind = IgesErrorKind::kInvalidLineLength;
       error.line_number = line_number;
-      error.message = "IGES record must contain exactly 80 columns; got " +
-                      std::to_string(raw_len) + ".";
+      error.message =
+          "IGES record must contain exactly 80 columns; got " + std::to_string(raw_len) + ".";
       return false;
     }
 
@@ -955,7 +949,8 @@ bool parse_iges(const char* data, int64_t length, IgesDocument& out, IgesParseEr
     if (!parse_uint32_digits(seq_field, seq) || seq != counts[rank] + 1U) {
       error.kind = IgesErrorKind::kInvalidSequence;
       error.line_number = line_number;
-      error.message = "IGES sequence numbers must be consecutive starting at 1 within each section.";
+      error.message =
+          "IGES sequence numbers must be consecutive starting at 1 within each section.";
       return false;
     }
     ++counts[rank];
@@ -1195,8 +1190,8 @@ bool parse_iges(const char* data, int64_t length, IgesDocument& out, IgesParseEr
         !parse_int32_field(std::string_view(l2 + 64, 8), entry.subscript, true, 0)) {
       error.kind = IgesErrorKind::kMalformedDirectory;
       error.de_pointer = de_pointer;
-      error.message = "Malformed integer field in IGES Directory Entry D" +
-                      std::to_string(de_pointer) + ".";
+      error.message =
+          "Malformed integer field in IGES Directory Entry D" + std::to_string(de_pointer) + ".";
       return false;
     }
 
@@ -1207,8 +1202,8 @@ bool parse_iges(const char* data, int64_t length, IgesDocument& out, IgesParseEr
     entry.label[copy_len] = '\0';
 
     if (entry.param_data_ptr < 1 || entry.param_line_count < 1 ||
-        static_cast<int64_t>(entry.param_data_ptr) +
-                static_cast<int64_t>(entry.param_line_count) - 1 >
+        static_cast<int64_t>(entry.param_data_ptr) + static_cast<int64_t>(entry.param_line_count) -
+                1 >
             static_cast<int64_t>(p_lines.size())) {
       error.kind = IgesErrorKind::kDanglingReference;
       error.de_pointer = de_pointer;
@@ -1245,15 +1240,13 @@ bool parse_iges(const char* data, int64_t length, IgesDocument& out, IgesParseEr
     const uint32_t pd_len = static_cast<uint32_t>(out.param_arena.size()) - pd_base;
 
     const uint32_t raw_param_start = static_cast<uint32_t>(out.params.size());
-    if (!split_iges_parameters(out, pd_base, pd_len, param_delim, record_delim, de_pointer,
-                               0U, error)) {
+    if (!split_iges_parameters(out, pd_base, pd_len, param_delim, record_delim, de_pointer, 0U,
+                               error)) {
       return false;
     }
-    const uint32_t raw_param_count =
-        static_cast<uint32_t>(out.params.size()) - raw_param_start;
+    const uint32_t raw_param_count = static_cast<uint32_t>(out.params.size()) - raw_param_start;
 
-    if (raw_param_count == 0U ||
-        out.params[raw_param_start].kind != IgesParamKind::kInt ||
+    if (raw_param_count == 0U || out.params[raw_param_start].kind != IgesParamKind::kInt ||
         out.params[raw_param_start].int_val != static_cast<int64_t>(entry.entity_type)) {
       error.kind = IgesErrorKind::kEntityTypeMismatch;
       error.de_pointer = de_pointer;

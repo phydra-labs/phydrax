@@ -57,9 +57,9 @@ int32_t validate(const phx_mc_overset_parts* in, const phx_mc_overset_result* ou
         out->donor_status == nullptr || out->donor_cell == nullptr ||
         out->donor_reference == nullptr || out->donor_residual == nullptr ||
         out->donor_measure == nullptr || out->candidate_parts == nullptr)) ||
-      (cells > 0 && (in->cells == nullptr || in->cell_ids == nullptr ||
-                     in->cell_excluded == nullptr || out->cell_status == nullptr ||
-                     out->ambiguous == nullptr)) ||
+      (cells > 0 &&
+       (in->cells == nullptr || in->cell_ids == nullptr || in->cell_excluded == nullptr ||
+        out->cell_status == nullptr || out->ambiguous == nullptr)) ||
       (faces > 0 && (in->faces == nullptr || in->face_roles == nullptr)) ||
       !phx::mc::addressable(vertices, 3, sizeof(double)) ||
       !phx::mc::addressable(cells, 8, sizeof(int32_t)) ||
@@ -92,16 +92,23 @@ int32_t phx_mc_overset_assemble(const phx_mc_overset_parts* parts,
     const int32_t status = validate(parts, result);
     if (status != PHX_MC_OK) return status;
     const phx::mc::overset::Input input{
-        parts->part_count,   parts->vertex_offsets, parts->vertices,      parts->cell_offsets,
-        parts->cells,        parts->cell_ids,       parts->cell_excluded, parts->face_offsets,
-        parts->faces,        parts->face_roles,     parts->priorities,    parts->name_ranks,
+        parts->part_count,    parts->vertex_offsets, parts->vertices,      parts->cell_offsets,
+        parts->cells,         parts->cell_ids,       parts->cell_excluded, parts->face_offsets,
+        parts->faces,         parts->face_roles,     parts->priorities,    parts->name_ranks,
         parts->fringe_layers, parts->donor_priority, parts->fringe_donors, parts->prove};
-    const phx::mc::overset::Output output{
-        result->vertex_status,   result->fringe_layer,   result->wall_contact,
-        result->protected_conflict, result->cell_status, result->ambiguous,
-        result->donor_status,    result->donor_cell,     result->donor_reference,
-        result->donor_residual,  result->donor_measure,  result->candidate_parts,
-        result->stats};
+    const phx::mc::overset::Output output{result->vertex_status,
+                                          result->fringe_layer,
+                                          result->wall_contact,
+                                          result->protected_conflict,
+                                          result->cell_status,
+                                          result->ambiguous,
+                                          result->donor_status,
+                                          result->donor_cell,
+                                          result->donor_reference,
+                                          result->donor_residual,
+                                          result->donor_measure,
+                                          result->candidate_parts,
+                                          result->stats};
     phx::mc::overset::assemble(input, output);
     return PHX_MC_OK;
   });

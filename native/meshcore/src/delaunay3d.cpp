@@ -62,8 +62,8 @@ int32_t triangulate_3d(int64_t point_count, const double* points, const double* 
   }
   std::vector<int32_t> vertex_map;
   const auto workers = canonical ? static_cast<std::uint32_t>(parallelism) : 1U;
-  const auto [prepared, order] = deduplicated_insertion_order(
-      points, point_count, 3, active_weights, vertex_map, workers);
+  const auto [prepared, order] =
+      deduplicated_insertion_order(points, point_count, 3, active_weights, vertex_map, workers);
   if (prepared != PHX_MC_OK) return prepared;
 
   // Vertex k of the triangulation is input point order[k], stored in
@@ -80,10 +80,9 @@ int32_t triangulate_3d(int64_t point_count, const double* points, const double* 
     }
   };
   if (workers > 1 && count >= 65536) {
-    const auto packed = parallel_for(count, ParallelRequest{4096, workers},
-                                     [&](std::size_t first, std::size_t last, ChunkContext&) {
-      pack(first, last);
-    });
+    const auto packed = parallel_for(
+        count, ParallelRequest{4096, workers},
+        [&](std::size_t first, std::size_t last, ChunkContext&) { pack(first, last); });
     if (packed != PHX_MC_OK) return packed;
   } else {
     pack(0, count);
@@ -168,8 +167,7 @@ int32_t phx_mc_triangulate(int32_t dimension, int64_t point_count, const double*
                            const double* weights, uint32_t options, phx_mc_mesh** mesh) {
   return phx::mc::guarded([&]() -> int32_t {
     if (mesh != nullptr) *mesh = nullptr;
-    if ((dimension != 2 && dimension != 3) ||
-        (options & ~PHX_MC_TRIANGULATION_CANONICAL) != 0U) {
+    if ((dimension != 2 && dimension != 3) || (options & ~PHX_MC_TRIANGULATION_CANONICAL) != 0U) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     const phx::mc::GradualNearestScope mode;

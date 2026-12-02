@@ -36,7 +36,8 @@ void copy_into(const std::vector<T>& source, T* destination) {
 template <class Record>
 std::vector<std::uint32_t> id_order(const std::vector<Record>& records) {
   std::vector<std::uint32_t> order(records.size());
-  for (std::size_t row = 0; row < order.size(); ++row) order[row] = static_cast<std::uint32_t>(row);
+  for (std::size_t row = 0; row < order.size(); ++row)
+    order[row] = static_cast<std::uint32_t>(row);
   const auto by_id = [&records](std::uint32_t a, std::uint32_t b) {
     return records[a].id < records[b].id;
   };
@@ -58,8 +59,7 @@ bool exact_isometry(const std::array<double, 12>& affine) {
     for (int other = row; other < 3; ++other) {
       Expansion dot;
       for (int column = 0; column < 3; ++column) {
-        dot = dot + Expansion::product(affine[4 * row + column],
-                                      affine[4 * other + column]);
+        dot = dot + Expansion::product(affine[4 * row + column], affine[4 * other + column]);
       }
       const Expansion target(row == other ? 1.0 : 0.0);
       if (!(dot - target).is_zero()) return false;
@@ -69,19 +69,15 @@ bool exact_isometry(const std::array<double, 12>& affine) {
   const Expansion a10(affine[4]), a11(affine[5]), a12(affine[6]);
   const Expansion a20(affine[8]), a21(affine[9]), a22(affine[10]);
   const Expansion determinant =
-      a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) +
-      a02 * (a10 * a21 - a11 * a20);
-  return (determinant - Expansion(1.0)).is_zero() ||
-         (determinant + Expansion(1.0)).is_zero();
+      a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+  return (determinant - Expansion(1.0)).is_zero() || (determinant + Expansion(1.0)).is_zero();
 }
 
-bool affine_image(const std::array<double, 12>& affine, const double* point,
-                  double* image) {
+bool affine_image(const std::array<double, 12>& affine, const double* point, double* image) {
   for (int axis = 0; axis < 3; ++axis) {
     Expansion coordinate(affine[4 * axis + 3]);
     for (int component = 0; component < 3; ++component) {
-      coordinate = coordinate + Expansion::product(affine[4 * axis + component],
-                                                    point[component]);
+      coordinate = coordinate + Expansion::product(affine[4 * axis + component], point[component]);
     }
     image[axis] = nearest_double(coordinate);
     if (!std::isfinite(image[axis])) return false;
@@ -90,10 +86,8 @@ bool affine_image(const std::array<double, 12>& affine, const double* point,
 }
 
 bool identity_transform(const std::array<double, 12>& affine) {
-  static constexpr std::array<double, 12> identity{
-      1.0, 0.0, 0.0, 0.0,
-      0.0, 1.0, 0.0, 0.0,
-      0.0, 0.0, 1.0, 0.0};
+  static constexpr std::array<double, 12> identity{1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                                                   0.0, 0.0, 0.0, 0.0, 1.0, 0.0};
   for (std::size_t i = 0; i < affine.size(); ++i) {
     if (!same_bits(affine[i], identity[i])) return false;
   }
@@ -111,7 +105,7 @@ TetEditStatus TetMesh::snapshot(TetMeshSnapshot& output) const {
 }
 
 TetEditStatus TetMesh::snapshot_internal(TetMeshSnapshot& output,
-                                        bool include_cell_ancestry) const {
+                                         bool include_cell_ancestry) const {
   try {
     TetMeshSnapshot staged;
     staged.generation = generation_;
@@ -140,7 +134,8 @@ TetEditStatus TetMesh::snapshot_internal(TetMeshSnapshot& output,
     staged.periodic_identity = periodic_identity_;
     staged.periodic_entity_maps = periodic_entity_maps_;
     const bool vertex_lineage = !vertex_ancestry_.empty();
-    const CellAncestryBlock* cell_block = include_cell_ancestry ? cell_ancestry_block_.get() : nullptr;
+    const CellAncestryBlock* cell_block =
+        include_cell_ancestry ? cell_ancestry_block_.get() : nullptr;
     const bool cell_lineage = include_cell_ancestry && !cell_ancestry_.empty();
     for (std::size_t slot = 0; slot < vertex_ids_.size(); ++slot) {
       if (!vertex_live_[slot]) continue;
@@ -200,7 +195,8 @@ bool TetMesh::snapshot_sizes(std::int64_t* sizes) const {
   std::size_t entity_winding = 0;
   std::size_t entity_corners = 0;
   std::size_t entity_representatives = 0;
-  for (const TetPeriodicOrbit& orbit : periodic_orbits_) members += orbit.members.size();
+  for (const TetPeriodicOrbit& orbit : periodic_orbits_)
+    members += orbit.members.size();
   for (const TetPeriodicQuotientCell& cell : quotient_cells_) {
     quotient_lifted += cell.lifted_cell_ids.size();
   }
@@ -229,11 +225,24 @@ bool TetMesh::snapshot_sizes(std::int64_t* sizes) const {
     }
   }
   const std::size_t values[PHX_MC_TET_MESH_SNAPSHOT_SIZES] = {
-      vertex_index_.live_count(), static_cast<std::size_t>(complex_.finite_count),
-      facets_.size(), segments_.size(), source_points_.size() / 3, source_faces_.size() / 3,
-      source_segments_.size() / 2, periodic_orbits_.size(), members, quotient_cells_.size(),
-      quotient_lifted, periodic_entity_maps_.size(), entity_lifted, entity_quotient,
-      entity_winding, entity_corners, entity_representatives, vertex_ancestry,
+      vertex_index_.live_count(),
+      static_cast<std::size_t>(complex_.finite_count),
+      facets_.size(),
+      segments_.size(),
+      source_points_.size() / 3,
+      source_faces_.size() / 3,
+      source_segments_.size() / 2,
+      periodic_orbits_.size(),
+      members,
+      quotient_cells_.size(),
+      quotient_lifted,
+      periodic_entity_maps_.size(),
+      entity_lifted,
+      entity_quotient,
+      entity_winding,
+      entity_corners,
+      entity_representatives,
+      vertex_ancestry,
       cell_ancestors};
   for (std::size_t bank = 0; bank < PHX_MC_TET_MESH_SNAPSHOT_SIZES; ++bank) {
     if (values[bank] >= static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
@@ -285,7 +294,8 @@ TetEditStatus TetMesh::export_snapshot(const phx_mc_tet_mesh_snapshot_request& r
     for (std::size_t slot = 0; slot < vertex_ids_.size(); ++slot) {
       if (vertex_live_[slot] == 0) continue;
       if (row == vertex_count) return TetEditStatus::kInvalidGeometry;
-      vertices[slot] = {static_cast<std::int64_t>(row), vertex_size(static_cast<std::int32_t>(slot))};
+      vertices[slot] = {static_cast<std::int64_t>(row),
+                        vertex_size(static_cast<std::int32_t>(slot))};
       request.vertex_ids[row] = vertex_ids_[slot];
       std::copy_n(points_.data() + 3 * slot, 3, request.points + 3 * row);
       request.vertex_size_targets[row] = vertices[slot].size;
@@ -379,7 +389,8 @@ TetEditStatus TetMesh::export_snapshot(const phx_mc_tet_mesh_snapshot_request& r
           edit_kind = cell_block->edit_kind;
           ancestors = cell_block->row(id - cell_block->first_id);
         } else {
-          while (cell_record != cell_lineage.end() && cell_record->first < id) ++cell_record;
+          while (cell_record != cell_lineage.end() && cell_record->first < id)
+            ++cell_record;
           if (cell_record != cell_lineage.end() && cell_record->first == id) {
             edit_kind = cell_record->second->edit_kind;
             if (const auto& ids = cell_record->second->ancestor_cell_ids) ancestors = *ids;
@@ -398,8 +409,7 @@ TetEditStatus TetMesh::export_snapshot(const phx_mc_tet_mesh_snapshot_request& r
         ++cell_row;
       }
     });
-    if (!complete || !consistent || cell_row != cell_count ||
-        ancestor_row != cell_ancestor_count) {
+    if (!complete || !consistent || cell_row != cell_count || ancestor_row != cell_ancestor_count) {
       return TetEditStatus::kInvalidGeometry;
     }
 
@@ -453,8 +463,8 @@ TetEditStatus TetMesh::export_snapshot(const phx_mc_tet_mesh_snapshot_request& r
         phx_mc_tet_periodic_vertex_member& target = request.periodic_members[member_offset++];
         target.vertex_id = member.vertex_id;
         std::copy(member.winding.begin(), member.winding.end(), target.winding);
-        std::copy(member.representative_to_member.begin(),
-                  member.representative_to_member.end(), target.representative_to_member);
+        std::copy(member.representative_to_member.begin(), member.representative_to_member.end(),
+                  target.representative_to_member);
       }
     }
     std::size_t quotient_lifted_offset = 0;
@@ -463,8 +473,8 @@ TetEditStatus TetMesh::export_snapshot(const phx_mc_tet_mesh_snapshot_request& r
       phx_mc_tet_periodic_quotient_cell& target = request.periodic_quotient_cells[cell];
       target.orbit_id = quotient.orbit_id;
       target.id = quotient.id;
-      std::copy(quotient.representative_vertices.begin(),
-                quotient.representative_vertices.end(), target.representative_vertices);
+      std::copy(quotient.representative_vertices.begin(), quotient.representative_vertices.end(),
+                target.representative_vertices);
       for (int corner = 0; corner < 4; ++corner) {
         std::copy(quotient.winding[corner].begin(), quotient.winding[corner].end(),
                   target.winding + 3 * corner);
@@ -498,12 +508,10 @@ TetEditStatus TetMesh::export_snapshot(const phx_mc_tet_mesh_snapshot_request& r
         copy_into(map.lifted_entity_ids, request.periodic_entity_lifted_ids + lifted_offset);
         copy_into(map.lifted_to_quotient,
                   request.periodic_entity_lifted_to_quotient + lifted_offset);
-        copy_into(map.orientation_signs,
-                  request.periodic_entity_orientation_signs + lifted_offset);
+        copy_into(map.orientation_signs, request.periodic_entity_orientation_signs + lifted_offset);
       }
       if (!map.quotient_entity_ids.empty()) {
-        copy_into(map.quotient_entity_ids,
-                  request.periodic_entity_quotient_ids + quotient_offset);
+        copy_into(map.quotient_entity_ids, request.periodic_entity_quotient_ids + quotient_offset);
         copy_into(map.representative_lifted_rows,
                   request.periodic_entity_representative_rows + representative_offset);
       }
@@ -525,11 +533,10 @@ TetEditStatus TetMesh::export_snapshot(const phx_mc_tet_mesh_snapshot_request& r
   }
 }
 
-TetEditStatus TetMesh::set_periodic_state(
-    std::span<const TetPeriodicOrbit> orbits,
-    std::span<const TetPeriodicQuotientCell> cells,
-    std::span<const TetPeriodicEntityOrbitMap> entity_maps,
-    bool advance_generation) {
+TetEditStatus TetMesh::set_periodic_state(std::span<const TetPeriodicOrbit> orbits,
+                                          std::span<const TetPeriodicQuotientCell> cells,
+                                          std::span<const TetPeriodicEntityOrbitMap> entity_maps,
+                                          bool advance_generation) {
   clear_implicit_facet_refusal();
   if (implicit_source_ && (!orbits.empty() || !cells.empty() || !entity_maps.empty())) {
     return TetEditStatus::kRejectedTopology;
@@ -546,14 +553,15 @@ TetEditStatus TetMesh::set_periodic_state(
     std::unordered_set<std::uint64_t> active_quotient_ids;
     active_orbit_ids.reserve(periodic_orbits_.size());
     active_quotient_ids.reserve(quotient_cells_.size());
-    for (const TetPeriodicOrbit& orbit : periodic_orbits_) active_orbit_ids.insert(orbit.id);
-    for (const TetPeriodicQuotientCell& cell : quotient_cells_) active_quotient_ids.insert(cell.id);
+    for (const TetPeriodicOrbit& orbit : periodic_orbits_)
+      active_orbit_ids.insert(orbit.id);
+    for (const TetPeriodicQuotientCell& cell : quotient_cells_)
+      active_quotient_ids.insert(cell.id);
     for (const TetPeriodicOrbit& orbit : staged_orbits) {
       if (orbit.id == std::numeric_limits<std::uint64_t>::max() ||
           !orbit_ids.insert(orbit.id).second || orbit.members.empty() ||
           vertex_slot(orbit.representative_vertex_id) < 0 ||
-          (used_periodic_orbit_ids_.contains(orbit.id) &&
-           !active_orbit_ids.contains(orbit.id))) {
+          (used_periodic_orbit_ids_.contains(orbit.id) && !active_orbit_ids.contains(orbit.id))) {
         return TetEditStatus::kRejectedTopology;
       }
       std::size_t representative_count = 0;
@@ -579,8 +587,8 @@ TetEditStatus TetMesh::set_periodic_state(
         }
         if (member.vertex_id == orbit.representative_vertex_id) {
           ++representative_count;
-          if (!identity_transform(member.representative_to_member) ||
-              !zero_winding(member.winding)) return TetEditStatus::kRejectedTopology;
+          if (!identity_transform(member.representative_to_member) || !zero_winding(member.winding))
+            return TetEditStatus::kRejectedTopology;
         }
       }
       if (representative_count != 1) return TetEditStatus::kRejectedTopology;
@@ -589,26 +597,26 @@ TetEditStatus TetMesh::set_periodic_state(
     for (const TetPeriodicQuotientCell& cell : staged_cells) {
       if (cell.id == std::numeric_limits<std::uint64_t>::max() ||
           !quotient_ids.insert(cell.id).second || cell.lifted_cell_ids.empty() ||
-          (used_quotient_cell_ids_.contains(cell.id) &&
-           !active_quotient_ids.contains(cell.id))) {
+          (used_quotient_cell_ids_.contains(cell.id) && !active_quotient_ids.contains(cell.id))) {
         return TetEditStatus::kRejectedTopology;
       }
       for (std::uint64_t lifted : cell.lifted_cell_ids) {
         const std::int32_t slot = cell_slot(lifted);
         if (slot < 0 || !lifted_cell_ids.insert(lifted).second ||
-            complex_.region(slot) != cell.region) return TetEditStatus::kRejectedTopology;
+            complex_.region(slot) != cell.region)
+          return TetEditStatus::kRejectedTopology;
       }
       std::int32_t lifted_vertices[4];
       for (int corner = 0; corner < 4; ++corner) {
-        const auto orbit = std::find_if(staged_orbits.begin(), staged_orbits.end(),
-            [&](const TetPeriodicOrbit& candidate) {
+        const auto orbit = std::find_if(
+            staged_orbits.begin(), staged_orbits.end(), [&](const TetPeriodicOrbit& candidate) {
               return candidate.representative_vertex_id == cell.representative_vertices[corner];
             });
         if (orbit == staged_orbits.end()) return TetEditStatus::kRejectedTopology;
         const auto member = std::find_if(orbit->members.begin(), orbit->members.end(),
-            [&](const TetPeriodicVertexMember& candidate) {
-              return candidate.winding == cell.winding[corner];
-            });
+                                         [&](const TetPeriodicVertexMember& candidate) {
+                                           return candidate.winding == cell.winding[corner];
+                                         });
         if (member == orbit->members.end()) return TetEditStatus::kRejectedTopology;
         lifted_vertices[corner] = vertex_slot(member->vertex_id);
         for (int prior = 0; prior < corner; ++prior) {
@@ -633,7 +641,8 @@ TetEditStatus TetMesh::set_periodic_state(
       if (map.dimension < 0 || map.dimension > 3) return TetEditStatus::kRejectedTopology;
       const std::size_t dimension = static_cast<std::size_t>(map.dimension);
       active_lifted[dimension].insert(map.lifted_entity_ids.begin(), map.lifted_entity_ids.end());
-      active_quotient[dimension].insert(map.quotient_entity_ids.begin(), map.quotient_entity_ids.end());
+      active_quotient[dimension].insert(map.quotient_entity_ids.begin(),
+                                        map.quotient_entity_ids.end());
     }
     std::array<std::unordered_set<std::uint64_t>, 4> new_lifted;
     std::array<std::unordered_set<std::uint64_t>, 4> new_quotient;
@@ -645,12 +654,12 @@ TetEditStatus TetMesh::set_periodic_state(
       const std::size_t arity = dimension + 1;
       if (map.dimension != static_cast<std::int32_t>(dimension) ||
           map.arity != static_cast<std::int32_t>(arity) || map.rank < 0 || map.rank > 3 ||
-          lifted_count == 0 || quotient_count == 0 || quotient_count >
-              static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ||
+          lifted_count == 0 || quotient_count == 0 ||
+          quotient_count > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ||
           map.lifted_to_quotient.size() != lifted_count ||
           map.orientation_signs.size() != lifted_count ||
           (map.rank != 0 && lifted_count > std::numeric_limits<std::size_t>::max() /
-                                                static_cast<std::size_t>(map.rank)) ||
+                                               static_cast<std::size_t>(map.rank)) ||
           map.winding_shifts.size() != lifted_count * static_cast<std::size_t>(map.rank) ||
           lifted_count > std::numeric_limits<std::size_t>::max() / arity ||
           map.corner_permutations.size() != lifted_count * arity ||
@@ -668,12 +677,14 @@ TetEditStatus TetMesh::set_periodic_state(
         if (id == std::numeric_limits<std::uint64_t>::max() ||
             !new_quotient[dimension].insert(id).second ||
             (used_periodic_quotient_ids_[dimension].contains(id) &&
-             !active_quotient[dimension].contains(id))) return TetEditStatus::kRejectedTopology;
+             !active_quotient[dimension].contains(id)))
+          return TetEditStatus::kRejectedTopology;
         const std::int32_t representative = map.representative_lifted_rows[row];
         if (representative < 0 || static_cast<std::size_t>(representative) >= lifted_count ||
             representative_seen[static_cast<std::size_t>(representative)] != 0 ||
             map.lifted_to_quotient[static_cast<std::size_t>(representative)] !=
-                static_cast<std::int32_t>(row)) return TetEditStatus::kRejectedTopology;
+                static_cast<std::int32_t>(row))
+          return TetEditStatus::kRejectedTopology;
         representative_seen[static_cast<std::size_t>(representative)] = 1;
       }
       for (std::size_t row = 0; row < lifted_count; ++row) {
@@ -684,15 +695,17 @@ TetEditStatus TetMesh::set_periodic_state(
             static_cast<std::size_t>(quotient_row) >= quotient_count ||
             (map.orientation_signs[row] != 1 && map.orientation_signs[row] != -1) ||
             (used_periodic_lifted_ids_[dimension].contains(id) &&
-             !active_lifted[dimension].contains(id))) return TetEditStatus::kRejectedTopology;
+             !active_lifted[dimension].contains(id)))
+          return TetEditStatus::kRejectedTopology;
         quotient_seen[static_cast<std::size_t>(quotient_row)] = 1;
-        if ((dimension == 0 && vertex_slot(id) < 0) ||
-            (dimension == 3 && cell_slot(id) < 0)) return TetEditStatus::kRejectedTopology;
+        if ((dimension == 0 && vertex_slot(id) < 0) || (dimension == 3 && cell_slot(id) < 0))
+          return TetEditStatus::kRejectedTopology;
         std::array<std::uint8_t, 4> corners{};
         for (std::size_t corner = 0; corner < arity; ++corner) {
           const std::int32_t mapped = map.corner_permutations[row * arity + corner];
           if (mapped < 0 || static_cast<std::size_t>(mapped) >= arity ||
-              corners[static_cast<std::size_t>(mapped)] != 0) return TetEditStatus::kRejectedTopology;
+              corners[static_cast<std::size_t>(mapped)] != 0)
+            return TetEditStatus::kRejectedTopology;
           corners[static_cast<std::size_t>(mapped)] = 1;
         }
       }
@@ -707,8 +720,7 @@ TetEditStatus TetMesh::set_periodic_state(
       const TetPeriodicEntityOrbitMap& vertex_map = staged_maps[0];
       const TetPeriodicEntityOrbitMap& cell_map = staged_maps[3];
       if (vertex_map.lifted_entity_ids.size() != live_vertex_count ||
-          cell_map.lifted_entity_ids.size() !=
-              static_cast<std::size_t>(complex_.finite_count) ||
+          cell_map.lifted_entity_ids.size() != static_cast<std::size_t>(complex_.finite_count) ||
           cell_map.quotient_entity_ids.size() != staged_cells.size()) {
         return TetEditStatus::kRejectedTopology;
       }
@@ -723,8 +735,7 @@ TetEditStatus TetMesh::set_periodic_state(
         }
       }
       for (std::size_t row = 0; row < cell_map.lifted_entity_ids.size(); ++row) {
-        const std::size_t quotient_row = static_cast<std::size_t>(
-            cell_map.lifted_to_quotient[row]);
+        const std::size_t quotient_row = static_cast<std::size_t>(cell_map.lifted_to_quotient[row]);
         if (!lifted_rows.emplace(cell_map.lifted_entity_ids[row], quotient_row).second) {
           return TetEditStatus::kRejectedTopology;
         }
@@ -755,8 +766,10 @@ TetEditStatus TetMesh::set_periodic_state(
     auto used_periodic_quotients = used_periodic_quotient_ids_;
     used_orbits.reserve(used_orbits.size() + staged_orbits.size());
     used_quotients.reserve(used_quotients.size() + staged_cells.size());
-    for (const TetPeriodicOrbit& orbit : staged_orbits) used_orbits.insert(orbit.id);
-    for (const TetPeriodicQuotientCell& cell : staged_cells) used_quotients.insert(cell.id);
+    for (const TetPeriodicOrbit& orbit : staged_orbits)
+      used_orbits.insert(orbit.id);
+    for (const TetPeriodicQuotientCell& cell : staged_cells)
+      used_quotients.insert(cell.id);
     for (std::size_t dimension = 0; dimension < staged_maps.size(); ++dimension) {
       for (std::uint64_t id : staged_maps[dimension].lifted_entity_ids) {
         used_lifted[dimension].insert(id);
@@ -783,17 +796,19 @@ TetEditStatus TetMesh::set_periodic_state(
 
 bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
   const bool has_periodic_payload = !operation.periodic_members.empty() ||
-      !operation.removed_periodic_orbit_ids.empty() ||
-      !operation.replacement_periodic_orbits.empty() ||
-      !operation.removed_quotient_cell_ids.empty() ||
-      !operation.replacement_quotient_cells.empty() ||
-      !operation.replacement_periodic_entity_maps.empty();
-  const bool topology_touched = !operation.changed_vertices.empty() ||
-      !operation.removed_vertex_ids.empty() || !operation.split_edges.empty() ||
-      !operation.removed_cell_ids.empty() || !operation.replacement_cells.empty();
+                                    !operation.removed_periodic_orbit_ids.empty() ||
+                                    !operation.replacement_periodic_orbits.empty() ||
+                                    !operation.removed_quotient_cell_ids.empty() ||
+                                    !operation.replacement_quotient_cells.empty() ||
+                                    !operation.replacement_periodic_entity_maps.empty();
+  const bool topology_touched =
+      !operation.changed_vertices.empty() || !operation.removed_vertex_ids.empty() ||
+      !operation.split_edges.empty() || !operation.removed_cell_ids.empty() ||
+      !operation.replacement_cells.empty();
   const bool relocation = operation.kind == TetEditKind::kRelocate;
   if (periodic_identity_.bound && topology_touched &&
-      operation.replacement_periodic_entity_maps.size() != 4) return false;
+      operation.replacement_periodic_entity_maps.size() != 4)
+    return false;
   if (periodic_identity_.bound && topology_touched) {
     const TetPeriodicEntityOrbitMap& vertices = periodic_entity_maps_[0];
     for (const TetEditVertex& vertex : operation.changed_vertices) {
@@ -801,16 +816,16 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
       if (vertex.ancestry.empty()) return false;
       for (const TetVertexAncestry& ancestor : vertex.ancestry) {
         const auto lifted = std::find(vertices.lifted_entity_ids.begin(),
-                                      vertices.lifted_entity_ids.end(),
-                                      ancestor.source_vertex_id);
+                                      vertices.lifted_entity_ids.end(), ancestor.source_vertex_id);
         if (lifted == vertices.lifted_entity_ids.end()) return false;
-        const std::size_t row = static_cast<std::size_t>(lifted - vertices.lifted_entity_ids.begin());
+        const std::size_t row =
+            static_cast<std::size_t>(lifted - vertices.lifted_entity_ids.begin());
         const TetPeriodicVertexMember* member = nullptr;
         for (const TetPeriodicOrbit& orbit : periodic_orbits_) {
           const auto found = std::find_if(orbit.members.begin(), orbit.members.end(),
-              [&](const TetPeriodicVertexMember& candidate) {
-                return candidate.vertex_id == ancestor.source_vertex_id;
-              });
+                                          [&](const TetPeriodicVertexMember& candidate) {
+                                            return candidate.vertex_id == ancestor.source_vertex_id;
+                                          });
           if (found == orbit.members.end()) continue;
           if (member != nullptr) return false;
           member = &*found;
@@ -819,9 +834,10 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
           if (member->winding != ancestor.source_winding) return false;
         } else {
           for (std::size_t axis = 0; axis < 3; ++axis) {
-            const std::int64_t winding = axis < static_cast<std::size_t>(vertices.rank)
-                ? vertices.winding_shifts[row * static_cast<std::size_t>(vertices.rank) + axis]
-                : 0;
+            const std::int64_t winding =
+                axis < static_cast<std::size_t>(vertices.rank)
+                    ? vertices.winding_shifts[row * static_cast<std::size_t>(vertices.rank) + axis]
+                    : 0;
             if (ancestor.source_winding[axis] != winding) return false;
           }
         }
@@ -831,15 +847,18 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
     for (const TetEditVertex& vertex : operation.changed_vertices) {
       for (const TetVertexAncestry& ancestor : vertex.ancestry) {
         if (ancestor.source_winding[0] != 0 || ancestor.source_winding[1] != 0 ||
-            ancestor.source_winding[2] != 0) return false;
+            ancestor.source_winding[2] != 0)
+          return false;
       }
     }
   }
   std::unordered_set<std::uint64_t> removed_cells(operation.removed_cell_ids.begin(),
-                                                   operation.removed_cell_ids.end());
+                                                  operation.removed_cell_ids.end());
   std::unordered_set<std::uint64_t> affected_vertices;
-  for (const TetEditVertex& vertex : operation.changed_vertices) affected_vertices.insert(vertex.id);
-  for (std::uint64_t vertex : operation.removed_vertex_ids) affected_vertices.insert(vertex);
+  for (const TetEditVertex& vertex : operation.changed_vertices)
+    affected_vertices.insert(vertex.id);
+  for (std::uint64_t vertex : operation.removed_vertex_ids)
+    affected_vertices.insert(vertex);
   for (const auto& edge : operation.split_edges) {
     affected_vertices.insert(edge[0]);
     affected_vertices.insert(edge[1]);
@@ -854,19 +873,22 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
     for (std::uint64_t id : operation.removed_cell_ids) {
       const std::int32_t slot = cell_slot(id);
       if (slot < 0) return false;
-      for (std::int32_t vertex : tet(slot).v) affected_vertices.insert(vertex_id(vertex));
+      for (std::int32_t vertex : tet(slot).v)
+        affected_vertices.insert(vertex_id(vertex));
     }
-   }
+  }
   std::unordered_set<std::uint64_t> replacement_cell_ids;
   for (const TetEditCell& cell : operation.replacement_cells) {
     replacement_cell_ids.insert(cell.id);
-    for (std::uint64_t vertex : cell.vertices) affected_vertices.insert(vertex);
+    for (std::uint64_t vertex : cell.vertices)
+      affected_vertices.insert(vertex);
   }
 
   std::unordered_set<std::uint64_t> periodic_members;
   for (const TetPeriodicEditMember& member : operation.periodic_members) {
     if (!periodic_members.insert(member.vertex_id).second ||
-        !exact_isometry(member.representative_to_member)) return false;
+        !exact_isometry(member.representative_to_member))
+      return false;
   }
   std::unordered_set<std::uint64_t> removed_orbits;
   for (std::uint64_t id : operation.removed_periodic_orbit_ids) {
@@ -882,15 +904,15 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
   }
 
   const auto edit_member = [&](std::uint64_t id) -> const TetPeriodicEditMember* {
-    const auto found = std::find_if(operation.periodic_members.begin(),
-        operation.periodic_members.end(),
-        [&](const TetPeriodicEditMember& member) { return member.vertex_id == id; });
+    const auto found =
+        std::find_if(operation.periodic_members.begin(), operation.periodic_members.end(),
+                     [&](const TetPeriodicEditMember& member) { return member.vertex_id == id; });
     return found == operation.periodic_members.end() ? nullptr : &*found;
   };
   const auto changed_vertex = [&](std::uint64_t id) -> const TetEditVertex* {
-    const auto found = std::find_if(operation.changed_vertices.begin(),
-        operation.changed_vertices.end(),
-        [&](const TetEditVertex& vertex) { return vertex.id == id; });
+    const auto found =
+        std::find_if(operation.changed_vertices.begin(), operation.changed_vertices.end(),
+                     [&](const TetEditVertex& vertex) { return vertex.id == id; });
     return found == operation.changed_vertices.end() ? nullptr : &*found;
   };
   const auto position = [&](std::uint64_t id) -> const double* {
@@ -905,9 +927,9 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
     std::size_t removed_count = 0;
     for (const TetPeriodicVertexMember& member : orbit.members) {
       touched = touched || affected_vertices.contains(member.vertex_id);
-      removed_count += std::find(operation.removed_vertex_ids.begin(),
-                                 operation.removed_vertex_ids.end(), member.vertex_id) !=
-                       operation.removed_vertex_ids.end();
+      removed_count +=
+          std::find(operation.removed_vertex_ids.begin(), operation.removed_vertex_ids.end(),
+                    member.vertex_id) != operation.removed_vertex_ids.end();
     }
     if (!touched) continue;
     touched_vertex_orbits.insert(orbit.id);
@@ -919,12 +941,15 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
     for (const TetPeriodicVertexMember& member : orbit.members) {
       const TetPeriodicEditMember* edit = edit_member(member.vertex_id);
       if (edit == nullptr || edit->winding != member.winding) return false;
-      for (std::size_t component = 0; component < member.representative_to_member.size(); ++component) {
+      for (std::size_t component = 0; component < member.representative_to_member.size();
+           ++component) {
         if (!same_bits(edit->representative_to_member[component],
-                       member.representative_to_member[component])) return false;
+                       member.representative_to_member[component]))
+          return false;
       }
       if (std::find(operation.removed_vertex_ids.begin(), operation.removed_vertex_ids.end(),
-                    member.vertex_id) != operation.removed_vertex_ids.end()) continue;
+                    member.vertex_id) != operation.removed_vertex_ids.end())
+        continue;
       ++surviving_count;
       const double* representative = position(orbit.representative_vertex_id);
       const double* actual = position(member.vertex_id);
@@ -945,9 +970,9 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
     bool in_existing_orbit = false;
     for (const TetPeriodicOrbit& orbit : periodic_orbits_) {
       const auto current = std::find_if(orbit.members.begin(), orbit.members.end(),
-          [&](const TetPeriodicVertexMember& candidate) {
-            return candidate.vertex_id == member.vertex_id;
-          });
+                                        [&](const TetPeriodicVertexMember& candidate) {
+                                          return candidate.vertex_id == member.vertex_id;
+                                        });
       if (current != orbit.members.end()) {
         in_existing_orbit = true;
         break;
@@ -958,14 +983,16 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
     bool described = false;
     for (const TetPeriodicOrbit& orbit : operation.replacement_periodic_orbits) {
       const auto replacement = std::find_if(orbit.members.begin(), orbit.members.end(),
-          [&](const TetPeriodicVertexMember& candidate) {
-            return candidate.vertex_id == member.vertex_id;
-          });
+                                            [&](const TetPeriodicVertexMember& candidate) {
+                                              return candidate.vertex_id == member.vertex_id;
+                                            });
       if (replacement == orbit.members.end()) continue;
       if (replacement->winding != member.winding) return false;
-      for (std::size_t component = 0; component < member.representative_to_member.size(); ++component) {
+      for (std::size_t component = 0; component < member.representative_to_member.size();
+           ++component) {
         if (!same_bits(replacement->representative_to_member[component],
-                       member.representative_to_member[component])) return false;
+                       member.representative_to_member[component]))
+          return false;
       }
       described = true;
     }
@@ -982,9 +1009,10 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
   }
   std::unordered_set<std::uint64_t> touched_quotient_orbits;
   for (const TetPeriodicQuotientCell& cell : quotient_cells_) {
-    const bool touched = !relocation && std::any_of(cell.lifted_cell_ids.begin(),
-        cell.lifted_cell_ids.end(),
-        [&](std::uint64_t lifted) { return removed_cells.contains(lifted); });
+    const bool touched =
+        !relocation &&
+        std::any_of(cell.lifted_cell_ids.begin(), cell.lifted_cell_ids.end(),
+                    [&](std::uint64_t lifted) { return removed_cells.contains(lifted); });
     if (!touched) continue;
     if (!removed_quotients.contains(cell.id)) return false;
     for (std::uint64_t lifted : cell.lifted_cell_ids) {
@@ -1003,7 +1031,8 @@ bool TetMesh::validate_periodic_closure(const TetEdit& operation) const {
       if (cell.lifted_cell_ids.empty()) return false;
       for (std::uint64_t lifted : cell.lifted_cell_ids) {
         if (!replacement_cell_ids.contains(lifted) ||
-            !covered_replacement_cells.insert(lifted).second) return false;
+            !covered_replacement_cells.insert(lifted).second)
+          return false;
       }
     }
     for (std::uint64_t replacement : replacement_cell_ids) {
@@ -1079,7 +1108,8 @@ bool TetMesh::periodic_seam_facet(const TetSnapshotFacet& facet,
       if (!complex_.live(cell) || is_ghost(complex_.tets[row])) continue;
       const Tetrahedron& tet = complex_.tets[row];
       if (phx::mc::vertex_slot(tet, slots[0]) < 0 || phx::mc::vertex_slot(tet, slots[1]) < 0 ||
-          phx::mc::vertex_slot(tet, slots[2]) < 0) continue;
+          phx::mc::vertex_slot(tet, slots[2]) < 0)
+        continue;
       if (apex >= 0) return -1;
       for (std::int32_t vertex : tet.v) {
         if (vertex != slots[0] && vertex != slots[1] && vertex != slots[2]) apex = vertex;
@@ -1113,8 +1143,7 @@ bool TetMesh::periodic_seam_facet(const TetSnapshotFacet& facet,
     }
     if (!paired) continue;
     const Winding shift = shift_between(own[0]->winding, image[0]->winding);
-    if (shift == Winding{} ||
-        shift_between(own[1]->winding, image[1]->winding) != shift ||
+    if (shift == Winding{} || shift_between(own[1]->winding, image[1]->winding) != shift ||
         shift_between(own[2]->winding, image[2]->winding) != shift) {
       continue;
     }

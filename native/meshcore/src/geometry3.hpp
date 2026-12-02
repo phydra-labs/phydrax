@@ -64,9 +64,8 @@ inline bool same_point(const double* a, const double* b) noexcept {
 }
 
 inline std::array<double, 3> cross(const std::array<double, 3>& a,
-                                  const std::array<double, 3>& b) noexcept {
-  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
-          a[0] * b[1] - a[1] * b[0]};
+                                   const std::array<double, 3>& b) noexcept {
+  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
 }
 
 inline std::array<double, 3> difference(const std::array<double, 3>& a,
@@ -107,9 +106,7 @@ inline Vector3 difference(const Vector3& a, const Vector3& b) noexcept {
   return {a.x - b.x, a.y - b.y, a.z - b.z};
 }
 
-inline Vector3 operator-(const Vector3& a, const Vector3& b) noexcept {
-  return difference(a, b);
-}
+inline Vector3 operator-(const Vector3& a, const Vector3& b) noexcept { return difference(a, b); }
 
 inline double dot(const Vector3& a, const Vector3& b) noexcept {
   return a.x * b.x + a.y * b.y + a.z * b.z;
@@ -119,8 +116,7 @@ inline Vector3 cross(const Vector3& a, const Vector3& b) noexcept {
   return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
 
-inline double point_segment_distance(const double* p, const double* a,
-                                     const double* b) noexcept {
+inline double point_segment_distance(const double* p, const double* a, const double* b) noexcept {
   const double ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
   const double ap[3] = {p[0] - a[0], p[1] - a[1], p[2] - a[2]};
   const double length = dot(ab, ab);
@@ -181,8 +177,8 @@ inline double point_triangle_distance(const double* p, const double* a, const do
 // above or below the true distance, and a true zero can return a small nonzero.
 // On 75,066 in-domain rows, observed error in ulps of the largest input-coordinate
 // magnitude had maximum 41.4, median 0, and p99 2; these are not a bound.
-inline double point_triangle_candidate_distance(const double* p, const double* a,
-                                                const double* b, const double* c) noexcept {
+inline double point_triangle_candidate_distance(const double* p, const double* a, const double* b,
+                                                const double* c) noexcept {
   double result = std::min({point_segment_distance(p, a, b), point_segment_distance(p, b, c),
                             point_segment_distance(p, c, a)});
   const double ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};

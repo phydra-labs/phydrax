@@ -18,7 +18,7 @@ struct Retirement {
   }
 };
 
-template<class Map, class Operations>
+template <class Map, class Operations>
 void retire(Map& resources, bool& initialized, Retirement& state, Operations& ops) {
   if (resources.empty() && !initialized && state.restore_device < 0) {
     state.pending = false;
@@ -59,12 +59,15 @@ void retire(Map& resources, bool& initialized, Retirement& state, Operations& op
   }
   if (resources.empty() && initialized && primary.empty()) {
     try {
-      if (state.uncertain_finalize) throw std::runtime_error("AmgX finalization ownership uncertain");
+      if (state.uncertain_finalize)
+        throw std::runtime_error("AmgX finalization ownership uncertain");
       state.uncertain_finalize = true;
       ops.finalize();
       initialized = false;
       state.uncertain_finalize = false;
-    } catch (const std::exception& e) { primary = e.what(); }
+    } catch (const std::exception& e) {
+      primary = e.what();
+    }
   }
   try {
     ops.select(state.restore_device);

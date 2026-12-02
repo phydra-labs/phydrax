@@ -82,8 +82,8 @@ void GraphManager::add_copy(void* dst, const void* src, size_t bytes, bool captu
     check_cuda(added, "cudaGraphAddChildGraphNode");
     check_cuda(destroyed, "cudaGraphDestroy captured child");
   } else {
-    check_cuda(cudaGraphAddMemcpyNode1D(
-                   &node, graph_, dependencies, count, dst, src, bytes, cudaMemcpyDeviceToDevice),
+    check_cuda(cudaGraphAddMemcpyNode1D(&node, graph_, dependencies, count, dst, src, bytes,
+                                        cudaMemcpyDeviceToDevice),
                "cudaGraphAddMemcpyNode1D");
   }
   tail_ = node;

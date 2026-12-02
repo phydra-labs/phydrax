@@ -40,21 +40,21 @@ inline double stored_size_allowance(const double* p, const double* q, const doub
   for (int k = 0; k < 3; ++k) {
     const double* a = vertices[(k + 1) % 3];
     const double* b = vertices[(k + 2) % 3];
-    for (int i = 0; i < 3; ++i) sides[k][i] = b[i] - a[i];
+    for (int i = 0; i < 3; ++i)
+      sides[k][i] = b[i] - a[i];
     lengths[k] = std::sqrt(sides[k][0] * sides[k][0] + sides[k][1] * sides[k][1] +
                            sides[k][2] * sides[k][2]);
   }
   const double cross[3] = {sides[0][1] * sides[1][2] - sides[0][2] * sides[1][1],
                            sides[0][2] * sides[1][0] - sides[0][0] * sides[1][2],
                            sides[0][0] * sides[1][1] - sides[0][1] * sides[1][0]};
-  const double norm =
-      std::sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+  const double norm = std::sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
   if (!(norm > 0.0) || !(lengths[0] > 0.0) || !(lengths[1] > 0.0) || !(lengths[2] > 0.0))
     return 0.0;
   const double d = 2.0 * eps * (lengths[0] + lengths[1]) + 4.0 * eps * eps;
   if (!(d <= 0.5 * norm)) return 0.0;
-  const double y = 4.0 * eps * (1.0 / lengths[0] + 1.0 / lengths[1] + 1.0 / lengths[2]) +
-                   4.0 * d / norm;
+  const double y =
+      4.0 * eps * (1.0 / lengths[0] + 1.0 / lengths[1] + 1.0 / lengths[2]) + 4.0 * d / norm;
   if (!(y <= 1.0)) return 0.0;
   return 2.0 * y * (1.0 + 16.0 * u);
 }
@@ -73,9 +73,9 @@ inline bool stored_size_exceeds(const double* p, const double* q, const double* 
   for (int k = 0; k < 3; ++k) {
     const double* a = vertices[(k + 1) % 3];
     const double* b = vertices[(k + 2) % 3];
-    for (int i = 0; i < 3; ++i) sides[k][i] = b[i] - a[i];
-    squares[k] = sides[k][0] * sides[k][0] + sides[k][1] * sides[k][1] +
-                 sides[k][2] * sides[k][2];
+    for (int i = 0; i < 3; ++i)
+      sides[k][i] = b[i] - a[i];
+    squares[k] = sides[k][0] * sides[k][0] + sides[k][1] * sides[k][1] + sides[k][2] * sides[k][2];
   }
   const double cross[3] = {sides[0][1] * sides[1][2] - sides[0][2] * sides[1][1],
                            sides[0][2] * sides[1][0] - sides[0][0] * sides[1][2],
@@ -96,18 +96,18 @@ inline bool stored_size_exceeds(const double* p, const double* q, const double* 
   for (int k = 0; k < 3; ++k) {
     const double* a = vertices[(k + 1) % 3];
     const double* b = vertices[(k + 2) % 3];
-    for (int i = 0; i < 3; ++i) exact[k][i] = Expansion::difference(b[i], a[i]);
+    for (int i = 0; i < 3; ++i)
+      exact[k][i] = Expansion::difference(b[i], a[i]);
   }
   Expansion numerator(1.0);
   for (int k = 0; k < 3; ++k)
-    numerator = numerator * (exact[k][0] * exact[k][0] + exact[k][1] * exact[k][1] +
-                             exact[k][2] * exact[k][2]);
+    numerator = numerator *
+                (exact[k][0] * exact[k][0] + exact[k][1] * exact[k][1] + exact[k][2] * exact[k][2]);
   const auto& e0 = exact[0];
   const auto& e1 = exact[1];
   const Expansion normal[3] = {e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2],
                                e0[0] * e1[1] - e0[1] * e1[0]};
-  const Expansion area =
-      normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+  const Expansion area = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
   if (area.is_zero()) return true;
   // tau is a double, so 1 + tau is the exact two-term sum.
   const Expansion bound = Expansion::product(h, h) * Expansion::sum(1.0, tau) * 2.0;

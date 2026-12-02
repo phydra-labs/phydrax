@@ -5,13 +5,12 @@
 #include "capi_guard.hpp"
 #include "phydrax_meshcore.h"
 
-extern "C" PHX_MC_API int32_t phx_mc_triangle_dual_quads(
-    int64_t triangle_count, int64_t vertex_count, const int64_t* nodes,
-    int64_t quad_capacity, int64_t* quads) {
+extern "C" PHX_MC_API int32_t phx_mc_triangle_dual_quads(int64_t triangle_count,
+                                                         int64_t vertex_count, const int64_t* nodes,
+                                                         int64_t quad_capacity, int64_t* quads) {
   return phx::mc::guarded([&]() -> int32_t {
-    if (!phx::mc::addressable(triangle_count, 12, sizeof(int64_t)) ||
-        vertex_count < 0 || quad_capacity < 0 ||
-        (triangle_count != 0 && (nodes == nullptr || quads == nullptr))) {
+    if (!phx::mc::addressable(triangle_count, 12, sizeof(int64_t)) || vertex_count < 0 ||
+        quad_capacity < 0 || (triangle_count != 0 && (nodes == nullptr || quads == nullptr))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     if (quad_capacity < 3 * triangle_count) return PHX_MC_CAPACITY_EXCEEDED;
@@ -27,8 +26,7 @@ extern "C" PHX_MC_API int32_t phx_mc_triangle_dual_quads(
     }
 
     // Node order: (v0,v1,v2,e01,e12,e20,face center).
-    constexpr int template_nodes[3][4] = {
-        {0, 3, 6, 5}, {1, 4, 6, 3}, {2, 5, 6, 4}};
+    constexpr int template_nodes[3][4] = {{0, 3, 6, 5}, {1, 4, 6, 3}, {2, 5, 6, 4}};
     for (int64_t triangle = 0; triangle < triangle_count; ++triangle) {
       for (int quad = 0; quad < 3; ++quad) {
         for (int corner = 0; corner < 4; ++corner) {
@@ -56,8 +54,7 @@ int32_t quad_template_counts(int32_t axial, int32_t index, int32_t* counts) {
   });
 }
 
-int32_t quad_template(int32_t axial, int32_t index, int64_t capacity,
-                      double* references) {
+int32_t quad_template(int32_t axial, int32_t index, int64_t capacity, double* references) {
   return guarded([&]() -> int32_t {
     int32_t counts[3];
     const int32_t status = quad_template_counts(axial, index, counts);

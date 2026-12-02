@@ -13,8 +13,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(_MSC_VER) && !defined(__SIZEOF_INT128__) && \
-    (defined(_M_X64) || defined(_M_ARM64))
+#if defined(_MSC_VER) && !defined(__SIZEOF_INT128__) && (defined(_M_X64) || defined(_M_ARM64))
 #include <intrin.h>
 #endif
 
@@ -45,8 +44,7 @@ inline std::uint64_t add_with_carry(std::uint64_t a, std::uint64_t b,
 }
 
 // Exact 128-bit product a * b: returns the low limb and stores the high limb.
-inline std::uint64_t multiply_wide(std::uint64_t a, std::uint64_t b,
-                                   std::uint64_t& high) noexcept {
+inline std::uint64_t multiply_wide(std::uint64_t a, std::uint64_t b, std::uint64_t& high) noexcept {
 #if defined(__SIZEOF_INT128__)
   __extension__ using Product = unsigned __int128;
   const Product product = static_cast<Product>(a) * b;
@@ -72,9 +70,8 @@ inline std::uint64_t multiply_wide(std::uint64_t a, std::uint64_t b,
 
 // Exact x * y + addend + carry_in, at most (2^64 - 1)^2 + 2 (2^64 - 1) = 2^128 - 1:
 // returns the low limb and stores the high limb.
-inline std::uint64_t multiply_accumulate(std::uint64_t x, std::uint64_t y,
-                                         std::uint64_t addend, std::uint64_t carry_in,
-                                         std::uint64_t& high) noexcept {
+inline std::uint64_t multiply_accumulate(std::uint64_t x, std::uint64_t y, std::uint64_t addend,
+                                         std::uint64_t carry_in, std::uint64_t& high) noexcept {
 #if defined(__SIZEOF_INT128__)
   __extension__ using Product = unsigned __int128;
   const Product total = static_cast<Product>(x) * y + addend + carry_in;
@@ -95,7 +92,7 @@ inline std::uint64_t multiply_accumulate(std::uint64_t x, std::uint64_t y,
 // high to the remainder. The caller maintains high < divisor, which implies
 // a nonzero divisor and a one-limb quotient.
 inline std::uint64_t divide_wide(std::uint64_t low, std::uint64_t divisor,
-                                  std::uint64_t& high) noexcept {
+                                 std::uint64_t& high) noexcept {
 #if defined(__SIZEOF_INT128__)
   __extension__ using Wide = unsigned __int128;
   const Wide value = (static_cast<Wide>(high) << 64) | low;
@@ -206,7 +203,8 @@ bool checked_add(const WideInt<N>& a, const WideInt<N>& b, WideInt<N>& out) noex
 template <std::size_t N>
 std::size_t used_limbs(const WideInt<N>& value) noexcept {
   std::size_t count = N;
-  while (count > 0 && value.limb[count - 1] == 0) --count;
+  while (count > 0 && value.limb[count - 1] == 0)
+    --count;
   return count;
 }
 
@@ -229,8 +227,7 @@ bool checked_multiply(const WideInt<N>& a, const WideInt<N>& b, WideInt<N>& out)
   for (std::size_t i = 0; i < x_used; ++i) {
     std::uint64_t carry = 0;
     for (std::size_t j = 0; j < y_used; ++j) {
-      product[i + j] =
-          multiply_accumulate(x.limb[i], y.limb[j], product[i + j], carry, carry);
+      product[i + j] = multiply_accumulate(x.limb[i], y.limb[j], product[i + j], carry, carry);
     }
     std::size_t k = i + y_used;
     while (carry != 0) {

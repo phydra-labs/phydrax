@@ -78,7 +78,15 @@ struct IntervalEvaluationWorkspace {
 // generic expansion: the five quadric templates and the revolution of a line
 // profile. They evaluate the source's own formula, so they agree with the
 // template programs within a few ulp of the coordinate scale.
-enum class ClosedForm : int32_t { kNone, kPlane, kCylinder, kCone, kSphere, kTorus, kLineRevolution };
+enum class ClosedForm : int32_t {
+  kNone,
+  kPlane,
+  kCylinder,
+  kCone,
+  kSphere,
+  kTorus,
+  kLineRevolution
+};
 
 // kPrograms keeps every node on its generic route (template programs and
 // Taylor composition): the reference of the closed forms in tests and
@@ -128,15 +136,15 @@ class CadGeometry {
   // Crossings of adjacent surface knot or piece lines are not enumerated:
   // they only change the sampled face-curvature size integrand. In particular,
   // a C0 surface crease is the face stage's responsibility.
-  void curve_breakpoints(int32_t index, double first, double last,
-                         std::vector<double>& points, int& degree) const;
+  void curve_breakpoints(int32_t index, double first, double last, std::vector<double>& points,
+                         int& degree) const;
 
   // Evaluate the exact parameter on the chart selected by span_interior,
   // which must be strictly inside a representation span; a breakpoint returns
   // false rather than choosing either side. Curve composites are followed.
   // Surface knot/piece crossings are not curve representation spans.
-  bool jets_in_span(int32_t node, double parameter, double span_interior, int order,
-                    double* result, EvaluationWorkspace& workspace) const;
+  bool jets_in_span(int32_t node, double parameter, double span_interior, int order, double* result,
+                    EvaluationWorkspace& workspace) const;
 
   // Derivatives of `node` at `point` (its input coordinates) through total
   // order `order` (0 to 2): for n = 0..order the derivatives
@@ -168,10 +176,8 @@ class CadGeometry {
   void bind_closed_form(Node& node) const;
   bool expand_bspline_curve(const Node& node, double t, int order, int span_override,
                             Taylor* out) const;
-  bool expand_bspline_surface(const Node& node, const double* point, int order,
-                              Taylor* out) const;
-  bool expand_tspline_surface(const Node& node, const double* point, int order,
-                              Taylor* out) const;
+  bool expand_bspline_surface(const Node& node, const double* point, int order, Taylor* out) const;
+  bool expand_tspline_surface(const Node& node, const double* point, int order, Taylor* out) const;
   bool expand_offset_surface(const Node& node, const double* point, int order, Taylor* out,
                              EvaluationWorkspace& workspace) const;
   bool expand_offset_curve(const Node& node, double t, int order, Taylor* out,

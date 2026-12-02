@@ -158,7 +158,8 @@ class KeyMap {
   static constexpr uint64_t kEmpty = ~uint64_t{0};
   static std::size_t capacity_for(std::size_t expected) {
     std::size_t capacity = 16;
-    while (capacity < 2 * expected + 2) capacity *= 2;
+    while (capacity < 2 * expected + 2)
+      capacity *= 2;
     return capacity;
   }
   static uint64_t mix(uint64_t k) {
@@ -320,7 +321,7 @@ struct Surface {
   // Separating feature edges (between two different patches).
   std::vector<std::array<int32_t, 2>> edge_vertices;
   std::vector<std::array<int32_t, 2>> edge_patches;
-  std::vector<int32_t> edge_triangles;  // a triangle on each separating feature edge
+  std::vector<int32_t> edge_triangles;       // a triangle on each separating feature edge
   std::vector<int64_t> vertex_edge_offsets;  // CSR surface vertex -> feature edges
   std::vector<int32_t> vertex_edges;
   std::vector<int32_t> corners;  // corner surface vertices
@@ -421,24 +422,29 @@ int32_t build_surface(const Input& in, double feature_angle, double bin_size, Su
     ++degree[b];
   }
   s.vertex_edge_offsets.assign(s.n + 1, 0);
-  for (int64_t v = 0; v < s.n; ++v) s.vertex_edge_offsets[v + 1] = s.vertex_edge_offsets[v] + degree[v];
+  for (int64_t v = 0; v < s.n; ++v)
+    s.vertex_edge_offsets[v + 1] = s.vertex_edge_offsets[v] + degree[v];
   s.vertex_edges.resize(s.vertex_edge_offsets[s.n]);
   {
     std::vector<int64_t> fill(s.vertex_edge_offsets.begin(), s.vertex_edge_offsets.end() - 1);
     for (std::size_t e = 0; e < s.edge_vertices.size(); ++e) {
-      for (const int32_t v : s.edge_vertices[e]) s.vertex_edges[fill[v]++] = static_cast<int32_t>(e);
+      for (const int32_t v : s.edge_vertices[e])
+        s.vertex_edges[fill[v]++] = static_cast<int32_t>(e);
     }
   }
   // Corners: feature degree other than 0 and 2, or three or more patches.
   std::vector<std::vector<int32_t>> around;
   {
     std::vector<int32_t> count(s.n, 0);
-    for (int64_t h = 0; h < 3 * m; ++h) ++count[s.tri[h]];
+    for (int64_t h = 0; h < 3 * m; ++h)
+      ++count[s.tri[h]];
     std::vector<int64_t> offsets(s.n + 1, 0);
-    for (int64_t v = 0; v < s.n; ++v) offsets[v + 1] = offsets[v] + count[v];
+    for (int64_t v = 0; v < s.n; ++v)
+      offsets[v + 1] = offsets[v] + count[v];
     std::vector<int32_t> values(offsets[s.n]);
     std::vector<int64_t> fill(offsets.begin(), offsets.end() - 1);
-    for (int64_t h = 0; h < 3 * m; ++h) values[fill[s.tri[h]]++] = s.patch[h / 3];
+    for (int64_t h = 0; h < 3 * m; ++h)
+      values[fill[s.tri[h]]++] = s.patch[h / 3];
     for (int64_t v = 0; v < s.n; ++v) {
       if (degree[v] == 0) continue;
       std::vector<int32_t> patches(values.begin() + offsets[v], values.begin() + offsets[v + 1]);
@@ -526,8 +532,10 @@ Hit nearest_triangle(const Surface& s, const Vec& p, int32_t patch) {
             const int32_t t = bins.items[slot];
             if (patch >= 0 && s.patch[t] != patch) continue;
             const Vec a = s.corner_point(t, 0), b = s.corner_point(t, 1), e = s.corner_point(t, 2);
-            const Vec tlo{std::min({a[0], b[0], e[0]}), std::min({a[1], b[1], e[1]}), std::min({a[2], b[2], e[2]})};
-            const Vec thi{std::max({a[0], b[0], e[0]}), std::max({a[1], b[1], e[1]}), std::max({a[2], b[2], e[2]})};
+            const Vec tlo{std::min({a[0], b[0], e[0]}), std::min({a[1], b[1], e[1]}),
+                          std::min({a[2], b[2], e[2]})};
+            const Vec thi{std::max({a[0], b[0], e[0]}), std::max({a[1], b[1], e[1]}),
+                          std::max({a[2], b[2], e[2]})};
             if (box_distance2(p, tlo, thi) > best.d2) continue;
             const Vec q = closest_on_triangle(p, a, b, e);
             const Vec d = sub(q, p);
@@ -556,8 +564,10 @@ bool triangle_within(const Surface& s, const Vec& p, double radius) {
         for (int32_t slot = first; slot < last; ++slot) {
           const int32_t t = bins.items[slot];
           const Vec u = s.corner_point(t, 0), v = s.corner_point(t, 1), w = s.corner_point(t, 2);
-          const Vec lo{std::min({u[0], v[0], w[0]}), std::min({u[1], v[1], w[1]}), std::min({u[2], v[2], w[2]})};
-          const Vec hi{std::max({u[0], v[0], w[0]}), std::max({u[1], v[1], w[1]}), std::max({u[2], v[2], w[2]})};
+          const Vec lo{std::min({u[0], v[0], w[0]}), std::min({u[1], v[1], w[1]}),
+                       std::min({u[2], v[2], w[2]})};
+          const Vec hi{std::max({u[0], v[0], w[0]}), std::max({u[1], v[1], w[1]}),
+                       std::max({u[2], v[2], w[2]})};
           if (box_distance2(p, lo, hi) >= r2) continue;
           const Vec d = sub(closest_on_triangle(p, u, v, w), p);
           if (dot(d, d) < r2) return true;
@@ -606,7 +616,8 @@ Hit nearest_edge(const Surface& s, const Vec& p, int32_t p0, int32_t p1) {
 Hit walk_triangle(const Surface& s, const Vec& p, int32_t t) {
   Hit best;
   best.item = t;
-  best.point = closest_on_triangle(p, s.corner_point(t, 0), s.corner_point(t, 1), s.corner_point(t, 2));
+  best.point =
+      closest_on_triangle(p, s.corner_point(t, 0), s.corner_point(t, 1), s.corner_point(t, 2));
   best.d2 = dot(sub(best.point, p), sub(best.point, p));
   for (;;) {
     Hit candidate = best;
@@ -626,7 +637,8 @@ Hit walk_triangle(const Surface& s, const Vec& p, int32_t t) {
         h = s.opposite[3 * static_cast<int64_t>(u) + (rem == 0 ? 2 : rem - 1)];
         if (h == first) break;
         if (s.patch[u] != patch) continue;
-        const Vec q = closest_on_triangle(p, s.corner_point(u, 0), s.corner_point(u, 1), s.corner_point(u, 2));
+        const Vec q = closest_on_triangle(p, s.corner_point(u, 0), s.corner_point(u, 1),
+                                          s.corner_point(u, 2));
         const double d2 = dot(sub(q, p), sub(q, p));
         if (d2 < candidate.d2) candidate = {d2, u, q};
       }
@@ -640,7 +652,8 @@ Hit walk_triangle(const Surface& s, const Vec& p, int32_t t) {
 Hit walk_edge(const Surface& s, const Vec& p, int32_t e) {
   Hit best;
   best.item = e;
-  best.point = closest_on_segment(p, s.point(s.edge_vertices[e][0]), s.point(s.edge_vertices[e][1]));
+  best.point =
+      closest_on_segment(p, s.point(s.edge_vertices[e][0]), s.point(s.edge_vertices[e][1]));
   best.d2 = dot(sub(best.point, p), sub(best.point, p));
   for (;;) {
     int32_t next = -1;
@@ -649,7 +662,8 @@ Hit walk_edge(const Surface& s, const Vec& p, int32_t e) {
       for (int64_t slot = s.vertex_edge_offsets[v]; slot < s.vertex_edge_offsets[v + 1]; ++slot) {
         const int32_t f = s.vertex_edges[slot];
         if (f == best.item || s.edge_patches[f] != s.edge_patches[e]) continue;
-        const Vec q = closest_on_segment(p, s.point(s.edge_vertices[f][0]), s.point(s.edge_vertices[f][1]));
+        const Vec q =
+            closest_on_segment(p, s.point(s.edge_vertices[f][0]), s.point(s.edge_vertices[f][1]));
         const double d2 = dot(sub(q, p), sub(q, p));
         if (d2 < candidate.d2) {
           candidate = {d2, f, q};
@@ -719,19 +733,22 @@ class InsideOracle {
     const std::size_t count = line_jk_.size();
     if (parallelism == 1 || count <= 128) {
       for (std::size_t line = 0; line < count; ++line) {
-        if (!resolved_[line]) resolve(static_cast<int32_t>(line), line_jk_[line][0], line_jk_[line][1]);
+        if (!resolved_[line])
+          resolve(static_cast<int32_t>(line), line_jk_[line][0], line_jk_[line][1]);
       }
       return PHX_MC_OK;
     }
     return parallel_for(count, ParallelRequest{128, parallelism},
                         [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-      const GradualNearestScope mode;
-      if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-      for (std::size_t line = begin; line < end; ++line) {
-        if (!resolved_[line]) resolve(static_cast<int32_t>(line), line_jk_[line][0], line_jk_[line][1]);
-      }
-      return PHX_MC_OK;
-    });
+                          const GradualNearestScope mode;
+                          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                          for (std::size_t line = begin; line < end; ++line) {
+                            if (!resolved_[line])
+                              resolve(static_cast<int32_t>(line), line_jk_[line][0],
+                                      line_jk_[line][1]);
+                          }
+                          return PHX_MC_OK;
+                        });
   }
 
   bool inside_resolved(int64_t i, int64_t j, int64_t k) const {
@@ -894,15 +911,16 @@ std::vector<uint64_t> coarsen(const std::vector<uint64_t>& keys, int shift) {
   return unique_sorted(std::move(out));
 }
 
-std::vector<uint8_t> dilate_grid(const std::vector<uint8_t>& src, int64_t sx, int64_t sy, int64_t sz,
-                                 int64_t radius) {
+std::vector<uint8_t> dilate_grid(const std::vector<uint8_t>& src, int64_t sx, int64_t sy,
+                                 int64_t sz, int64_t radius) {
   const std::size_t total = static_cast<std::size_t>(sx * sy * sz);
   std::vector<uint8_t> tmp(total, 0), dst(total, 0);
   for (int64_t i = 0; i < sx; ++i) {
     for (int64_t j = 0; j < sy; ++j) {
       const std::size_t base = static_cast<std::size_t>((i * sy + j) * sz);
       int64_t active = 0;
-      for (int64_t k = 0; k < std::min(sz, radius); ++k) active += src[base + k];
+      for (int64_t k = 0; k < std::min(sz, radius); ++k)
+        active += src[base + k];
       for (int64_t k = 0; k < sz; ++k) {
         if (k + radius < sz) active += src[base + k + radius];
         if (k - radius - 1 >= 0) active -= src[base + k - radius - 1];
@@ -914,7 +932,8 @@ std::vector<uint8_t> dilate_grid(const std::vector<uint8_t>& src, int64_t sx, in
     const std::size_t ibase = static_cast<std::size_t>(i * sy * sz);
     for (int64_t k = 0; k < sz; ++k) {
       int64_t active = 0;
-      for (int64_t j = 0; j < std::min(sy, radius); ++j) active += tmp[ibase + j * sz + k];
+      for (int64_t j = 0; j < std::min(sy, radius); ++j)
+        active += tmp[ibase + j * sz + k];
       for (int64_t j = 0; j < sy; ++j) {
         if (j + radius < sy) active += tmp[ibase + (j + radius) * sz + k];
         if (j - radius - 1 >= 0) active -= tmp[ibase + (j - radius - 1) * sz + k];
@@ -926,7 +945,8 @@ std::vector<uint8_t> dilate_grid(const std::vector<uint8_t>& src, int64_t sx, in
   const std::size_t yz = static_cast<std::size_t>(sy * sz);
   for (std::size_t jk = 0; jk < yz; ++jk) {
     int64_t active = 0;
-    for (int64_t i = 0; i < std::min(sx, radius); ++i) active += dst[i * yz + jk];
+    for (int64_t i = 0; i < std::min(sx, radius); ++i)
+      active += dst[i * yz + jk];
     for (int64_t i = 0; i < sx; ++i) {
       if (i + radius < sx) active += dst[(i + radius) * yz + jk];
       if (i - radius - 1 >= 0) active -= dst[(i - radius - 1) * yz + jk];
@@ -936,8 +956,8 @@ std::vector<uint8_t> dilate_grid(const std::vector<uint8_t>& src, int64_t sx, in
   return tmp;
 }
 
-std::vector<uint8_t> coarsen_grid(const std::vector<uint8_t>& src, int64_t sx, int64_t sy, int64_t sz,
-                                  int shift) {
+std::vector<uint8_t> coarsen_grid(const std::vector<uint8_t>& src, int64_t sx, int64_t sy,
+                                  int64_t sz, int shift) {
   const int64_t dx = sx >> shift, dy = sy >> shift, dz = sz >> shift;
   std::vector<uint8_t> dst(static_cast<std::size_t>(dx * dy * dz), 0);
   for (int64_t i = 0; i < sx; ++i) {
@@ -975,16 +995,16 @@ struct Builder {
   int64_t core_points = 0, core_faces = 0, core_cells = 0;
   int64_t core_face_entries = 0, core_cell_entries = 0;
   // Staircase (boundary of the core).
-  std::vector<int32_t> stair_faces;           // core face rows
-  std::vector<std::array<int32_t, 4>> stair_loop;  // their vertices (outward)
+  std::vector<int32_t> stair_faces;                    // core face rows
+  std::vector<std::array<int32_t, 4>> stair_loop;      // their vertices (outward)
   std::vector<std::array<int32_t, 4>> stair_adjacent;  // face across loop edge i
   std::vector<int32_t> stair_patch;
-  std::vector<int32_t> stair_vertex;  // core vertex -> staircase vertex row, -1
+  std::vector<int32_t> stair_vertex;    // core vertex -> staircase vertex row, -1
   std::vector<int32_t> stair_vertices;  // staircase vertex row -> core vertex
   std::vector<int32_t> surface_vertex;  // staircase vertex row -> mesh point (wall)
   std::vector<uint8_t> surface_kind;    // per staircase vertex
   std::vector<int32_t> surface_item;    // triangle (patch/corner) or feature edge (curve)
-  std::vector<std::array<int32_t, 2>> surface_pair;  // patch pair of curve vertices
+  std::vector<std::array<int32_t, 2>> surface_pair;     // patch pair of curve vertices
   std::vector<std::array<int32_t, 2>> chain_neighbors;  // staircase vertex rows, -1
   std::vector<int64_t> stair_vertex_face_offsets;
   std::vector<int32_t> stair_vertex_faces;
@@ -1041,7 +1061,8 @@ struct Builder {
     return (static_cast<uint64_t>(std::min(u, w)) << 32) | static_cast<uint64_t>(std::max(u, w));
   }
 
-  Builder(const Input& input, Surface& surface, Mesh& output) : in(input), s(surface), mesh(output) {}
+  Builder(const Input& input, Surface& surface, Mesh& output)
+      : in(input), s(surface), mesh(output) {}
 
   Vec lattice_point(int64_t i, int64_t j, int64_t k) const {
     return {tree.lo[0] + static_cast<double>(i) * b, tree.lo[1] + static_cast<double>(j) * b,
@@ -1049,7 +1070,8 @@ struct Builder {
   }
   Vec point(int64_t v) const { return load(mesh.points.data() + 3 * v); }
   void set_point(int64_t v, const Vec& p) {
-    for (int a = 0; a < 3; ++a) mesh.points[3 * v + a] = p[a];
+    for (int a = 0; a < 3; ++a)
+      mesh.points[3 * v + a] = p[a];
   }
   int32_t add_point(const Vec& p) {
     mesh.points.insert(mesh.points.end(), p.begin(), p.end());
@@ -1103,11 +1125,14 @@ struct Builder {
     const int64_t half = count / 2;
     auto corner = [&](int64_t i) { return point(mesh.cell_vertices[first + i]); };
     Vec normal{0, 0, 0};
-    for (int64_t i = 0; i < half; ++i) normal = add(normal, cross(corner(half + i), corner(half + (i + 1) % half)));
+    for (int64_t i = 0; i < half; ++i)
+      normal = add(normal, cross(corner(half + i), corner(half + (i + 1) % half)));
     const double size = norm(normal);
-    for (double& component : normal) component /= size;
+    for (double& component : normal)
+      component /= size;
     double height = 0.0;
-    for (int64_t i = 0; i < half; ++i) height += dot(sub(corner(i), corner(half + i)), normal);
+    for (int64_t i = 0; i < half; ++i)
+      height += dot(sub(corner(i), corner(half + i)), normal);
     const auto level = static_cast<std::size_t>((c - core_cells) % levels);
     // A degenerate wall-side plane gives NaN, which fails the comparison.
     return std::fabs(height) / static_cast<double>(half) >=
@@ -1146,8 +1171,10 @@ int32_t Builder::octree_and_core() {
       }
       int64_t r0[3], r1[3];
       for (int a = 0; a < 3; ++a) {
-        r0[a] = std::max<int64_t>(0, static_cast<int64_t>(std::floor((mn[a] - tree.lo[a]) / b)) - 1);
-        r1[a] = std::min<int64_t>(tree.dims[a] - 1, static_cast<int64_t>(std::floor((mx[a] - tree.lo[a]) / b)) + 1);
+        r0[a] =
+            std::max<int64_t>(0, static_cast<int64_t>(std::floor((mn[a] - tree.lo[a]) / b)) - 1);
+        r1[a] = std::min<int64_t>(tree.dims[a] - 1,
+                                  static_cast<int64_t>(std::floor((mx[a] - tree.lo[a]) / b)) + 1);
       }
       for (int64_t i = r0[0]; i <= r1[0]; ++i) {
         const double px = tree.lo[0] + static_cast<double>(i) * b;
@@ -1170,16 +1197,19 @@ int32_t Builder::octree_and_core() {
     std::vector<std::vector<uint8_t>> split_grid(static_cast<std::size_t>(std::max(K, 1)));
     for (int l = K - 1; l >= 0; --l) {
       const int64_t sx = coarse[0] << l, sy = coarse[1] << l, sz = coarse[2] << l;
-      split_grid[l] = dilate_grid(coarsen_grid(touched_grid, gx, gy, gz, K - l), sx, sy, sz, kBandCells);
+      split_grid[l] =
+          dilate_grid(coarsen_grid(touched_grid, gx, gy, gz, K - l), sx, sy, sz, kBandCells);
       if (l + 1 < K) {
         const std::vector<uint8_t> bal =
             dilate_grid(coarsen_grid(split_grid[l + 1], coarse[0] << (l + 1), coarse[1] << (l + 1),
                                      coarse[2] << (l + 1), 1),
                         sx, sy, sz, 1);
-        for (std::size_t idx = 0; idx < bal.size(); ++idx) split_grid[l][idx] |= bal[idx];
+        for (std::size_t idx = 0; idx < bal.size(); ++idx)
+          split_grid[l][idx] |= bal[idx];
       }
     }
-    const std::vector<uint8_t> near_finest_grid = dilate_grid(touched_grid, gx, gy, gz, clearance_cells);
+    const std::vector<uint8_t> near_finest_grid =
+        dilate_grid(touched_grid, gx, gy, gz, clearance_cells);
     // Leaves.
     std::vector<std::pair<int, std::array<int64_t, 3>>> stack;
     for (int64_t i = 0; i < coarse[0]; ++i) {
@@ -1192,16 +1222,21 @@ int32_t Builder::octree_and_core() {
             const int64_t size = tree.size(level);
             const int64_t sy_l = coarse[1] << level, sz_l = coarse[2] << level;
             if (level < K &&
-                split_grid[level][static_cast<std::size_t>(((o[0] / size) * sy_l + (o[1] / size)) * sz_l + (o[2] / size))] != 0) {
+                split_grid[level][static_cast<std::size_t>(
+                    ((o[0] / size) * sy_l + (o[1] / size)) * sz_l + (o[2] / size))] != 0) {
               const int64_t half = size / 2;
               for (int c = 7; c >= 0; --c) {
-                stack.push_back({level + 1, {o[0] + (c & 1) * half, o[1] + ((c >> 1) & 1) * half,
-                                             o[2] + ((c >> 2) & 1) * half}});
+                stack.push_back({level + 1,
+                                 {o[0] + (c & 1) * half, o[1] + ((c >> 1) & 1) * half,
+                                  o[2] + ((c >> 2) & 1) * half}});
               }
               continue;
             }
-            Leaf leaf{{static_cast<int32_t>(o[0]), static_cast<int32_t>(o[1]), static_cast<int32_t>(o[2])},
-                      static_cast<uint8_t>(level), 0, -1};
+            Leaf leaf{{static_cast<int32_t>(o[0]), static_cast<int32_t>(o[1]),
+                       static_cast<int32_t>(o[2])},
+                      static_cast<uint8_t>(level),
+                      0,
+                      -1};
             tree.index.assign(pack(o[0], o[1], o[2]), static_cast<int32_t>(tree.leaves.size()));
             tree.leaves.push_back(leaf);
           }
@@ -1246,15 +1281,17 @@ int32_t Builder::octree_and_core() {
       inside_val[pt_idx(p[0], p[1], p[2])] = oracle.inside_resolved(p[0], p[1], p[2]) ? 1 : 0;
     };
     if (in.parallelism == 1 || inside_pts.size() <= 512) {
-      for (std::size_t idx = 0; idx < inside_pts.size(); ++idx) eval_inside(idx);
+      for (std::size_t idx = 0; idx < inside_pts.size(); ++idx)
+        eval_inside(idx);
     } else {
       st = parallel_for(inside_pts.size(), ParallelRequest{512, in.parallelism},
                         [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-        const GradualNearestScope mode;
-        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-        for (std::size_t idx = begin; idx < end; ++idx) eval_inside(idx);
-        return PHX_MC_OK;
-      });
+                          const GradualNearestScope mode;
+                          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                          for (std::size_t idx = begin; idx < end; ++idx)
+                            eval_inside(idx);
+                          return PHX_MC_OK;
+                        });
       if (st != PHX_MC_OK) return st;
     }
     std::vector<uint8_t> clear_need(npts, 0), clear_val(npts, 0);
@@ -1282,18 +1319,21 @@ int32_t Builder::octree_and_core() {
     }
     auto eval_clear = [&](std::size_t idx) {
       const auto p = unpack(clear_pts[idx]);
-      clear_val[pt_idx(p[0], p[1], p[2])] = !triangle_within(s, lattice_point(p[0], p[1], p[2]), delta) ? 1 : 0;
+      clear_val[pt_idx(p[0], p[1], p[2])] =
+          !triangle_within(s, lattice_point(p[0], p[1], p[2]), delta) ? 1 : 0;
     };
     if (in.parallelism == 1 || clear_pts.size() <= 128) {
-      for (std::size_t idx = 0; idx < clear_pts.size(); ++idx) eval_clear(idx);
+      for (std::size_t idx = 0; idx < clear_pts.size(); ++idx)
+        eval_clear(idx);
     } else {
       st = parallel_for(clear_pts.size(), ParallelRequest{128, in.parallelism},
                         [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-        const GradualNearestScope mode;
-        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-        for (std::size_t idx = begin; idx < end; ++idx) eval_clear(idx);
-        return PHX_MC_OK;
-      });
+                          const GradualNearestScope mode;
+                          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                          for (std::size_t idx = begin; idx < end; ++idx)
+                            eval_clear(idx);
+                          return PHX_MC_OK;
+                        });
       if (st != PHX_MC_OK) return st;
     }
     std::vector<int32_t> overlap_leaves;
@@ -1336,146 +1376,155 @@ int32_t Builder::octree_and_core() {
       leaf.core = core ? 1 : 0;
     };
     if (in.parallelism == 1 || overlap_leaves.size() <= 256) {
-      for (std::size_t idx = 0; idx < overlap_leaves.size(); ++idx) eval_overlap(idx);
+      for (std::size_t idx = 0; idx < overlap_leaves.size(); ++idx)
+        eval_overlap(idx);
     } else {
       st = parallel_for(overlap_leaves.size(), ParallelRequest{256, in.parallelism},
                         [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-        const GradualNearestScope mode;
-        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-        for (std::size_t idx = begin; idx < end; ++idx) eval_overlap(idx);
-        return PHX_MC_OK;
-      });
+                          const GradualNearestScope mode;
+                          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                          for (std::size_t idx = begin; idx < end; ++idx)
+                            eval_overlap(idx);
+                          return PHX_MC_OK;
+                        });
       if (st != PHX_MC_OK) return st;
     }
   } else {
-  // Finest cells touching a triangle box.
-  std::vector<uint64_t> touched;
-  touched.reserve(static_cast<std::size_t>(s.m) * 2);
-  for (int64_t t = 0; t < s.m; ++t) {
-    Vec mn = s.corner_point(static_cast<int32_t>(t), 0), mx = mn;
-    for (int e = 1; e < 3; ++e) {
-      const Vec p = s.corner_point(static_cast<int32_t>(t), e);
+    // Finest cells touching a triangle box.
+    std::vector<uint64_t> touched;
+    touched.reserve(static_cast<std::size_t>(s.m) * 2);
+    for (int64_t t = 0; t < s.m; ++t) {
+      Vec mn = s.corner_point(static_cast<int32_t>(t), 0), mx = mn;
+      for (int e = 1; e < 3; ++e) {
+        const Vec p = s.corner_point(static_cast<int32_t>(t), e);
+        for (int a = 0; a < 3; ++a) {
+          mn[a] = std::min(mn[a], p[a]);
+          mx[a] = std::max(mx[a], p[a]);
+        }
+      }
+      int64_t r0[3], r1[3];
       for (int a = 0; a < 3; ++a) {
-        mn[a] = std::min(mn[a], p[a]);
-        mx[a] = std::max(mx[a], p[a]);
+        r0[a] = static_cast<int64_t>(std::floor((mn[a] - tree.lo[a]) / b)) - 1;
+        r1[a] = static_cast<int64_t>(std::floor((mx[a] - tree.lo[a]) / b)) + 1;
       }
-    }
-    int64_t r0[3], r1[3];
-    for (int a = 0; a < 3; ++a) {
-      r0[a] = static_cast<int64_t>(std::floor((mn[a] - tree.lo[a]) / b)) - 1;
-      r1[a] = static_cast<int64_t>(std::floor((mx[a] - tree.lo[a]) / b)) + 1;
-    }
-    for (int64_t i = r0[0]; i <= r1[0]; ++i) {
-      for (int64_t j = r0[1]; j <= r1[1]; ++j) {
-        for (int64_t k = r0[2]; k <= r1[2]; ++k) {
-          const Vec p = lattice_point(i, j, k), q = lattice_point(i + 1, j + 1, k + 1);
-          if (p[0] > mx[0] || p[1] > mx[1] || p[2] > mx[2] || q[0] < mn[0] || q[1] < mn[1] ||
-              q[2] < mn[2]) {
-            continue;
-          }
-          touched.push_back(pack(i, j, k));
-        }
-      }
-    }
-  }
-  touched = unique_sorted(std::move(touched));
-  // Split sets per level: R_{K-1} = band(par(touched)); R_l adds the
-  // neighbors of split cells one level finer (2:1 balance).
-  std::vector<KeyMap> split(static_cast<std::size_t>(std::max(K, 1)));
-  {
-    std::vector<uint64_t> finer;
-    for (int l = K - 1; l >= 0; --l) {
-      std::vector<uint64_t> keys = dilate(coarsen(touched, K - l), kBandCells, limit);
-      if (!finer.empty()) {
-        std::vector<uint64_t> balance = dilate(coarsen(finer, 1), 1, limit);
-        keys.insert(keys.end(), balance.begin(), balance.end());
-        keys = unique_sorted(std::move(keys));
-      }
-      split[l] = KeyMap(keys.size());
-      for (const uint64_t key : keys) split[l].assign(key, 1);
-      finer = std::move(keys);
-    }
-  }
-  // Finest cells needing the detailed core test.
-  KeyMap near_finest(1024);
-  for (const uint64_t key : dilate(touched, clearance_cells, limit)) near_finest.assign(key, 1);
-  // Leaves.
-  std::vector<std::pair<int, std::array<int64_t, 3>>> stack;
-  for (int64_t i = 0; i < coarse[0]; ++i) {
-    for (int64_t j = 0; j < coarse[1]; ++j) {
-      for (int64_t k = 0; k < coarse[2]; ++k) {
-        stack.push_back({0, {i << K, j << K, k << K}});
-        while (!stack.empty()) {
-          const auto [level, o] = stack.back();
-          stack.pop_back();
-          const int64_t size = tree.size(level);
-          if (level < K && split[level].find(pack(o[0] / size, o[1] / size, o[2] / size)) >= 0) {
-            const int64_t half = size / 2;
-            for (int c = 7; c >= 0; --c) {
-              stack.push_back({level + 1, {o[0] + (c & 1) * half, o[1] + ((c >> 1) & 1) * half,
-                                           o[2] + ((c >> 2) & 1) * half}});
+      for (int64_t i = r0[0]; i <= r1[0]; ++i) {
+        for (int64_t j = r0[1]; j <= r1[1]; ++j) {
+          for (int64_t k = r0[2]; k <= r1[2]; ++k) {
+            const Vec p = lattice_point(i, j, k), q = lattice_point(i + 1, j + 1, k + 1);
+            if (p[0] > mx[0] || p[1] > mx[1] || p[2] > mx[2] || q[0] < mn[0] || q[1] < mn[1] ||
+                q[2] < mn[2]) {
+              continue;
             }
-            continue;
+            touched.push_back(pack(i, j, k));
           }
-          Leaf leaf{{static_cast<int32_t>(o[0]), static_cast<int32_t>(o[1]), static_cast<int32_t>(o[2])},
-                    static_cast<uint8_t>(level), 0, -1};
-          tree.index.assign(pack(o[0], o[1], o[2]), static_cast<int32_t>(tree.leaves.size()));
-          tree.leaves.push_back(leaf);
         }
       }
     }
-  }
-  // Core classification.
-  KeyMap inside_memo(1024);
-  InsideOracle oracle(s, tree.lo, b);
-  auto inside = [&](int64_t i, int64_t j, int64_t k) {
-    const uint64_t key = pack(i, j, k);
-    const int32_t known = inside_memo.find(key);
-    if (known >= 0) return known == 1;
-    const bool value = oracle.inside(i, j, k);
-    inside_memo.assign(key, value ? 1 : 0);
-    return value;
-  };
-  KeyMap clear_memo(1024);
-  auto clear = [&](int64_t i, int64_t j, int64_t k) {
-    const uint64_t key = pack(i, j, k);
-    const int32_t known = clear_memo.find(key);
-    if (known >= 0) return known == 1;
-    const bool value = !triangle_within(s, lattice_point(i, j, k), delta);
-    clear_memo.assign(key, value ? 1 : 0);
-    return value;
-  };
-  for (Leaf& leaf : tree.leaves) {
-    const int64_t i = leaf.o[0], j = leaf.o[1], k = leaf.o[2];
-    if (leaf.level < K || near_finest.find(pack(i, j, k)) < 0) {
-      leaf.core = inside(i, j, k);
-      continue;
+    touched = unique_sorted(std::move(touched));
+    // Split sets per level: R_{K-1} = band(par(touched)); R_l adds the
+    // neighbors of split cells one level finer (2:1 balance).
+    std::vector<KeyMap> split(static_cast<std::size_t>(std::max(K, 1)));
+    {
+      std::vector<uint64_t> finer;
+      for (int l = K - 1; l >= 0; --l) {
+        std::vector<uint64_t> keys = dilate(coarsen(touched, K - l), kBandCells, limit);
+        if (!finer.empty()) {
+          std::vector<uint64_t> balance = dilate(coarsen(finer, 1), 1, limit);
+          keys.insert(keys.end(), balance.begin(), balance.end());
+          keys = unique_sorted(std::move(keys));
+        }
+        split[l] = KeyMap(keys.size());
+        for (const uint64_t key : keys)
+          split[l].assign(key, 1);
+        finer = std::move(keys);
+      }
     }
-    bool core = true;
-    for (int c = 0; c < 8 && core; ++c) {
-      core = inside(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1));
+    // Finest cells needing the detailed core test.
+    KeyMap near_finest(1024);
+    for (const uint64_t key : dilate(touched, clearance_cells, limit))
+      near_finest.assign(key, 1);
+    // Leaves.
+    std::vector<std::pair<int, std::array<int64_t, 3>>> stack;
+    for (int64_t i = 0; i < coarse[0]; ++i) {
+      for (int64_t j = 0; j < coarse[1]; ++j) {
+        for (int64_t k = 0; k < coarse[2]; ++k) {
+          stack.push_back({0, {i << K, j << K, k << K}});
+          while (!stack.empty()) {
+            const auto [level, o] = stack.back();
+            stack.pop_back();
+            const int64_t size = tree.size(level);
+            if (level < K && split[level].find(pack(o[0] / size, o[1] / size, o[2] / size)) >= 0) {
+              const int64_t half = size / 2;
+              for (int c = 7; c >= 0; --c) {
+                stack.push_back({level + 1,
+                                 {o[0] + (c & 1) * half, o[1] + ((c >> 1) & 1) * half,
+                                  o[2] + ((c >> 2) & 1) * half}});
+              }
+              continue;
+            }
+            Leaf leaf{{static_cast<int32_t>(o[0]), static_cast<int32_t>(o[1]),
+                       static_cast<int32_t>(o[2])},
+                      static_cast<uint8_t>(level),
+                      0,
+                      -1};
+            tree.index.assign(pack(o[0], o[1], o[2]), static_cast<int32_t>(tree.leaves.size()));
+            tree.leaves.push_back(leaf);
+          }
+        }
+      }
     }
-    for (int c = 0; c < 8 && core; ++c) core = clear(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1));
-    if (core) {
-      const Vec center = lattice_point(i, j, k);
-      const Vec mid = add(center, {0.5 * b, 0.5 * b, 0.5 * b});
-      const Bins& bins = s.triangle_bins;
-      const auto a0 = bins.cell(center), a1 = bins.cell(lattice_point(i + 1, j + 1, k + 1));
-      for (int64_t bi = a0[0]; bi <= a1[0] && core; ++bi) {
-        for (int64_t bj = a0[1]; bj <= a1[1] && core; ++bj) {
-          for (int64_t bk = a0[2]; bk <= a1[2] && core; ++bk) {
-            const auto [first, last] = bins.range(bi, bj, bk);
-            for (int32_t slot = first; slot < last && core; ++slot) {
-              const int32_t t = bins.items[slot];
-              core = !triangle_box_overlap(mid, 0.5 * b * (1.0 + 1e-9), s.corner_point(t, 0),
-                                           s.corner_point(t, 1), s.corner_point(t, 2));
+    // Core classification.
+    KeyMap inside_memo(1024);
+    InsideOracle oracle(s, tree.lo, b);
+    auto inside = [&](int64_t i, int64_t j, int64_t k) {
+      const uint64_t key = pack(i, j, k);
+      const int32_t known = inside_memo.find(key);
+      if (known >= 0) return known == 1;
+      const bool value = oracle.inside(i, j, k);
+      inside_memo.assign(key, value ? 1 : 0);
+      return value;
+    };
+    KeyMap clear_memo(1024);
+    auto clear = [&](int64_t i, int64_t j, int64_t k) {
+      const uint64_t key = pack(i, j, k);
+      const int32_t known = clear_memo.find(key);
+      if (known >= 0) return known == 1;
+      const bool value = !triangle_within(s, lattice_point(i, j, k), delta);
+      clear_memo.assign(key, value ? 1 : 0);
+      return value;
+    };
+    for (Leaf& leaf : tree.leaves) {
+      const int64_t i = leaf.o[0], j = leaf.o[1], k = leaf.o[2];
+      if (leaf.level < K || near_finest.find(pack(i, j, k)) < 0) {
+        leaf.core = inside(i, j, k);
+        continue;
+      }
+      bool core = true;
+      for (int c = 0; c < 8 && core; ++c) {
+        core = inside(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1));
+      }
+      for (int c = 0; c < 8 && core; ++c)
+        core = clear(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1));
+      if (core) {
+        const Vec center = lattice_point(i, j, k);
+        const Vec mid = add(center, {0.5 * b, 0.5 * b, 0.5 * b});
+        const Bins& bins = s.triangle_bins;
+        const auto a0 = bins.cell(center), a1 = bins.cell(lattice_point(i + 1, j + 1, k + 1));
+        for (int64_t bi = a0[0]; bi <= a1[0] && core; ++bi) {
+          for (int64_t bj = a0[1]; bj <= a1[1] && core; ++bj) {
+            for (int64_t bk = a0[2]; bk <= a1[2] && core; ++bk) {
+              const auto [first, last] = bins.range(bi, bj, bk);
+              for (int32_t slot = first; slot < last && core; ++slot) {
+                const int32_t t = bins.items[slot];
+                core = !triangle_box_overlap(mid, 0.5 * b * (1.0 + 1e-9), s.corner_point(t, 0),
+                                             s.corner_point(t, 1), s.corner_point(t, 2));
+              }
             }
           }
         }
       }
+      leaf.core = core;
     }
-    leaf.core = core;
-  }
   }
   // Manifold staircase: remove finest core cells at non-manifold edges and
   // vertices (the involved core cell whose center is nearest the surface).
@@ -1509,7 +1558,8 @@ int32_t Builder::octree_and_core() {
         for (int64_t dj = -1; dj <= 1; ++dj) {
           for (int64_t dk = -1; dk <= 1; ++dk) {
             const int32_t other = tree.find(l.o[0] + di, l.o[1] + dj, l.o[2] + dk);
-            if (other >= 0 && tree.leaves[other].core && tree.leaves[other].level == K) work.push_back(other);
+            if (other >= 0 && tree.leaves[other].core && tree.leaves[other].level == K)
+              work.push_back(other);
           }
         }
       }
@@ -1520,7 +1570,8 @@ int32_t Builder::octree_and_core() {
     const int32_t leaf = work.back();
     work.pop_back();
     if (!tree.leaves[leaf].core) continue;
-    const int64_t i = tree.leaves[leaf].o[0], j = tree.leaves[leaf].o[1], k = tree.leaves[leaf].o[2];
+    const int64_t i = tree.leaves[leaf].o[0], j = tree.leaves[leaf].o[1],
+                  k = tree.leaves[leaf].o[2];
     bool changed = false;
     // Edges: the four cells around each of the cell's twelve edges.
     for (int axis = 0; axis < 3 && !changed; ++axis) {
@@ -1549,7 +1600,8 @@ int32_t Builder::octree_and_core() {
     }
     // Vertices: occupied and empty octants each face-connected.
     for (int corner = 0; corner < 8 && !changed; ++corner) {
-      const int64_t vi = i + (corner & 1), vj = j + ((corner >> 1) & 1), vk = k + ((corner >> 2) & 1);
+      const int64_t vi = i + (corner & 1), vj = j + ((corner >> 1) & 1),
+                    vk = k + ((corner >> 2) & 1);
       std::array<std::array<int64_t, 3>, 8> octant;
       int mask = 0;
       for (int q = 0; q < 8; ++q) {
@@ -1559,7 +1611,8 @@ int32_t Builder::octree_and_core() {
       if (mask == 0 || mask == 255) continue;
       auto components = [](int set, int* label) {
         int count = 0;
-        for (int q = 0; q < 8; ++q) label[q] = -1;
+        for (int q = 0; q < 8; ++q)
+          label[q] = -1;
         for (int q = 0; q < 8; ++q) {
           if (!((set >> q) & 1) || label[q] >= 0) continue;
           int queue[8], head = 0, tail = 0;
@@ -1626,7 +1679,8 @@ int32_t Builder::octree_and_core() {
 int32_t Builder::assemble_core() {
   const int K = tree.levels;
   int32_t cells = 0;
-  for (Leaf& leaf : tree.leaves) leaf.cell = leaf.core ? cells++ : -1;
+  for (Leaf& leaf : tree.leaves)
+    leaf.cell = leaf.core ? cells++ : -1;
   struct FaceRec {
     int32_t owner, neighbor;
     int8_t axis, sign;
@@ -1646,8 +1700,8 @@ int32_t Builder::assemble_core() {
       const int64_t plane = sign > 0 ? leaf.o[axis] + size : leaf.o[axis];
       const int32_t other = tree.find(q[0], q[1], q[2]);
       auto emit = [&](int32_t neighbor, int64_t u, int64_t v, int64_t s2) {
-        records.push_back({leaf.cell, neighbor, static_cast<int8_t>(axis), static_cast<int8_t>(sign),
-                           plane, u, v, s2});
+        records.push_back({leaf.cell, neighbor, static_cast<int8_t>(axis),
+                           static_cast<int8_t>(sign), plane, u, v, s2});
       };
       if (other < 0) {
         emit(-1, leaf.o[a1], leaf.o[a2], size);
@@ -1688,7 +1742,8 @@ int32_t Builder::assemble_core() {
   for (const FaceRec& f : records) {
     for (int c = 0; c < 4; ++c) {
       const auto p = corner(f, c);
-      const int32_t id = vertex_ids.emplace(pack(p[0], p[1], p[2]), static_cast<int32_t>(lattice.size()));
+      const int32_t id =
+          vertex_ids.emplace(pack(p[0], p[1], p[2]), static_cast<int32_t>(lattice.size()));
       if (id == static_cast<int32_t>(lattice.size())) {
         lattice.push_back(p);
         add_point(lattice_point(p[0], p[1], p[2]));
@@ -1705,7 +1760,8 @@ int32_t Builder::assemble_core() {
       const auto p = corner(f, order[c]), q = corner(f, order[(c + 1) % 4]);
       loop.push_back(vertex_ids.find(pack(p[0], p[1], p[2])));
       if (f.size >= 2) {
-        const int32_t mid = vertex_ids.find(pack((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2));
+        const int32_t mid =
+            vertex_ids.find(pack((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2));
         if (mid >= 0) loop.push_back(mid);
       }
     }
@@ -1745,7 +1801,8 @@ int32_t Builder::assemble_core() {
     }
     stair_faces.push_back(static_cast<int32_t>(f));
     std::array<int32_t, 4> loop4;
-    for (int c = 0; c < 4; ++c) loop4[c] = mesh.face_vertices[mesh.face_offsets[f] + c];
+    for (int c = 0; c < 4; ++c)
+      loop4[c] = mesh.face_vertices[mesh.face_offsets[f] + c];
     stair_loop.push_back(loop4);
   }
   (void)K;
@@ -1768,7 +1825,8 @@ int32_t Builder::staircase() {
   for (int64_t f = 0; f < count; ++f) {
     for (int e = 0; e < 4; ++e) {
       const int32_t a = stair_loop[f][e], c = stair_loop[f][(e + 1) % 4];
-      const uint64_t key = static_cast<uint64_t>(std::min(a, c)) * n + static_cast<uint64_t>(std::max(a, c));
+      const uint64_t key =
+          static_cast<uint64_t>(std::min(a, c)) * n + static_cast<uint64_t>(std::max(a, c));
       const int32_t first = edges.emplace(key, static_cast<int32_t>(4 * f + e));
       if (first == static_cast<int32_t>(4 * f + e)) continue;
       const int32_t g = first / 4, ge = first % 4;
@@ -1792,14 +1850,17 @@ int32_t Builder::staircase() {
   const int64_t vertices = static_cast<int64_t>(stair_vertices.size());
   std::vector<int32_t> degree(vertices, 0);
   for (const auto& loop : stair_loop) {
-    for (const int32_t v : loop) ++degree[stair_vertex[v]];
+    for (const int32_t v : loop)
+      ++degree[stair_vertex[v]];
   }
   stair_vertex_face_offsets.assign(vertices + 1, 0);
-  for (int64_t v = 0; v < vertices; ++v) stair_vertex_face_offsets[v + 1] = stair_vertex_face_offsets[v] + degree[v];
+  for (int64_t v = 0; v < vertices; ++v)
+    stair_vertex_face_offsets[v + 1] = stair_vertex_face_offsets[v] + degree[v];
   stair_vertex_faces.resize(stair_vertex_face_offsets[vertices]);
   std::vector<int64_t> fill(stair_vertex_face_offsets.begin(), stair_vertex_face_offsets.end() - 1);
   for (int64_t f = 0; f < count; ++f) {
-    for (const int32_t v : stair_loop[f]) stair_vertex_faces[fill[stair_vertex[v]]++] = static_cast<int32_t>(f);
+    for (const int32_t v : stair_loop[f])
+      stair_vertex_faces[fill[stair_vertex[v]]++] = static_cast<int32_t>(f);
   }
   return PHX_MC_OK;
 }
@@ -1811,20 +1872,23 @@ int32_t Builder::partition() {
   if (s.patch_count <= 1) return PHX_MC_OK;
   auto assign_patch = [&](std::size_t f) {
     Vec c{0, 0, 0};
-    for (const int32_t v : stair_loop[f]) c = add(c, point(v));
+    for (const int32_t v : stair_loop[f])
+      c = add(c, point(v));
     stair_patch[f] = s.patch[nearest_triangle(s, mul(c, 0.25), -1).item];
   };
   if (in.parallelism == 1 || count <= 256) {
-    for (std::size_t f = 0; f < static_cast<std::size_t>(count); ++f) assign_patch(f);
+    for (std::size_t f = 0; f < static_cast<std::size_t>(count); ++f)
+      assign_patch(f);
   } else {
-    const int32_t st = parallel_for(
-        static_cast<std::size_t>(count), ParallelRequest{256, in.parallelism},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope mode;
-          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-          for (std::size_t f = begin; f < end; ++f) assign_patch(f);
-          return PHX_MC_OK;
-        });
+    const int32_t st =
+        parallel_for(static_cast<std::size_t>(count), ParallelRequest{256, in.parallelism},
+                     [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                       const GradualNearestScope mode;
+                       if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                       for (std::size_t f = begin; f < end; ++f)
+                         assign_patch(f);
+                       return PHX_MC_OK;
+                     });
     if (st != PHX_MC_OK) return st;
   }
   // Chain edges at a staircase vertex (edges whose two faces differ).
@@ -1832,7 +1896,8 @@ int32_t Builder::partition() {
     int32_t edges = 0;
     int32_t seen[8];
     patches = 0;
-    for (int64_t slot = stair_vertex_face_offsets[row]; slot < stair_vertex_face_offsets[row + 1]; ++slot) {
+    for (int64_t slot = stair_vertex_face_offsets[row]; slot < stair_vertex_face_offsets[row + 1];
+         ++slot) {
       const int32_t f = stair_vertex_faces[slot];
       const int32_t v = stair_vertices[row];
       for (int e = 0; e < 4; ++e) {
@@ -1841,7 +1906,8 @@ int32_t Builder::partition() {
         if (stair_patch[stair_adjacent[f][e]] != stair_patch[f]) ++edges;
       }
       bool known = false;
-      for (int32_t q = 0; q < patches && q < 8; ++q) known = known || seen[q] == stair_patch[f];
+      for (int32_t q = 0; q < patches && q < 8; ++q)
+        known = known || seen[q] == stair_patch[f];
       if (!known && patches < 8) seen[patches++] = stair_patch[f];
     }
     return edges;
@@ -1857,7 +1923,8 @@ int32_t Builder::partition() {
     ++flipped;
     for (const int32_t v : stair_loop[f]) {
       const int32_t row = stair_vertex[v];
-      for (int64_t slot = stair_vertex_face_offsets[row]; slot < stair_vertex_face_offsets[row + 1]; ++slot) {
+      for (int64_t slot = stair_vertex_face_offsets[row]; slot < stair_vertex_face_offsets[row + 1];
+           ++slot) {
         work.push_back(stair_vertex_faces[slot]);
       }
     }
@@ -1873,7 +1940,8 @@ int32_t Builder::partition() {
       const int32_t p = stair_patch[stair_adjacent[f][e]];
       if (p == stair_patch[f]) continue;
       int32_t c = 0;
-      for (int q = 0; q < 4; ++q) c += stair_patch[stair_adjacent[f][q]] == p;
+      for (int q = 0; q < 4; ++q)
+        c += stair_patch[stair_adjacent[f][q]] == p;
       if (c > best_count) {
         best = p;
         best_count = c;
@@ -1926,7 +1994,8 @@ void Builder::build_pieces() {
     for (int64_t f = 0; f < count; ++f) {
       const auto& loop = stair_loop[f];
       bool chain[4];
-      for (int e = 0; e < 4; ++e) chain[e] = stair_patch[stair_adjacent[f][e]] != stair_patch[f];
+      for (int e = 0; e < 4; ++e)
+        chain[e] = stair_patch[stair_adjacent[f][e]] != stair_patch[f];
       int corner = -1;
       for (int e = 0; e < 4 && !withdrawn[f]; ++e) {
         const int next = (e + 1) % 4;
@@ -1939,7 +2008,8 @@ void Builder::build_pieces() {
       // keeps its patch: the chain keeps every staircase vertex (the
       // layer split at convex curves needs no flattening guard).
       const bool keep = in.layer_count > 0;
-      if (corner >= 0 && !keep && (splits[stair_adjacent[f][(corner + 3) % 4]] || splits[stair_adjacent[f][corner]])) {
+      if (corner >= 0 && !keep &&
+          (splits[stair_adjacent[f][(corner + 3) % 4]] || splits[stair_adjacent[f][corner]])) {
         corner = -1;
       }
       if (corner < 0) {
@@ -1948,16 +2018,22 @@ void Builder::build_pieces() {
       }
       splits[f] = 1;
       ++split;
-      const int32_t before = loop[(corner + 3) % 4], at = loop[corner], after = loop[(corner + 1) % 4],
-                    opposite = loop[(corner + 2) % 4];
+      const int32_t before = loop[(corner + 3) % 4], at = loop[corner],
+                    after = loop[(corner + 1) % 4], opposite = loop[(corner + 2) % 4];
       if (keep) {
-        pieces.push_back({static_cast<int32_t>(f), 3, {before, at, opposite, -1}, stair_patch[f], -1});
-        pieces.push_back({static_cast<int32_t>(f), 3, {at, after, opposite, -1}, stair_patch[f], -1});
+        pieces.push_back(
+            {static_cast<int32_t>(f), 3, {before, at, opposite, -1}, stair_patch[f], -1});
+        pieces.push_back(
+            {static_cast<int32_t>(f), 3, {at, after, opposite, -1}, stair_patch[f], -1});
         continue;
       }
-      pieces.push_back({static_cast<int32_t>(f), 3, {before, at, after, -1},
-                        stair_patch[stair_adjacent[f][(corner + 3) % 4]], -1});
-      pieces.push_back({static_cast<int32_t>(f), 3, {after, opposite, before, -1}, stair_patch[f], -1});
+      pieces.push_back({static_cast<int32_t>(f),
+                        3,
+                        {before, at, after, -1},
+                        stair_patch[stair_adjacent[f][(corner + 3) % 4]],
+                        -1});
+      pieces.push_back(
+          {static_cast<int32_t>(f), 3, {after, opposite, before, -1}, stair_patch[f], -1});
     }
     if (split == 0) break;
     std::fill(first_patch.begin(), first_patch.end(), -1);
@@ -1972,7 +2048,8 @@ void Builder::build_pieces() {
     for (const Piece& piece : pieces) {
       if (piece.count != 3 || withdrawn[piece.face]) continue;
       int on = 0;
-      for (int c = 0; c < 3; ++c) on += multi[stair_vertex[piece.loop[c]]];
+      for (int c = 0; c < 3; ++c)
+        on += multi[stair_vertex[piece.loop[c]]];
       if (on == 3) {
         withdrawn[piece.face] = 1;
         again = true;
@@ -2022,7 +2099,8 @@ void Builder::split_core_faces() {
   for (int64_t c = 0; c < core_cells; ++c) {
     if (changed[c]) mesh.cell_kinds[c] = kPolyhedron;
     if (mesh.cell_kinds[c] == kHexahedron) {
-      cell_values.insert(cell_values.end(), mesh.cell_vertices.begin() + mesh.cell_vertex_offsets[c],
+      cell_values.insert(cell_values.end(),
+                         mesh.cell_vertices.begin() + mesh.cell_vertex_offsets[c],
                          mesh.cell_vertices.begin() + mesh.cell_vertex_offsets[c + 1]);
     }
     cell_offsets.push_back(static_cast<int64_t>(cell_values.size()));
@@ -2055,7 +2133,8 @@ int32_t Builder::project() {
     for (int e = 0; e < piece.count; ++e) {
       const int32_t a = piece.loop[e], c = piece.loop[(e + 1) % piece.count];
       around[stair_vertex[a]].push_back(static_cast<int32_t>(p));
-      const uint64_t key = static_cast<uint64_t>(std::min(a, c)) * n + static_cast<uint64_t>(std::max(a, c));
+      const uint64_t key =
+          static_cast<uint64_t>(std::min(a, c)) * n + static_cast<uint64_t>(std::max(a, c));
       const int32_t slot = edge_slot.emplace(key, static_cast<int32_t>(edge_pieces.size()));
       if (slot == static_cast<int32_t>(edge_pieces.size())) {
         edge_pieces.push_back({static_cast<int32_t>(p), -1});
@@ -2088,7 +2167,8 @@ int32_t Builder::project() {
       const int32_t v = stair_vertices[row];
       const Vec p = point(v);
       patches.clear();
-      for (const int32_t q : around[row]) patches.push_back(pieces[q].patch);
+      for (const int32_t q : around[row])
+        patches.push_back(pieces[q].patch);
       std::sort(patches.begin(), patches.end());
       patches.erase(std::unique(patches.begin(), patches.end()), patches.end());
       ProjectRow out;
@@ -2139,14 +2219,14 @@ int32_t Builder::project() {
   if (in.parallelism == 1 || vertices <= 128) {
     project_range(0, static_cast<std::size_t>(vertices));
   } else {
-    const int32_t st = parallel_for(
-        static_cast<std::size_t>(vertices), ParallelRequest{128, in.parallelism},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope mode;
-          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-          project_range(begin, end);
-          return PHX_MC_OK;
-        });
+    const int32_t st =
+        parallel_for(static_cast<std::size_t>(vertices), ParallelRequest{128, in.parallelism},
+                     [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                       const GradualNearestScope mode;
+                       if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                       project_range(begin, end);
+                       return PHX_MC_OK;
+                     });
     if (st != PHX_MC_OK) return st;
   }
   int64_t curve = 0, corner = 0;
@@ -2188,7 +2268,8 @@ void Builder::classify_splits() {
       Vec mid{0, 0, 0};
       for (int c = 0; c < piece.count; ++c) {
         const Vec u = sub(point(surface_vertex[stair_vertex[piece.loop[c]]]), p);
-        const Vec w = sub(point(surface_vertex[stair_vertex[piece.loop[(c + 1) % piece.count]]]), p);
+        const Vec w =
+            sub(point(surface_vertex[stair_vertex[piece.loop[(c + 1) % piece.count]]]), p);
         area[side] = add(area[side], cross(u, w));
         mid = add(mid, u);
       }
@@ -2196,7 +2277,8 @@ void Builder::classify_splits() {
     }
     if (!(norm(area[0]) > 0.0) || !(norm(area[1]) > 0.0)) continue;
     const Vec n0 = mul(area[0], 1.0 / norm(area[0])), n1 = mul(area[1], 1.0 / norm(area[1]));
-    candidate[row] = dot(n0, n1) <= feature_cos && dot(center[0], n1) < 0.0 && dot(center[1], n0) < 0.0;
+    candidate[row] =
+        dot(n0, n1) <= feature_cos && dot(center[0], n1) < 0.0 && dot(center[1], n0) < 0.0;
   }
   for (bool again = true; again;) {
     again = false;
@@ -2242,20 +2324,24 @@ int32_t Builder::emit_layers() {
     if (split_of[row] >= 0) {
       Split& split = splits[split_of[row]];
       split.grid.assign(static_cast<std::size_t>((layers + 1) * (layers + 1)), surface_vertex[row]);
-      for (std::size_t q = 1; q < split.grid.size(); ++q) split.grid[q] = add_point(point(surface_vertex[row]));
+      for (std::size_t q = 1; q < split.grid.size(); ++q)
+        split.grid[q] = add_point(point(surface_vertex[row]));
       split.item.assign(static_cast<std::size_t>(2 * layers), -1);
       // The diagonal stands in for the column's layer points.
-      for (int32_t k = 1; k < levels; ++k) column[row * (levels + 1) + k] = split.grid[k * (layers + 2)];
+      for (int32_t k = 1; k < levels; ++k)
+        column[row * (levels + 1) + k] = split.grid[k * (layers + 2)];
       continue;
     }
-    for (int32_t k = 1; k < levels; ++k) column[row * (levels + 1) + k] = add_point(point(surface_vertex[row]));
+    for (int32_t k = 1; k < levels; ++k)
+      column[row * (levels + 1) + k] = add_point(point(surface_vertex[row]));
   }
   // Column point of staircase vertex v at level for a piece of patch.
   auto at = [&](int32_t v, int32_t level, int32_t patch) {
     const int32_t row = stair_vertex[v];
     if (split_of[row] < 0 || level == levels) return column[row * (levels + 1) + level];
     const Split& split = splits[split_of[row]];
-    return patch == split.pair[0] ? split.grid[layers * (layers + 1) + level] : split.grid[level * (layers + 1) + layers];
+    return patch == split.pair[0] ? split.grid[layers * (layers + 1) + level]
+                                  : split.grid[level * (layers + 1) + layers];
   };
   // A curve segment between split vertices.
   auto segment = [&](int32_t a, int32_t c) {
@@ -2272,7 +2358,8 @@ int32_t Builder::emit_layers() {
     double bound = 0.0;
     for (const Piece& piece : pieces) {
       for (int c = 0; c < piece.count; ++c) {
-        const int32_t u = stair_vertex[piece.loop[c]], w = stair_vertex[piece.loop[(c + 1) % piece.count]];
+        const int32_t u = stair_vertex[piece.loop[c]],
+                      w = stair_vertex[piece.loop[(c + 1) % piece.count]];
         if (u > w || surface_kind[u] != kPatch || surface_kind[w] != kPatch) continue;
         const Vec mid = mul(add(point(surface_vertex[u]), point(surface_vertex[w])), 0.5);
         bound = std::max(bound, walk_triangle(s, mid, surface_item[u]).d2);
@@ -2281,9 +2368,14 @@ int32_t Builder::emit_layers() {
     for (const Split& split : splits) {
       for (const int32_t other : chain_neighbors[split.row]) {
         if (other < split.row) continue;
-        const Vec mid = mul(add(point(surface_vertex[split.row]), point(surface_vertex[other])), 0.5);
+        const Vec mid =
+            mul(add(point(surface_vertex[split.row]), point(surface_vertex[other])), 0.5);
         if (!(walk_edge(s, mid, surface_item[split.row]).d2 > bound)) continue;
-        Midpoint m{split.row, other, {}, -1, std::vector<int32_t>(static_cast<std::size_t>(2 * layers), -1)};
+        Midpoint m{split.row,
+                   other,
+                   {},
+                   -1,
+                   std::vector<int32_t>(static_cast<std::size_t>(2 * layers), -1)};
         const auto& first = split.grid;
         const auto& second = splits[split_of[other]].grid;
         for (std::size_t q = 0; q < first.size(); ++q) {
@@ -2313,7 +2405,9 @@ int32_t Builder::emit_layers() {
   const int64_t count = static_cast<int64_t>(pieces.size());
   const int32_t first_cell = static_cast<int32_t>(core_cells);
   // Cell of piece p at level k (k = 0 at the wall).
-  auto cell_of = [&](int64_t p, int32_t k) { return first_cell + static_cast<int32_t>(p * levels + k); };
+  auto cell_of = [&](int64_t p, int32_t k) {
+    return first_cell + static_cast<int32_t>(p * levels + k);
+  };
   for (int64_t p = 0; p < count; ++p) {
     const Piece& piece = pieces[p];
     mesh.face_neighbor[piece.core_face] = cell_of(p, levels - 1);
@@ -2326,8 +2420,10 @@ int32_t Builder::emit_layers() {
       mesh.cell_kinds.push_back(split_edge ? kPolyhedron : piece.count == 4 ? kHexahedron : kPrism);
       mesh.cell_roles.push_back(levels > 1 && k < levels - 1 ? kLayer : kProjection);
       if (!split_edge) {
-        for (int c = 0; c < piece.count; ++c) mesh.cell_vertices.push_back(at(piece.loop[c], k + 1, piece.patch));
-        for (int c = 0; c < piece.count; ++c) mesh.cell_vertices.push_back(at(piece.loop[c], k, piece.patch));
+        for (int c = 0; c < piece.count; ++c)
+          mesh.cell_vertices.push_back(at(piece.loop[c], k + 1, piece.patch));
+        for (int c = 0; c < piece.count; ++c)
+          mesh.cell_vertices.push_back(at(piece.loop[c], k, piece.patch));
       }
       mesh.cell_vertex_offsets.push_back(static_cast<int64_t>(mesh.cell_vertices.size()));
     }
@@ -2338,10 +2434,12 @@ int32_t Builder::emit_layers() {
     const Piece& piece = pieces[p];
     // The wall face (outward along the staircase normal) and the faces
     // between levels.
-    for (int c = 0; c < piece.count; ++c) loop[c] = at(piece.loop[c], 0, piece.patch);
+    for (int c = 0; c < piece.count; ++c)
+      loop[c] = at(piece.loop[c], 0, piece.patch);
     piece_wall_face[p] = add_expanded(loop, piece.count, cell_of(p, 0), -1);
     for (int32_t k = 1; k < levels; ++k) {
-      for (int c = 0; c < piece.count; ++c) loop[c] = at(piece.loop[c], k, piece.patch);
+      for (int c = 0; c < piece.count; ++c)
+        loop[c] = at(piece.loop[c], k, piece.patch);
       add_expanded(loop, piece.count, cell_of(p, k), cell_of(p, k - 1));
     }
   }
@@ -2354,7 +2452,8 @@ int32_t Builder::emit_layers() {
     const Piece& piece = pieces[p];
     for (int e = 0; e < piece.count; ++e) {
       const int32_t a = piece.loop[e], c = piece.loop[(e + 1) % piece.count];
-      const uint64_t key = static_cast<uint64_t>(std::min(a, c)) * n + static_cast<uint64_t>(std::max(a, c));
+      const uint64_t key =
+          static_cast<uint64_t>(std::min(a, c)) * n + static_cast<uint64_t>(std::max(a, c));
       const int32_t other = seen.emplace(key, static_cast<int32_t>(p));
       if (other == static_cast<int32_t>(p)) continue;
       for (int32_t k = segment(a, c) ? layers : 0; k < levels; ++k) {
@@ -2384,14 +2483,16 @@ int32_t Builder::emit_layers() {
   };
   // Outward faces of a hexahedron in the reference order: bottom, top,
   // then the sides from edge 01 on.
-  static constexpr int kFaces[6][4] = {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}};
+  static constexpr int kFaces[6][4] = {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4},
+                                       {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}};
   // The corner hexahedra between grids gb (first quadrilateral) and ga.
   auto corner_cells = [&](const std::vector<int32_t>& gb, const std::vector<int32_t>& ga) {
     for (int32_t i = 0; i < layers; ++i) {
       for (int32_t j = 0; j < layers; ++j) {
-        const int32_t q[4] = {i * (layers + 1) + j, (i + 1) * (layers + 1) + j, (i + 1) * (layers + 1) + j + 1,
-                              i * (layers + 1) + j + 1};
-        const int32_t h[8] = {gb[q[0]], gb[q[1]], gb[q[2]], gb[q[3]], ga[q[0]], ga[q[1]], ga[q[2]], ga[q[3]]};
+        const int32_t q[4] = {i * (layers + 1) + j, (i + 1) * (layers + 1) + j,
+                              (i + 1) * (layers + 1) + j + 1, i * (layers + 1) + j + 1};
+        const int32_t h[8] = {gb[q[0]], gb[q[1]], gb[q[2]], gb[q[3]],
+                              ga[q[0]], ga[q[1]], ga[q[2]], ga[q[3]]};
         const int32_t cell = static_cast<int32_t>(mesh.cell_kinds.size());
         mesh.cell_kinds.push_back(kHexahedron);
         mesh.cell_roles.push_back(kLayer);
@@ -2418,7 +2519,8 @@ int32_t Builder::emit_layers() {
           sight(cell_of(p, k), {a1, c1, c0, a0}, false);
           continue;
         }
-        const int32_t m0 = mid_points.find(pair_key(a0, c0)), m1 = mid_points.find(pair_key(a1, c1));
+        const int32_t m0 = mid_points.find(pair_key(a0, c0)),
+                      m1 = mid_points.find(pair_key(a1, c1));
         sight(cell_of(p, k), {a1, m1, m0, a0}, false);
         sight(cell_of(p, k), {m1, c1, c0, m0}, false);
       }
@@ -2442,7 +2544,8 @@ int32_t Builder::emit_layers() {
   for (std::size_t q = 0; q < sightings.size();) {
     const Sighting& first = sightings[q];
     if (q + 1 < sightings.size() && sightings[q + 1].key == first.key) {
-      if (first.wall || sightings[q + 1].wall || (q + 2 < sightings.size() && sightings[q + 2].key == first.key)) {
+      if (first.wall || sightings[q + 1].wall ||
+          (q + 2 < sightings.size() && sightings[q + 2].key == first.key)) {
         return PHX_MC_INTERNAL_ERROR;
       }
       add_face(first.loop.data(), 4, first.cell, sightings[q + 1].cell);
@@ -2475,12 +2578,14 @@ Topology topology(const Mesh& mesh) {
     if (mesh.face_neighbor[f] >= 0) ++count[mesh.face_neighbor[f]];
   }
   t.cell_face_offsets.assign(cells + 1, 0);
-  for (int64_t c = 0; c < cells; ++c) t.cell_face_offsets[c + 1] = t.cell_face_offsets[c] + count[c];
+  for (int64_t c = 0; c < cells; ++c)
+    t.cell_face_offsets[c + 1] = t.cell_face_offsets[c] + count[c];
   t.cell_faces.resize(t.cell_face_offsets[cells]);
   std::vector<int64_t> fill(t.cell_face_offsets.begin(), t.cell_face_offsets.end() - 1);
   for (int64_t f = 0; f < faces; ++f) {
     t.cell_faces[fill[mesh.face_owner[f]]++] = static_cast<int32_t>(f + 1);
-    if (mesh.face_neighbor[f] >= 0) t.cell_faces[fill[mesh.face_neighbor[f]]++] = -static_cast<int32_t>(f + 1);
+    if (mesh.face_neighbor[f] >= 0)
+      t.cell_faces[fill[mesh.face_neighbor[f]]++] = -static_cast<int32_t>(f + 1);
   }
   // Vertex -> cells (unique per cell, strictly ascending cell order).
   const int64_t points = static_cast<int64_t>(mesh.points.size() / 3);
@@ -2504,7 +2609,8 @@ Topology topology(const Mesh& mesh) {
     }
     cell_vert_offsets[c + 1] = static_cast<int64_t>(cell_verts.size());
   }
-  for (int64_t v = 0; v < points; ++v) t.vertex_cell_offsets[v + 1] += t.vertex_cell_offsets[v];
+  for (int64_t v = 0; v < points; ++v)
+    t.vertex_cell_offsets[v + 1] += t.vertex_cell_offsets[v];
   t.vertex_cells.resize(t.vertex_cell_offsets[points]);
   std::vector<int64_t> vfill(t.vertex_cell_offsets.begin(), t.vertex_cell_offsets.end() - 1);
   for (int64_t c = 0; c < cells; ++c) {
@@ -2544,7 +2650,8 @@ void face_geometry(const Mesh& mesh, int64_t f, Vec& center, Vec& area, Vec& ave
       total += magnitude;
     }
   } else {
-    for (int64_t i = 0; i < nverts; ++i) average = add(average, load(x + 3 * fv[i]));
+    for (int64_t i = 0; i < nverts; ++i)
+      average = add(average, load(x + 3 * fv[i]));
     average = mul(average, 1.0 / count);
     for (int64_t i = 0; i < nverts; ++i) {
       const Vec p = load(x + 3 * fv[i]);
@@ -2572,7 +2679,8 @@ bool fan_unfolded(const Mesh& mesh, int64_t f) {
   Vec average{0, 0, 0}, normal{0, 0, 0};
   if (nverts <= 16) {
     Vec pts[16];
-    for (int64_t i = 0; i < nverts; ++i) pts[i] = load(x + 3 * fv[i]);
+    for (int64_t i = 0; i < nverts; ++i)
+      pts[i] = load(x + 3 * fv[i]);
     for (int64_t i = 0; i < nverts; ++i) {
       average = add(average, pts[i]);
       normal = add(normal, cross(pts[i], pts[i + 1 < nverts ? i + 1 : 0]));
@@ -2616,7 +2724,8 @@ void face_geometry_and_unfolded(const Mesh& mesh, int64_t f, Vec& center, Vec& a
     return;
   }
   Vec pts[16];
-  for (int64_t i = 0; i < nverts; ++i) pts[i] = load(x + 3 * fv[i]);
+  for (int64_t i = 0; i < nverts; ++i)
+    pts[i] = load(x + 3 * fv[i]);
   average = {0, 0, 0};
   Vec normal{0, 0, 0};
   for (int64_t i = 0; i < nverts; ++i) {
@@ -2673,7 +2782,8 @@ bool hexahedron_corners_positive(const Mesh& mesh, int64_t c) {
   const double* x = mesh.points.data();
   const int32_t* h = mesh.cell_vertices.data() + mesh.cell_vertex_offsets[c];
   Vec p[8];
-  for (int i = 0; i < 8; ++i) p[i] = load(x + 3 * h[i]);
+  for (int i = 0; i < 8; ++i)
+    p[i] = load(x + 3 * h[i]);
   // Corner neighbors in the reference order (x, y, z directions).
   static constexpr int kCorner[8][3] = {{1, 3, 4}, {2, 0, 5}, {3, 1, 6}, {0, 2, 7},
                                         {7, 5, 0}, {4, 6, 1}, {5, 7, 2}, {6, 4, 3}};
@@ -2699,7 +2809,8 @@ Vec cell_vertex_average(const Mesh& mesh, const Topology& t, int64_t c) {
   std::sort(vertices.begin(), vertices.end());
   vertices.erase(std::unique(vertices.begin(), vertices.end()), vertices.end());
   Vec average{0, 0, 0};
-  for (const int32_t v : vertices) average = add(average, load(mesh.points.data() + 3 * v));
+  for (const int32_t v : vertices)
+    average = add(average, load(mesh.points.data() + 3 * v));
   return mul(average, 1.0 / static_cast<double>(vertices.size()));
 }
 
@@ -2711,8 +2822,8 @@ Vec cell_vertex_average(const Mesh& mesh, const Topology& t, int64_t c) {
 // Jacobians. face(f, unfolded) yields face f's vertex average and sets
 // whether its fan is unfolded, from whatever geometry the caller keeps.
 template <class Face>
-bool cell_screen(const Mesh& mesh, const Topology& t, int64_t c, const Vec& centroid, const Vec& vertex_average,
-                 Face face) {
+bool cell_screen(const Mesh& mesh, const Topology& t, int64_t c, const Vec& centroid,
+                 const Vec& vertex_average, Face face) {
   const double* x = mesh.points.data();
   if (mesh.cell_kinds[c] == kHexahedron && !hexahedron_corners_positive(mesh, c)) return false;
   for (int64_t slot = t.cell_face_offsets[c]; slot < t.cell_face_offsets[c + 1]; ++slot) {
@@ -2756,7 +2867,8 @@ bool cell_valid_float(const Mesh& mesh, const Topology& t, int64_t c) {
                        const int64_t first = mesh.face_offsets[f], last = mesh.face_offsets[f + 1];
                        Vec average{0, 0, 0};
                        for (int64_t q = first; q < last; ++q) {
-                         average = add(average, load(mesh.points.data() + 3 * mesh.face_vertices[q]));
+                         average =
+                             add(average, load(mesh.points.data() + 3 * mesh.face_vertices[q]));
                        }
                        return mul(average, 1.0 / static_cast<double>(last - first));
                      });
@@ -2779,7 +2891,8 @@ bool polyhedron_certified(const Mesh& mesh, const Topology& t, int64_t c) {
     if (!fan_unfolded(mesh, f)) return false;
     const int64_t first = mesh.face_offsets[f], last = mesh.face_offsets[f + 1];
     Vec average{0, 0, 0};
-    for (int64_t q = first; q < last; ++q) average = add(average, load(mesh.points.data() + 3 * mesh.face_vertices[q]));
+    for (int64_t q = first; q < last; ++q)
+      average = add(average, load(mesh.points.data() + 3 * mesh.face_vertices[q]));
     average = mul(average, 1.0 / static_cast<double>(last - first));
     const double ap[3] = {average[0], average[1], average[2]};
     for (int64_t q = first; q < last; ++q) {
@@ -2789,14 +2902,17 @@ bool polyhedron_certified(const Mesh& mesh, const Topology& t, int64_t c) {
       directed.emplace_back(u, w);
       vertices.push_back(u);
       // Outward triangle (average, u, w): the center lies on its inner side.
-      if (orient3d(ap, mesh.points.data() + 3 * u, mesh.points.data() + 3 * w, cp) >= 0) return false;
-      if (orient3d(ap, mesh.points.data() + 3 * u, mesh.points.data() + 3 * w, vp) >= 0) return false;
+      if (orient3d(ap, mesh.points.data() + 3 * u, mesh.points.data() + 3 * w, cp) >= 0)
+        return false;
+      if (orient3d(ap, mesh.points.data() + 3 * u, mesh.points.data() + 3 * w, vp) >= 0)
+        return false;
     }
   }
   std::sort(directed.begin(), directed.end());
   if (std::adjacent_find(directed.begin(), directed.end()) != directed.end()) return false;
   for (const auto& e : directed) {
-    if (!std::binary_search(directed.begin(), directed.end(), std::make_pair(e.second, e.first))) return false;
+    if (!std::binary_search(directed.begin(), directed.end(), std::make_pair(e.second, e.first)))
+      return false;
   }
   std::sort(vertices.begin(), vertices.end());
   vertices.erase(std::unique(vertices.begin(), vertices.end()), vertices.end());
@@ -2809,11 +2925,13 @@ void Builder::place_split(int64_t row, const std::vector<std::pair<int32_t, Vec>
   const int32_t layers = levels - 1;
   const Vec p = point(surface_vertex[row]);
   auto collapse_to_wall = [&]() {
-    for (const int32_t v : split.grid) set_point(v, p);
+    for (const int32_t v : split.grid)
+      set_point(v, p);
   };
   Vec n[2];
   for (int side = 0; side < 2; ++side) {
-    const auto it = std::find_if(by_patch.begin(), by_patch.end(), [&](const auto& e) { return e.first == split.pair[side]; });
+    const auto it = std::find_if(by_patch.begin(), by_patch.end(),
+                                 [&](const auto& e) { return e.first == split.pair[side]; });
     if (it == by_patch.end()) {
       collapse_to_wall();
       return;
@@ -2859,14 +2977,16 @@ void Builder::place_split(int64_t row, const std::vector<std::pair<int32_t, Vec>
     for (int side = 0; side < 2; ++side) {
       int32_t& item = split.item[side * layers + k - 1];
       const Vec target = add(p, mul(w[side], height));
-      const Hit hit = item < 0 ? nearest_triangle(s, target, split.pair[side]) : walk_triangle(s, target, item);
+      const Hit hit =
+          item < 0 ? nearest_triangle(s, target, split.pair[side]) : walk_triangle(s, target, item);
       item = hit.item;
       set_point(split.grid[side == 0 ? k * (layers + 1) : k], hit.point);
     }
   }
   for (int32_t i = 1; i <= layers; ++i) {
     for (int32_t j = 1; j <= layers; ++j) {
-      set_point(split.grid[i * (layers + 1) + j], sub(add(point(split.grid[i * (layers + 1)]), point(split.grid[j])), p));
+      set_point(split.grid[i * (layers + 1) + j],
+                sub(add(point(split.grid[i * (layers + 1)]), point(split.grid[j])), p));
     }
   }
 }
@@ -2879,22 +2999,27 @@ void Builder::place_mids() {
   for (Midpoint& m : mids) {
     const Split& first = splits[split_of[m.first_row]];
     const Split& second = splits[split_of[m.second_row]];
-    auto middle = [&](int32_t q) { return mul(add(point(first.grid[q]), point(second.grid[q])), 0.5); };
-    const Hit curve = walk_edge(s, middle(0), m.curve_item < 0 ? surface_item[m.first_row] : m.curve_item);
+    auto middle = [&](int32_t q) {
+      return mul(add(point(first.grid[q]), point(second.grid[q])), 0.5);
+    };
+    const Hit curve =
+        walk_edge(s, middle(0), m.curve_item < 0 ? surface_item[m.first_row] : m.curve_item);
     m.curve_item = curve.item;
     set_point(m.grid[0], curve.point);
     for (int32_t k = 1; k <= layers; ++k) {
       for (int side = 0; side < 2; ++side) {
         const int32_t slot = side * layers + k - 1;
         const int32_t q = side == 0 ? k * (layers + 1) : k;
-        const Hit hit = walk_triangle(s, middle(q), m.item[slot] < 0 ? first.item[slot] : m.item[slot]);
+        const Hit hit =
+            walk_triangle(s, middle(q), m.item[slot] < 0 ? first.item[slot] : m.item[slot]);
         m.item[slot] = hit.item;
         set_point(m.grid[q], hit.point);
       }
     }
     for (int32_t i = 1; i <= layers; ++i) {
       for (int32_t j = 1; j <= layers; ++j) {
-        set_point(m.grid[i * (layers + 1) + j], sub(add(point(m.grid[i * (layers + 1)]), point(m.grid[j])), curve.point));
+        set_point(m.grid[i * (layers + 1) + j],
+                  sub(add(point(m.grid[i * (layers + 1)]), point(m.grid[j])), curve.point));
       }
     }
   }
@@ -2922,16 +3047,18 @@ int32_t Builder::place_layers() {
     face_geometry(mesh, piece_wall_face[p], center, area[p], average);
   };
   if (in.parallelism == 1 || pieces.size() <= 512) {
-    for (std::size_t p = 0; p < pieces.size(); ++p) compute_piece_area(p);
+    for (std::size_t p = 0; p < pieces.size(); ++p)
+      compute_piece_area(p);
   } else {
-    const int32_t st = parallel_for(
-        pieces.size(), ParallelRequest{512, in.parallelism},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope mode;
-          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-          for (std::size_t p = begin; p < end; ++p) compute_piece_area(p);
-          return PHX_MC_OK;
-        });
+    const int32_t st =
+        parallel_for(pieces.size(), ParallelRequest{512, in.parallelism},
+                     [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                       const GradualNearestScope mode;
+                       if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                       for (std::size_t p = begin; p < end; ++p)
+                         compute_piece_area(p);
+                       return PHX_MC_OK;
+                     });
     if (st != PHX_MC_OK) return st;
   }
   const double feature_cos = std::cos(in.feature_angle_degrees * (3.14159265358979323846 / 180.0));
@@ -2943,7 +3070,8 @@ int32_t Builder::place_layers() {
       by_patch.clear();
       for (const int32_t p : row_pieces[row]) {
         const int32_t patch = pieces[p].patch;
-        auto it = std::find_if(by_patch.begin(), by_patch.end(), [&](const auto& e) { return e.first == patch; });
+        auto it = std::find_if(by_patch.begin(), by_patch.end(),
+                               [&](const auto& e) { return e.first == patch; });
         if (it == by_patch.end()) {
           by_patch.emplace_back(patch, area[p]);
         } else {
@@ -2963,7 +3091,8 @@ int32_t Builder::place_layers() {
         if (!(slen > 0.0) || !std::isfinite(slen)) continue;
         const Vec n = mul(sum, 1.0 / slen);
         std::size_t g = 0;
-        while (g < normals.size() && dot(normals[g], n) <= feature_cos) ++g;
+        while (g < normals.size() && dot(normals[g], n) <= feature_cos)
+          ++g;
         if (g == normals.size()) {
           normals.push_back(n);
           sums.push_back(sum);
@@ -2979,7 +3108,8 @@ int32_t Builder::place_layers() {
         layer_direction[row] = {0, 0, 0};
         curve_column[row] = 0;
         const Vec wall = point(surface_vertex[row]);
-        for (int32_t k = 1; k < levels; ++k) set_point(column[row * (levels + 1) + k], wall);
+        for (int32_t k = 1; k < levels; ++k)
+          set_point(column[row * (levels + 1) + k], wall);
         continue;
       }
       // The two most opposed normals: a feature curve, and the fallback of a
@@ -3007,11 +3137,13 @@ int32_t Builder::place_layers() {
         for (const Vec& n : normals) {
           for (int i = 0; i < 3; ++i) {
             rhs[i] += n[i];
-            for (int j = 0; j < 3; ++j) a[i][j] += n[i] * n[j];
+            for (int j = 0; j < 3; ++j)
+              a[i][j] += n[i] * n[j];
           }
         }
         auto det3 = [](const double (&q)[3][3]) {
-          return q[0][0] * (q[1][1] * q[2][2] - q[1][2] * q[2][1]) - q[0][1] * (q[1][0] * q[2][2] - q[1][2] * q[2][0]) +
+          return q[0][0] * (q[1][1] * q[2][2] - q[1][2] * q[2][1]) -
+                 q[0][1] * (q[1][0] * q[2][2] - q[1][2] * q[2][0]) +
                  q[0][2] * (q[1][0] * q[2][1] - q[1][1] * q[2][0]);
         };
         const double det = det3(a);
@@ -3020,7 +3152,8 @@ int32_t Builder::place_layers() {
           for (int i = 0; i < 3; ++i) {
             double q[3][3];
             for (int x = 0; x < 3; ++x) {
-              for (int y = 0; y < 3; ++y) q[x][y] = y == i ? rhs[x] : a[x][y];
+              for (int y = 0; y < 3; ++y)
+                q[x][y] = y == i ? rhs[x] : a[x][y];
             }
             m[i] = det3(q) / det;
           }
@@ -3042,14 +3175,14 @@ int32_t Builder::place_layers() {
   if (in.parallelism == 1 || col_count <= 256) {
     run_rows(0, col_count);
   } else {
-    const int32_t st = parallel_for(
-        col_count, ParallelRequest{256, in.parallelism},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope mode;
-          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-          run_rows(begin, end);
-          return PHX_MC_OK;
-        });
+    const int32_t st =
+        parallel_for(col_count, ParallelRequest{256, in.parallelism},
+                     [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                       const GradualNearestScope mode;
+                       if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                       run_rows(begin, end);
+                       return PHX_MC_OK;
+                     });
     if (st != PHX_MC_OK) return st;
   }
   place_mids();
@@ -3227,14 +3360,16 @@ struct SmoothState {
 template <class Row>
 int32_t smooth_visit(const Builder& builder, std::size_t count, std::size_t chunk, const Row& row) {
   if (builder.in.parallelism == 1 || count <= chunk) {
-    for (std::size_t i = 0; i < count; ++i) row(i);
+    for (std::size_t i = 0; i < count; ++i)
+      row(i);
     return PHX_MC_OK;
   }
   return parallel_for(count, ParallelRequest{chunk, builder.in.parallelism},
                       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
                         const GradualNearestScope mode;
                         if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-                        for (std::size_t i = begin; i < end; ++i) row(i);
+                        for (std::size_t i = begin; i < end; ++i)
+                          row(i);
                         return PHX_MC_OK;
                       });
 }
@@ -3266,8 +3401,9 @@ void smooth_cell_geometry(SmoothState& st, int64_t c) {
 
 int32_t smooth_refresh_geometry(SmoothState& st, const std::vector<int32_t>& geom_faces,
                                 const std::vector<int32_t>& geom_cells) {
-  const int32_t faces_status = smooth_visit(st.builder, geom_faces.size(), 1024,
-                                            [&](std::size_t i) { smooth_face_update(st, geom_faces[i]); });
+  const int32_t faces_status =
+      smooth_visit(st.builder, geom_faces.size(), 1024,
+                   [&](std::size_t i) { smooth_face_update(st, geom_faces[i]); });
   if (faces_status != PHX_MC_OK) return faces_status;
   return smooth_visit(st.builder, geom_cells.size(), 1024,
                       [&](std::size_t i) { smooth_cell_geometry(st, geom_cells[i]); });
@@ -3373,7 +3509,8 @@ void smooth_revert_vertex(SmoothState& st, int32_t v) {
     if (!st.moved[u]) continue;
     st.moved[u] = 0;
     ++st.reverted;
-    for (int a = 0; a < 3; ++a) b.mesh.points[3 * u + a] = st.previous[3 * u + a];
+    for (int a = 0; a < 3; ++a)
+      b.mesh.points[3 * u + a] = st.previous[3 * u + a];
     for (int64_t r = st.t.vertex_cell_offsets[u]; r < st.t.vertex_cell_offsets[u + 1]; ++r) {
       const int32_t c = st.t.vertex_cells[r];
       if (st.stamp[c] != st.epoch) {
@@ -3437,13 +3574,12 @@ int32_t smooth_settle(SmoothState& st, const std::vector<int32_t>& geom_faces,
           }
         }
       }
-      const int32_t rf_status = smooth_visit(
-          b, st.recheck_faces.size(), 256,
-          [&](std::size_t i) { smooth_face_update(st, st.recheck_faces[i]); });
+      const int32_t rf_status = smooth_visit(b, st.recheck_faces.size(), 256, [&](std::size_t i) {
+        smooth_face_update(st, st.recheck_faces[i]);
+      });
       if (rf_status != PHX_MC_OK) return rf_status;
       const int32_t rc_status = smooth_visit(
-          b, st.check.size(), 256,
-          [&](std::size_t i) { smooth_cell_geometry(st, st.check[i]); });
+          b, st.check.size(), 256, [&](std::size_t i) { smooth_cell_geometry(st, st.check[i]); });
       if (rc_status != PHX_MC_OK) return rc_status;
     }
     // Screen the immutable pass geometry before any rollback. If an earlier
@@ -3510,7 +3646,8 @@ void init_smooth_roles_and_topology(SmoothState& st) {
     st.column_of[b.surface_vertex[row]] = static_cast<int32_t>(row);
   }
   // Layer points (role 3) are placed from the wall, never moved on their own.
-  for (int64_t v = st.layer_first; v < st.points; ++v) st.role[v] = 3;
+  for (int64_t v = st.layer_first; v < st.points; ++v)
+    st.role[v] = 3;
   st.interior_vertices.reserve(static_cast<std::size_t>(st.points / 2));
   for (int64_t v = 0; v < st.points; ++v) {
     if (st.role[v] == 1) st.interior_vertices.push_back(static_cast<int32_t>(v));
@@ -3542,7 +3679,8 @@ void init_smooth_roles_and_topology(SmoothState& st) {
       ++st.cell_vertex_offsets[st.t.vertex_cells[slot] + 1];
     }
   }
-  for (int64_t c = 0; c < st.cells; ++c) st.cell_vertex_offsets[c + 1] += st.cell_vertex_offsets[c];
+  for (int64_t c = 0; c < st.cells; ++c)
+    st.cell_vertex_offsets[c + 1] += st.cell_vertex_offsets[c];
   st.cell_vertex_list.resize(st.cell_vertex_offsets[st.cells]);
   {
     std::vector<int64_t> fill(st.cell_vertex_offsets.begin(), st.cell_vertex_offsets.end() - 1);
@@ -3558,8 +3696,8 @@ void init_smooth_roles_and_topology(SmoothState& st) {
   std::vector<uint8_t> face_seen(st.faces, 0);
   for (int64_t c = 0; c < st.cells; ++c) {
     bool active = false;
-    for (int64_t slot = st.cell_vertex_offsets[c];
-         slot < st.cell_vertex_offsets[c + 1] && !active; ++slot) {
+    for (int64_t slot = st.cell_vertex_offsets[c]; slot < st.cell_vertex_offsets[c + 1] && !active;
+         ++slot) {
       active = st.role[st.cell_vertex_list[slot]] != 0;
     }
     if (!active) continue;
@@ -3576,7 +3714,8 @@ void init_smooth_roles_and_topology(SmoothState& st) {
   st.column_row.assign(st.points, -1);
   for (int64_t row = 0; row < st.columns; ++row) {
     const auto [stack, size] = b.carried(row);
-    for (int32_t k = 0; k < size; ++k) st.column_row[stack[k]] = static_cast<int32_t>(row);
+    for (int32_t k = 0; k < size; ++k)
+      st.column_row[stack[k]] = static_cast<int32_t>(row);
   }
 }
 
@@ -3587,8 +3726,9 @@ int32_t init_smooth_geometry_and_checks(SmoothState& st) {
   st.face_area.resize(st.faces);
   st.face_average.resize(st.faces);
   st.face_unfolded.assign(st.faces, 0);
-  int32_t status = smooth_visit(b, static_cast<std::size_t>(st.faces), 1024,
-                                [&](std::size_t f) { smooth_face_update(st, static_cast<int64_t>(f)); });
+  int32_t status = smooth_visit(b, static_cast<std::size_t>(st.faces), 1024, [&](std::size_t f) {
+    smooth_face_update(st, static_cast<int64_t>(f));
+  });
   if (status != PHX_MC_OK) return status;
   status = smooth_visit(b, static_cast<std::size_t>(st.cells), 1024,
                         [&](std::size_t c) { smooth_cell_geometry(st, static_cast<int64_t>(c)); });
@@ -3611,14 +3751,16 @@ int32_t init_smooth_geometry_and_checks(SmoothState& st) {
   // Precomputed initial check-cell lists when no column reverts during the
   // room check, preserving exact vertex-scan insertion order.
   std::vector<uint8_t> s1_moves(st.points, 0);
-  for (const int32_t v : st.interior_vertices) s1_moves[v] = 1;
+  for (const int32_t v : st.interior_vertices)
+    s1_moves[v] = 1;
   for (int64_t row = 0; row < st.columns; ++row) {
     const int32_t v = b.surface_vertex[row];
     if (st.role[v] != 2) continue;
     if (b.surface_kind[row] == kFeature && b.chain_neighbors[row][0] < 0) continue;
     s1_moves[v] = 1;
   }
-  for (int64_t v = st.layer_first; v < st.points; ++v) s1_moves[v] = 1;
+  for (int64_t v = st.layer_first; v < st.points; ++v)
+    s1_moves[v] = 1;
   ++st.epoch;
   for (int64_t v = 0; v < st.points; ++v) {
     if (!s1_moves[v]) continue;
@@ -3713,7 +3855,8 @@ int32_t run_centroidal_smoothing(SmoothState& st) {
     // offset directions, and a revert restores them with the wall.
     status = b.place_layers();
     if (status != PHX_MC_OK) return status;
-    for (int64_t v = st.layer_first; v < st.points; ++v) st.moved[v] = 1;
+    for (int64_t v = st.layer_first; v < st.points; ++v)
+      st.moved[v] = 1;
     status = smooth_settle(st, st.active_faces, st.active_cells, st.s1_default_check);
     if (status != PHX_MC_OK) return status;
   }
@@ -3854,7 +3997,8 @@ int32_t compute_descent_face_grads(const SmoothState& st, DescentContext& dc) {
     if (length > 0.0) {
       const Vec unit = mul(sv, 1.0 / length);
       for (int64_t q = first; q < last; ++q) {
-        fd = std::max(fd, std::fabs(dot(unit, sub(b.point(mesh.face_vertices[q]), st.face_center[f]))));
+        fd = std::max(fd,
+                      std::fabs(dot(unit, sub(b.point(mesh.face_vertices[q]), st.face_center[f]))));
       }
     }
     const double skew = length / fd;
@@ -3896,7 +4040,8 @@ int32_t apply_descent_step(SmoothState& st, DescentContext& dc, int iteration) {
   if (iteration > 0) {
     status = smooth_visit(b, st.interior_vertices.size(), 1024, [&](std::size_t idx) {
       const int32_t v = st.interior_vertices[idx];
-      for (int a = 0; a < 3; ++a) st.previous[3 * v + a] = b.mesh.points[3 * v + a];
+      for (int a = 0; a < 3; ++a)
+        st.previous[3 * v + a] = b.mesh.points[3 * v + a];
     });
     if (status != PHX_MC_OK) return status;
   }
@@ -3908,8 +4053,8 @@ int32_t apply_descent_step(SmoothState& st, DescentContext& dc, int iteration) {
       const VertexFaceEntry& e = dc.vdf_entries[slot];
       const FaceGrad& fg = dc.face_grads[e.df_idx];
       if (!fg.valid) continue;
-      const Vec diff = sub(load(st.previous.data() + 3 * e.before_v),
-                           load(st.previous.data() + 3 * e.after_v));
+      const Vec diff =
+          sub(load(st.previous.data() + 3 * e.before_v), load(st.previous.data() + 3 * e.after_v));
       g = add(g, mul(cross(fg.gs, diff), 0.5));
       if (fg.has_skew) g = add(g, fg.face_share);
     }
@@ -3940,9 +4085,8 @@ int32_t run_energy_descent(SmoothState& st) {
     status = smooth_settle(st, dc.descent_moving_faces, dc.descent_cells, st.s2_default_check);
     if (status != PHX_MC_OK) return status;
     for (const int32_t v : st.interior_vertices) {
-      dc.trust[v] =
-          st.moved[v] ? std::min(kSmoothDescentTrust * st.builder.b, 1.25 * dc.trust[v])
-                      : 0.5 * dc.trust[v];
+      dc.trust[v] = st.moved[v] ? std::min(kSmoothDescentTrust * st.builder.b, 1.25 * dc.trust[v])
+                                : 0.5 * dc.trust[v];
     }
   }
   return PHX_MC_OK;
@@ -3997,7 +4141,8 @@ double repair_wall_deviation(const SmoothState& st, int32_t wall_row, RepairScra
   for (const int32_t g : st.wall_faces[wall_row]) {
     const int64_t first = mesh.face_offsets[g], last = mesh.face_offsets[g + 1];
     Vec average{0, 0, 0};
-    for (int64_t q = first; q < last; ++q) average = add(average, b.point(mesh.face_vertices[q]));
+    for (int64_t q = first; q < last; ++q)
+      average = add(average, b.point(mesh.face_vertices[q]));
     average = mul(average, 1.0 / static_cast<double>(last - first));
     sample(average);
     for (int64_t q = first; q < last; ++q) {
@@ -4108,8 +4253,10 @@ void repair_ensure_cell(const SmoothState& st, RepairScratch& sc, std::size_t sl
 }
 
 void repair_ensure_all(const SmoothState& st, RepairScratch& sc) {
-  for (std::size_t q = 0; q < sc.local_faces.size(); ++q) repair_ensure_face(st, sc, q);
-  for (std::size_t q = 0; q < sc.local_cells.size(); ++q) repair_ensure_cell(st, sc, q);
+  for (std::size_t q = 0; q < sc.local_faces.size(); ++q)
+    repair_ensure_face(st, sc, q);
+  for (std::size_t q = 0; q < sc.local_cells.size(); ++q)
+    repair_ensure_cell(st, sc, q);
 }
 
 const Vec& repair_centroid_of(const SmoothState& st, const RepairScratch& sc, int32_t k) {
@@ -4143,9 +4290,8 @@ double repair_evaluate_badness(const SmoothState& st, RepairScratch& sc, double 
       if (nb_slot >= 0) repair_ensure_cell(st, sc, static_cast<std::size_t>(nb_slot));
       cn = nb_slot >= 0 ? &sc.local_centroid[nb_slot] : &st.centroid[nb];
     }
-    const double value =
-        smooth_face_badness(st.builder, g, sc.local_center[q], sc.local_area[q], co, cn,
-                            worst_cosine);
+    const double value = smooth_face_badness(st.builder, g, sc.local_center[q], sc.local_area[q],
+                                             co, cn, worst_cosine);
     if (value > worst) {
       worst = value;
       worst_cosine =
@@ -4163,10 +4309,10 @@ double repair_local_skew(const SmoothState& st, const RepairScratch& sc) {
   for (std::size_t q = 0; q < sc.local_faces.size(); ++q) {
     const int32_t g = sc.local_faces[q];
     const int32_t n = mesh.face_neighbor[g];
-    worst = std::max(worst, smooth_face_badness(st.builder, g, sc.local_center[q], sc.local_area[q],
-                                                repair_centroid_of(st, sc, mesh.face_owner[g]),
-                                                n >= 0 ? &repair_centroid_of(st, sc, n) : nullptr,
-                                                -1.0));
+    worst = std::max(worst,
+                     smooth_face_badness(st.builder, g, sc.local_center[q], sc.local_area[q],
+                                         repair_centroid_of(st, sc, mesh.face_owner[g]),
+                                         n >= 0 ? &repair_centroid_of(st, sc, n) : nullptr, -1.0));
   }
   return worst;
 }
@@ -4272,7 +4418,8 @@ bool repair_trial_acceptable(const SmoothState& st, const RepairTask& task, Repa
     trial_skew = repair_local_skew(st, sc);
     accept = trial_skew <= skew_bound;
     // A tilted stack keeps every layer cell above its floor.
-    for (std::size_t q = 0; q < nc && accept; ++q) accept = b.keeps_layer_floor(sc.local_cells[q]);
+    for (std::size_t q = 0; q < nc && accept; ++q)
+      accept = b.keeps_layer_floor(sc.local_cells[q]);
   }
   // The layer keeps its thickness.
   if (accept && layer) {
@@ -4294,22 +4441,23 @@ bool repair_trial_acceptable(const SmoothState& st, const RepairTask& task, Repa
     }
     for (std::size_t q = 0; q < nc && accept; ++q) {
       if (!st.valid[sc.local_cells[q]]) continue;
-      accept = cell_screen(
-          b.mesh, st.t, sc.local_cells[q], sc.local_centroid[q],
-          smooth_vertex_average(st, sc.local_cells[q]), [&](int64_t g, bool& unfolded) {
-            const int32_t slot_q = sc.face_map.find(static_cast<int32_t>(g));
-            if (sc.local_moving[slot_q]) {
-              if (sc.moving_unfolded_trial[slot_q] != sc.trial_epoch) {
-                sc.moving_unfolded_trial[slot_q] = sc.trial_epoch;
-                sc.moving_unfolded_val[slot_q] = fan_unfolded(b.mesh, g);
-              }
-              unfolded = sc.moving_unfolded_val[slot_q] != 0;
-            } else {
-              if (sc.local_unfolded[slot_q] == 2) sc.local_unfolded[slot_q] = fan_unfolded(b.mesh, g);
-              unfolded = sc.local_unfolded[slot_q] != 0;
-            }
-            return sc.local_average[slot_q];
-          });
+      accept =
+          cell_screen(b.mesh, st.t, sc.local_cells[q], sc.local_centroid[q],
+                      smooth_vertex_average(st, sc.local_cells[q]), [&](int64_t g, bool& unfolded) {
+                        const int32_t slot_q = sc.face_map.find(static_cast<int32_t>(g));
+                        if (sc.local_moving[slot_q]) {
+                          if (sc.moving_unfolded_trial[slot_q] != sc.trial_epoch) {
+                            sc.moving_unfolded_trial[slot_q] = sc.trial_epoch;
+                            sc.moving_unfolded_val[slot_q] = fan_unfolded(b.mesh, g);
+                          }
+                          unfolded = sc.moving_unfolded_val[slot_q] != 0;
+                        } else {
+                          if (sc.local_unfolded[slot_q] == 2)
+                            sc.local_unfolded[slot_q] = fan_unfolded(b.mesh, g);
+                          unfolded = sc.local_unfolded[slot_q] != 0;
+                        }
+                        return sc.local_average[slot_q];
+                      });
     }
   }
   if (accept && slide) accept = repair_wall_deviation(st, task.wall_row, sc) <= deviation_bound;
@@ -4328,7 +4476,8 @@ int64_t run_repair_task(SmoothState& st, const RepairTask& task,
   const double deviation_bound = slide ? repair_wall_deviation(st, task.wall_row, sc) : 0.0;
   build_repair_local_neighborhood(st, movers_ptr, movers_count, sc);
   std::size_t hardest = 0;
-  double current = repair_evaluate_badness(st, sc, std::numeric_limits<double>::infinity(), hardest);
+  double current =
+      repair_evaluate_badness(st, sc, std::numeric_limits<double>::infinity(), hardest);
   repair_ensure_all(st, sc);
   bool geom_valid = true;
   double skew_bound = slide || tilt ? repair_local_skew(st, sc) : 0.0;
@@ -4358,9 +4507,8 @@ int64_t run_repair_task(SmoothState& st, const RepairTask& task,
         }
         const double value = repair_evaluate_badness(st, sc, current, hardest);
         const bool accept =
-            value < current &&
-            repair_trial_acceptable(st, task, sc, stair, wall, below, skew_bound, deviation_bound,
-                                    trial_skew);
+            value < current && repair_trial_acceptable(st, task, sc, stair, wall, below, skew_bound,
+                                                       deviation_bound, trial_skew);
         if (accept) {
           current = value;
           improved = true;
@@ -4372,7 +4520,8 @@ int64_t run_repair_task(SmoothState& st, const RepairTask& task,
             skew_bound = trial_skew;
           }
         } else {
-          for (std::size_t q = 0; q < movers_count; ++q) b.set_point(movers_ptr[q], sc.starts[q]);
+          for (std::size_t q = 0; q < movers_count; ++q)
+            b.set_point(movers_ptr[q], sc.starts[q]);
           geom_valid = false;
         }
       }
@@ -4416,7 +4565,8 @@ int32_t collect_repair_tasks(const SmoothState& st, std::vector<double>& bad_val
   });
   if (status != PHX_MC_OK) return status;
   for (std::size_t i = 0; i < st.active_faces.size(); ++i) {
-    if (bad_values[i] > 1.0) bad.emplace_back(-bad_values[i], st.active_faces[i], bad_skewed[i] != 0);
+    if (bad_values[i] > 1.0)
+      bad.emplace_back(-bad_values[i], st.active_faces[i], bad_skewed[i] != 0);
   }
   any_bad = !bad.empty();
   if (!any_bad) return PHX_MC_OK;
@@ -4429,10 +4579,12 @@ int32_t collect_repair_tasks(const SmoothState& st, std::vector<double>& bad_val
     const auto face_begin = mesh.face_vertices.begin() + mesh.face_offsets[f];
     const auto face_end = mesh.face_vertices.begin() + mesh.face_offsets[f + 1];
     const bool feature_wall = b.in.layer_count == 0 && skewed && mesh.face_neighbor[f] < 0 &&
-                              std::any_of(face_begin, face_end, [&](int32_t vertex) {
-                                const int32_t row = st.column_of[vertex];
-                                return row >= 0 && b.surface_kind[row] != kPatch;
-                              });
+                              std::any_of(
+                                  face_begin, face_end,
+                                  [&](int32_t vertex) {
+                                    const int32_t row = st.column_of[vertex];
+                                    return row >= 0 && b.surface_kind[row] != kPatch;
+                                  });
     const int32_t neighbor = mesh.face_neighbor[f];
     const bool skewed_layer_side = skewed && neighbor >= 0 &&
                                    mesh.cell_roles[mesh.face_owner[f]] == kLayer &&
@@ -4449,34 +4601,39 @@ int32_t collect_repair_tasks(const SmoothState& st, std::vector<double>& bad_val
                           std::find(face_begin, face_end, v) != face_end &&
                           std::find(face_begin, face_end, b.surface_vertex[layer_row]) != face_end;
         const int32_t wall_row = st.role[v] >= 2 ? st.column_row[v] : -1;
-        const bool slide = wall_row >= 0 && b.surface_kind[wall_row] == kPatch &&
-                           (slide_row[wall_row] ||
-                            (feature_wall && st.role[v] == 2 &&
-                             std::find(face_begin, face_end, v) != face_end));
+        const bool slide =
+            wall_row >= 0 && b.surface_kind[wall_row] == kPatch &&
+            (slide_row[wall_row] ||
+             (feature_wall && st.role[v] == 2 && std::find(face_begin, face_end, v) != face_end));
         if ((st.role[v] != 1 && !layer && !slide && !tilt) || done[v]) continue;
         done[v] = 1;
         int32_t level = 0;
         if (layer) {
           const int32_t* stack = b.column.data() + layer_row * (b.levels + 1);
-          while (stack[level] != v) ++level;
+          while (stack[level] != v)
+            ++level;
         }
         const int32_t movers_offset = static_cast<int32_t>(task_movers.size());
         if (slide) {
           if (tilt) {
             const auto [tstack, tsize] = b.carried(layer_row);
-            for (int32_t u = 1; u < tsize; ++u) done[tstack[u]] = 1;
+            for (int32_t u = 1; u < tsize; ++u)
+              done[tstack[u]] = 1;
           }
           const auto [stack, size] = b.carried(wall_row);
           task_movers.insert(task_movers.end(), stack, stack + size);
-          for (int32_t u = 0; u < size; ++u) done[stack[u]] = 1;
+          for (int32_t u = 0; u < size; ++u)
+            done[stack[u]] = 1;
         } else if (tilt) {
           const auto [stack, size] = b.carried(layer_row);
           task_movers.insert(task_movers.end(), stack + 1, stack + size);
-          for (int32_t u = 1; u < size; ++u) done[stack[u]] = 1;
+          for (int32_t u = 1; u < size; ++u)
+            done[stack[u]] = 1;
         } else if (layer) {
           task_movers.push_back(v);
           const int32_t* stack = b.column.data() + layer_row * (b.levels + 1);
-          for (int32_t k = level + 1; k < b.levels; ++k) task_movers.push_back(stack[k]);
+          for (int32_t k = level + 1; k < b.levels; ++k)
+            task_movers.push_back(stack[k]);
         } else {
           task_movers.push_back(v);
         }
@@ -4610,9 +4767,12 @@ int32_t build_repair_wave_schedule(const SmoothState& st, const std::vector<Repa
       }
     }
     int32_t dep = sched.wave_base - 1;
-    for (const int32_t u : sched.sched_r_pts) dep = std::max(dep, sched.last_w_pt[u]);
-    for (const int32_t k : sched.sched_r_cells) dep = std::max(dep, sched.last_w_cell[k]);
-    for (const int32_t g : sched.sched_r_faces) dep = std::max(dep, sched.last_w_face[g]);
+    for (const int32_t u : sched.sched_r_pts)
+      dep = std::max(dep, sched.last_w_pt[u]);
+    for (const int32_t k : sched.sched_r_cells)
+      dep = std::max(dep, sched.last_w_cell[k]);
+    for (const int32_t g : sched.sched_r_faces)
+      dep = std::max(dep, sched.last_w_face[g]);
     for (int32_t m = 0; m < movers_count; ++m) {
       const int32_t u = movers_ptr[m];
       dep = std::max(dep, std::max(sched.last_r_pt[u], sched.last_w_pt[u]));
@@ -4624,16 +4784,20 @@ int32_t build_repair_wave_schedule(const SmoothState& st, const std::vector<Repa
       dep = std::max(dep, std::max(sched.last_r_face[g], sched.last_w_face[g]));
     }
     const int32_t w = dep + 1;
-    for (const int32_t u : sched.sched_r_pts) sched.last_r_pt[u] = std::max(sched.last_r_pt[u], w);
+    for (const int32_t u : sched.sched_r_pts)
+      sched.last_r_pt[u] = std::max(sched.last_r_pt[u], w);
     for (const int32_t k : sched.sched_r_cells) {
       sched.last_r_cell[k] = std::max(sched.last_r_cell[k], w);
     }
     for (const int32_t g : sched.sched_r_faces) {
       sched.last_r_face[g] = std::max(sched.last_r_face[g], w);
     }
-    for (int32_t m = 0; m < movers_count; ++m) sched.last_w_pt[movers_ptr[m]] = w;
-    for (const int32_t k : sched.sched_w_cells) sched.last_w_cell[k] = w;
-    for (const int32_t g : sched.sched_w_faces) sched.last_w_face[g] = w;
+    for (int32_t m = 0; m < movers_count; ++m)
+      sched.last_w_pt[movers_ptr[m]] = w;
+    for (const int32_t k : sched.sched_w_cells)
+      sched.last_w_cell[k] = w;
+    for (const int32_t g : sched.sched_w_faces)
+      sched.last_w_face[g] = w;
     const int32_t rel = w - sched.wave_base;
     sched.task_waves[ti] = rel;
     if (rel > max_wave) max_wave = rel;
@@ -4641,7 +4805,8 @@ int32_t build_repair_wave_schedule(const SmoothState& st, const std::vector<Repa
   const int32_t num_waves = max_wave + 1;
   sched.wave_base += num_waves;
   sched.wave_buckets.resize(static_cast<std::size_t>(num_waves));
-  for (int32_t w = 0; w < num_waves; ++w) sched.wave_buckets[w].clear();
+  for (int32_t w = 0; w < num_waves; ++w)
+    sched.wave_buckets[w].clear();
   for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
     sched.wave_buckets[sched.task_waves[ti]].push_back(static_cast<int32_t>(ti));
   }
@@ -4694,21 +4859,21 @@ int32_t run_local_repair(SmoothState& st) {
         continue;
       }
       const std::size_t chunk = (bucket.size() + max_wave_chunks - 1) / max_wave_chunks;
-      status = parallel_for(
-          bucket.size(), ParallelRequest{chunk, b.in.parallelism},
-          [&](std::size_t begin, std::size_t end, ChunkContext& ctx) -> int32_t {
-            const GradualNearestScope mode;
-            if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-            RepairScratch& sc = wave_scratches[ctx.worker_index];
-            for (std::size_t j = begin; j < end; ++j) {
-              const int32_t ti = bucket[j];
-              task_repaired[ti] = run_repair_task(st, tasks[ti], task_movers, sc);
-            }
-            return PHX_MC_OK;
-          });
+      status = parallel_for(bucket.size(), ParallelRequest{chunk, b.in.parallelism},
+                            [&](std::size_t begin, std::size_t end, ChunkContext& ctx) -> int32_t {
+                              const GradualNearestScope mode;
+                              if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                              RepairScratch& sc = wave_scratches[ctx.worker_index];
+                              for (std::size_t j = begin; j < end; ++j) {
+                                const int32_t ti = bucket[j];
+                                task_repaired[ti] = run_repair_task(st, tasks[ti], task_movers, sc);
+                              }
+                              return PHX_MC_OK;
+                            });
       if (status != PHX_MC_OK) return status;
     }
-    for (const int64_t r : task_repaired) st.repaired += r;
+    for (const int64_t r : task_repaired)
+      st.repaired += r;
   }
   return PHX_MC_OK;
 }
@@ -4744,7 +4909,8 @@ int64_t uncertified_cells(const Mesh& mesh) {
   const Topology t = topology(mesh);
   const int64_t cells = static_cast<int64_t>(mesh.cell_kinds.size());
   int64_t failed = 0;
-  for (int64_t c = 0; c < cells; ++c) failed += !polyhedron_certified(mesh, t, c);
+  for (int64_t c = 0; c < cells; ++c)
+    failed += !polyhedron_certified(mesh, t, c);
   return failed;
 }
 
@@ -4754,15 +4920,18 @@ int32_t build(const Input& in, Mesh& mesh) {
   Builder builder(in, surface, mesh);
   builder.b = in.boundary_size;
   int levels = 0;
-  while (std::ldexp(in.boundary_size, levels) < in.core_size) ++levels;
+  while (std::ldexp(in.boundary_size, levels) < in.core_size)
+    ++levels;
   builder.tree.levels = levels;
   builder.tree.b = in.boundary_size;
-  for (int32_t k = 0; k < in.layer_count; ++k) builder.layer_total += in.layer_thicknesses[k];
+  for (int32_t k = 0; k < in.layer_count; ++k)
+    builder.layer_total += in.layer_thicknesses[k];
   // Core clearance: half a boundary cell beyond the layer stack, so every
   // projection column starts at least b / 2 from the wall.
   builder.delta = 0.5 * in.boundary_size + builder.layer_total;
   auto& stats = builder.stats;
-  int32_t status = build_surface(in, in.feature_angle_degrees, 0.5 * in.boundary_size, surface, stats);
+  int32_t status =
+      build_surface(in, in.feature_angle_degrees, 0.5 * in.boundary_size, surface, stats);
   if (status != PHX_MC_OK) return status;
   stats[1] = seconds(start);
   auto stage = Clock::now();
@@ -4799,7 +4968,8 @@ int32_t build(const Input& in, Mesh& mesh) {
   if (points >= std::numeric_limits<int32_t>::max()) return PHX_MC_INDEX_RANGE_ERROR;
   mesh.vertex_triangles.assign(points, -1);
   mesh.vertex_kinds.assign(points, kInterior);
-  for (int64_t v = builder.core_points + static_cast<int64_t>(builder.stair_vertices.size()); v < points; ++v) {
+  for (int64_t v = builder.core_points + static_cast<int64_t>(builder.stair_vertices.size());
+       v < points; ++v) {
     mesh.vertex_kinds[v] = kLayerVertex;
   }
   double vertex_distance = 0.0;
@@ -4824,18 +4994,21 @@ int32_t build(const Input& in, Mesh& mesh) {
       row_dist[row] = norm(sub(hit.point, p));
     };
     if (in.parallelism == 1 || n_stair <= 256) {
-      for (std::size_t row = 0; row < n_stair; ++row) eval_stair(row);
+      for (std::size_t row = 0; row < n_stair; ++row)
+        eval_stair(row);
     } else {
       status = parallel_for(n_stair, ParallelRequest{256, in.parallelism},
                             [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-        const GradualNearestScope mode;
-        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-        for (std::size_t row = begin; row < end; ++row) eval_stair(row);
-        return PHX_MC_OK;
-      });
+                              const GradualNearestScope mode;
+                              if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                              for (std::size_t row = begin; row < end; ++row)
+                                eval_stair(row);
+                              return PHX_MC_OK;
+                            });
       if (status != PHX_MC_OK) return status;
     }
-    for (const double d : row_dist) vertex_distance = std::max(vertex_distance, d);
+    for (const double d : row_dist)
+      vertex_distance = std::max(vertex_distance, d);
   }
   // Slid wall points of split curve columns: on their patch.
   const int32_t layers = builder.levels - 1;
@@ -4893,30 +5066,35 @@ int32_t build(const Input& in, Mesh& mesh) {
         const int32_t v = mesh.face_vertices[q];
         if (mesh.vertex_kinds[v] == kPatch) seed = mesh.vertex_triangles[v];
       }
-      Hit hit = seed >= 0 ? walk_triangle(surface, average, seed) : nearest_triangle(surface, average, -1);
+      Hit hit = seed >= 0 ? walk_triangle(surface, average, seed)
+                          : nearest_triangle(surface, average, -1);
       mesh.face_facets[f] = surface.patch_facet[surface.patch[hit.item]];
       double local_sampled = std::sqrt(hit.d2);
       for (int64_t q = mesh.face_offsets[f]; q < mesh.face_offsets[f + 1]; ++q) {
         const int64_t r = q + 1 < mesh.face_offsets[f + 1] ? q + 1 : mesh.face_offsets[f];
-        const Vec mid = mul(add(builder.point(mesh.face_vertices[q]), builder.point(mesh.face_vertices[r])), 0.5);
+        const Vec mid = mul(
+            add(builder.point(mesh.face_vertices[q]), builder.point(mesh.face_vertices[r])), 0.5);
         hit = walk_triangle(surface, mid, hit.item);
         local_sampled = std::max(local_sampled, std::sqrt(hit.d2));
       }
       face_sampled[i] = local_sampled;
     };
     if (in.parallelism == 1 || boundary_faces.size() <= 256) {
-      for (std::size_t i = 0; i < boundary_faces.size(); ++i) eval_bface(i);
+      for (std::size_t i = 0; i < boundary_faces.size(); ++i)
+        eval_bface(i);
     } else {
       status = parallel_for(boundary_faces.size(), ParallelRequest{256, in.parallelism},
                             [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-        const GradualNearestScope mode;
-        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-        for (std::size_t i = begin; i < end; ++i) eval_bface(i);
-        return PHX_MC_OK;
-      });
+                              const GradualNearestScope mode;
+                              if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                              for (std::size_t i = begin; i < end; ++i)
+                                eval_bface(i);
+                              return PHX_MC_OK;
+                            });
       if (status != PHX_MC_OK) return status;
     }
-    for (const double d : face_sampled) sampled = std::max(sampled, d);
+    for (const double d : face_sampled)
+      sampled = std::max(sampled, d);
   }
   stats[15] = vertex_distance;
   stats[16] = sampled;

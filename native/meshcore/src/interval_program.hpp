@@ -15,9 +15,9 @@ class PreparedIntervalProgram {
   PreparedIntervalProgram& operator=(const PreparedIntervalProgram&) = delete;
   PreparedIntervalProgram(PreparedIntervalProgram&&) = delete;
   PreparedIntervalProgram& operator=(PreparedIntervalProgram&&) = delete;
-  int32_t bind(const int64_t* instructions, int64_t instruction_count,
-               const int64_t* indices, int64_t index_count,
-               const double* parameters, int64_t parameter_count, int64_t workspace_size);
+  int32_t bind(const int64_t* instructions, int64_t instruction_count, const int64_t* indices,
+               int64_t index_count, const double* parameters, int64_t parameter_count,
+               int64_t workspace_size);
   int32_t execute(double* lower, double* upper, int64_t workspace_size) const;
   // Branch-evidence events (rows of kind, test, size, a, a_index, boxes; see
   // phx_mc_interval_program_branches) for one box, validated once against
@@ -85,12 +85,12 @@ inline int64_t jet_components(int64_t variables) noexcept {
 
 // Values of a validated program at `count` points (row-major, input_dimension
 // each) into result (count, output_count).
-void evaluate_point(const ProgramView& program, const double* points, int64_t count,
-                    double* result, PointWorkspace& workspace);
+void evaluate_point(const ProgramView& program, const double* points, int64_t count, double* result,
+                    PointWorkspace& workspace);
 
 // Second-order jets of a validated program with 1 to 3 inputs into result
 // (count, output_count, jet_components(input_dimension)).
-void evaluate_jet(const ProgramView& program, const double* points, int64_t count,
-                  double* result, PointWorkspace& workspace);
+void evaluate_jet(const ProgramView& program, const double* points, int64_t count, double* result,
+                  PointWorkspace& workspace);
 
 }  // namespace phx::mc

@@ -15,9 +15,8 @@ struct FidelityTriangleResult {
 };
 
 FidelityTriangleResult fidelity_triangle(const CadGeometry& geometry, int32_t face,
-                                         const double* vertices, const double* uv,
-                                         double tolerance, int32_t max_depth,
-                                         IntervalEvaluationWorkspace& workspace);
+                                         const double* vertices, const double* uv, double tolerance,
+                                         int32_t max_depth, IntervalEvaluationWorkspace& workspace);
 
 // The row's bound in the regular pole chart (x, y) = rho (cos u, sin u) of
 // a closed-form sphere face (verify_cad_pole_chart.hpp): pole_side +1 north,
@@ -47,8 +46,8 @@ int32_t fidelity_pole_jets(const CadGeometry& geometry, int32_t face,
 int32_t fidelity_seam_lens(const CadGeometry& geometry, int32_t face,
                            IntervalEvaluationWorkspace& workspace, int32_t pole_side,
                            const double* uv_a, const double* uv_b, const double* c_a,
-                           const double* c_b, const double* x_a, const double* x_b,
-                           double* out, const double* midpoint_node = nullptr);
+                           const double* c_b, const double* x_a, const double* x_b, double* out,
+                           const double* midpoint_node = nullptr);
 
 // The per-face kernels fidelity_triangle uses, for tests.
 // The anchored cos/sin enclosure over [lower, upper] (fresh anchors):

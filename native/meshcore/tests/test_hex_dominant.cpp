@@ -30,16 +30,16 @@ struct Surface {
 Surface icosphere(int levels) {
   const double t = (1.0 + std::sqrt(5.0)) / 2.0;
   Surface s;
-  const double base[12][3] = {{-1, t, 0}, {1, t, 0},  {-1, -t, 0}, {1, -t, 0},
-                              {0, -1, t}, {0, 1, t},  {0, -1, -t}, {0, 1, -t},
-                              {t, 0, -1}, {t, 0, 1},  {-t, 0, -1}, {-t, 0, 1}};
+  const double base[12][3] = {{-1, t, 0}, {1, t, 0}, {-1, -t, 0}, {1, -t, 0},
+                              {0, -1, t}, {0, 1, t}, {0, -1, -t}, {0, 1, -t},
+                              {t, 0, -1}, {t, 0, 1}, {-t, 0, -1}, {-t, 0, 1}};
   for (const auto& p : base) {
     const double l = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
     s.x.insert(s.x.end(), {p[0] / l, p[1] / l, p[2] / l});
   }
-  s.f = {0, 11, 5, 0, 5,  1, 0, 1, 7, 0, 7,  10, 0, 10, 11, 1, 5, 9, 5, 11,
-         4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3, 9,  4,  3,  4,  2, 3, 2, 6, 3,
-         6, 8,  3,  8, 9,  4, 9, 5, 2, 4, 11, 6, 2,  10, 8,  6, 7, 9, 8, 1};
+  s.f = {0, 11, 5,  0, 5,  1, 0, 1, 7, 0, 7,  10, 0, 10, 11, 1, 5, 9, 5, 11,
+         4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3,  9,  4, 3,  4,  2, 3, 2, 6, 3,
+         6, 8,  3,  8, 9,  4, 9, 5, 2, 4, 11, 6,  2, 10, 8,  6, 7, 9, 8, 1};
   for (int level = 0; level < levels; ++level) {
     std::map<std::pair<int32_t, int32_t>, int32_t> mid;
     auto middle = [&](int32_t a, int32_t b) {
@@ -47,7 +47,8 @@ Surface icosphere(int levels) {
       const auto it = mid.find(key);
       if (it != mid.end()) return it->second;
       double p[3];
-      for (int k = 0; k < 3; ++k) p[k] = s.x[3 * a + k] + s.x[3 * b + k];
+      for (int k = 0; k < 3; ++k)
+        p[k] = s.x[3 * a + k] + s.x[3 * b + k];
       const double l = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
       const int32_t id = static_cast<int32_t>(s.x.size() / 3);
       s.x.insert(s.x.end(), {p[0] / l, p[1] / l, p[2] / l});
@@ -73,7 +74,8 @@ Surface box(double l, int n) {
     const auto it = ids.find(g);
     if (it != ids.end()) return it->second;
     const int32_t id = static_cast<int32_t>(s.x.size() / 3);
-    for (int a = 0; a < 3; ++a) s.x.push_back(l * g[a] / n);
+    for (int a = 0; a < 3; ++a)
+      s.x.push_back(l * g[a] / n);
     ids.emplace(g, id);
     return id;
   };
@@ -119,7 +121,8 @@ Surface cylinder(double radius, double height, int n, int m, double slope = 0.0)
   auto ring = [&](int k, int i) { return static_cast<int32_t>(k * n + (i % n)); };
   for (int k = 0; k < m; ++k) {
     for (int i = 0; i < n; ++i) {
-      s.f.insert(s.f.end(), {ring(k, i), ring(k, i + 1), ring(k + 1, i + 1), ring(k, i), ring(k + 1, i + 1), ring(k + 1, i)});
+      s.f.insert(s.f.end(), {ring(k, i), ring(k, i + 1), ring(k + 1, i + 1), ring(k, i),
+                             ring(k + 1, i + 1), ring(k + 1, i)});
     }
   }
   const int32_t bottom = static_cast<int32_t>(s.x.size() / 3);
@@ -183,10 +186,10 @@ Result mesh(const Surface& s, double core, double boundary, const std::vector<do
   r.vertex_triangles.resize(sizes[0]);
   r.vertex_kinds.resize(sizes[0]);
   const phx_mc_hex_dominant_arrays arrays{
-      r.points.data(),       r.face_offsets.data(),        r.face_vertices.data(),
-      r.face_owner.data(),   r.face_neighbor.data(),       r.face_facets.data(),
-      r.cell_kinds.data(),   r.cell_roles.data(),          r.cell_vertex_offsets.data(),
-      r.cell_vertices.data(), r.vertex_triangles.data(),   r.vertex_kinds.data(),
+      r.points.data(),        r.face_offsets.data(),     r.face_vertices.data(),
+      r.face_owner.data(),    r.face_neighbor.data(),    r.face_facets.data(),
+      r.cell_kinds.data(),    r.cell_roles.data(),       r.cell_vertex_offsets.data(),
+      r.cell_vertices.data(), r.vertex_triangles.data(), r.vertex_kinds.data(),
       r.stats.data()};
   PHX_CHECK(phx_mc_hex_dominant_export(handle, &arrays) == PHX_MC_OK);
   phx_mc_hex_dominant_free(handle);
@@ -226,7 +229,8 @@ double check_cells(const Result& r) {
       for (int64_t q = first; q < last; ++q) {
         vertices.push_back(r.face_vertices[q]);
         const V p = at(r.points, r.face_vertices[q]);
-        for (int a = 0; a < 3; ++a) average[a] += p[a] / static_cast<double>(last - first);
+        for (int a = 0; a < 3; ++a)
+          average[a] += p[a] / static_cast<double>(last - first);
       }
       V center{0, 0, 0}, area{0, 0, 0};
       double weight = 0.0;
@@ -241,7 +245,8 @@ double check_cells(const Result& r) {
         }
         weight += m;
       }
-      for (int k = 0; k < 3; ++k) center[k] /= weight;
+      for (int k = 0; k < 3; ++k)
+        center[k] /= weight;
       averages.push_back(average);
       centers.push_back(center);
       areas.push_back(area);
@@ -251,21 +256,25 @@ double check_cells(const Result& r) {
     V vertex_average{0, 0, 0};
     for (const int32_t v : vertices) {
       const V p = at(r.points, v);
-      for (int a = 0; a < 3; ++a) vertex_average[a] += p[a] / static_cast<double>(vertices.size());
+      for (int a = 0; a < 3; ++a)
+        vertex_average[a] += p[a] / static_cast<double>(vertices.size());
     }
     // OpenFOAM centroid: pyramids about the mean of the face centers.
     V estimate{0, 0, 0};
     for (const V& center : centers) {
-      for (int a = 0; a < 3; ++a) estimate[a] += center[a] / static_cast<double>(centers.size());
+      for (int a = 0; a < 3; ++a)
+        estimate[a] += center[a] / static_cast<double>(centers.size());
     }
     V centroid{0, 0, 0};
     double pyramids = 0.0;
     for (size_t i = 0; i < centers.size(); ++i) {
       const double v = dot3(areas[i], minus(centers[i], estimate)) / 3.0;
       pyramids += v;
-      for (int a = 0; a < 3; ++a) centroid[a] += v * (0.75 * centers[i][a] + 0.25 * estimate[a]);
+      for (int a = 0; a < 3; ++a)
+        centroid[a] += v * (0.75 * centers[i][a] + 0.25 * estimate[a]);
     }
-    for (int a = 0; a < 3; ++a) centroid[a] /= pyramids;
+    for (int a = 0; a < 3; ++a)
+      centroid[a] /= pyramids;
     double volume = 0.0;
     for (size_t i = 0; i < of[c].size(); ++i) {
       const auto& [f, sign] = of[c][i];
@@ -284,7 +293,8 @@ double check_cells(const Result& r) {
     }
     std::sort(directed.begin(), directed.end());
     for (const auto& e : directed) {
-      if (!std::binary_search(directed.begin(), directed.end(), std::make_pair(e.second, e.first))) ++open;
+      if (!std::binary_search(directed.begin(), directed.end(), std::make_pair(e.second, e.first)))
+        ++open;
     }
     total += volume;
     if (r.cell_kinds[c] == 0) {
@@ -294,7 +304,8 @@ double check_cells(const Result& r) {
       for (int i = 0; i < 8; ++i) {
         const V p = at(r.points, h[i]);
         const double j = dot3(minus(at(r.points, h[corner[i][0]]), p),
-                              cross3(minus(at(r.points, h[corner[i][1]]), p), minus(at(r.points, h[corner[i][2]]), p)));
+                              cross3(minus(at(r.points, h[corner[i][1]]), p),
+                                     minus(at(r.points, h[corner[i][2]]), p)));
         if (!(j > 0.0)) ++inverted;
       }
     }
@@ -346,8 +357,9 @@ void sphere_is_certified_and_on_the_surface() {
     ++wall;
     double best = 1e300;
     for (size_t i = 0; i < s.f.size(); i += 3) {
-      best = std::min(best, point_triangle_distance(at(r.points, static_cast<int64_t>(v)), at(s.x, s.f[i]),
-                                                    at(s.x, s.f[i + 1]), at(s.x, s.f[i + 2])));
+      best = std::min(
+          best, point_triangle_distance(at(r.points, static_cast<int64_t>(v)), at(s.x, s.f[i]),
+                                        at(s.x, s.f[i + 1]), at(s.x, s.f[i + 2])));
     }
     worst = std::max(worst, best);
     PHX_CHECK(r.vertex_triangles[v] >= 0);
@@ -379,8 +391,8 @@ void box_corners_and_volume_are_exact() {
     const V target = {static_cast<double>(c & 1), static_cast<double>((c >> 1) & 1),
                       static_cast<double>((c >> 2) & 1)};
     for (size_t v = 0; v < r.vertex_kinds.size(); ++v) {
-      if (r.vertex_kinds[v] == 3 && r.points[3 * v] == target[0] && r.points[3 * v + 1] == target[1] &&
-          r.points[3 * v + 2] == target[2]) {
+      if (r.vertex_kinds[v] == 3 && r.points[3 * v] == target[0] &&
+          r.points[3 * v + 1] == target[1] && r.points[3 * v + 2] == target[2]) {
         ++corners;
         break;
       }
@@ -418,7 +430,8 @@ void layers_sit_at_their_thicknesses() {
 // cells (the last a projection cell) per wall piece.
 double least_layer_ratio(const Result& r, const std::vector<double>& layers) {
   int64_t core = 0;
-  for (const uint8_t role : r.cell_roles) core += role == 0;
+  for (const uint8_t role : r.cell_roles)
+    core += role == 0;
   double least = std::numeric_limits<double>::infinity();
   for (size_t c = 0; c < r.cell_kinds.size(); ++c) {
     const int64_t first = r.cell_vertex_offsets[c], count = r.cell_vertex_offsets[c + 1] - first;
@@ -428,12 +441,15 @@ double least_layer_ratio(const Result& r, const std::vector<double>& layers) {
     V normal{0, 0, 0};
     for (int64_t i = 0; i < half; ++i) {
       const V n = cross3(at(r.points, h[half + i]), at(r.points, h[half + (i + 1) % half]));
-      for (int a = 0; a < 3; ++a) normal[a] += n[a];
+      for (int a = 0; a < 3; ++a)
+        normal[a] += n[a];
     }
     const double size = std::sqrt(dot3(normal, normal));
     double height = 0.0;
-    for (int64_t i = 0; i < half; ++i) height += dot3(minus(at(r.points, h[i]), at(r.points, h[half + i])), normal);
-    const auto level = static_cast<size_t>((static_cast<int64_t>(c) - core) % static_cast<int64_t>(layers.size() + 1));
+    for (int64_t i = 0; i < half; ++i)
+      height += dot3(minus(at(r.points, h[i]), at(r.points, h[half + i])), normal);
+    const auto level = static_cast<size_t>((static_cast<int64_t>(c) - core) %
+                                           static_cast<int64_t>(layers.size() + 1));
     least = std::min(least, std::fabs(height) / size / static_cast<double>(half) / layers[level]);
   }
   return least;
@@ -473,7 +489,8 @@ void convex_curve_layers_split() {
   PHX_CHECK(r.status == PHX_MC_OK);
   check_cells(r);
   std::vector<int> walls(r.cell_kinds.size(), 0);
-  for (size_t f = 0; f < r.face_owner.size(); ++f) walls[r.face_owner[f]] += r.face_neighbor[f] < 0;
+  for (size_t f = 0; f < r.face_owner.size(); ++f)
+    walls[r.face_owner[f]] += r.face_neighbor[f] < 0;
   int64_t corners = 0;
   for (size_t c = 0; c < walls.size(); ++c) {
     if (walls[c] < 2) continue;
@@ -486,8 +503,9 @@ void convex_curve_layers_split() {
     if (r.vertex_kinds[v] == 0 || r.vertex_kinds[v] == 4) continue;
     double best = 1e300;
     for (size_t i = 0; i < s.f.size(); i += 3) {
-      best = std::min(best, point_triangle_distance(at(r.points, static_cast<int64_t>(v)), at(s.x, s.f[i]),
-                                                    at(s.x, s.f[i + 1]), at(s.x, s.f[i + 2])));
+      best = std::min(
+          best, point_triangle_distance(at(r.points, static_cast<int64_t>(v)), at(s.x, s.f[i]),
+                                        at(s.x, s.f[i + 1]), at(s.x, s.f[i + 2])));
     }
     worst = std::max(worst, best);
   }
@@ -497,7 +515,8 @@ void convex_curve_layers_split() {
 // Layer cells that hold a curve-segment midpoint: polyhedra outside the core.
 int64_t midpoint_cells(const Result& r) {
   int64_t count = 0;
-  for (size_t c = 0; c < r.cell_kinds.size(); ++c) count += r.cell_roles[c] != 0 && r.cell_kinds[c] == 1;
+  for (size_t c = 0; c < r.cell_kinds.size(); ++c)
+    count += r.cell_roles[c] != 0 && r.cell_kinds[c] == 1;
   return count;
 }
 
@@ -541,16 +560,19 @@ void oblique_curve_segments_gain_midpoints() {
 void convex_curve_split_is_scale_free() {
   const Surface s = cylinder(0.5, 0.8, 96, 16, 0.6);
   Surface big = s;
-  for (double& x : big.x) x *= 8.0;
+  for (double& x : big.x)
+    x *= 8.0;
   const Result r = mesh(s, 0.16, 0.08, {0.01, 0.012});
   const Result q = mesh(big, 1.28, 0.64, {0.08, 0.096});
   PHX_CHECK(r.status == PHX_MC_OK && q.status == PHX_MC_OK);
   PHX_CHECK(midpoint_cells(r) > 0);
   PHX_CHECK(r.face_offsets == q.face_offsets && r.face_vertices == q.face_vertices);
-  PHX_CHECK(r.face_owner == q.face_owner && r.face_neighbor == q.face_neighbor && r.cell_kinds == q.cell_kinds);
+  PHX_CHECK(r.face_owner == q.face_owner && r.face_neighbor == q.face_neighbor &&
+            r.cell_kinds == q.cell_kinds);
   PHX_CHECK(r.points.size() == q.points.size());
   bool scaled = r.points.size() == q.points.size();
-  for (size_t i = 0; i < r.points.size() && scaled; ++i) scaled = q.points[i] == 8.0 * r.points[i];
+  for (size_t i = 0; i < r.points.size() && scaled; ++i)
+    scaled = q.points[i] == 8.0 * r.points[i];
   PHX_CHECK(scaled);
 }
 
@@ -574,11 +596,13 @@ void invalid_input_is_refused() {
   open.f.resize(open.f.size() - 3);
   PHX_CHECK(mesh(open, 0.5, 0.25, {}).status == PHX_MC_INVALID_INPUT);
   Surface inverted = icosphere(2);
-  for (size_t i = 0; i < inverted.f.size(); i += 3) std::swap(inverted.f[i + 1], inverted.f[i + 2]);
+  for (size_t i = 0; i < inverted.f.size(); i += 3)
+    std::swap(inverted.f[i + 1], inverted.f[i + 2]);
   PHX_CHECK(mesh(inverted, 0.5, 0.25, {}).status == PHX_MC_INVALID_INPUT);
   PHX_CHECK(mesh(icosphere(2), 0.75, 0.25, {}).status == PHX_MC_INVALID_ARGUMENT);
   for (const double fraction : {0.0, 1.5, std::numeric_limits<double>::quiet_NaN()}) {
-    PHX_CHECK(mesh(icosphere(2), 0.5, 0.25, {0.01}, 1, nullptr, 1, fraction).status == PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(mesh(icosphere(2), 0.5, 0.25, {0.01}, 1, nullptr, 1, fraction).status ==
+              PHX_MC_INVALID_ARGUMENT);
   }
 }
 
@@ -588,23 +612,19 @@ void sharp_wedge_layers_stay_finite() {
   // coarse_size / fine_size must be a power of two (0.16 / 0.04 = 4).
   Surface s;
   s.x = {
-      0.0, 0.0, 0.0,
-      1.0, 0.0, 0.0,
-      0.0, 1.0, 0.0,
-      1.0, 1.0, 0.0,
-      0.0, 0.0, 0.12,
-      0.0, 1.0, 0.12,
+      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.12, 0.0, 1.0, 0.12,
   };
   s.f = {
-      0, 2, 1,  1, 2, 3,  // bottom z = 0
-      4, 1, 5,  1, 3, 5,  // sloped top meeting bottom at sharp knife edge (1, 3)
-      0, 4, 5,  0, 5, 2,  // back x = 0
-      0, 1, 4,            // side y = 0
-      2, 5, 3,            // side y = 1
+      0, 2, 1, 1, 2, 3,  // bottom z = 0
+      4, 1, 5, 1, 3, 5,  // sloped top meeting bottom at sharp knife edge (1, 3)
+      0, 4, 5, 0, 5, 2,  // back x = 0
+      0, 1, 4,           // side y = 0
+      2, 5, 3,           // side y = 1
   };
   const Result r = mesh(s, 0.16, 0.04, {0.002, 0.003});
   PHX_CHECK(r.status == PHX_MC_OK || r.status == PHX_MC_UNRESOLVED);
-  for (const double v : r.points) PHX_CHECK(std::isfinite(v));
+  for (const double v : r.points)
+    PHX_CHECK(std::isfinite(v));
 }
 
 }  // namespace

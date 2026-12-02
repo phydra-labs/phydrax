@@ -42,8 +42,8 @@ struct alignas(16) Tetrahedron {
 static_assert(sizeof(Tetrahedron) == 48);
 
 inline bool is_ghost(const Tetrahedron& tet) {
-  return tet.v[0] == kGhostVertex || tet.v[1] == kGhostVertex ||
-         tet.v[2] == kGhostVertex || tet.v[3] == kGhostVertex;
+  return tet.v[0] == kGhostVertex || tet.v[1] == kGhostVertex || tet.v[2] == kGhostVertex ||
+         tet.v[3] == kGhostVertex;
 }
 
 inline int vertex_slot(const Tetrahedron& tet, int32_t vertex) {
@@ -66,7 +66,8 @@ inline constexpr int kOrientedFacet[4][3] = {{1, 3, 2}, {0, 2, 3}, {0, 3, 1}, {0
 
 // Facet opposite v[k], oriented so that the omitted vertex is on its positive side.
 inline void oriented_facet(const int32_t* v, int k, int32_t* facet) {
-  for (int r = 0; r < 3; ++r) facet[r] = v[kOrientedFacet[k][r]];
+  for (int r = 0; r < 3; ++r)
+    facet[r] = v[kOrientedFacet[k][r]];
 }
 
 struct FacetKey {
@@ -84,8 +85,7 @@ struct FacetKey {
   FacetKey reversed() const { return {a, c, b}; }
   bool operator==(const FacetKey&) const = default;
   bool operator<(const FacetKey& other) const {
-    return std::array<int32_t, 3>{a, b, c} <
-           std::array<int32_t, 3>{other.a, other.b, other.c};
+    return std::array<int32_t, 3>{a, b, c} < std::array<int32_t, 3>{other.a, other.b, other.c};
   }
 };
 
@@ -119,9 +119,7 @@ class TetrahedralComplex {
     return t >= 0 && static_cast<std::size_t>(t) < tets.size() &&
            tets[static_cast<std::size_t>(t)].v[0] != kDeadVertex;
   }
-  int64_t live_count() const {
-    return static_cast<int64_t>(tets.size() - free_slots.size());
-  }
+  int64_t live_count() const { return static_cast<int64_t>(tets.size() - free_slots.size()); }
   bool labeled() const { return labeled_; }
 
   void enable_labels() {
@@ -153,11 +151,10 @@ class TetrahedralComplex {
   // sides of every face it creates, and keeps on each outer face the label
   // the cell beyond already holds.
   void set_cell_face_constraint(int32_t t, int k, int32_t id) { label(t, k, id); }
-  void set_region(int32_t t, int32_t value) {
-    tets[static_cast<std::size_t>(t)].region = value;
-  }
+  void set_region(int32_t t, int32_t value) { tets[static_cast<std::size_t>(t)].region = value; }
   void clear_regions() {
-    for (Tetrahedron& tet : tets) tet.region = kNoRegion;
+    for (Tetrahedron& tet : tets)
+      tet.region = kNoRegion;
   }
 
   int32_t allocate() {
@@ -168,16 +165,16 @@ class TetrahedralComplex {
     }
     if (tets.size() >= static_cast<std::size_t>(kMaxTetrahedronSlots)) return -1;
     reserve(1, 0);
-    tets.push_back(Tetrahedron{{kDeadVertex, kDeadVertex, kDeadVertex, kDeadVertex},
-                               {-1, -1, -1, -1}, 0, 0});
+    tets.push_back(
+        Tetrahedron{{kDeadVertex, kDeadVertex, kDeadVertex, kDeadVertex}, {-1, -1, -1, -1}, 0, 0});
     if (labeled_) constraints_.insert(constraints_.end(), 4, kNoConstraint);
     return static_cast<int32_t>(tets.size() - 1);
   }
   void release(int32_t t) {
     reserve_for(free_slots, free_slots.size() + 1);
     Tetrahedron& dead = tets[static_cast<std::size_t>(t)];
-    dead = Tetrahedron{{kDeadVertex, kDeadVertex, kDeadVertex, kDeadVertex},
-                       {-1, -1, -1, -1}, 0, 0};
+    dead =
+        Tetrahedron{{kDeadVertex, kDeadVertex, kDeadVertex, kDeadVertex}, {-1, -1, -1, -1}, 0, 0};
     free_slots.push_back(t);
   }
   void reserve(std::size_t fresh, std::size_t freed) {
@@ -208,7 +205,8 @@ class TetrahedralComplex {
         oriented_facet(tet.v, k, facet);
         oriented_facet(neighbor.v, back, twin);
         if (!(FacetKey::of(facet) == FacetKey::of(twin).reversed()) ||
-            constraint(static_cast<int32_t>(t), k) != constraint(other, back)) return false;
+            constraint(static_cast<int32_t>(t), k) != constraint(other, back))
+          return false;
         if (((tet.constrained >> k) & 1U) != 0 &&
             (!labeled_ || constraints_[4 * t + static_cast<std::size_t>(k)] == kNoConstraint)) {
           return false;
@@ -248,15 +246,20 @@ enum class EditStatus : std::uint8_t {
 
 inline int32_t edit_status_code(EditStatus status) {
   switch (status) {
-    case EditStatus::kOk: return PHX_MC_OK;
-    case EditStatus::kSlotLimit: return PHX_MC_INDEX_RANGE_ERROR;
-    case EditStatus::kConstraintViolation: return PHX_MC_CONSTRAINT_INTERSECTION;
+    case EditStatus::kOk:
+      return PHX_MC_OK;
+    case EditStatus::kSlotLimit:
+      return PHX_MC_INDEX_RANGE_ERROR;
+    case EditStatus::kConstraintViolation:
+      return PHX_MC_CONSTRAINT_INTERSECTION;
     case EditStatus::kNotLive:
     case EditStatus::kDuplicate:
     case EditStatus::kNonManifold:
     case EditStatus::kBoundaryMismatch:
-    case EditStatus::kInverted: return PHX_MC_INVALID_INPUT;
-    case EditStatus::kInternal: return PHX_MC_INTERNAL_ERROR;
+    case EditStatus::kInverted:
+      return PHX_MC_INVALID_INPUT;
+    case EditStatus::kInternal:
+      return PHX_MC_INTERNAL_ERROR;
   }
   return PHX_MC_INTERNAL_ERROR;
 }
@@ -337,8 +340,8 @@ class CavityEdit {
       created_.push_back(tet);
       if (labeled) {
         for (int k = 0; k < 4; ++k) {
-          created_constraints_.push_back(k == face.slot
-              ? complex_.constraint(face.tet, face.slot) : kNoConstraint);
+          created_constraints_.push_back(k == face.slot ? complex_.constraint(face.tet, face.slot)
+                                                        : kNoConstraint);
         }
         created_regions_.push_back(complex_.region(face.tet));
       }
@@ -388,13 +391,15 @@ class CavityEdit {
     const std::size_t freed = cavity.size() > count ? cavity.size() - count : 0;
     complex_.reserve(fresh, freed);
     int64_t removed_finite = 0;
-    for (int32_t t : cavity) removed_finite += is_ghost(tets[static_cast<std::size_t>(t)]) ? 0 : 1;
+    for (int32_t t : cavity)
+      removed_finite += is_ghost(tets[static_cast<std::size_t>(t)]) ? 0 : 1;
     ids_.clear();
     ids_.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
       ids_.push_back(i < cavity.size() ? cavity[i] : complex_.allocate());
     }
-    for (std::size_t i = count; i < cavity.size(); ++i) complex_.release(cavity[i]);
+    for (std::size_t i = count; i < cavity.size(); ++i)
+      complex_.release(cavity[i]);
     for (std::size_t i = 0; i < count; ++i) {
       const BoundaryFacet& face = boundary[i];
       const ConeCell& cell = cone_cells_[i];
@@ -430,15 +435,16 @@ class CavityEdit {
     for (int32_t t : removed_) {
       removed_finite += is_ghost(complex_.tets[static_cast<std::size_t>(t)]) ? 0 : 1;
     }
-    for (const Tetrahedron& tet : created_) created_finite += is_ghost(tet) ? 0 : 1;
-    const std::size_t extra = created_.size() > removed_.size()
-        ? created_.size() - removed_.size() : 0;
+    for (const Tetrahedron& tet : created_)
+      created_finite += is_ghost(tet) ? 0 : 1;
+    const std::size_t extra =
+        created_.size() > removed_.size() ? created_.size() - removed_.size() : 0;
     const std::size_t fresh = extra - std::min(extra, complex_.free_slots.size());
     if (fresh > static_cast<std::size_t>(kMaxTetrahedronSlots) - complex_.tets.size()) {
       return EditStatus::kSlotLimit;
     }
-    const std::size_t freed = removed_.size() > created_.size()
-        ? removed_.size() - created_.size() : 0;
+    const std::size_t freed =
+        removed_.size() > created_.size() ? removed_.size() - created_.size() : 0;
     complex_.reserve(fresh, freed);
     ids_.clear();
     ids_.reserve(created_.size() + 1);
@@ -474,8 +480,14 @@ class CavityEdit {
  private:
   static constexpr int32_t kNoCone = -3;
   static constexpr int32_t kExternal = std::numeric_limits<int32_t>::min();
-  struct Preserved { FacetKey key; int32_t id; };
-  struct FacetSlot { FacetKey key; int32_t owner; };
+  struct Preserved {
+    FacetKey key;
+    int32_t id;
+  };
+  struct FacetSlot {
+    FacetKey key;
+    int32_t owner;
+  };
   // A cone cell of commit_cone: its vertices and its neighbors as cone rows
   // (the face opposite the center unset).
   struct ConeCell {
@@ -503,7 +515,8 @@ class CavityEdit {
     } else {
       sorted_removed_.assign(removed_.begin(), removed_.end());
       std::sort(sorted_removed_.begin(), sorted_removed_.end());
-      if (std::adjacent_find(sorted_removed_.begin(), sorted_removed_.end()) != sorted_removed_.end()) {
+      if (std::adjacent_find(sorted_removed_.begin(), sorted_removed_.end()) !=
+          sorted_removed_.end()) {
         return EditStatus::kDuplicate;
       }
     }
@@ -533,7 +546,8 @@ class CavityEdit {
   }
 
   int32_t find_facet(const FacetKey& key) const {
-    const auto found = std::lower_bound(facets_.begin(), facets_.end(), key,
+    const auto found = std::lower_bound(
+        facets_.begin(), facets_.end(), key,
         [](const FacetSlot& slot, const FacetKey& wanted) { return slot.key < wanted; });
     return found != facets_.end() && found->key == key ? found->owner : -1;
   }
@@ -545,7 +559,8 @@ class CavityEdit {
     for (int i = 0; i < 4; ++i) {
       if (v[i] < kGhostVertex) return false;
       ghosts += v[i] == kGhostVertex ? 1 : 0;
-      for (int j = i + 1; j < 4; ++j) if (v[i] == v[j]) return false;
+      for (int j = i + 1; j < 4; ++j)
+        if (v[i] == v[j]) return false;
     }
     return ghosts <= 1;
   }
@@ -600,7 +615,8 @@ class CavityEdit {
         return EditStatus::kInverted;
       }
       if (packed_closed) {
-        for (auto v : tet.v) packed_closed = packed_closed && v < (1 << 21) - 1;
+        for (auto v : tet.v)
+          packed_closed = packed_closed && v < (1 << 21) - 1;
       }
     }
     if (packed_closed) return link_closed_proposal();
@@ -614,9 +630,10 @@ class CavityEdit {
       }
     }
     std::sort(facets_.begin(), facets_.end(),
-        [](const FacetSlot& a, const FacetSlot& b) { return a.key < b.key; });
+              [](const FacetSlot& a, const FacetSlot& b) { return a.key < b.key; });
     if (std::adjacent_find(facets_.begin(), facets_.end(),
-        [](const FacetSlot& a, const FacetSlot& b) { return a.key == b.key; }) != facets_.end()) {
+                           [](const FacetSlot& a, const FacetSlot& b) { return a.key == b.key; }) !=
+        facets_.end()) {
       return EditStatus::kDuplicate;
     }
     owners_.clear();
@@ -723,7 +740,8 @@ class CavityEdit {
   bool link_cone_dense(std::size_t count, std::uint32_t vertices, const Slot& slot,
                        const Link& link) {
     std::size_t dim = 1;
-    while (dim < vertices) dim <<= 1;
+    while (dim < vertices)
+      dim <<= 1;
     if (edge_owners_.size() < dim * dim) edge_owners_.resize(dim * dim, -1);
     for (std::size_t i = 0; i < count; ++i) {
       for (int j = 0; j < 3; ++j) {
@@ -777,8 +795,7 @@ class CavityEdit {
   // link_cone on the staged cone cells.
   bool link_staged_cone() {
     return link_cone(
-        created_.size(),
-        [this](std::size_t i, int k) { return created_[i].v[k]; },
+        created_.size(), [this](std::size_t i, int k) { return created_[i].v[k]; },
         [this](std::size_t i) { return boundary_[i].slot; },
         [this](std::size_t i, int k, int32_t twin) { created_[i].n[k] = twin; });
   }
@@ -786,7 +803,8 @@ class CavityEdit {
     for (std::size_t i = 0; i < created_.size(); ++i) {
       ids_.push_back(i < removed_.size() ? removed_[i] : complex_.allocate());
     }
-    for (std::size_t i = created_.size(); i < removed_.size(); ++i) complex_.release(removed_[i]);
+    for (std::size_t i = created_.size(); i < removed_.size(); ++i)
+      complex_.release(removed_[i]);
     // Staged neighbors are created indices or kExternal (the outer face,
     // linked below); a sentinel slot past the created ones maps kExternal
     // to itself, so the remap selects rather than branches.
@@ -853,18 +871,22 @@ class QuotientCavityEdit final {
     proposal_.assign(proposal.begin(), proposal.end());
     std::vector<int32_t> sorted(removed_.begin(), removed_.end());
     std::sort(sorted.begin(), sorted.end());
-    if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) return EditStatus::kDuplicate;
+    if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
+      return EditStatus::kDuplicate;
     for (int32_t id : removed_) {
       if (id < 0 || static_cast<std::size_t>(id) >= cells_.size() || !cells_[id].live) {
         return EditStatus::kNotLive;
       }
     }
     if (live_count - static_cast<int64_t>(removed_.size()) +
-            static_cast<int64_t>(proposal_.size()) < 0) return EditStatus::kBoundaryMismatch;
+            static_cast<int64_t>(proposal_.size()) <
+        0)
+      return EditStatus::kBoundaryMismatch;
     if (!validate(removed_, proposal_)) return EditStatus::kBoundaryMismatch;
     ids_.clear();
     const std::size_t reused = std::min(removed_.size(), proposal_.size());
-    for (std::size_t i = 0; i < reused; ++i) ids_.push_back(removed_[i]);
+    for (std::size_t i = 0; i < reused; ++i)
+      ids_.push_back(removed_[i]);
     const std::size_t fresh = proposal_.size() - reused;
     if (fresh > static_cast<std::size_t>(kMaxTetrahedronSlots) - cells_.size()) {
       return EditStatus::kSlotLimit;
@@ -884,10 +906,13 @@ class QuotientCavityEdit final {
     static_assert(std::is_nothrow_invocable_v<Publish>);
     if (!staged_) return EditStatus::kBoundaryMismatch;
     staged_ = false;
-    for (int32_t id : removed_) cells_[id].live = false;
+    for (int32_t id : removed_)
+      cells_[id].live = false;
     for (std::size_t i = 0; i < proposal_.size(); ++i) {
-      if (static_cast<std::size_t>(ids_[i]) == cells_.size()) cells_.push_back(proposal_[i]);
-      else cells_[ids_[i]] = proposal_[i];
+      if (static_cast<std::size_t>(ids_[i]) == cells_.size())
+        cells_.push_back(proposal_[i]);
+      else
+        cells_[ids_[i]] = proposal_[i];
     }
     publish();
     return EditStatus::kOk;

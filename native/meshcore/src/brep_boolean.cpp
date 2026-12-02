@@ -27,9 +27,7 @@ namespace {
 
 inline double clean_zero(double x) noexcept { return x == 0.0 ? 0.0 : x; }
 
-inline double snap_tiny(double x) noexcept {
-  return std::fabs(x) < 0x1p-110 ? 0.0 : clean_zero(x);
-}
+inline double snap_tiny(double x) noexcept { return std::fabs(x) < 0x1p-110 ? 0.0 : clean_zero(x); }
 
 enum class CellLocation : int8_t {
   kOutside = 0,
@@ -82,10 +80,9 @@ void append_owned_cad_nodes(const OwnedCadNodes& src, int32_t node_shift, OwnedC
            kind == PHX_MC_CAD_NODE_RULED || kind == PHX_MC_CAD_NODE_EXTRUSION ||
            kind == PHX_MC_CAD_NODE_REVOLUTION || kind == PHX_MC_CAD_NODE_SURFACE_MAPPED ||
            kind == PHX_MC_CAD_NODE_ISOPARAMETRIC || kind == PHX_MC_CAD_NODE_INTERSECTION);
-      const bool is_child_1 =
-          local_idx == 1 && (kind == PHX_MC_CAD_NODE_RULED ||
-                             kind == PHX_MC_CAD_NODE_SURFACE_MAPPED ||
-                             kind == PHX_MC_CAD_NODE_INTERSECTION);
+      const bool is_child_1 = local_idx == 1 && (kind == PHX_MC_CAD_NODE_RULED ||
+                                                 kind == PHX_MC_CAD_NODE_SURFACE_MAPPED ||
+                                                 kind == PHX_MC_CAD_NODE_INTERSECTION);
       if (is_child_0 || is_child_1) val += static_cast<int64_t>(node_shift);
       dst.node_integers.push_back(val);
     }
@@ -167,9 +164,9 @@ bool extract_planar_face_data(const BrepSession& s, int32_t face_id,
   out.loops_vids.reserve(static_cast<std::size_t>(l_count));
 
   const int32_t snode = s.face_surface_node()[fu];
-  const bool can_eval_cad =
-      cad_geom != nullptr && snode >= 0 && snode < s.cad_nodes().node_count() &&
-      cad_geom->node(snode).inputs == 2 && cad_geom->node(snode).outputs == 3;
+  const bool can_eval_cad = cad_geom != nullptr && snode >= 0 &&
+                            snode < s.cad_nodes().node_count() &&
+                            cad_geom->node(snode).inputs == 2 && cad_geom->node(snode).outputs == 3;
   const double* per = &s.face_periods()[fu * 2];
   const double* dom = &s.face_uv_domain()[fu * 4];
   cad::EvaluationWorkspace cad_ws;
@@ -283,9 +280,8 @@ bool extract_planar_face_data(const BrepSession& s, int32_t face_id,
             vid_loop.push_back(k == 0 ? v_start : -1);
           }
         }
-        if (uv_loop.size() >= 2 &&
-            std::hypot(uv_loop.back()[0] - uv_loop.front()[0],
-                       uv_loop.back()[1] - uv_loop.front()[1]) <= 1e-12) {
+        if (uv_loop.size() >= 2 && std::hypot(uv_loop.back()[0] - uv_loop.front()[0],
+                                              uv_loop.back()[1] - uv_loop.front()[1]) <= 1e-12) {
           uv_loop.pop_back();
           vid_loop.pop_back();
         }
@@ -344,8 +340,8 @@ bool extract_curved_face_boundary_arcs(const BrepSession& s, int32_t face_id,
       arc.loop_id = li;
       arc.uv_points.reserve(static_cast<std::size_t>(uvc));
       for (int32_t k = 0; k < uvc; ++k) {
-        arc.uv_points.push_back({raw[static_cast<std::size_t>(k) * 2],
-                                 raw[static_cast<std::size_t>(k) * 2 + 1]});
+        arc.uv_points.push_back(
+            {raw[static_cast<std::size_t>(k) * 2], raw[static_cast<std::size_t>(k) * 2 + 1]});
       }
       loop_arcs.push_back(std::move(arc));
     }
@@ -357,15 +353,16 @@ bool extract_curved_face_boundary_arcs(const BrepSession& s, int32_t face_id,
         std::swap(arc.start_vertex_id, arc.end_vertex_id);
       }
     }
-    for (auto& arc : loop_arcs) out_arcs.push_back(std::move(arc));
+    for (auto& arc : loop_arcs)
+      out_arcs.push_back(std::move(arc));
   }
   return !out_arcs.empty();
 }
 
 // Point-in-face (interior OR on boundary within tol) in normalized 2D UV loops.
 bool point_in_or_on_face_2d(const double p[2], const FaceLoopPolys2D& face, double tol) noexcept {
-  if (p[0] < face.uv_min[0] - tol || p[0] > face.uv_max[0] + tol ||
-      p[1] < face.uv_min[1] - tol || p[1] > face.uv_max[1] + tol) {
+  if (p[0] < face.uv_min[0] - tol || p[0] > face.uv_max[0] + tol || p[1] < face.uv_min[1] - tol ||
+      p[1] > face.uv_max[1] + tol) {
     return false;
   }
   const double tol2 = tol * tol;
@@ -512,9 +509,8 @@ std::vector<std::pair<double, double>> clip_line_to_planar_face(const double lin
 }
 
 // Exact analytic plane-plane intersection (coplanar overlap & transversal segments).
-void intersect_planar_faces(const BrepSession& sa, const FaceLoopPolys2D& fa,
-                            const BrepSession& sb, const FaceLoopPolys2D& fb, double tol,
-                            FacePairSsiResult& out) {
+void intersect_planar_faces(const BrepSession& sa, const FaceLoopPolys2D& fa, const BrepSession& sb,
+                            const FaceLoopPolys2D& fb, double tol, FacePairSsiResult& out) {
   double dir[3];
   geometry::cross(fa.outward_normal, fb.outward_normal, dir);
   const double dir_len2 = geometry::dot(dir, dir);
@@ -762,11 +758,13 @@ int32_t extract_operand_face_data(const BrepSession& src, const cad::CadGeometry
                         [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
                           const GradualNearestScope worker_fp;
                           if (!worker_fp.established()) return PHX_MC_INTERNAL_ERROR;
-                          for (std::size_t fu = begin; fu < end; ++fu) process_face(fu);
+                          for (std::size_t fu = begin; fu < end; ++fu)
+                            process_face(fu);
                           return PHX_MC_OK;
                         });
   }
-  for (std::size_t fu = 0; fu < static_cast<std::size_t>(fcount); ++fu) process_face(fu);
+  for (std::size_t fu = 0; fu < static_cast<std::size_t>(fcount); ++fu)
+    process_face(fu);
   return PHX_MC_OK;
 }
 
@@ -790,37 +788,37 @@ BooleanStatus run_boolean_ssi_stage(
   std::vector<std::vector<PairHit>> chunk_hits(num_chunks);
   std::vector<int32_t> chunk_status(num_chunks, PHX_MC_OK);
 
-  const int32_t pf_rc = parallel_for(
-      pairs.size(), ParallelRequest{chunk_size, workers},
-      [&](std::size_t begin, std::size_t end, ChunkContext& ctx) {
-        const GradualNearestScope worker_fp;
-        if (!worker_fp.established()) {
-          chunk_status[ctx.chunk_index] = PHX_MC_INTERNAL_ERROR;
-          return;
-        }
-        auto& local_hits = chunk_hits[ctx.chunk_index];
-        for (std::size_t i = begin; i < end; ++i) {
-          const FacePair& p = pairs[i];
-          FacePairSsiResult ssi;
-          if (planar_a[static_cast<std::size_t>(p.a)] != 0 &&
-              planar_b[static_cast<std::size_t>(p.b)] != 0) {
-            intersect_planar_faces(a, faces_a[static_cast<std::size_t>(p.a)], b,
-                                   faces_b[static_cast<std::size_t>(p.b)], tol, ssi);
-          } else if (options.curved_ssi != nullptr) {
-            if (!options.curved_ssi(a, p.a, b, p.b, ssi)) {
-              chunk_status[ctx.chunk_index] = PHX_MC_UNRESOLVED;
-              return;
-            }
-          } else {
-            chunk_status[ctx.chunk_index] = PHX_MC_UNRESOLVED;
-            return;
-          }
-          if (ssi.coincident || !ssi.segments.empty() || !ssi.extra_cuts_a.empty() ||
-              !ssi.extra_cuts_b.empty()) {
-            local_hits.push_back({p.a, p.b, std::move(ssi)});
-          }
-        }
-      });
+  const int32_t pf_rc =
+      parallel_for(pairs.size(), ParallelRequest{chunk_size, workers},
+                   [&](std::size_t begin, std::size_t end, ChunkContext& ctx) {
+                     const GradualNearestScope worker_fp;
+                     if (!worker_fp.established()) {
+                       chunk_status[ctx.chunk_index] = PHX_MC_INTERNAL_ERROR;
+                       return;
+                     }
+                     auto& local_hits = chunk_hits[ctx.chunk_index];
+                     for (std::size_t i = begin; i < end; ++i) {
+                       const FacePair& p = pairs[i];
+                       FacePairSsiResult ssi;
+                       if (planar_a[static_cast<std::size_t>(p.a)] != 0 &&
+                           planar_b[static_cast<std::size_t>(p.b)] != 0) {
+                         intersect_planar_faces(a, faces_a[static_cast<std::size_t>(p.a)], b,
+                                                faces_b[static_cast<std::size_t>(p.b)], tol, ssi);
+                       } else if (options.curved_ssi != nullptr) {
+                         if (!options.curved_ssi(a, p.a, b, p.b, ssi)) {
+                           chunk_status[ctx.chunk_index] = PHX_MC_UNRESOLVED;
+                           return;
+                         }
+                       } else {
+                         chunk_status[ctx.chunk_index] = PHX_MC_UNRESOLVED;
+                         return;
+                       }
+                       if (ssi.coincident || !ssi.segments.empty() || !ssi.extra_cuts_a.empty() ||
+                           !ssi.extra_cuts_b.empty()) {
+                         local_hits.push_back({p.a, p.b, std::move(ssi)});
+                       }
+                     }
+                   });
 
   if (pf_rc != PHX_MC_OK) return BooleanStatus::kUnresolved;
   for (int32_t st : chunk_status) {
@@ -949,9 +947,9 @@ bool collect_operand_candidates(int8_t operand_id, const BrepSession& src,
     const int32_t snode = src.face_surface_node()[fu];
     const double* per = &src.face_periods()[fu * 2];
     const double* dom = &src.face_uv_domain()[fu * 4];
-    const bool can_eval_cad =
-        src_cad != nullptr && snode >= 0 && snode < src.cad_nodes().node_count() &&
-        src_cad->node(snode).inputs == 2 && src_cad->node(snode).outputs == 3;
+    const bool can_eval_cad = src_cad != nullptr && snode >= 0 &&
+                              snode < src.cad_nodes().node_count() &&
+                              src_cad->node(snode).inputs == 2 && src_cad->node(snode).outputs == 3;
     auto& slot = face_slots[fu];
 
     if (ji < 0) {
@@ -980,7 +978,8 @@ bool collect_operand_candidates(int8_t operand_id, const BrepSession& src,
           std::vector<std::array<double, 2>> l2 = uv_norm;
           if (cand.orientation < 0) std::reverse(l2.begin(), l2.end());
           l3.reserve(l2.size());
-          for (const auto& uv : l2) l3.push_back(unproject_from_plane(cand.frame, uv[0], uv[1]));
+          for (const auto& uv : l2)
+            l3.push_back(unproject_from_plane(cand.frame, uv[0], uv[1]));
           cand.loops_3d.push_back(std::move(l3));
           cand.loops_uv.push_back(std::move(l2));
         }
@@ -1134,26 +1133,29 @@ bool collect_operand_candidates(int8_t operand_id, const BrepSession& src,
 
   if (workers > 1u && nf >= 4) {
     const std::size_t chunk_sz = std::max<std::size_t>(1, nf / (workers * 4u + 1u));
-    const int32_t pst = parallel_for(
-        nf, ParallelRequest{chunk_sz, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope worker_fp;
-          if (!worker_fp.established()) return PHX_MC_INTERNAL_ERROR;
-          cad::EvaluationWorkspace cad_ws;
-          for (std::size_t fu = begin; fu < end; ++fu) lift_face(fu, cad_ws);
-          return PHX_MC_OK;
-        });
+    const int32_t pst =
+        parallel_for(nf, ParallelRequest{chunk_sz, workers},
+                     [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                       const GradualNearestScope worker_fp;
+                       if (!worker_fp.established()) return PHX_MC_INTERNAL_ERROR;
+                       cad::EvaluationWorkspace cad_ws;
+                       for (std::size_t fu = begin; fu < end; ++fu)
+                         lift_face(fu, cad_ws);
+                       return PHX_MC_OK;
+                     });
     if (pst != PHX_MC_OK) return false;
   } else {
     cad::EvaluationWorkspace cad_ws;
-    for (std::size_t fu = 0; fu < nf; ++fu) lift_face(fu, cad_ws);
+    for (std::size_t fu = 0; fu < nf; ++fu)
+      lift_face(fu, cad_ws);
   }
 
   for (std::size_t fu = 0; fu < nf; ++fu) {
     if (face_failed[fu] != 0) return false;
   }
   for (std::size_t fu = 0; fu < nf; ++fu) {
-    for (auto& cand : face_slots[fu]) candidates.push_back(std::move(cand));
+    for (auto& cand : face_slots[fu])
+      candidates.push_back(std::move(cand));
   }
   return true;
 }
@@ -1162,36 +1164,36 @@ BooleanStatus classify_boolean_candidates(const BrepSession& a, const BrepSessio
                                           uint32_t workers,
                                           std::vector<SubCellCandidate>& candidates) {
   if (candidates.empty()) return BooleanStatus::kOk;
-  const int32_t pf_rc = parallel_for(
-      candidates.size(), ParallelRequest{32, workers},
-      [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-        const GradualNearestScope worker_fp;
-        if (!worker_fp.established()) return PHX_MC_INTERNAL_ERROR;
-        for (std::size_t i = begin; i < end; ++i) {
-          SubCellCandidate& cand = candidates[i];
-          const BrepSession& partner = (cand.operand == 0) ? b : a;
-          const double* req_norm = cand.is_planar ? cand.outward_normal : nullptr;
-          const PointLocationResult loc =
-              partner.locate_single_point(cand.interior_3d, tol, req_norm, 0.999);
-          if (loc.status == PointSolidStatus::kUnresolved) {
-            cand.location = CellLocation::kUnresolved;
-          } else if (loc.status == PointSolidStatus::kOnBoundary) {
-            double pn[3] = {0.0, 0.0, 0.0};
-            if (!face_fallback_outward_normal(partner, loc.face_id, pn)) {
-              cand.location = CellLocation::kUnresolved;
-            } else {
-              const double d = geometry::dot(cand.outward_normal, pn);
-              cand.location =
-                  (d >= 0.0) ? CellLocation::kCoincidentSame : CellLocation::kCoincidentOpposite;
-            }
-          } else if (loc.status == PointSolidStatus::kInside) {
-            cand.location = CellLocation::kInside;
-          } else {
-            cand.location = CellLocation::kOutside;
-          }
-        }
-        return PHX_MC_OK;
-      });
+  const int32_t pf_rc =
+      parallel_for(candidates.size(), ParallelRequest{32, workers},
+                   [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                     const GradualNearestScope worker_fp;
+                     if (!worker_fp.established()) return PHX_MC_INTERNAL_ERROR;
+                     for (std::size_t i = begin; i < end; ++i) {
+                       SubCellCandidate& cand = candidates[i];
+                       const BrepSession& partner = (cand.operand == 0) ? b : a;
+                       const double* req_norm = cand.is_planar ? cand.outward_normal : nullptr;
+                       const PointLocationResult loc =
+                           partner.locate_single_point(cand.interior_3d, tol, req_norm, 0.999);
+                       if (loc.status == PointSolidStatus::kUnresolved) {
+                         cand.location = CellLocation::kUnresolved;
+                       } else if (loc.status == PointSolidStatus::kOnBoundary) {
+                         double pn[3] = {0.0, 0.0, 0.0};
+                         if (!face_fallback_outward_normal(partner, loc.face_id, pn)) {
+                           cand.location = CellLocation::kUnresolved;
+                         } else {
+                           const double d = geometry::dot(cand.outward_normal, pn);
+                           cand.location = (d >= 0.0) ? CellLocation::kCoincidentSame
+                                                      : CellLocation::kCoincidentOpposite;
+                         }
+                       } else if (loc.status == PointSolidStatus::kInside) {
+                         cand.location = CellLocation::kInside;
+                       } else {
+                         cand.location = CellLocation::kOutside;
+                       }
+                     }
+                     return PHX_MC_OK;
+                   });
   if (pf_rc != PHX_MC_OK) return BooleanStatus::kUnresolved;
   for (const auto& cand : candidates) {
     if (cand.location == CellLocation::kUnresolved) return BooleanStatus::kUnresolved;
@@ -1375,12 +1377,12 @@ BooleanStatus weld_and_emit_boolean_session(const BrepSession& a, const BrepSess
   // Conforming T-junction imprinting on any unpaired edges.
   {
     auto dir_key = [](int32_t u, int32_t v) -> uint64_t {
-      return (static_cast<uint64_t>(static_cast<uint32_t>(u)) << 32) |
-             static_cast<uint32_t>(v);
+      return (static_cast<uint64_t>(static_cast<uint32_t>(u)) << 32) | static_cast<uint32_t>(v);
     };
     std::size_t est_edges = 0;
     for (const auto& kf : valid_kept) {
-      for (const auto& l : kf.loops_vids) est_edges += l.size();
+      for (const auto& l : kf.loops_vids)
+        est_edges += l.size();
     }
     KeyMap dir_counts(est_edges * 2);
     for (const auto& kf : valid_kept) {
@@ -1508,9 +1510,8 @@ BooleanStatus weld_and_emit_boolean_session(const BrepSession& a, const BrepSess
     if (kf.loops_vids.size() > 2) {
       std::vector<std::size_t> hord(kf.loops_vids.size() - 1);
       std::iota(hord.begin(), hord.end(), 1);
-      std::sort(hord.begin(), hord.end(), [&](std::size_t i, std::size_t j) {
-        return kf.loops_vids[i] < kf.loops_vids[j];
-      });
+      std::sort(hord.begin(), hord.end(),
+                [&](std::size_t i, std::size_t j) { return kf.loops_vids[i] < kf.loops_vids[j]; });
       std::vector<std::vector<int32_t>> sorted_v;
       std::vector<std::vector<std::array<double, 2>>> sorted_uv;
       sorted_v.reserve(kf.loops_vids.size());
@@ -1551,7 +1552,8 @@ BooleanStatus weld_and_emit_boolean_session(const BrepSession& a, const BrepSess
     append_owned_cad_nodes(a.cad_nodes(), 0, out_s.cad_nodes());
     append_owned_cad_nodes(b.cad_nodes(), b_node_shift, out_s.cad_nodes());
   }
-  for (const auto& p : welded_pts) out_s.add_vertex(p.data(), tol);
+  for (const auto& p : welded_pts)
+    out_s.add_vertex(p.data(), tol);
 
   KeyMap edge_id_map(edge_keys.size() + 16);
   for (uint64_t key : edge_keys) {
@@ -1584,8 +1586,7 @@ BooleanStatus weld_and_emit_boolean_session(const BrepSession& a, const BrepSess
         const int32_t v = std::max(va, vb);
         const int32_t eid = static_cast<int32_t>(edge_id_map.find(topology::undirected_edge(u, v)));
         const int8_t sense = (va == u) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
-        const auto uva =
-            kf.is_planar ? project_to_plane(kf.frame, out_s.vertex_point(va)) : luv[i];
+        const auto uva = kf.is_planar ? project_to_plane(kf.frame, out_s.vertex_point(va)) : luv[i];
         const auto uvb =
             kf.is_planar ? project_to_plane(kf.frame, out_s.vertex_point(vb)) : luv[nxt];
         uv_dom[0] = std::min({uv_dom[0], uva[0], uvb[0]});
@@ -1691,9 +1692,9 @@ BooleanResult boolean_brep_sessions(const BrepSession& a, const BrepSession& b, 
   // Stage 2: Parallel deterministic face-pair SSI.
   std::vector<std::vector<CutPoly2D>> cuts_a(static_cast<std::size_t>(fa_count));
   std::vector<std::vector<CutPoly2D>> cuts_b(static_cast<std::size_t>(fb_count));
-  BooleanStatus st = run_boolean_ssi_stage(a, b, faces_a, faces_b, planar_a, planar_b, pairs,
-                                           options, workers, cuts_a, cuts_b,
-                                           result.intersected_pairs);
+  BooleanStatus st =
+      run_boolean_ssi_stage(a, b, faces_a, faces_b, planar_a, planar_b, pairs, options, workers,
+                            cuts_a, cuts_b, result.intersected_pairs);
   if (st != BooleanStatus::kOk) {
     result.status = st;
     return result;

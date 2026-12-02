@@ -22,7 +22,8 @@ constexpr double inf = std::numeric_limits<double>::infinity();
 uint64_t choose(uint64_t n, unsigned k) {
   if (n < k) return 0;
   std::array<uint64_t, 3> factors{1, 1, 1};
-  for (unsigned i = 0; i < k; ++i) factors[i] = n - i;
+  for (unsigned i = 0; i < k; ++i)
+    factors[i] = n - i;
   for (unsigned divisor = 2; divisor <= k; ++divisor) {
     uint64_t remaining = divisor;
     for (unsigned i = 0; i < k; ++i) {
@@ -75,8 +76,7 @@ struct Level {
 };
 
 struct Workspace {
-  explicit Workspace(std::size_t size)
-      : lo(size), hi(size), next_lo(size), next_hi(size) {}
+  explicit Workspace(std::size_t size) : lo(size), hi(size), next_lo(size), next_hi(size) {}
   std::vector<double> lo, hi, next_lo, next_hi;
 };
 
@@ -92,9 +92,8 @@ bool finite_interval(double lower, double upper) {
 // convex-hull property of the new simplex bounds the polynomial by the extrema
 // of these controls. Dependency only widens the enclosure.
 int32_t restrict_item(int dimension, int degree, const std::vector<Level>& levels,
-                      const double* control_lo, const double* control_hi,
-                      const double* corner_lo, const double* corner_hi,
-                      double& out_lo, double& out_hi, Workspace& work) {
+                      const double* control_lo, const double* control_hi, const double* corner_lo,
+                      const double* corner_hi, double& out_lo, double& out_hi, Workspace& work) {
   const int parts = dimension + 1;
   const std::size_t controls = levels[degree].indices.size();
   out_lo = -inf;
@@ -111,8 +110,8 @@ int32_t restrict_item(int dimension, int degree, const std::vector<Level>& level
       bary_lo[vertex][axis + 1] = corner_lo[i];
       bary_hi[vertex][axis + 1] = corner_hi[i];
       double lo, hi;
-      phx::mc::interval::interval_sum(bary_lo[vertex][0], bary_hi[vertex][0],
-                                      corner_lo[i], corner_hi[i], true, lo, hi);
+      phx::mc::interval::interval_sum(bary_lo[vertex][0], bary_hi[vertex][0], corner_lo[i],
+                                      corner_hi[i], true, lo, hi);
       if (!finite_interval(lo, hi)) return PHX_MC_OK;
       bary_lo[vertex][0] = lo;
       bary_hi[vertex][0] = hi;
@@ -135,8 +134,8 @@ int32_t restrict_item(int dimension, int degree, const std::vector<Level>& level
             double product_lo, product_hi, new_lo, new_hi;
             phx::mc::interval::interval_product(lo[child], hi[child], bary_lo[vertex][axis],
                                                 bary_hi[vertex][axis], product_lo, product_hi);
-            phx::mc::interval::interval_sum(sum_lo, sum_hi, product_lo, product_hi, false,
-                                            new_lo, new_hi);
+            phx::mc::interval::interval_sum(sum_lo, sum_hi, product_lo, product_hi, false, new_lo,
+                                            new_hi);
             sum_lo = new_lo;
             sum_hi = new_hi;
           }
@@ -171,10 +170,12 @@ extern "C" int32_t phx_mc_interval_simplex_restrict(
     if (controls > uint64_t{INT64_MAX} ||
         !phx::mc::addressable(1, static_cast<int64_t>(controls), sizeof(double)) ||
         !phx::mc::addressable(count, dimension * (dimension + 1), sizeof(double)) ||
-        !phx::mc::addressable(count, 1, sizeof(double))) return PHX_MC_INVALID_ARGUMENT;
+        !phx::mc::addressable(count, 1, sizeof(double)))
+      return PHX_MC_INVALID_ARGUMENT;
     if (count == 0) return PHX_MC_OK;
-    if (!control_lower || !control_upper || !corners_lower || !corners_upper ||
-        !result_lower || !result_upper) return PHX_MC_INVALID_ARGUMENT;
+    if (!control_lower || !control_upper || !corners_lower || !corners_upper || !result_lower ||
+        !result_upper)
+      return PHX_MC_INVALID_ARGUMENT;
     std::vector<Level> levels(static_cast<std::size_t>(degree) + 1);
     for (int64_t n = 0; n <= degree; ++n) {
       auto& level = levels[static_cast<std::size_t>(n)];
@@ -192,15 +193,17 @@ extern "C" int32_t phx_mc_interval_simplex_restrict(
       }
     }
     const std::size_t stride = static_cast<std::size_t>(dimension * (dimension + 1));
-    return phx::mc::parallel_for(static_cast<std::size_t>(count),
+    return phx::mc::parallel_for(
+        static_cast<std::size_t>(count),
         phx::mc::ParallelRequest{16, static_cast<uint32_t>(workers)},
         [&](std::size_t begin, std::size_t end, phx::mc::ChunkContext&) -> int32_t {
           const phx::mc::GradualNearestScope worker_mode;
           if (!worker_mode.established()) return PHX_MC_INTERNAL_ERROR;
           Workspace work(static_cast<std::size_t>(controls));
           for (std::size_t i = begin; i < end; ++i) {
-            const int32_t status = restrict_item(dimension, degree, levels, control_lower, control_upper,
-                corners_lower + i * stride, corners_upper + i * stride, result_lower[i], result_upper[i], work);
+            const int32_t status = restrict_item(
+                dimension, degree, levels, control_lower, control_upper, corners_lower + i * stride,
+                corners_upper + i * stride, result_lower[i], result_upper[i], work);
             if (status != PHX_MC_OK) return status;
           }
           return PHX_MC_OK;

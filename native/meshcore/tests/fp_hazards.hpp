@@ -19,12 +19,11 @@ struct FloatingPointHazard {
   int rounding;
 };
 
-inline constexpr std::array<FloatingPointHazard, 5> kFloatingPointHazards{
-    {{true, FE_TONEAREST},
-     {false, FE_UPWARD},
-     {false, FE_DOWNWARD},
-     {false, FE_TOWARDZERO},
-     {true, FE_DOWNWARD}}};
+inline constexpr std::array<FloatingPointHazard, 5> kFloatingPointHazards{{{true, FE_TONEAREST},
+                                                                           {false, FE_UPWARD},
+                                                                           {false, FE_DOWNWARD},
+                                                                           {false, FE_TOWARDZERO},
+                                                                           {true, FE_DOWNWARD}}};
 
 // Calls `call(hazard)` once per hazard with that mode installed on the calling
 // thread, checks that the call preserves the installed mode, then restores the

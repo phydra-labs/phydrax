@@ -31,8 +31,8 @@ bool indices_in_range(const int64_t* indices, int64_t count, int64_t bound) noex
   return true;
 }
 
-double indexed_tetra_quality(const int64_t* cell, const double* points,
-                             const double* metrics, const double* logs) noexcept {
+double indexed_tetra_quality(const int64_t* cell, const double* points, const double* metrics,
+                             const double* logs) noexcept {
   double corners[12];
   double tensors[36];
   double cell_logs[4];
@@ -83,14 +83,12 @@ int32_t phx_mc_metric_logarithms(int64_t count, const double* metrics, double* l
   return PHX_MC_OK;
 }
 
-int32_t phx_mc_metric_interpolate(int64_t row_count, const int64_t* offsets,
-                                  const int64_t* support, const double* weights,
-                                  int64_t source_count, const double* source_metrics,
-                                  const double* source_logarithms, double* metrics,
-                                  int8_t* valid) {
-  if (!addressable(row_count, 9, sizeof(double)) ||
-      !addressable(source_count, 9, sizeof(double)) || offsets == nullptr ||
-      (row_count > 0 && (metrics == nullptr || valid == nullptr)) ||
+int32_t phx_mc_metric_interpolate(int64_t row_count, const int64_t* offsets, const int64_t* support,
+                                  const double* weights, int64_t source_count,
+                                  const double* source_metrics, const double* source_logarithms,
+                                  double* metrics, int8_t* valid) {
+  if (!addressable(row_count, 9, sizeof(double)) || !addressable(source_count, 9, sizeof(double)) ||
+      offsets == nullptr || (row_count > 0 && (metrics == nullptr || valid == nullptr)) ||
       (source_count > 0 && source_metrics == nullptr)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -133,11 +131,11 @@ int32_t phx_mc_metric_interpolate(int64_t row_count, const int64_t* offsets,
       double result[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
       valid[row] = phx::mc::metric::interpolate(
                        width, weights + begin, gathered.data(),
-                       source_logarithms == nullptr ? nullptr : gathered_logarithms.data(),
-                       result)
+                       source_logarithms == nullptr ? nullptr : gathered_logarithms.data(), result)
                        ? 1
                        : 0;
-      for (int64_t index = 0; index < 9; ++index) metrics[9 * row + index] = result[index];
+      for (int64_t index = 0; index < 9; ++index)
+        metrics[9 * row + index] = result[index];
     }
     return PHX_MC_OK;
   });
@@ -180,22 +178,19 @@ int32_t phx_mc_metric_band_quanta(int64_t count, const double* lengths, double* 
 int32_t phx_mc_metric_relative_determinants(int64_t cell_count, const double* corners,
                                             double* determinants, double* relative) {
   if (!addressable(cell_count, 12, sizeof(double)) ||
-      (cell_count > 0 &&
-       (corners == nullptr || determinants == nullptr || relative == nullptr))) {
+      (cell_count > 0 && (corners == nullptr || determinants == nullptr || relative == nullptr))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   const phx::mc::GradualNearestScope mode;
   if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
   for (int64_t cell = 0; cell < cell_count; ++cell) {
-    phx::mc::metric::relative_determinant(corners + 12 * cell, determinants[cell],
-                                          relative[cell]);
+    phx::mc::metric::relative_determinant(corners + 12 * cell, determinants[cell], relative[cell]);
   }
   return PHX_MC_OK;
 }
 
-int32_t phx_mc_metric_tetra_quality(int64_t cell_count, const int64_t* cells,
-                                    int64_t point_count, const double* points,
-                                    const double* metrics, double* quality) {
+int32_t phx_mc_metric_tetra_quality(int64_t cell_count, const int64_t* cells, int64_t point_count,
+                                    const double* points, const double* metrics, double* quality) {
   if (!addressable(cell_count, 4, sizeof(int64_t)) ||
       !addressable(point_count, 9, sizeof(double)) ||
       (cell_count > 0 && (cells == nullptr || quality == nullptr)) ||
@@ -227,8 +222,7 @@ int32_t phx_mc_metric_tetra_quality_min(int64_t cell_count, const int64_t* cells
     const ParallelRequest request{chunk_size, static_cast<uint32_t>(parallelism)};
     // Reuse the exact per-point term on dense incidence. A smaller cell
     // selection does not justify a point-wide preparation pass.
-    const auto log_count =
-        point_count <= cell_count ? static_cast<std::size_t>(point_count) : 0;
+    const auto log_count = point_count <= cell_count ? static_cast<std::size_t>(point_count) : 0;
     auto logs = log_count ? std::make_unique_for_overwrite<double[]>(log_count) : nullptr;
     if (logs != nullptr) {
       const int32_t status = nearest_ranges(
@@ -250,7 +244,8 @@ int32_t phx_mc_metric_tetra_quality_min(int64_t cell_count, const int64_t* cells
         count, request, [&](std::size_t begin, std::size_t end, const ChunkContext& chunk) {
           double least = infinity;
           for (std::size_t row = begin; row < end; ++row) {
-            const double quality = indexed_tetra_quality(cells + 4 * row, points, metrics, logs.get());
+            const double quality =
+                indexed_tetra_quality(cells + 4 * row, points, metrics, logs.get());
             if (!std::isfinite(quality)) {
               least = nan;
               break;
@@ -277,8 +272,7 @@ int32_t phx_mc_metric_tetra_quality_min(int64_t cell_count, const int64_t* cells
 int32_t phx_mc_metric_tensor_properties(int64_t count, const double* tensors, int8_t* symmetric,
                                         int8_t* positive_definite) {
   if (!addressable(count, 9, sizeof(double)) ||
-      (count > 0 &&
-       (tensors == nullptr || symmetric == nullptr || positive_definite == nullptr))) {
+      (count > 0 && (tensors == nullptr || symmetric == nullptr || positive_definite == nullptr))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   const phx::mc::GradualNearestScope mode;
@@ -293,9 +287,8 @@ int32_t phx_mc_metric_tensor_properties(int64_t count, const double* tensors, in
   return PHX_MC_OK;
 }
 
-int32_t phx_mc_metric_congruence_defects(int64_t count, const double* linear,
-                                         const double* metrics, const double* references,
-                                         double* errors, double* scales) {
+int32_t phx_mc_metric_congruence_defects(int64_t count, const double* linear, const double* metrics,
+                                         const double* references, double* errors, double* scales) {
   if (!addressable(count, 9, sizeof(double)) ||
       (count > 0 && (linear == nullptr || metrics == nullptr || references == nullptr ||
                      errors == nullptr || scales == nullptr))) {

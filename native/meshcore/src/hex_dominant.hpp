@@ -17,7 +17,13 @@ inline constexpr int kStatCount = 28;
 
 enum CellKind : uint8_t { kHexahedron = 0, kPolyhedron = 1, kPrism = 2 };
 enum CellRole : uint8_t { kCore = 0, kProjection = 1, kLayer = 2 };
-enum VertexKind : uint8_t { kInterior = 0, kPatch = 1, kFeature = 2, kCorner = 3, kLayerVertex = 4 };
+enum VertexKind : uint8_t {
+  kInterior = 0,
+  kPatch = 1,
+  kFeature = 2,
+  kCorner = 3,
+  kLayerVertex = 4
+};
 
 struct Input {
   int64_t vertex_count;

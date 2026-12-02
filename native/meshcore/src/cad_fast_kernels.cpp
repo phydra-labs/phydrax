@@ -38,8 +38,6 @@ using phx::mc::cad::CadGeometry;
 using phx::mc::cad::certify_pcurve_node_whole_domain;
 using phx::mc::cad::find_knot_span;
 using phx::mc::cad::Interval;
-using phx::mc::cad::interval_div;
-using phx::mc::cad::interval_midpoint;
 using phx::mc::cad::kMaxSplineDegree;
 using phx::mc::cad::WholeDomainCert;
 using phx::mc::geometry::next_down;
@@ -49,7 +47,6 @@ using phx::mc::remesh::cross;
 using phx::mc::remesh::finite;
 using phx::mc::remesh::IntervalVector;
 using phx::mc::remesh::magnitude;
-using phx::mc::remesh::mignitude;
 using phx::mc::remesh::multiply;
 using phx::mc::remesh::norm_lower;
 using phx::mc::remesh::point;
@@ -75,10 +72,9 @@ bool resolve_capi_coeffs(const phx_mc_cad_model& model, const double* req_lo, co
     out_count = req_count;
     return true;
   }
-  const int64_t total_reals =
-      (model.node_count > 0 && model.node_real_offsets != nullptr)
-          ? model.node_real_offsets[model.node_count]
-          : 0;
+  const int64_t total_reals = (model.node_count > 0 && model.node_real_offsets != nullptr)
+                                  ? model.node_real_offsets[model.node_count]
+                                  : 0;
   if (total_reals < 0) return false;
   out_count = total_reals;
   if (total_reals == 0) {
@@ -271,8 +267,7 @@ void eval_bspline_surface_single(int32_t dim, int32_t p, int32_t q, int64_t nu, 
     double wv0 = 0.0, wv1 = 0.0, wv2 = 0.0;
     for (int j = 0; j <= q; ++j) {
       const int cj = vs - q + j;
-      const double w =
-          weights[static_cast<std::size_t>(ci) * static_cast<std::size_t>(nv) + cj];
+      const double w = weights[static_cast<std::size_t>(ci) * static_cast<std::size_t>(nv) + cj];
       wv0 += vb[0][j] * w;
       if (order >= 1) wv1 += vb[1][j] * w;
       if (order >= 2) wv2 += vb[2][j] * w;
@@ -297,8 +292,7 @@ void eval_bspline_surface_single(int32_t dim, int32_t p, int32_t q, int64_t nu, 
       double tv0 = 0.0, tv1 = 0.0, tv2 = 0.0;
       for (int j = 0; j <= q; ++j) {
         const int cj = vs - q + j;
-        const std::size_t idx =
-            static_cast<std::size_t>(ci) * static_cast<std::size_t>(nv) + cj;
+        const std::size_t idx = static_cast<std::size_t>(ci) * static_cast<std::size_t>(nv) + cj;
         const double wp = weights[idx] * ctrl[idx * static_cast<std::size_t>(dim) + d];
         tv0 += vb[0][j] * wp;
         if (order >= 1) tv1 += vb[1][j] * wp;
@@ -341,7 +335,8 @@ bool de_boor_eval_iv_1d(const double* knots, int span, int orig_deg, int deriv_o
     return true;
   }
   Interval d[kMaxSplineDegree + 1];
-  for (int j = 0; j <= deg; ++j) d[j] = ctrl[j];
+  for (int j = 0; j <= deg; ++j)
+    d[j] = ctrl[j];
   for (int r = 1; r <= deg; ++r) {
     for (int j = deg; j >= r; --j) {
       const double k_left = knots[span - orig_deg + deriv_order + j];
@@ -395,7 +390,8 @@ bool eval_bspline_curve_iv_span(int32_t dim, int32_t deg, const double* knots, c
   Interval w0 = point(1.0), w1 = point(0.0), w2 = point(0.0);
 
   if (weights != nullptr) {
-    for (int j = 0; j <= deg; ++j) w_loc[j] = point(weights[span - deg + j]);
+    for (int j = 0; j <= deg; ++j)
+      w_loc[j] = point(weights[span - deg + j]);
     if (!de_boor_eval_iv_1d(knots, span, deg, 0, w_loc, t_lo, t_hi, w0) || !(w0.lower > 0.0)) {
       return false;
     }
@@ -514,10 +510,10 @@ int32_t iv_bernstein_mul_2d_impl(int32_t pu1, int32_t pv1, int32_t a_ch, const d
   const int32_t nu = pu + 1, nv = pv + 1;
   const int32_t ch = std::max(a_ch, b_ch);
 
-  const std::size_t a_total =
-      static_cast<std::size_t>(nu1) * static_cast<std::size_t>(nv1) * static_cast<std::size_t>(a_ch);
-  const std::size_t b_total =
-      static_cast<std::size_t>(nu2) * static_cast<std::size_t>(nv2) * static_cast<std::size_t>(b_ch);
+  const std::size_t a_total = static_cast<std::size_t>(nu1) * static_cast<std::size_t>(nv1) *
+                              static_cast<std::size_t>(a_ch);
+  const std::size_t b_total = static_cast<std::size_t>(nu2) * static_cast<std::size_t>(nv2) *
+                              static_cast<std::size_t>(b_ch);
   for (std::size_t i = 0; i < a_total; ++i) {
     if (!finite(Interval{a_lo[i], a_hi[i]})) return PHX_MC_INVALID_ARGUMENT;
   }
@@ -532,11 +528,12 @@ int32_t iv_bernstein_mul_2d_impl(int32_t pu1, int32_t pv1, int32_t a_ch, const d
   std::vector<Interval> a_scaled(a_total);
   for (int32_t i = 0; i < nu1; ++i) {
     for (int32_t j = 0; j < nv1; ++j) {
-      const Interval sc = multiply(binom[static_cast<std::size_t>(pu1)][static_cast<std::size_t>(i)],
-                                   binom[static_cast<std::size_t>(pv1)][static_cast<std::size_t>(j)]);
-      const std::size_t base =
-          (static_cast<std::size_t>(i) * static_cast<std::size_t>(nv1) + static_cast<std::size_t>(j)) *
-          static_cast<std::size_t>(a_ch);
+      const Interval sc =
+          multiply(binom[static_cast<std::size_t>(pu1)][static_cast<std::size_t>(i)],
+                   binom[static_cast<std::size_t>(pv1)][static_cast<std::size_t>(j)]);
+      const std::size_t base = (static_cast<std::size_t>(i) * static_cast<std::size_t>(nv1) +
+                                static_cast<std::size_t>(j)) *
+                               static_cast<std::size_t>(a_ch);
       for (int32_t c = 0; c < a_ch; ++c) {
         a_scaled[base + static_cast<std::size_t>(c)] =
             multiply(sc, Interval{a_lo[base + c], a_hi[base + c]});
@@ -547,11 +544,12 @@ int32_t iv_bernstein_mul_2d_impl(int32_t pu1, int32_t pv1, int32_t a_ch, const d
   std::vector<Interval> b_scaled(b_total);
   for (int32_t i = 0; i < nu2; ++i) {
     for (int32_t j = 0; j < nv2; ++j) {
-      const Interval sc = multiply(binom[static_cast<std::size_t>(pu2)][static_cast<std::size_t>(i)],
-                                   binom[static_cast<std::size_t>(pv2)][static_cast<std::size_t>(j)]);
-      const std::size_t base =
-          (static_cast<std::size_t>(i) * static_cast<std::size_t>(nv2) + static_cast<std::size_t>(j)) *
-          static_cast<std::size_t>(b_ch);
+      const Interval sc =
+          multiply(binom[static_cast<std::size_t>(pu2)][static_cast<std::size_t>(i)],
+                   binom[static_cast<std::size_t>(pv2)][static_cast<std::size_t>(j)]);
+      const std::size_t base = (static_cast<std::size_t>(i) * static_cast<std::size_t>(nv2) +
+                                static_cast<std::size_t>(j)) *
+                               static_cast<std::size_t>(b_ch);
       for (int32_t c = 0; c < b_ch; ++c) {
         b_scaled[base + static_cast<std::size_t>(c)] =
             multiply(sc, Interval{b_lo[base + c], b_hi[base + c]});
@@ -565,21 +563,19 @@ int32_t iv_bernstein_mul_2d_impl(int32_t pu1, int32_t pv1, int32_t a_ch, const d
 
   for (int32_t i1 = 0; i1 < nu1; ++i1) {
     for (int32_t j1 = 0; j1 < nv1; ++j1) {
-      const std::size_t a_base =
-          (static_cast<std::size_t>(i1) * static_cast<std::size_t>(nv1) + static_cast<std::size_t>(j1)) *
-          static_cast<std::size_t>(a_ch);
+      const std::size_t a_base = (static_cast<std::size_t>(i1) * static_cast<std::size_t>(nv1) +
+                                  static_cast<std::size_t>(j1)) *
+                                 static_cast<std::size_t>(a_ch);
       for (int32_t i2 = 0; i2 < nu2; ++i2) {
         const int32_t ku = i1 + i2;
         for (int32_t j2 = 0; j2 < nv2; ++j2) {
           const int32_t kv = j1 + j2;
-          const std::size_t b_base =
-              (static_cast<std::size_t>(i2) * static_cast<std::size_t>(nv2) +
-               static_cast<std::size_t>(j2)) *
-              static_cast<std::size_t>(b_ch);
-          const std::size_t o_base =
-              (static_cast<std::size_t>(ku) * static_cast<std::size_t>(nv) +
-               static_cast<std::size_t>(kv)) *
-              static_cast<std::size_t>(ch);
+          const std::size_t b_base = (static_cast<std::size_t>(i2) * static_cast<std::size_t>(nv2) +
+                                      static_cast<std::size_t>(j2)) *
+                                     static_cast<std::size_t>(b_ch);
+          const std::size_t o_base = (static_cast<std::size_t>(ku) * static_cast<std::size_t>(nv) +
+                                      static_cast<std::size_t>(kv)) *
+                                     static_cast<std::size_t>(ch);
           for (int32_t c = 0; c < ch; ++c) {
             const Interval av = a_scaled[a_base + static_cast<std::size_t>(a_ch == 1 ? 0 : c)];
             const Interval bv = b_scaled[b_base + static_cast<std::size_t>(b_ch == 1 ? 0 : c)];
@@ -596,10 +592,9 @@ int32_t iv_bernstein_mul_2d_impl(int32_t pu1, int32_t pv1, int32_t a_ch, const d
       const Interval denom =
           multiply(binom[static_cast<std::size_t>(pu)][static_cast<std::size_t>(ku)],
                    binom[static_cast<std::size_t>(pv)][static_cast<std::size_t>(kv)]);
-      const std::size_t o_base =
-          (static_cast<std::size_t>(ku) * static_cast<std::size_t>(nv) +
-           static_cast<std::size_t>(kv)) *
-          static_cast<std::size_t>(ch);
+      const std::size_t o_base = (static_cast<std::size_t>(ku) * static_cast<std::size_t>(nv) +
+                                  static_cast<std::size_t>(kv)) *
+                                 static_cast<std::size_t>(ch);
       for (int32_t c = 0; c < ch; ++c) {
         Interval q{};
         if (!pos_interval_div(acc[o_base + static_cast<std::size_t>(c)], denom, q)) {
@@ -648,9 +643,11 @@ bool boehm_insert_1d_iv(std::vector<double>& knots, std::vector<Interval>& ctrl,
   int32_t k = find_knot_span(knots.data(), deg, n, t_bar);
   if (t_bar == knots[static_cast<std::size_t>(n)]) {
     k = n - 1;
-    while (k > deg && knots[static_cast<std::size_t>(k)] == t_bar) --k;
+    while (k > deg && knots[static_cast<std::size_t>(k)] == t_bar)
+      --k;
   }
-  std::vector<Interval> next_ctrl(static_cast<std::size_t>(n + 1) * static_cast<std::size_t>(stride));
+  std::vector<Interval> next_ctrl(static_cast<std::size_t>(n + 1) *
+                                  static_cast<std::size_t>(stride));
   for (int32_t i = 0; i <= k - deg; ++i) {
     for (int32_t c = 0; c < stride; ++c) {
       next_ctrl[static_cast<std::size_t>(i) * stride + c] =
@@ -666,9 +663,9 @@ bool boehm_insert_1d_iv(std::vector<double>& knots, std::vector<Interval>& ctrl,
     const double a_lo = std::clamp(alpha.lower, 0.0, 1.0);
     const double a_hi = std::clamp(alpha.upper, 0.0, 1.0);
     for (int32_t c = 0; c < stride; ++c) {
-      next_ctrl[static_cast<std::size_t>(i) * stride + c] = interval_convex_blend(
-          ctrl[static_cast<std::size_t>(i - 1) * stride + c],
-          ctrl[static_cast<std::size_t>(i) * stride + c], a_lo, a_hi);
+      next_ctrl[static_cast<std::size_t>(i) * stride + c] =
+          interval_convex_blend(ctrl[static_cast<std::size_t>(i - 1) * stride + c],
+                                ctrl[static_cast<std::size_t>(i) * stride + c], a_lo, a_hi);
     }
   }
   for (int32_t i = k + 1; i <= n; ++i) {
@@ -729,9 +726,8 @@ void split_bezier_2d_iv(const IvGrid2D& src, int axis, IvGrid2D& left, IvGrid2D&
   left.nu = right.nu = src.nu;
   left.nv = right.nv = src.nv;
   left.ch = right.ch = src.ch;
-  const std::size_t total =
-      static_cast<std::size_t>(src.nu) * static_cast<std::size_t>(src.nv) *
-      static_cast<std::size_t>(src.ch);
+  const std::size_t total = static_cast<std::size_t>(src.nu) * static_cast<std::size_t>(src.nv) *
+                            static_cast<std::size_t>(src.ch);
   left.lo.resize(total);
   left.hi.resize(total);
   right.lo.resize(total);
@@ -742,14 +738,15 @@ void split_bezier_2d_iv(const IvGrid2D& src, int axis, IvGrid2D& left, IvGrid2D&
     std::vector<Interval> work(static_cast<std::size_t>(src.nu));
     for (int32_t j = 0; j < src.nv; ++j) {
       for (int32_t c = 0; c < src.ch; ++c) {
-        for (int32_t i = 0; i <= p; ++i) work[static_cast<std::size_t>(i)] = src.get(i, j, c);
+        for (int32_t i = 0; i <= p; ++i)
+          work[static_cast<std::size_t>(i)] = src.get(i, j, c);
         left.set(0, j, c, work[0]);
         right.set(p, j, c, work[static_cast<std::size_t>(p)]);
         for (int32_t r = 1; r <= p; ++r) {
           for (int32_t i = 0; i <= p - r; ++i) {
-            work[static_cast<std::size_t>(i)] =
-                multiply(point(0.5), add(work[static_cast<std::size_t>(i)],
-                                         work[static_cast<std::size_t>(i + 1)]));
+            work[static_cast<std::size_t>(i)] = multiply(
+                point(0.5),
+                add(work[static_cast<std::size_t>(i)], work[static_cast<std::size_t>(i + 1)]));
           }
           left.set(r, j, c, work[0]);
           right.set(p - r, j, c, work[static_cast<std::size_t>(p - r)]);
@@ -761,14 +758,15 @@ void split_bezier_2d_iv(const IvGrid2D& src, int axis, IvGrid2D& left, IvGrid2D&
     std::vector<Interval> work(static_cast<std::size_t>(src.nv));
     for (int32_t i = 0; i < src.nu; ++i) {
       for (int32_t c = 0; c < src.ch; ++c) {
-        for (int32_t j = 0; j <= q; ++j) work[static_cast<std::size_t>(j)] = src.get(i, j, c);
+        for (int32_t j = 0; j <= q; ++j)
+          work[static_cast<std::size_t>(j)] = src.get(i, j, c);
         left.set(i, 0, c, work[0]);
         right.set(i, q, c, work[static_cast<std::size_t>(q)]);
         for (int32_t r = 1; r <= q; ++r) {
           for (int32_t j = 0; j <= q - r; ++j) {
-            work[static_cast<std::size_t>(j)] =
-                multiply(point(0.5), add(work[static_cast<std::size_t>(j)],
-                                         work[static_cast<std::size_t>(j + 1)]));
+            work[static_cast<std::size_t>(j)] = multiply(
+                point(0.5),
+                add(work[static_cast<std::size_t>(j)], work[static_cast<std::size_t>(j + 1)]));
           }
           left.set(i, r, c, work[0]);
           right.set(i, q - r, c, work[static_cast<std::size_t>(q - r)]);
@@ -817,9 +815,8 @@ bool iv_grid_diff_u(const IvGrid2D& src, const Interval& scale, IvGrid2D& out) {
   out.nu = src.nu - 1;
   out.nv = src.nv;
   out.ch = src.ch;
-  const std::size_t total =
-      static_cast<std::size_t>(out.nu) * static_cast<std::size_t>(out.nv) *
-      static_cast<std::size_t>(out.ch);
+  const std::size_t total = static_cast<std::size_t>(out.nu) * static_cast<std::size_t>(out.nv) *
+                            static_cast<std::size_t>(out.ch);
   out.lo.resize(total);
   out.hi.resize(total);
   for (int32_t i = 0; i < out.nu; ++i) {
@@ -839,9 +836,8 @@ bool iv_grid_diff_v(const IvGrid2D& src, const Interval& scale, IvGrid2D& out) {
   out.nu = src.nu;
   out.nv = src.nv - 1;
   out.ch = src.ch;
-  const std::size_t total =
-      static_cast<std::size_t>(out.nu) * static_cast<std::size_t>(out.nv) *
-      static_cast<std::size_t>(out.ch);
+  const std::size_t total = static_cast<std::size_t>(out.nu) * static_cast<std::size_t>(out.nv) *
+                            static_cast<std::size_t>(out.ch);
   out.lo.resize(total);
   out.hi.resize(total);
   for (int32_t i = 0; i < out.nu; ++i) {
@@ -860,9 +856,8 @@ bool iv_grid_mul(const IvGrid2D& a, const IvGrid2D& b, IvGrid2D& out) {
   out.nu = a.nu + b.nu - 1;
   out.nv = a.nv + b.nv - 1;
   out.ch = std::max(a.ch, b.ch);
-  const std::size_t total =
-      static_cast<std::size_t>(out.nu) * static_cast<std::size_t>(out.nv) *
-      static_cast<std::size_t>(out.ch);
+  const std::size_t total = static_cast<std::size_t>(out.nu) * static_cast<std::size_t>(out.nv) *
+                            static_cast<std::size_t>(out.ch);
   out.lo.resize(total);
   out.hi.resize(total);
   return iv_bernstein_mul_2d_impl(a.nu - 1, a.nv - 1, a.ch, a.lo.data(), a.hi.data(), b.nu - 1,
@@ -990,9 +985,8 @@ double rational_subpatch_corner_jacobian_min(const IvGrid2D& h, const IvGrid2D& 
   return best;
 }
 
-double rational_subpatch_jacobian_lb(const IvGrid2D& h, const IvGrid2D& w,
-                                     const Interval& du_scale, const Interval& dv_scale,
-                                     int& out_split_axis) {
+double rational_subpatch_jacobian_lb(const IvGrid2D& h, const IvGrid2D& w, const Interval& du_scale,
+                                     const Interval& dv_scale, int& out_split_axis) {
   out_split_axis = 0;
   const int32_t pu = h.nu - 1;
   const int32_t pv = h.nv - 1;
@@ -1050,10 +1044,10 @@ double rational_subpatch_jacobian_lb(const IvGrid2D& h, const IvGrid2D& w,
       return 0.0;
     }
   }
-  const double spread_u = std::max(
-      {iv_grid_axis_spread(nu_diff, 0), iv_grid_axis_spread(nv_diff, 0), iv_grid_axis_spread(w, 0)});
-  const double spread_v = std::max(
-      {iv_grid_axis_spread(nu_diff, 1), iv_grid_axis_spread(nv_diff, 1), iv_grid_axis_spread(w, 1)});
+  const double spread_u = std::max({iv_grid_axis_spread(nu_diff, 0),
+                                    iv_grid_axis_spread(nv_diff, 0), iv_grid_axis_spread(w, 0)});
+  const double spread_v = std::max({iv_grid_axis_spread(nu_diff, 1),
+                                    iv_grid_axis_spread(nv_diff, 1), iv_grid_axis_spread(w, 1)});
   out_split_axis = (spread_v > spread_u) ? 1 : 0;
 
   const IntervalVector n_box = cross(su_box, sv_box);
@@ -1105,9 +1099,8 @@ int32_t phx_mc_cad_certify_coedge_gaps_batch(const phx_mc_cad_coedge_gap_batch_r
       if (cn < 0 || cn >= n_nodes || pn < 0 || pn >= n_nodes || sn < 0 || sn >= n_nodes) {
         return PHX_MC_INVALID_ARGUMENT;
       }
-      if (geom.node(cn).inputs != 1 || geom.node(cn).outputs != 3 ||
-          geom.node(pn).inputs != 1 || geom.node(pn).outputs != 2 ||
-          geom.node(sn).inputs != 2 || geom.node(sn).outputs != 3) {
+      if (geom.node(cn).inputs != 1 || geom.node(cn).outputs != 3 || geom.node(pn).inputs != 1 ||
+          geom.node(pn).outputs != 2 || geom.node(sn).inputs != 2 || geom.node(sn).outputs != 3) {
         return PHX_MC_INVALID_ARGUMENT;
       }
       if (!std::isfinite(request->t_lo[i]) || !std::isfinite(request->t_hi[i]) ||
@@ -1151,16 +1144,15 @@ int32_t phx_mc_cad_certify_coedge_gaps_batch(const phx_mc_cad_coedge_gap_batch_r
 
     const std::size_t chunk_size =
         std::max<std::size_t>(1, static_cast<std::size_t>(count) / (workers * 4u + 1u));
-    return parallel_for(
-        static_cast<std::size_t>(count), ParallelRequest{chunk_size, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope local_mode;
-          if (!local_mode.established()) return PHX_MC_INTERNAL_ERROR;
-          for (std::size_t i = begin; i < end; ++i) {
-            run_one(static_cast<int64_t>(i), 1u);
-          }
-          return PHX_MC_OK;
-        });
+    return parallel_for(static_cast<std::size_t>(count), ParallelRequest{chunk_size, workers},
+                        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                          const GradualNearestScope local_mode;
+                          if (!local_mode.established()) return PHX_MC_INTERNAL_ERROR;
+                          for (std::size_t i = begin; i < end; ++i) {
+                            run_one(static_cast<int64_t>(i), 1u);
+                          }
+                          return PHX_MC_OK;
+                        });
   });
 }
 
@@ -1236,12 +1228,11 @@ int32_t phx_mc_cad_eval_bspline_batch(const phx_mc_cad_bspline_eval_request* req
       return PHX_MC_OK;
     }
     const std::size_t chunk_size = std::max<std::size_t>(64, n_pts / (workers * 4u + 1u));
-    return parallel_for(
-        n_pts, ParallelRequest{chunk_size, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          eval_range(begin, end);
-          return PHX_MC_OK;
-        });
+    return parallel_for(n_pts, ParallelRequest{chunk_size, workers},
+                        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                          eval_range(begin, end);
+                          return PHX_MC_OK;
+                        });
   });
 }
 
@@ -1280,10 +1271,9 @@ int32_t phx_mc_cad_invert_bspline_curve_batch(const phx_mc_cad_bspline_invert_re
     const double t_lo = request->t_lo;
     const double t_hi = request->t_hi;
     const int32_t max_iters = (request->max_newton_iters > 0) ? request->max_newton_iters : 64;
-    const int32_t base_samples =
-        (request->sample_count > 0)
-            ? request->sample_count
-            : std::max<int32_t>(65, static_cast<int32_t>(8 * nctrl + 1));
+    const int32_t base_samples = (request->sample_count > 0)
+                                     ? request->sample_count
+                                     : std::max<int32_t>(65, static_cast<int32_t>(8 * nctrl + 1));
 
     // Precompute sorted unique sample parameters (uniform grid + interior knot breaks) once.
     std::vector<double> grid_t;
@@ -1309,10 +1299,9 @@ int32_t phx_mc_cad_invert_bspline_curve_batch(const phx_mc_cad_bspline_invert_re
     const std::size_t n_grid = grid_t.size();
     std::vector<double> grid_pts(n_grid * static_cast<std::size_t>(dim));
     for (std::size_t s = 0; s < n_grid; ++s) {
-      eval_bspline_curve_single(dim, deg, nctrl, request->knots, request->control_points,
-                                request->weights, grid_t[s], 0,
-                                grid_pts.data() + s * static_cast<std::size_t>(dim), nullptr,
-                                nullptr);
+      eval_bspline_curve_single(
+          dim, deg, nctrl, request->knots, request->control_points, request->weights, grid_t[s], 0,
+          grid_pts.data() + s * static_cast<std::size_t>(dim), nullptr, nullptr);
     }
 
     auto invert_range = [&](std::size_t begin, std::size_t end) -> int32_t {
@@ -1434,7 +1423,8 @@ int32_t phx_mc_cad_invert_bspline_curve_batch(const phx_mc_cad_bspline_invert_re
           if (eval_bspline_curve_iv_span(dim, deg, request->knots, request->control_points,
                                          request->weights, span, global_t, global_t, 0,
                                          iv_c0.data(), nullptr, nullptr)) {
-            for (int32_t d = 0; d < dim; ++d) iv_res[d] = subtract(iv_c0[d], point(q[d]));
+            for (int32_t d = 0; d < dim; ++d)
+              iv_res[d] = subtract(iv_c0[d], point(q[d]));
             gap_ub = euclidean_norm_upper_nd(iv_res.data(), dim);
           }
           if (out_gap_upper != nullptr) out_gap_upper[qi] = gap_ub;
@@ -1447,8 +1437,7 @@ int32_t phx_mc_cad_invert_bspline_curve_batch(const phx_mc_cad_bspline_invert_re
               const double sp_lo = std::max(t_lo, request->knots[span]);
               const double sp_hi = std::min(t_hi, request->knots[span + 1]);
               if (sp_hi > sp_lo) {
-                const double base_h =
-                    std::max(1.0, std::max(std::fabs(global_t), t_hi - t_lo));
+                const double base_h = std::max(1.0, std::max(std::fabs(global_t), t_hi - t_lo));
                 const double radii[2] = {1e-9 * base_h, 1e-7 * base_h};
                 for (double rad : radii) {
                   const double a = std::max(sp_lo, global_t - rad);
@@ -1468,10 +1457,9 @@ int32_t phx_mc_cad_invert_bspline_curve_batch(const phx_mc_cad_bspline_invert_re
                   }
 
                   auto eval_gp = [&](double tv, Interval& out_gp) -> bool {
-                    if (!eval_bspline_curve_iv_span(dim, deg, request->knots,
-                                                    request->control_points, request->weights, span,
-                                                    tv, tv, 1, iv_ep0.data(), iv_ep1.data(),
-                                                    nullptr)) {
+                    if (!eval_bspline_curve_iv_span(
+                            dim, deg, request->knots, request->control_points, request->weights,
+                            span, tv, tv, 1, iv_ep0.data(), iv_ep1.data(), nullptr)) {
                       return false;
                     }
                     Interval acc = point(0.0);
@@ -1496,8 +1484,8 @@ int32_t phx_mc_cad_invert_bspline_curve_batch(const phx_mc_cad_bspline_invert_re
                       break;
                     }
                   } else if (a < global_t && global_t < b) {
-                    if (gpp.lower > 0.0 && eval_gp(a, gpa) && eval_gp(b, gpb) &&
-                        gpa.upper <= 0.0 && gpb.lower >= 0.0) {
+                    if (gpp.lower > 0.0 && eval_gp(a, gpa) && eval_gp(b, gpb) && gpa.upper <= 0.0 &&
+                        gpb.lower >= 0.0) {
                       cert = 1;
                       break;
                     }
@@ -1518,11 +1506,10 @@ int32_t phx_mc_cad_invert_bspline_curve_batch(const phx_mc_cad_bspline_invert_re
       return invert_range(0, n_targets);
     }
     const std::size_t chunk_size = std::max<std::size_t>(4, n_targets / (workers * 4u + 1u));
-    return parallel_for(
-        n_targets, ParallelRequest{chunk_size, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          return invert_range(begin, end);
-        });
+    return parallel_for(n_targets, ParallelRequest{chunk_size, workers},
+                        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                          return invert_range(begin, end);
+                        });
   });
 }
 
@@ -1596,7 +1583,8 @@ int32_t phx_mc_cad_certify_bernstein_jacobian_lb(
       }
     }
 
-    // Build homogeneous interval control grid (x*w, y*w, z*w, w) for rational or (x, y, z) for poly.
+    // Build homogeneous interval control grid (x*w, y*w, z*w, w) for rational or (x, y, z) for
+    // poly.
     const int32_t ch = is_poly ? 3 : 4;
     const int32_t nu0 = static_cast<int32_t>(request->num_u);
     const int32_t nv0 = static_cast<int32_t>(request->num_v);
@@ -1608,8 +1596,7 @@ int32_t phx_mc_cad_certify_bernstein_jacobian_lb(
                                  static_cast<std::size_t>(ch));
     for (int32_t i = 0; i < nu0; ++i) {
       for (int32_t j = 0; j < nv0; ++j) {
-        const std::size_t flat =
-            static_cast<std::size_t>(i) * static_cast<std::size_t>(nv0) + j;
+        const std::size_t flat = static_cast<std::size_t>(i) * static_cast<std::size_t>(nv0) + j;
         const std::size_t dst = flat * static_cast<std::size_t>(ch);
         if (is_poly) {
           for (int32_t c = 0; c < 3; ++c) {
@@ -1637,13 +1624,13 @@ int32_t phx_mc_cad_certify_bernstein_jacobian_lb(
                                  static_cast<std::size_t>(ch));
     for (int32_t i = 0; i < nu_ref; ++i) {
       for (int32_t j = 0; j < nv0; ++j) {
-        const std::size_t src =
-            (static_cast<std::size_t>(i) * static_cast<std::size_t>(nv0) + j) *
-            static_cast<std::size_t>(ch);
+        const std::size_t src = (static_cast<std::size_t>(i) * static_cast<std::size_t>(nv0) + j) *
+                                static_cast<std::size_t>(ch);
         const std::size_t dst =
             (static_cast<std::size_t>(j) * static_cast<std::size_t>(nu_ref) + i) *
             static_cast<std::size_t>(ch);
-        for (int32_t c = 0; c < ch; ++c) ctrl_v[dst + c] = ctrl_u[src + c];
+        for (int32_t c = 0; c < ch; ++c)
+          ctrl_v[dst + c] = ctrl_u[src + c];
       }
     }
     if (!refine_axis_to_bezier_iv(v_kn, ctrl_v, q, nu_ref * ch, dom_v0, dom_v1, v_spans,
@@ -1670,9 +1657,9 @@ int32_t phx_mc_cad_certify_bernstein_jacobian_lb(
     std::vector<std::array<double, 3>> span_lo(
         n_tasks, {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
                   std::numeric_limits<double>::infinity()});
-    std::vector<std::array<double, 3>> span_hi(
-        n_tasks, {-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
-                  -std::numeric_limits<double>::infinity()});
+    std::vector<std::array<double, 3>> span_hi(n_tasks, {-std::numeric_limits<double>::infinity(),
+                                                         -std::numeric_limits<double>::infinity(),
+                                                         -std::numeric_limits<double>::infinity()});
 
     auto process_span = [&](std::size_t tid) {
       const std::size_t su = tasks[tid].su;
@@ -1693,7 +1680,8 @@ int32_t phx_mc_cad_certify_bernstein_jacobian_lb(
       h_grid.nu = p + 1;
       h_grid.nv = q + 1;
       h_grid.ch = 3;
-      h_grid.lo.resize(static_cast<std::size_t>(h_grid.nu) * static_cast<std::size_t>(h_grid.nv) * 3u);
+      h_grid.lo.resize(static_cast<std::size_t>(h_grid.nu) * static_cast<std::size_t>(h_grid.nv) *
+                       3u);
       h_grid.hi.resize(h_grid.lo.size());
 
       IvGrid2D w_grid;
@@ -1711,7 +1699,8 @@ int32_t phx_mc_cad_certify_bernstein_jacobian_lb(
               (static_cast<std::size_t>(j0 + j) * static_cast<std::size_t>(nu_ref) +
                static_cast<std::size_t>(i0 + i)) *
               static_cast<std::size_t>(ch);
-          for (int32_t c = 0; c < 3; ++c) h_grid.set(i, j, c, ctrl_v[src + c]);
+          for (int32_t c = 0; c < 3; ++c)
+            h_grid.set(i, j, c, ctrl_v[src + c]);
           if (!is_poly) {
             const Interval wv = ctrl_v[src + 3];
             w_grid.set(i, j, 0, wv);
@@ -1828,17 +1817,19 @@ int32_t phx_mc_cad_certify_bernstein_jacobian_lb(
 
     const uint32_t workers = static_cast<uint32_t>(std::max<int32_t>(1, request->parallelism));
     if (workers <= 1u || n_tasks <= 1u) {
-      for (std::size_t tid = 0; tid < n_tasks; ++tid) process_span(tid);
+      for (std::size_t tid = 0; tid < n_tasks; ++tid)
+        process_span(tid);
     } else {
       const std::size_t chunk_size = std::max<std::size_t>(1, n_tasks / (workers * 4u + 1u));
-      const int32_t rc = parallel_for(
-          n_tasks, ParallelRequest{chunk_size, workers},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-            const GradualNearestScope local_mode;
-            if (!local_mode.established()) return PHX_MC_INTERNAL_ERROR;
-            for (std::size_t tid = begin; tid < end; ++tid) process_span(tid);
-            return PHX_MC_OK;
-          });
+      const int32_t rc =
+          parallel_for(n_tasks, ParallelRequest{chunk_size, workers},
+                       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                         const GradualNearestScope local_mode;
+                         if (!local_mode.established()) return PHX_MC_INTERNAL_ERROR;
+                         for (std::size_t tid = begin; tid < end; ++tid)
+                           process_span(tid);
+                         return PHX_MC_OK;
+                       });
       if (rc != PHX_MC_OK) return rc;
     }
 

@@ -64,7 +64,8 @@ void bucket_faces(const std::vector<Tetrahedron>& tets, std::size_t cell_count,
       ++bucket[static_cast<std::size_t>(smallest) + 1];
     }
   }
-  for (std::size_t vertex = 0; vertex < vertex_count; ++vertex) bucket[vertex + 1] += bucket[vertex];
+  for (std::size_t vertex = 0; vertex < vertex_count; ++vertex)
+    bucket[vertex + 1] += bucket[vertex];
   std::vector<std::uint32_t> cursor(bucket.begin(), bucket.end() - 1);
   records.resize(4 * cell_count);
   std::int32_t key[3];
@@ -109,8 +110,7 @@ void bucket_faces(const std::vector<Tetrahedron>& tets, std::size_t cell_count,
 // the boundary edges: a ghost face over the directed edge (x, y) meets the
 // pending ghost face over (y, x), in ghost order. False when a directed edge
 // repeats while pending or a ghost face stays unmatched.
-bool link_ghosts(std::vector<Tetrahedron>& tets, std::size_t cell_count,
-                 std::size_t vertex_count) {
+bool link_ghosts(std::vector<Tetrahedron>& tets, std::size_t cell_count, std::size_t vertex_count) {
   struct EdgeRecord {
     std::int32_t high;
     std::int32_t ghost;
@@ -131,16 +131,16 @@ bool link_ghosts(std::vector<Tetrahedron>& tets, std::size_t cell_count,
       ++bucket[static_cast<std::size_t>(std::min(edge[0], edge[1])) + 1];
     }
   }
-  for (std::size_t vertex = 0; vertex < vertex_count; ++vertex) bucket[vertex + 1] += bucket[vertex];
+  for (std::size_t vertex = 0; vertex < vertex_count; ++vertex)
+    bucket[vertex + 1] += bucket[vertex];
   std::vector<std::uint32_t> cursor(bucket.begin(), bucket.end() - 1);
   std::vector<EdgeRecord> records(3 * (tets.size() - cell_count));
   for (std::size_t ghost = cell_count; ghost < tets.size(); ++ghost) {
     for (int slot = 1; slot < 4; ++slot) {
       edge_of(ghost, slot, edge);
       const bool forward = edge[0] < edge[1];
-      records[cursor[static_cast<std::size_t>(forward ? edge[0] : edge[1])]++] =
-          EdgeRecord{forward ? edge[1] : edge[0], static_cast<std::int32_t>(ghost), slot,
-                     forward ? 1 : 0};
+      records[cursor[static_cast<std::size_t>(forward ? edge[0] : edge[1])]++] = EdgeRecord{
+          forward ? edge[1] : edge[0], static_cast<std::int32_t>(ghost), slot, forward ? 1 : 0};
     }
   }
   for (std::size_t vertex = 0; vertex < vertex_count; ++vertex) {
@@ -180,9 +180,9 @@ using FaceSlot = std::pair<std::int32_t, int>;
 // faces in face key order (the ghost order), `face_cells` each constrained
 // face row's first occurrence in (cell, slot) order; every boundary face is
 // a constrained one and none is constrained twice.
-int32_t pair_faces(std::vector<Tetrahedron>& tets, std::size_t cell_count,
-                   std::size_t vertex_count, std::span<const std::int32_t> faces,
-                   std::vector<FaceSlot>& boundary, std::vector<FaceSlot>& face_cells) {
+int32_t pair_faces(std::vector<Tetrahedron>& tets, std::size_t cell_count, std::size_t vertex_count,
+                   std::span<const std::int32_t> faces, std::vector<FaceSlot>& boundary,
+                   std::vector<FaceSlot>& face_cells) {
   // Cell faces bucketed by their smallest vertex, each bucket sorted by the
   // other two vertices, then by occurrence (cell row, face slot): a face is a
   // run of equal keys, its first record its first occurrence.
@@ -195,8 +195,7 @@ int32_t pair_faces(std::vector<Tetrahedron>& tets, std::size_t cell_count,
     const std::uint32_t end = bucket[vertex + 1];
     while (row < end) {
       std::uint32_t last = row + 1;
-      while (last < end && records[last].b == records[row].b &&
-             records[last].c == records[row].c) {
+      while (last < end && records[last].b == records[row].b && records[last].c == records[row].c) {
         ++last;
       }
       if (last - row > 2) return PHX_MC_INVALID_INPUT;
@@ -222,10 +221,10 @@ int32_t pair_faces(std::vector<Tetrahedron>& tets, std::size_t cell_count,
     if (key[0] < 0 || static_cast<std::size_t>(key[2]) >= vertex_count) return PHX_MC_INVALID_INPUT;
     const auto begin = records.begin() + bucket[static_cast<std::size_t>(key[0])];
     const auto end = records.begin() + bucket[static_cast<std::size_t>(key[0]) + 1];
-    const auto found = std::lower_bound(begin, end, key, [](const FaceRecord& record,
-                                                            const std::int32_t* wanted) {
-      return record.b < wanted[1] || (record.b == wanted[1] && record.c < wanted[2]);
-    });
+    const auto found =
+        std::lower_bound(begin, end, key, [](const FaceRecord& record, const std::int32_t* wanted) {
+          return record.b < wanted[1] || (record.b == wanted[1] && record.c < wanted[2]);
+        });
     if (found == end || found->b != key[1] || found->c != key[2]) return PHX_MC_INVALID_INPUT;
     const std::size_t record = static_cast<std::size_t>(found - records.begin());
     if (claimed[record] != 0) return PHX_MC_INVALID_INPUT;
@@ -247,8 +246,8 @@ int32_t pair_faces(std::vector<Tetrahedron>& tets, std::size_t cell_count,
 // cells around its smallest vertex.
 int32_t adopt_adjacency(std::vector<Tetrahedron>& tets, std::size_t cell_count,
                         std::size_t vertex_count, std::span<const std::int32_t> faces,
-                        std::span<const std::int32_t> neighbors,
-                        std::vector<FaceSlot>& boundary, std::vector<FaceSlot>& face_cells) {
+                        std::span<const std::int32_t> neighbors, std::vector<FaceSlot>& boundary,
+                        std::vector<FaceSlot>& face_cells) {
   if (neighbors.size() != 4 * cell_count) return PHX_MC_INVALID_ARGUMENT;
   // The boundary faces keyed by their sorted vertices, bucketed by the
   // smallest one (a counting sort) and ordered by the other two within it:
@@ -279,7 +278,8 @@ int32_t adopt_adjacency(std::vector<Tetrahedron>& tets, std::size_t cell_count,
     }
   }
   if (pending.empty()) return PHX_MC_INVALID_INPUT;
-  for (std::size_t vertex = 0; vertex < vertex_count; ++vertex) bucket[vertex + 1] += bucket[vertex];
+  for (std::size_t vertex = 0; vertex < vertex_count; ++vertex)
+    bucket[vertex + 1] += bucket[vertex];
   std::vector<BoundaryFace> keyed(pending.size());
   {
     std::vector<std::uint32_t> cursor(bucket.begin(), bucket.end() - 1);
@@ -333,10 +333,12 @@ int32_t adopt_adjacency(std::vector<Tetrahedron>& tets, std::size_t cell_count,
   }
   for (std::size_t cell = 0; cell < cell_count; ++cell) {
     for (std::int32_t vertex : tets[cell].v) {
-      if (wanted[static_cast<std::size_t>(vertex)] != 0) ++starts[static_cast<std::size_t>(vertex) + 1];
+      if (wanted[static_cast<std::size_t>(vertex)] != 0)
+        ++starts[static_cast<std::size_t>(vertex) + 1];
     }
   }
-  for (std::size_t vertex = 0; vertex < vertex_count; ++vertex) starts[vertex + 1] += starts[vertex];
+  for (std::size_t vertex = 0; vertex < vertex_count; ++vertex)
+    starts[vertex + 1] += starts[vertex];
   std::vector<std::uint32_t> around(starts.back());
   {
     std::vector<std::uint32_t> cursor(starts.begin(), starts.end() - 1);
@@ -411,7 +413,6 @@ std::uint64_t edge_key(std::int32_t a, std::int32_t b) {
   return (static_cast<std::uint64_t>(low) << 32) | high;
 }
 
-
 }  // namespace
 
 int32_t TetMesh::set_affine_metric(std::span<const double> linear) {
@@ -427,11 +428,11 @@ int32_t TetMesh::set_affine_metric(std::span<const double> linear) {
   const double a = next[0], b = next[1], c = next[2];
   const double d = next[3], e = next[4], f = next[5];
   const double g = next[6], h = next[7], i = next[8];
-  const double det = a*(e*i-f*h) - b*(d*i-f*g) + c*(d*h-e*g);
+  const double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
   if (det == 0 || !std::isfinite(det)) return PHX_MC_INVALID_ARGUMENT;
-  const std::array<double, 9> adj{
-      e*i-f*h, c*h-b*i, b*f-c*e, f*g-d*i, a*i-c*g,
-      c*d-a*f, d*h-e*g, b*g-a*h, a*e-b*d};
+  const std::array<double, 9> adj{e * i - f * h, c * h - b * i, b * f - c * e,
+                                  f * g - d * i, a * i - c * g, c * d - a * f,
+                                  d * h - e * g, b * g - a * h, a * e - b * d};
   std::array<double, 9> inverse;
   for (std::size_t k = 0; k < 9; ++k) {
     inverse[k] = adj[k] / det;
@@ -447,16 +448,13 @@ int32_t TetMesh::set_affine_metric(std::span<const double> linear) {
   return PHX_MC_OK;
 }
 
-int32_t TetMesh::build(std::span<const double> points,
-                       std::span<const std::int32_t> tetrahedra,
-                       std::span<const std::int32_t> regions,
-                       std::span<const std::int32_t> faces,
+int32_t TetMesh::build(std::span<const double> points, std::span<const std::int32_t> tetrahedra,
+                       std::span<const std::int32_t> regions, std::span<const std::int32_t> faces,
                        std::span<const std::int32_t> face_sources,
                        std::span<const std::int8_t> face_orientations,
                        std::span<const std::int32_t> segments,
                        std::span<const std::int32_t> segment_sources,
-                       std::span<const double> protection_radii,
-                       const SourceComplexView* source,
+                       std::span<const double> protection_radii, const SourceComplexView* source,
                        std::span<const std::int8_t> protected_vertices,
                        const RecoveredTopology* recovered) {
   clear_implicit_facet_refusal();
@@ -475,8 +473,8 @@ int32_t TetMesh::build(std::span<const double> points,
     staged.frame_id_ = frame_id_;
     staged.pending_implicit_source_ = pending_implicit_source_;
     const std::int32_t status = staged.build_state(
-        points, tetrahedra, regions, faces, face_sources, face_orientations,
-        segments, segment_sources, protection_radii, source, protected_vertices, recovered);
+        points, tetrahedra, regions, faces, face_sources, face_orientations, segments,
+        segment_sources, protection_radii, source, protected_vertices, recovered);
     if (status != PHX_MC_OK) {
       plane_refusal_ = staged.plane_refusal_;
       return status;
@@ -484,10 +482,10 @@ int32_t TetMesh::build(std::span<const double> points,
     staged.generation_ = 0;
     // The flip test reads the mesh metric; the recovery's proof holds under
     // the identity metric only.
-    staged.delaunay_generation_ = recovered != nullptr && recovered->delaunay &&
-                                          !staged.metric_active_
-                                      ? 0
-                                      : std::numeric_limits<std::uint64_t>::max();
+    staged.delaunay_generation_ =
+        recovered != nullptr && recovered->delaunay && !staged.metric_active_
+            ? 0
+            : std::numeric_limits<std::uint64_t>::max();
     if (staged.delaunay_generation_ == 0 && staged.policy_ == BoundaryPolicy::kFixed) {
       staged.initial_preseeded_radius_ = recovered->preseeded_radius;
     }
@@ -501,21 +499,15 @@ int32_t TetMesh::build(std::span<const double> points,
   }
 }
 
-int32_t TetMesh::build_state(std::span<const double> points,
-                             std::span<const std::int32_t> tetrahedra,
-                             std::span<const std::int32_t> regions,
-                             std::span<const std::int32_t> faces,
-                             std::span<const std::int32_t> face_sources,
-                             std::span<const std::int8_t> face_orientations,
-                             std::span<const std::int32_t> segments,
-                             std::span<const std::int32_t> segment_sources,
-                             std::span<const double> protection_radii,
-                             const SourceComplexView* source,
-                             std::span<const std::int8_t> protected_vertices,
-                             const RecoveredTopology* recovered) {
+int32_t TetMesh::build_state(
+    std::span<const double> points, std::span<const std::int32_t> tetrahedra,
+    std::span<const std::int32_t> regions, std::span<const std::int32_t> faces,
+    std::span<const std::int32_t> face_sources, std::span<const std::int8_t> face_orientations,
+    std::span<const std::int32_t> segments, std::span<const std::int32_t> segment_sources,
+    std::span<const double> protection_radii, const SourceComplexView* source,
+    std::span<const std::int8_t> protected_vertices, const RecoveredTopology* recovered) {
   if (points.empty() || points.size() % 3 != 0 || tetrahedra.empty() ||
-      tetrahedra.size() % 4 != 0 || faces.size() % 3 != 0 ||
-      segments.size() % 2 != 0 ||
+      tetrahedra.size() % 4 != 0 || faces.size() % 3 != 0 || segments.size() % 2 != 0 ||
       (recovered != nullptr && recovered->self_covered && source != nullptr)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -537,8 +529,8 @@ int32_t TetMesh::build_state(std::span<const double> points,
       cell_count > std::numeric_limits<std::uint32_t>::max() / 4) {
     return PHX_MC_INDEX_RANGE_ERROR;
   }
-  const std::int32_t coordinate_status = validate_points(
-      points.data(), static_cast<std::int64_t>(vertex_count), 3, nullptr);
+  const std::int32_t coordinate_status =
+      validate_points(points.data(), static_cast<std::int64_t>(vertex_count), 3, nullptr);
   if (coordinate_status != PHX_MC_OK) return coordinate_status;
 
   points_.assign(points.begin(), points.end());
@@ -587,7 +579,8 @@ int32_t TetMesh::build_state(std::span<const double> points,
         source->face_group_rows.size() != source->faces.size() / 3 ||
         source->segment_group_rows.size() != source->segments.size() / 2 ||
         (!source->face_ids.empty() && source->face_ids.size() != source->faces.size() / 3) ||
-        (!source->segment_ids.empty() && source->segment_ids.size() != source->segments.size() / 2) ||
+        (!source->segment_ids.empty() &&
+         source->segment_ids.size() != source->segments.size() / 2) ||
         (!source->face_tolerances.empty() &&
          source->face_tolerances.size() != source->faces.size() / 3) ||
         (!source->segment_tolerances.empty() &&
@@ -615,7 +608,8 @@ int32_t TetMesh::build_state(std::span<const double> points,
     source_segment_groups_.assign(source->segment_group_rows.begin(),
                                   source->segment_group_rows.end());
     if (source->segment_ids.empty()) {
-      source_segment_ids_.assign(source->segment_group_rows.begin(), source->segment_group_rows.end());
+      source_segment_ids_.assign(source->segment_group_rows.begin(),
+                                 source->segment_group_rows.end());
     } else {
       source_segment_ids_.assign(source->segment_ids.begin(), source->segment_ids.end());
     }
@@ -661,9 +655,8 @@ int32_t TetMesh::build_state(std::span<const double> points,
   }
   for (std::size_t row = 0; row < face_count; ++row) {
     const std::int32_t source_group = face_sources[row];
-    if (source_group < 0 ||
-        (!face_orientations.empty() && face_orientations[row] != 1 &&
-         face_orientations[row] != -1)) {
+    if (source_group < 0 || (!face_orientations.empty() && face_orientations[row] != 1 &&
+                             face_orientations[row] != -1)) {
       return PHX_MC_INVALID_INPUT;
     }
   }
@@ -705,8 +698,8 @@ int32_t TetMesh::build_state(std::span<const double> points,
       corner_witnesses[corner] = &witnesses_[static_cast<std::size_t>(vertices[corner])];
     }
     if (!oriented && !carriers_positive(corners, corner_witnesses)) return PHX_MC_INVALID_INPUT;
-    complex_.tets[row] = Tetrahedron{{vertices[0], vertices[1], vertices[2], vertices[3]},
-                                     {-1, -1, -1, -1}, 0, 0};
+    complex_.tets[row] =
+        Tetrahedron{{vertices[0], vertices[1], vertices[2], vertices[3]}, {-1, -1, -1, -1}, 0, 0};
     cell_ids_[row] = static_cast<std::uint64_t>(row);
   }
   complex_.finite_count = static_cast<std::int64_t>(cell_count);
@@ -719,8 +712,7 @@ int32_t TetMesh::build_state(std::span<const double> points,
       adopted
           ? adopt_adjacency(complex_.tets, cell_count, vertex_count, faces, recovered->neighbors,
                             boundary_faces, face_cells)
-          : pair_faces(complex_.tets, cell_count, vertex_count, faces, boundary_faces,
-                       face_cells);
+          : pair_faces(complex_.tets, cell_count, vertex_count, faces, boundary_faces, face_cells);
   if (paired != PHX_MC_OK) return paired;
   facets_.reserve(face_count);
   facet_index_.reserve(face_count);
@@ -736,7 +728,8 @@ int32_t TetMesh::build_state(std::span<const double> points,
     const std::int8_t orientation = face_orientations.empty() ? 1 : face_orientations[row];
     TetSnapshotFacet face;
     face.id = next_facet_id_++;
-    for (int k = 0; k < 3; ++k) face.vertices[k] = static_cast<std::uint64_t>(vertices[k]);
+    for (int k = 0; k < 3; ++k)
+      face.vertices[k] = static_cast<std::uint64_t>(vertices[k]);
     facet_index_.mark_used(face.id);
     face.source = face_sources[row];
     face.orientation = orientation;
@@ -824,9 +817,8 @@ int32_t TetMesh::build_state(std::span<const double> points,
     Tetrahedron& cell = complex_.tets[static_cast<std::size_t>(owner)];
     std::int32_t oriented[3];
     oriented_facet(cell.v, slot, oriented);
-    complex_.tets[static_cast<std::size_t>(ghost_slot)] =
-        Tetrahedron{{kGhostVertex, oriented[0], oriented[1], oriented[2]},
-                    {owner, -1, -1, -1}, 0, 0};
+    complex_.tets[static_cast<std::size_t>(ghost_slot)] = Tetrahedron{
+        {kGhostVertex, oriented[0], oriented[1], oriented[2]}, {owner, -1, -1, -1}, 0, 0};
     cell.n[slot] = ghost_slot;
   }
   cell_ids_.resize(complex_.tets.size(), std::numeric_limits<std::uint64_t>::max());
@@ -838,8 +830,7 @@ int32_t TetMesh::build_state(std::span<const double> points,
     }
   }
   for (std::size_t row = 0; row < face_count; ++row) {
-    complex_.set_facet_constraint(face_cells[row].first, face_cells[row].second,
-                                  face_sources[row]);
+    complex_.set_facet_constraint(face_cells[row].first, face_cells[row].second, face_sources[row]);
   }
   if (pending_implicit_source_) {
     auto pending = std::move(pending_implicit_source_);
@@ -851,9 +842,9 @@ int32_t TetMesh::build_state(std::span<const double> points,
   // admitted on it; the first that is not (facet order, then corner order)
   // refuses the declaration with its record as evidence.
   for (std::size_t row = 0; row < face_count; ++row) {
-    if (implicit_source_ &&
-        std::binary_search(implicit_source_->groups.begin(), implicit_source_->groups.end(),
-                           facets_[row].source)) continue;
+    if (implicit_source_ && std::binary_search(implicit_source_->groups.begin(),
+                                               implicit_source_->groups.end(), facets_[row].source))
+      continue;
     const auto group = declared_groups_.find(facets_[row].source);
     if (group == declared_groups_.end()) continue;
     const std::int32_t plane_row = group->second.rows.front();
@@ -903,9 +894,8 @@ bool TetMesh::constraints_covered() const {
   std::sort(grouped.begin(), grouped.end());
   using GroupRows = std::span<const std::pair<std::int32_t, std::uint32_t>>;
   const auto implicit_group = [&](std::int32_t source) {
-    return implicit_source_ &&
-           std::binary_search(implicit_source_->groups.begin(), implicit_source_->groups.end(),
-                              source);
+    return implicit_source_ && std::binary_search(implicit_source_->groups.begin(),
+                                                  implicit_source_->groups.end(), source);
   };
   const auto prepare_group = [&](GroupRows rows, PreparedFacetGroup& group) {
     const std::int32_t source = rows.front().first;
@@ -926,10 +916,10 @@ bool TetMesh::constraints_covered() const {
       group.primitives.push_back({face[0], face[1], face[2], static_cast<std::int32_t>(row)});
       group.indices.push_back(static_cast<std::int32_t>(group.indices.size()));
       if (!implicit) {
-        group.bounds.push_back(facet_bounds(
-            source_points_.data() + 3 * static_cast<std::size_t>(face[0]),
-            source_points_.data() + 3 * static_cast<std::size_t>(face[1]),
-            source_points_.data() + 3 * static_cast<std::size_t>(face[2])));
+        group.bounds.push_back(
+            facet_bounds(source_points_.data() + 3 * static_cast<std::size_t>(face[0]),
+                         source_points_.data() + 3 * static_cast<std::size_t>(face[1]),
+                         source_points_.data() + 3 * static_cast<std::size_t>(face[2])));
       }
     }
     if (!implicit) {
@@ -944,10 +934,11 @@ bool TetMesh::constraints_covered() const {
   std::size_t prepared_count = 0;
   for (std::size_t at = 0; at < grouped.size();) {
     std::size_t end = at + 1;
-    while (end < grouped.size() && grouped[end].first == grouped[at].first) ++end;
+    while (end < grouped.size() && grouped[end].first == grouped[at].first)
+      ++end;
     const std::int32_t source = grouped[at].first;
-    const bool scratch = end - at == 1 && !implicit_group(source) &&
-                         !declared_groups_.contains(source);
+    const bool scratch =
+        end - at == 1 && !implicit_group(source) && !declared_groups_.contains(source);
     group_ids.push_back(source);
     group_starts.push_back(static_cast<std::uint32_t>(at));
     group_prepared.push_back(scratch ? -1 : static_cast<std::int32_t>(prepared_count++));
@@ -1005,9 +996,8 @@ bool TetMesh::constraints_covered() const {
     candidate.vertices = segment.vertices;
     candidate.source = segment.source;
     candidate.protected_segment = segment.protected_segment;
-    const auto begin = std::lower_bound(
-        segment_grouped.begin(), segment_grouped.end(),
-        std::pair<std::int32_t, std::uint32_t>{segment.source, 0U});
+    const auto begin = std::lower_bound(segment_grouped.begin(), segment_grouped.end(),
+                                        std::pair<std::int32_t, std::uint32_t>{segment.source, 0U});
     segment_rows.clear();
     for (auto entry = begin; entry != segment_grouped.end() && entry->first == segment.source;
          ++entry) {
@@ -1021,7 +1011,8 @@ bool TetMesh::constraints_covered() const {
 int32_t TetMesh::install_vertex_sizes(std::span<const double> sizes) {
   if (sizes.empty()) return PHX_MC_OK;
   std::size_t live = 0;
-  for (std::uint8_t flag : vertex_live_) live += flag != 0;
+  for (std::uint8_t flag : vertex_live_)
+    live += flag != 0;
   if (sizes.size() != live) return PHX_MC_INVALID_ARGUMENT;
   for (double size : sizes) {
     if (!std::isfinite(size) || size < 0.0) return PHX_MC_INVALID_INPUT;
@@ -1168,8 +1159,7 @@ void TetMesh::swap_state(TetMesh& other) noexcept {
 
 bool TetMesh::audit_state() const {
   if (!complex_.audit() || points_.size() != 3 * vertex_ids_.size() ||
-      vertex_live_.size() != vertex_ids_.size() ||
-      vertex_dimension_.size() != vertex_ids_.size() ||
+      vertex_live_.size() != vertex_ids_.size() || vertex_dimension_.size() != vertex_ids_.size() ||
       protection_radii_.size() != vertex_ids_.size() ||
       protected_vertices_.size() != vertex_ids_.size() ||
       vertex_has_edge_parameter_.size() != vertex_ids_.size() ||
@@ -1185,13 +1175,15 @@ bool TetMesh::audit_state() const {
       source_segment_tolerances_.size() != source_segments_.size() / 2 ||
       source_face_planes_.size() != 3 * source_faces_.size() ||
       source_face_plane_tolerances_.size() != source_faces_.size() / 3 ||
-      !std::all_of(vertex_ancestry_.begin(), vertex_ancestry_.end(), [&](const auto& item) {
-        if (!vertex_index_.used(item.first) || item.second.empty()) return false;
-        return std::all_of(item.second.begin(), item.second.end(), [&](const TetVertexAncestry& ancestor) {
-          return vertex_index_.used(ancestor.source_vertex_id) &&
-                 std::isfinite(ancestor.weight);
-        });
-      }) ||
+      !std::all_of(vertex_ancestry_.begin(), vertex_ancestry_.end(),
+                   [&](const auto& item) {
+                     if (!vertex_index_.used(item.first) || item.second.empty()) return false;
+                     return std::all_of(item.second.begin(), item.second.end(),
+                                        [&](const TetVertexAncestry& ancestor) {
+                                          return vertex_index_.used(ancestor.source_vertex_id) &&
+                                                 std::isfinite(ancestor.weight);
+                                        });
+                   }) ||
       !std::all_of(cell_ancestry_.begin(), cell_ancestry_.end(), [&](const auto& item) {
         if (!cell_index_.used(item.first) || !item.second.ancestor_cell_ids ||
             item.second.edit_kind < 0 ||
@@ -1199,17 +1191,15 @@ bool TetMesh::audit_state() const {
           return false;
         }
         return std::all_of(item.second.ancestor_cell_ids->begin(),
-                           item.second.ancestor_cell_ids->end(), [&](std::uint64_t ancestor) {
-          return cell_index_.used(ancestor);
-        });
+                           item.second.ancestor_cell_ids->end(),
+                           [&](std::uint64_t ancestor) { return cell_index_.used(ancestor); });
       })) {
     return false;
   }
   if (const auto& block = cell_ancestry_block_) {
     if (block->offsets.size() < 2 || block->offsets.front() != 0 ||
         block->offsets.back() != block->ancestor_ids.size() ||
-        !std::is_sorted(block->offsets.begin(), block->offsets.end()) ||
-        block->edit_kind < 0 ||
+        !std::is_sorted(block->offsets.begin(), block->offsets.end()) || block->edit_kind < 0 ||
         block->edit_kind > static_cast<std::int32_t>(TetEditKind::kRetriangulate) ||
         block->size() > std::numeric_limits<std::uint64_t>::max() - block->first_id) {
       return false;
@@ -1244,7 +1234,8 @@ bool TetMesh::audit_state() const {
   }
   for (const TetSnapshotFacet& facet : facets_) {
     if (!facet_index_.used(facet.id)) return false;
-    for (std::uint64_t vertex : facet.vertices) if (vertex_slot(vertex) < 0) return false;
+    for (std::uint64_t vertex : facet.vertices)
+      if (vertex_slot(vertex) < 0) return false;
   }
   for (const TetSnapshotSegment& segment : segments_) {
     if (!segment_index_.used(segment.id)) return false;

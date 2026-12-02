@@ -86,7 +86,8 @@ inline bool compute_ssi_tangent(const CadGeometry& geom, int32_t s1, int32_t s2,
                                 double t3_out[3], double dq_out[4], double tc_eps = 1e-13) {
   double j1[9], j2[9];
   if (!geom.jets(s1, q, 1, j1, ws) || !geom.jets(s2, q + 2, 1, j2, ws)) return false;
-  for (int c = 0; c < 3; ++c) point_out[c] = 0.5 * (j1[c] + j2[c]);
+  for (int c = 0; c < 3; ++c)
+    point_out[c] = 0.5 * (j1[c] + j2[c]);
   double m1[3], m2[3], n1[3], n2[3], tc[3];
   cross3(j1 + 3, j1 + 6, m1);
   cross3(j2 + 3, j2 + 6, m2);
@@ -95,7 +96,8 @@ inline bool compute_ssi_tangent(const CadGeometry& geom, int32_t s1, int32_t s2,
   const double tc_len = norm3(tc);
   if (!(tc_len > tc_eps) || !std::isfinite(tc_len)) return false;
   const double sgn = tangent_sign >= 0 ? 1.0 : -1.0;
-  for (int c = 0; c < 3; ++c) t3_out[c] = sgn * tc[c] / tc_len;
+  for (int c = 0; c < 3; ++c)
+    t3_out[c] = sgn * tc[c] / tc_len;
   const auto project_uv = [&](const double* jet, double uv[2]) -> bool {
     const double *su = jet + 3, *sv = jet + 6;
     const double a[4] = {dot3(su, su), dot3(su, sv), dot3(su, sv), dot3(sv, sv)};

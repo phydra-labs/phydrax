@@ -182,8 +182,8 @@ void for_each_input(Visit visit) {
   for (const double degrees : {5.0, 12.0, 18.0, 20.7, 25.0, 30.0, 33.8, 45.0, 60.0, 90.0}) {
     visit(0, degrees * (3.14159265358979323846 / 180.0), 0.0);
   }
-  for (const double value : {-1.0, -0.999, -0.5, -0x1p-30, 0.0, 0x1p-30, 0.25, 0.5, 0.7071067811865476,
-                             0.999, 0.9999999999999999, 1.0}) {
+  for (const double value : {-1.0, -0.999, -0.5, -0x1p-30, 0.0, 0x1p-30, 0.25, 0.5,
+                             0.7071067811865476, 0.999, 0.9999999999999999, 1.0}) {
     visit(1, value, 0.0);
     visit(2, value, 0.0);
   }
@@ -214,9 +214,10 @@ void for_each_input(Visit visit) {
 }
 
 void emit() {
-  std::printf("// Bit vectors of angle.hpp, written by `test_angle --emit`: the function\n"
-              "// (0 sine, 1 arcsine, 2 arccosine, 3 between), its arguments and its value\n"
-              "// as IEEE 754 binary64 bit patterns.\n");
+  std::printf(
+      "// Bit vectors of angle.hpp, written by `test_angle --emit`: the function\n"
+      "// (0 sine, 1 arcsine, 2 arccosine, 3 between), its arguments and its value\n"
+      "// as IEEE 754 binary64 bit patterns.\n");
   for_each_input([](int function, double first, double second) {
     std::printf("{%d, 0x%016" PRIx64 ", 0x%016" PRIx64 ", 0x%016" PRIx64 "},\n", function,
                 bits(first), bits(second), bits(evaluate(function, first, second)));
@@ -230,8 +231,8 @@ void vectors() {
     const std::uint64_t result = bits(evaluate(function, first, second));
     const bool known = row < std::size(kVectors);
     const bool same = known && kVectors[row].function == function &&
-                      kVectors[row].first == bits(first) &&
-                      kVectors[row].second == bits(second) && kVectors[row].result == result;
+                      kVectors[row].first == bits(first) && kVectors[row].second == bits(second) &&
+                      kVectors[row].result == result;
     PHX_CHECK(same);
     if (!same && known && reported++ < 8) {
       std::fprintf(stderr, "  row %zu function %d: 0x%016" PRIx64 " (recorded 0x%016" PRIx64 ")\n",
@@ -258,8 +259,7 @@ void entries() {
   PHX_CHECK(phx_mc_angle_cosine(count, first.data(), cosine.data()) == PHX_MC_OK);
   PHX_CHECK(phx_mc_angle_arcsine(count, first.data(), arcsine.data()) == PHX_MC_OK);
   PHX_CHECK(phx_mc_angle_arccosine(count, first.data(), arccosine.data()) == PHX_MC_OK);
-  PHX_CHECK(phx_mc_angle_between(count, first.data(), second.data(), between.data()) ==
-            PHX_MC_OK);
+  PHX_CHECK(phx_mc_angle_between(count, first.data(), second.data(), between.data()) == PHX_MC_OK);
   for (std::size_t row = 0; row < first.size(); ++row) {
     // NaN results compare by their bits as well: every NaN here is the quiet one.
     PHX_CHECK(bits(sine[row]) == bits(angle::sine(first[row])));
@@ -273,9 +273,10 @@ void entries() {
   // ordinate's sign, so the bit vectors of `between` hold it; zeros follow
   // IEEE 754.
   std::vector<double> signed_angle(first.size()), negated(first.size());
-  for (std::size_t row = 0; row < first.size(); ++row) negated[row] = -first[row];
-  PHX_CHECK(phx_mc_angle_arctangent2(count, negated.data(), second.data(),
-                                     signed_angle.data()) == PHX_MC_OK);
+  for (std::size_t row = 0; row < first.size(); ++row)
+    negated[row] = -first[row];
+  PHX_CHECK(phx_mc_angle_arctangent2(count, negated.data(), second.data(), signed_angle.data()) ==
+            PHX_MC_OK);
   for (std::size_t row = 0; row < first.size(); ++row) {
     const bool valid = std::isfinite(first[row]) && std::isfinite(second[row]);
     const double magnitude = std::fabs(first[row]);

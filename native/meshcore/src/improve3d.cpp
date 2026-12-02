@@ -90,8 +90,7 @@ bool LocalIncidence::erase(std::int32_t cell, const LocalCell& vertices) {
 
 void LocalIncidence::collect_star(std::int32_t vertex, std::vector<std::int32_t>& cells) const {
   cells.clear();
-  if (mesh_ == nullptr || vertex < 0 ||
-      static_cast<std::size_t>(vertex) >= vertex_degree_.size()) {
+  if (mesh_ == nullptr || vertex < 0 || static_cast<std::size_t>(vertex) >= vertex_degree_.size()) {
     return;
   }
   const std::size_t expected =
@@ -152,14 +151,12 @@ void LocalIncidence::collect_edge(std::int32_t first, std::int32_t second,
 LocalIncidence::Star LocalIncidence::vertex_star(std::int32_t vertex) const {
   std::vector<std::int32_t> result;
   collect_star(vertex, result);
-  std::sort(result.begin(), result.end(), [&](std::int32_t a, std::int32_t b) {
-    return mesh_->cell_id(a) < mesh_->cell_id(b);
-  });
+  std::sort(result.begin(), result.end(),
+            [&](std::int32_t a, std::int32_t b) { return mesh_->cell_id(a) < mesh_->cell_id(b); });
   return Star(this, vertex, topology_revision_, std::move(result));
 }
 
-std::size_t LocalIncidence::edge_valence(std::int32_t first,
-                                         std::int32_t second) const {
+std::size_t LocalIncidence::edge_valence(std::int32_t first, std::int32_t second) const {
   if (first == second || mesh_ == nullptr) return 0;
   collect_star(first, star_scratch_);
   const TetrahedralComplex& complex = mesh_->complex();
@@ -210,9 +207,10 @@ std::span<const std::int32_t> LocalIncidence::edge_star(std::int32_t first,
   return edge_scratch_;
 }
 
-std::int32_t LocalIncidence::edge_cell_outside(
-    const TetMesh& mesh, std::int32_t first, std::int32_t second,
-    std::span<const std::int32_t> removed_slots, std::int32_t seed) const {
+std::int32_t LocalIncidence::edge_cell_outside(const TetMesh& mesh, std::int32_t first,
+                                               std::int32_t second,
+                                               std::span<const std::int32_t> removed_slots,
+                                               std::int32_t seed) const {
   if (first == second || mesh_ != &mesh) return -1;
   const TetrahedralComplex& complex = mesh.complex();
   std::int32_t result = -1;
@@ -251,11 +249,10 @@ std::int32_t LocalIncidence::edge_cell_outside(
     result_id = std::numeric_limits<std::uint64_t>::max();
   }
   // The cells holding the edge, from the smaller of its ends' stars.
-  const bool by_second =
-      static_cast<std::size_t>(second) < vertex_degree_.size() &&
-      static_cast<std::size_t>(first) < vertex_degree_.size() &&
-      vertex_degree_[static_cast<std::size_t>(second)] <
-          vertex_degree_[static_cast<std::size_t>(first)];
+  const bool by_second = static_cast<std::size_t>(second) < vertex_degree_.size() &&
+                         static_cast<std::size_t>(first) < vertex_degree_.size() &&
+                         vertex_degree_[static_cast<std::size_t>(second)] <
+                             vertex_degree_[static_cast<std::size_t>(first)];
   collect_star(by_second ? second : first, star_scratch_);
   const std::int32_t other = by_second ? first : second;
   for (std::int32_t cell : star_scratch_) {
@@ -264,9 +261,8 @@ std::int32_t LocalIncidence::edge_cell_outside(
   return result;
 }
 
-TetEditStatus LocalIncidence::relocate(
-    TetMesh& mesh, std::span<const TetEditVertex> moved_vertices,
-    const Star& star, const SourceStencil* moved_stencil) {
+TetEditStatus LocalIncidence::relocate(TetMesh& mesh, std::span<const TetEditVertex> moved_vertices,
+                                       const Star& star, const SourceStencil* moved_stencil) {
   if (mesh.periodic_identity_.bound || moved_vertices.empty()) {
     return TetEditStatus::kRejectedTopology;
   }
@@ -281,9 +277,7 @@ TetEditStatus LocalIncidence::relocate(
   for (const TetPeriodicOrbit& orbit : mesh.periodic_orbits_) {
     for (const TetPeriodicVertexMember& member : orbit.members) {
       if (std::any_of(moved_vertices.begin(), moved_vertices.end(),
-                      [&](const TetEditVertex& vertex) {
-                        return vertex.id == member.vertex_id;
-                      })) {
+                      [&](const TetEditVertex& vertex) { return vertex.id == member.vertex_id; })) {
         return TetEditStatus::kRejectedTopology;
       }
     }
@@ -479,15 +473,18 @@ TetEditStatus LocalIncidence::insert_boundary_point(TetMesh& mesh, const TetEdit
     if (status != TetEditStatus::kApplied) return status;
     if (boundary_index_ready_) {
       try {
-        for (const auto& key : old_facets) boundary_index_.facets.erase(key);
+        for (const auto& key : old_facets)
+          boundary_index_.facets.erase(key);
         if (!segment_rows.empty()) boundary_index_.segments.erase(old_segment);
         const auto index_facet = [&](std::size_t row) {
           std::array<std::uint64_t, 3> key = mesh.facets_[row].vertices;
           std::sort(key.begin(), key.end());
           boundary_index_.facets[key] = row;
         };
-        for (std::size_t row : facet_rows) index_facet(row);
-        for (std::size_t row = facet_count; row < mesh.facets_.size(); ++row) index_facet(row);
+        for (std::size_t row : facet_rows)
+          index_facet(row);
+        for (std::size_t row = facet_count; row < mesh.facets_.size(); ++row)
+          index_facet(row);
         const auto index_segment = [&](std::size_t row) {
           const auto& ends = mesh.segments_[row].vertices;
           boundary_index_.segments[{std::min(ends[0], ends[1]), std::max(ends[0], ends[1])}] = row;
@@ -575,37 +572,32 @@ void sort_quality_vector(QualityVector& quality);
 // circumsphere), so its removal would otherwise not count as an improvement
 // and the vertex phase would skip its star. The size excess is gated
 // separately (admissible_size_excess).
-FlipQuality quality_from_measure(const CellMeasure& measure,
-                                 const TetQualityRequest& request) {
-  const double angle_score =
-      request.minimum_dihedral_degrees == 0.0 ||
-              measure.minimum_angle >= request.minimum_dihedral_degrees
-          ? 1.0
-          : measure.minimum_angle / request.minimum_dihedral_degrees;
+FlipQuality quality_from_measure(const CellMeasure& measure, const TetQualityRequest& request) {
+  const double angle_score = request.minimum_dihedral_degrees == 0.0 ||
+                                     measure.minimum_angle >= request.minimum_dihedral_degrees
+                                 ? 1.0
+                                 : measure.minimum_angle / request.minimum_dihedral_degrees;
   const double radius_score =
-      request.radius_edge_bound == 0.0 ||
-              measure.radius_edge_ratio <= request.radius_edge_bound
+      request.radius_edge_bound == 0.0 || measure.radius_edge_ratio <= request.radius_edge_bound
           ? 1.0
           : request.radius_edge_bound / measure.radius_edge_ratio;
   // cos decreases with the interior angle; the shift keeps the deficit in [0, 1].
-  const double upper_score = measure.minimum_cosine >= request.upper_angle_cosine
-      ? 1.0 : (1.0 + measure.minimum_cosine) / (1.0 + request.upper_angle_cosine);
+  const double upper_score =
+      measure.minimum_cosine >= request.upper_angle_cosine
+          ? 1.0
+          : (1.0 + measure.minimum_cosine) / (1.0 + request.upper_angle_cosine);
   const double unresolved = std::min({angle_score, radius_score, upper_score});
   const std::int8_t validity =
       !(measure.relative_determinant > request.minimum_relative_determinant) ||
-              (request.radius_edge_bound == 0.0 &&
-               !std::isfinite(measure.radius_edge_ratio)) ||
-              (request.minimum_dihedral_degrees == 0.0 &&
-               !std::isfinite(measure.minimum_angle))
+              (request.radius_edge_bound == 0.0 && !std::isfinite(measure.radius_edge_ratio)) ||
+              (request.minimum_dihedral_degrees == 0.0 && !std::isfinite(measure.minimum_angle))
           ? kBelowDeterminantFloor
           : kAboveDeterminantFloor;
-  const double quality_score =
-      validity == kBelowDeterminantFloor
-          ? 0.0
-          : std::floor(unresolved / kTetScoreQuantum) * kTetScoreQuantum;
-  const double size_excess = std::isinf(measure.size_target)
-                                 ? 0.0
-                                 : measure.circumradius / measure.size_target;
+  const double quality_score = validity == kBelowDeterminantFloor
+                                   ? 0.0
+                                   : std::floor(unresolved / kTetScoreQuantum) * kTetScoreQuantum;
+  const double size_excess =
+      std::isinf(measure.size_target) ? 0.0 : measure.circumradius / measure.size_target;
   return {validity, quality_score, size_excess};
 }
 
@@ -652,12 +644,11 @@ bool measure_cell(const TetMesh& mesh, const std::array<const double*, 4>& point
   result.minimum_angle = geometry::minimum_dihedral_degrees(
       measured.data(), upper_cosine > -1.0 ? &result.minimum_cosine : nullptr);
   result.relative_determinant = geometry::relative_determinant(measured.data());
-  return std::isfinite(result.minimum_angle) &&
-         std::isfinite(result.relative_determinant);
+  return std::isfinite(result.minimum_angle) && std::isfinite(result.relative_determinant);
 }
 bool measure_relocated_cell(const std::array<const double*, 4>& points,
-                            const geometry::RelocationMetricCache& metric_cache,
-                            double size_target, CellMeasure& result, double upper_cosine) {
+                            const geometry::RelocationMetricCache& metric_cache, double size_target,
+                            CellMeasure& result, double upper_cosine) {
   if (orient3d(points[0], points[1], points[2], points[3]) <= 0) return false;
   geometry::TetrahedronShape shape;
   if (geometry::relocation_tetrahedron_shape(points.data(), metric_cache, shape)) {
@@ -672,12 +663,11 @@ bool measure_relocated_cell(const std::array<const double*, 4>& points,
       points.data(), metric_cache, upper_cosine > -1.0 ? &result.minimum_cosine : nullptr);
   result.relative_determinant =
       geometry::relocation_relative_determinant(points.data(), metric_cache);
-  return std::isfinite(result.minimum_angle) &&
-         std::isfinite(result.relative_determinant);
+  return std::isfinite(result.minimum_angle) && std::isfinite(result.relative_determinant);
 }
 
-bool cell_measure(const TetMesh& mesh, const Tetrahedron& tet,
-                  const TetQualityRequest& request, CellMeasure& result) {
+bool cell_measure(const TetMesh& mesh, const Tetrahedron& tet, const TetQualityRequest& request,
+                  CellMeasure& result) {
   std::array<const double*, 4> points{};
   for (int corner = 0; corner < 4; ++corner) {
     points[corner] = mesh.point(tet.v[corner]);
@@ -702,8 +692,7 @@ bool interior_quality(const TetMesh& mesh, std::span<const std::int32_t> star,
 
 bool collapsed_quality(const TetMesh& mesh, std::span<const std::int32_t> star,
                        std::int32_t removed, std::int32_t survivor,
-                       const TetQualityRequest& request,
-                       QualityVector& quality,
+                       const TetQualityRequest& request, QualityVector& quality,
                        std::vector<TetEditCell>& replacement_cells) {
   quality.clear();
   quality.reserve(star.size());
@@ -753,8 +742,7 @@ bool collapsed_quality(const TetMesh& mesh, std::span<const std::int32_t> star,
   return !replacement_cells.empty() && quality.size() == replacement_cells.size();
 }
 
-bool prepare_relocation_plan(const TetMesh& mesh,
-                             std::span<const std::int32_t> star,
+bool prepare_relocation_plan(const TetMesh& mesh, std::span<const std::int32_t> star,
                              std::int32_t moved, std::int32_t first_probe,
                              const TetQualityRequest& request,
                              std::vector<PreparedRelocationCell>& plan) {
@@ -770,8 +758,7 @@ bool prepare_relocation_plan(const TetMesh& mesh,
         if (cell.moved_corner >= 0) return false;
         cell.moved_corner = corner;
       }
-      cell.fixed_points[static_cast<std::size_t>(corner)] =
-          mesh.point(tet.v[corner]);
+      cell.fixed_points[static_cast<std::size_t>(corner)] = mesh.point(tet.v[corner]);
       if (cell.fixed_points[static_cast<std::size_t>(corner)] == nullptr) {
         return false;
       }
@@ -779,8 +766,9 @@ bool prepare_relocation_plan(const TetMesh& mesh,
     // A relocated vertex keeps its own size target.
     cell.size_target = slots_size_target(request, tet.v);
     if (cell.moved_corner < 0 ||
-        (!mesh.metric_active() && !geometry::prepare_relocation_metric_cache(
-            cell.fixed_points.data(), cell.moved_corner, cell.metric_cache))) {
+        (!mesh.metric_active() &&
+         !geometry::prepare_relocation_metric_cache(cell.fixed_points.data(), cell.moved_corner,
+                                                    cell.metric_cache))) {
       return false;
     }
     // A known violating cell is the most likely to reject a trial. Passing
@@ -798,8 +786,7 @@ bool admissible_cell(const FlipQuality& quality, double size_excess_bound) noexc
 // accepted against a sorted vector that starts at `score_floor`.
 bool relocated_quality(const TetMesh& mesh, std::span<const PreparedRelocationCell> plan,
                        const double* candidate, const TetQualityRequest& request,
-                       double score_floor, double size_excess_bound,
-                       QualityVector& quality) {
+                       double score_floor, double size_excess_bound, QualityVector& quality) {
   quality.clear();
   quality.reserve(plan.size());
   if (plan.empty()) return false;
@@ -809,8 +796,8 @@ bool relocated_quality(const TetMesh& mesh, std::span<const PreparedRelocationCe
     CellMeasure measure;
     if (!(mesh.metric_active()
               ? measure_cell(mesh, points, cell.size_target, measure, request.upper_angle_cosine)
-              : measure_relocated_cell(points, cell.metric_cache, cell.size_target,
-                                       measure, request.upper_angle_cosine))) {
+              : measure_relocated_cell(points, cell.metric_cache, cell.size_target, measure,
+                                       request.upper_angle_cosine))) {
       return false;
     }
     const FlipQuality quality_of_cell = quality_from_measure(measure, request);
@@ -857,7 +844,6 @@ FlipQuality local_flip_quality(const TetMesh& mesh, const LocalCell& vertices,
   return quality_from_measure(measure, request);
 }
 
-
 bool flip_quality_less(const FlipQuality& first, const FlipQuality& second) {
   return first.primary < second.primary;
 }
@@ -874,8 +860,7 @@ void sort_quality_vector(QualityVector& quality) {
 // edit that improves its affected cells improves the sorted score vector of the
 // whole mesh. std::lexicographical_compare is not this order: it ranks a proper
 // prefix below its extension and would accept edits that only add cells.
-bool quality_vector_less(std::span<const FlipQuality> worse,
-                         std::span<const FlipQuality> better) {
+bool quality_vector_less(std::span<const FlipQuality> worse, std::span<const FlipQuality> better) {
   const std::size_t common = std::min(worse.size(), better.size());
   for (std::size_t index = 0; index < common; ++index) {
     if (flip_quality_less(worse[index], better[index])) return true;
@@ -959,8 +944,8 @@ bool reduces_residual(std::span<const FlipQuality> before, std::span<const FlipQ
 // the residual measure strictly decreases (reduces_residual) for the mesh
 // minimum `minimum_score`.
 bool improves_quality_vector(std::span<const FlipQuality> before,
-                             std::span<const FlipQuality> after,
-                             double size_excess_bound, double minimum_score) {
+                             std::span<const FlipQuality> after, double size_excess_bound,
+                             double minimum_score) {
   if (before.empty() || after.empty()) return false;
   if (std::any_of(after.begin(), after.end(), [&](const FlipQuality& quality) {
         return !admissible_cell(quality, size_excess_bound);
@@ -971,8 +956,7 @@ bool improves_quality_vector(std::span<const FlipQuality> before,
 }
 // Local edits: the gates admissible for the edit (above).
 bool improves_quality_vector(std::span<const FlipQuality> before,
-                             std::span<const FlipQuality> after,
-                             const TetQualityRequest& request) {
+                             std::span<const FlipQuality> after, const TetQualityRequest& request) {
   return improves_quality_vector(before, after, admissible_size_excess(before, request),
                                  request.minimum_score);
 }
@@ -1016,14 +1000,11 @@ bool cell_quality_meets_target(const FlipQuality& quality) noexcept {
   return quality.validity_class == kAboveDeterminantFloor && quality.primary >= 1.0;
 }
 bool quality_vector_meets_target(std::span<const FlipQuality> quality) {
-  return !quality.empty() &&
-         std::all_of(quality.begin(), quality.end(), cell_quality_meets_target);
+  return !quality.empty() && std::all_of(quality.begin(), quality.end(), cell_quality_meets_target);
 }
 
-bool quality_vector_for_cells(const TetMesh& mesh,
-                              std::span<const LocalCell> cells,
-                              const TetQualityRequest& request,
-                              QualityVector& quality) {
+bool quality_vector_for_cells(const TetMesh& mesh, std::span<const LocalCell> cells,
+                              const TetQualityRequest& request, QualityVector& quality) {
   quality.clear();
   quality.reserve(cells.size());
   for (const LocalCell& cell : cells) {
@@ -1051,15 +1032,16 @@ bool quality_vector_for_cells(const TetMesh& mesh,
 // circumradius), so the face normals are well conditioned. Without a
 // radius-edge bound the screen decides nothing. `sine_squared` is the squared
 // sine of the dihedral target.
-bool clearly_meets_targets(const std::array<const double*, 4>& p,
-                           const TetQualityRequest& request, double sine_squared) noexcept {
+bool clearly_meets_targets(const std::array<const double*, 4>& p, const TetQualityRequest& request,
+                           double sine_squared) noexcept {
   const double bound = request.radius_edge_bound;
   if (!(bound > 0.0)) return false;
   const double* o = p[0];
   double edges[3][3];
   double lengths[3];
   for (int row = 0; row < 3; ++row) {
-    for (int axis = 0; axis < 3; ++axis) edges[row][axis] = p[row + 1][axis] - o[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      edges[row][axis] = p[row + 1][axis] - o[axis];
     lengths[row] = edges[row][0] * edges[row][0] + edges[row][1] * edges[row][1] +
                    edges[row][2] * edges[row][2];
   }
@@ -1138,7 +1120,8 @@ bool clearly_meets_targets(const std::array<const double*, 4>& p,
     const double v[3]{n[0] - m[0], n[1] - m[1], n[2] - m[2]};
     double* normal = normals[opposite];
     cross(u, v, normal);
-    normal_squared[opposite] = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    normal_squared[opposite] =
+        normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
   }
   for (int first = 0; first < 4; ++first) {
     for (int second = first + 1; second < 4; ++second) {
@@ -1158,8 +1141,8 @@ bool clearly_meets_targets(const std::array<const double*, 4>& p,
         // and for acute upper bounds).
         const auto* a = normals[others[0]];
         const auto* b = normals[others[1]];
-        const double dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) *
-                           ((others[0] + others[1]) % 2 ? -1.0 : 1.0);
+        const double dot =
+            (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) * ((others[0] + others[1]) % 2 ? -1.0 : 1.0);
         if (!std::isfinite(dot)) return false;
         const double target = upper_cosine + 1e-6;
         if (target >= 1.0) return false;
@@ -1213,10 +1196,8 @@ class CellQualities {
 // Sorted score vector of live cells, read from `cell_quality` (improve_mesh
 // measures each cell when it is created or moved and keeps the measurement
 // until then).
-bool quality_vector_for_slots(const TetMesh& mesh,
-                              std::span<const std::int32_t> cell_slots,
-                              const CellQualities& cell_quality,
-                              QualityVector& quality) {
+bool quality_vector_for_slots(const TetMesh& mesh, std::span<const std::int32_t> cell_slots,
+                              const CellQualities& cell_quality, QualityVector& quality) {
   quality.clear();
   quality.reserve(cell_slots.size());
   for (std::int32_t slot : cell_slots) {
@@ -1252,23 +1233,35 @@ struct EdgeRemovalScratch {
 
 struct RingStorage {
   std::size_t count, table, replacements, scores;
-  template<class F> void each(EdgeRemovalScratch& s, F operation) const {
-    operation(s.removed_slots, count); operation(s.ring, count);
-    operation(s.quality_offsets, table); operation(s.choices, table);
-    operation(s.exterior_edges, table); operation(s.best_quality, scores);
-    operation(s.candidate_quality, replacements); operation(s.replacement_cells, replacements);
-    operation(s.pending, count); operation(s.ring_edges, count);
-    operation(s.before_quality, count); operation(s.reconstructed_quality, replacements);
+  template <class F>
+  void each(EdgeRemovalScratch& s, F operation) const {
+    operation(s.removed_slots, count);
+    operation(s.ring, count);
+    operation(s.quality_offsets, table);
+    operation(s.choices, table);
+    operation(s.exterior_edges, table);
+    operation(s.best_quality, scores);
+    operation(s.candidate_quality, replacements);
+    operation(s.replacement_cells, replacements);
+    operation(s.pending, count);
+    operation(s.ring_edges, count);
+    operation(s.before_quality, count);
+    operation(s.reconstructed_quality, replacements);
   }
 };
 
 bool ring_storage(std::size_t r, RingStorage& shape) {
   constexpr auto maximum = std::numeric_limits<std::size_t>::max();
-  if (r < 3 || r > maximum/r || r-1 > std::numeric_limits<std::int32_t>::max()) return false;
-  std::size_t a=r, b=r-1, c=r-2;
-  if (a%3 == 0) a/=3; else if (b%3 == 0) b/=3; else c/=3;
-  if (a*b > maximum/c) return false;
-  shape = {r, r*r, 2*(r-2), a*b*c};
+  if (r < 3 || r > maximum / r || r - 1 > std::numeric_limits<std::int32_t>::max()) return false;
+  std::size_t a = r, b = r - 1, c = r - 2;
+  if (a % 3 == 0)
+    a /= 3;
+  else if (b % 3 == 0)
+    b /= 3;
+  else
+    c /= 3;
+  if (a * b > maximum / c) return false;
+  shape = {r, r * r, 2 * (r - 2), a * b * c};
   return true;
 }
 
@@ -1278,17 +1271,22 @@ bool ring_peak(const RingStorage& shape, EdgeRemovalScratch& scratch, std::uint6
   bool overflow = false;
   shape.each(scratch, [&](const auto& bank, std::size_t size) {
     const auto width = sizeof(typename std::decay_t<decltype(bank)>::value_type);
-    if (size > bank.max_size() || bank.capacity() > (maximum-live)/width) overflow = true;
-    else live += bank.capacity()*width;
+    if (size > bank.max_size() || bank.capacity() > (maximum - live) / width)
+      overflow = true;
+    else
+      live += bank.capacity() * width;
   });
   peak = live;
   shape.each(scratch, [&](const auto& bank, std::size_t size) {
     if (overflow || size <= bank.capacity()) return;
     const auto width = sizeof(typename std::decay_t<decltype(bank)>::value_type);
-    if (size > (maximum-live)/width) { overflow = true; return; }
+    if (size > (maximum - live) / width) {
+      overflow = true;
+      return;
+    }
     // reserve runs in this order, retaining the old allocation until the new one exists.
-    peak = std::max(peak, live + size*width);
-    live += (size-bank.capacity())*width;
+    peak = std::max(peak, live + size * width);
+    live += (size - bank.capacity()) * width;
   });
   return !overflow;
 }
@@ -1298,7 +1296,6 @@ struct ReconnectionScratch {
   std::vector<std::uint64_t> removed_ids;
   std::vector<std::pair<FaceKey, std::int32_t>> boundary_sources;
 };
-
 
 bool even_vertex_order(const int32_t* cell, const std::array<std::int32_t, 4>& order) {
   std::array<int, 4> positions{};
@@ -1316,16 +1313,17 @@ bool even_vertex_order(const int32_t* cell, const std::array<std::int32_t, 4>& o
   int inversions = 0;
   for (int first = 0; first < 4; ++first) {
     for (int second = first + 1; second < 4; ++second) {
-      inversions += positions[static_cast<std::size_t>(first)] >
-                    positions[static_cast<std::size_t>(second)] ? 1 : 0;
+      inversions +=
+          positions[static_cast<std::size_t>(first)] > positions[static_cast<std::size_t>(second)]
+              ? 1
+              : 0;
     }
   }
   return inversions % 2 == 0;
 }
 
-bool collect_edge_ring(const TetMesh& mesh, std::int32_t start,
-                       std::int32_t first, std::int32_t second,
-                       std::vector<std::int32_t>& cell_slots,
+bool collect_edge_ring(const TetMesh& mesh, std::int32_t start, std::int32_t first,
+                       std::int32_t second, std::vector<std::int32_t>& cell_slots,
                        std::vector<std::int32_t>& ring, std::size_t limit) {
   cell_slots.clear();
   ring.clear();
@@ -1389,8 +1387,7 @@ bool collect_edge_ring(const TetMesh& mesh, std::int32_t start,
   return closed_ring;
 }
 
-bool collect_boundary_neighbors(const TetMesh& mesh,
-                                std::span<const std::int32_t> removed_slots,
+bool collect_boundary_neighbors(const TetMesh& mesh, std::span<const std::int32_t> removed_slots,
                                 std::span<const std::int32_t> removed_sorted,
                                 std::vector<std::uint64_t>& neighbor_ids) {
   neighbor_ids.clear();
@@ -1410,12 +1407,13 @@ bool collect_boundary_neighbors(const TetMesh& mesh,
   return true;
 }
 
-TetEditStatus prepare_quality_reconnection(
-    const TetMesh& mesh, std::span<const std::int32_t> removed_slots,
-    std::span<const LocalCell> local_cells, std::uint64_t first_cell_id,
-    TetEditKind kind, TetEdit& operation,
-    std::vector<std::uint64_t>& boundary_neighbors,
-    ReconnectionScratch& scratch) {
+TetEditStatus prepare_quality_reconnection(const TetMesh& mesh,
+                                           std::span<const std::int32_t> removed_slots,
+                                           std::span<const LocalCell> local_cells,
+                                           std::uint64_t first_cell_id, TetEditKind kind,
+                                           TetEdit& operation,
+                                           std::vector<std::uint64_t>& boundary_neighbors,
+                                           ReconnectionScratch& scratch) {
   if (removed_slots.empty() || local_cells.empty() ||
       local_cells.size() > std::numeric_limits<std::uint64_t>::max() - first_cell_id) {
     return TetEditStatus::kIndexOverflow;
@@ -1514,19 +1512,17 @@ TetEditStatus prepare_quality_reconnection(
   }
   return TetEditStatus::kApplied;
 }
-bool make_face_removal_proposal(
-    const TetMesh& mesh, const LocalIncidence& incidence,
-    std::int32_t cell_slot, int face_slot, const TetQualityRequest& request,
-    const CellQualities& cell_quality,
-    const LogicalEdgeSet& source_edges,
-    std::array<std::int32_t, 2>& removed,
-    std::array<LocalCell, 3>& replacement_cells,
-    std::array<std::int32_t, 3>& blocked_edge,
-    QualityVector& before_quality, QualityVector& after_quality) {
+bool make_face_removal_proposal(const TetMesh& mesh, const LocalIncidence& incidence,
+                                std::int32_t cell_slot, int face_slot,
+                                const TetQualityRequest& request, const CellQualities& cell_quality,
+                                const LogicalEdgeSet& source_edges,
+                                std::array<std::int32_t, 2>& removed,
+                                std::array<LocalCell, 3>& replacement_cells,
+                                std::array<std::int32_t, 3>& blocked_edge,
+                                QualityVector& before_quality, QualityVector& after_quality) {
   blocked_edge = {-1, -1, -1};
   const TetrahedralComplex& complex = mesh.complex();
-  if (!complex.live(cell_slot) || is_ghost(mesh.tet(cell_slot)) ||
-      face_slot < 0 || face_slot > 3 ||
+  if (!complex.live(cell_slot) || is_ghost(mesh.tet(cell_slot)) || face_slot < 0 || face_slot > 3 ||
       complex.constraint(cell_slot, face_slot) != kNoConstraint) {
     return false;
   }
@@ -1543,9 +1539,8 @@ bool make_face_removal_proposal(
   const Tetrahedron& second = mesh.tet(neighbor);
   const std::int32_t first_apex = first.v[face_slot];
   const std::int32_t second_apex = second.v[back];
-  if (first_apex == second_apex ||
-      source_edges.contains(sorted_logical_edge(mesh.vertex_id(first_apex),
-                                                mesh.vertex_id(second_apex)))) {
+  if (first_apex == second_apex || source_edges.contains(sorted_logical_edge(
+                                       mesh.vertex_id(first_apex), mesh.vertex_id(second_apex)))) {
     return false;
   }
   removed = {cell_slot, neighbor};
@@ -1575,11 +1570,12 @@ bool make_face_removal_proposal(
   return improves_quality_vector(before_quality, after_quality, request);
 }
 
-TetEditStatus make_edge_removal_proposal(
-    const TetMesh& mesh, const LocalIncidence& incidence, std::int32_t start,
-    std::int32_t first, std::int32_t second, const TetQualityRequest& request,
-    const CellQualities& cell_quality,
-    const LogicalEdgeSet& source_edges, EdgeRemovalScratch& scratch) {
+TetEditStatus make_edge_removal_proposal(const TetMesh& mesh, const LocalIncidence& incidence,
+                                         std::int32_t start, std::int32_t first,
+                                         std::int32_t second, const TetQualityRequest& request,
+                                         const CellQualities& cell_quality,
+                                         const LogicalEdgeSet& source_edges,
+                                         EdgeRemovalScratch& scratch) {
   auto& removed_slots = scratch.removed_slots;
   auto& ring = scratch.ring;
   auto& replacement_cells = scratch.replacement_cells;
@@ -1590,8 +1586,7 @@ TetEditStatus make_edge_removal_proposal(
   auto& pending = scratch.pending;
   auto& ring_edges = scratch.ring_edges;
   if (mesh.vertex_id(first) > mesh.vertex_id(second)) std::swap(first, second);
-  if (source_edges.contains(sorted_logical_edge(mesh.vertex_id(first),
-                                                mesh.vertex_id(second)))) {
+  if (source_edges.contains(sorted_logical_edge(mesh.vertex_id(first), mesh.vertex_id(second)))) {
     return TetEditStatus::kRejectedTopology;
   }
   const std::size_t valence = incidence.edge_valence(first, second, start);
@@ -1603,7 +1598,8 @@ TetEditStatus make_edge_removal_proposal(
   if (request.required_ring_workspace_bytes)
     *request.required_ring_workspace_bytes = std::max(*request.required_ring_workspace_bytes, peak);
   if (peak > request.max_ring_workspace_bytes) return TetEditStatus::kWorkspaceRefused;
-  removed_slots.reserve(valence); ring.reserve(valence);
+  removed_slots.reserve(valence);
+  ring.reserve(valence);
   removed_slots.clear();
   ring.clear();
   replacement_cells.clear();
@@ -1679,27 +1675,23 @@ TetEditStatus make_edge_removal_proposal(
     const std::array<std::array<std::size_t, 2>, 3> sides{{{i, k}, {k, j}, {i, j}}};
     // Each ring diagonal is tested once per proposal: an exterior edge
     // between its ends (the edge would be duplicated) excludes it.
-    return std::none_of(
-        sides.begin(), sides.end(), [&](const std::array<std::size_t, 2>& side) {
-          const LocalEdgeKey edge = sorted_local_edge(ring[side[0]], ring[side[1]]);
-          if (std::binary_search(ring_edges.begin(), ring_edges.end(), edge)) return false;
-          std::int8_t& known = scratch.exterior_edges[side[0] * count + side[1]];
-          if (known < 0) {
-            known = incidence.edge_cell_outside(mesh, edge.first, edge.second,
-                                                removed_slots) >= 0
-                        ? 1
-                        : 0;
-          }
-          return known != 0;
-        });
+    return std::none_of(sides.begin(), sides.end(), [&](const std::array<std::size_t, 2>& side) {
+      const LocalEdgeKey edge = sorted_local_edge(ring[side[0]], ring[side[1]]);
+      if (std::binary_search(ring_edges.begin(), ring_edges.end(), edge)) return false;
+      std::int8_t& known = scratch.exterior_edges[side[0] * count + side[1]];
+      if (known < 0) {
+        known =
+            incidence.edge_cell_outside(mesh, edge.first, edge.second, removed_slots) >= 0 ? 1 : 0;
+      }
+      return known != 0;
+    });
   };
 
   const auto interval_span = [&](std::size_t i, std::size_t j) {
     const std::size_t length = j - i;
     if (length < 2) return std::span<const FlipQuality>{};
     const std::size_t offset = quality_offsets[i * count + j];
-    return std::span<const FlipQuality>(
-        best_quality.data() + offset, 2 * (length - 1));
+    return std::span<const FlipQuality>(best_quality.data() + offset, 2 * (length - 1));
   };
 
   for (std::size_t length = 2; length < count; ++length) {
@@ -1716,8 +1708,7 @@ TetEditStatus make_edge_removal_proposal(
         const std::span<const FlipQuality> right = interval_span(k, j);
         LocalCell first_cell{}, second_cell{};
         std::array<FlipQuality, 2> triangle_quality{};
-        if (!triangle_cells(i, k, j, first_cell, second_cell,
-                            triangle_quality)) {
+        if (!triangle_cells(i, k, j, first_cell, second_cell, triangle_quality)) {
           continue;
         }
         candidate_quality.clear();
@@ -1732,8 +1723,7 @@ TetEditStatus make_edge_removal_proposal(
             selected_source = 0;
           }
           if (right_cursor < right.size() &&
-              (selected == nullptr ||
-               flip_quality_less(right[right_cursor], *selected))) {
+              (selected == nullptr || flip_quality_less(right[right_cursor], *selected))) {
             selected = &right[right_cursor];
             selected_source = 1;
           }
@@ -1759,12 +1749,11 @@ TetEditStatus make_edge_removal_proposal(
               return TetEditStatus::kStaleGeneration;
           }
         }
-        const std::span<const FlipQuality> current_best(
-            best_quality.data() + current_offset, current_quality_count);
+        const std::span<const FlipQuality> current_best(best_quality.data() + current_offset,
+                                                        current_quality_count);
         // Optimal sub-intervals compose because quality_vector_less is
         // invariant under adding the same cells to both sides.
-        if (choices[current] < 0 ||
-            quality_vector_less(current_best, candidate_quality)) {
+        if (choices[current] < 0 || quality_vector_less(current_best, candidate_quality)) {
           std::copy(candidate_quality.begin(), candidate_quality.end(),
                     best_quality.begin() + current_offset);
           choices[current] = static_cast<std::int32_t>(k);
@@ -1773,8 +1762,8 @@ TetEditStatus make_edge_removal_proposal(
     }
   }
   if (choices[count - 1] < 0) return TetEditStatus::kRejectedTopology;
-  const std::span<const FlipQuality> after_quality(
-      best_quality.data() + quality_offsets[count - 1], replacement_count);
+  const std::span<const FlipQuality> after_quality(best_quality.data() + quality_offsets[count - 1],
+                                                   replacement_count);
   if (!improves_quality_vector(scratch.before_quality, after_quality, request)) {
     return TetEditStatus::kRejectedTopology;
   }
@@ -1791,8 +1780,8 @@ TetEditStatus make_edge_removal_proposal(
     }
     LocalCell first_cell{}, second_cell{};
     std::array<FlipQuality, 2> triangle_quality{};
-    if (!triangle_cells(i, static_cast<std::size_t>(split), j,
-                        first_cell, second_cell, triangle_quality)) {
+    if (!triangle_cells(i, static_cast<std::size_t>(split), j, first_cell, second_cell,
+                        triangle_quality)) {
       return TetEditStatus::kRejectedTopology;
     }
     replacement_cells.push_back(first_cell);
@@ -1805,19 +1794,18 @@ TetEditStatus make_edge_removal_proposal(
     }
   }
   if (replacement_cells.size() != replacement_count ||
-      !quality_vector_for_cells(mesh, replacement_cells, request,
-                                scratch.reconstructed_quality) ||
+      !quality_vector_for_cells(mesh, replacement_cells, request, scratch.reconstructed_quality) ||
       !improves_quality_vector(scratch.before_quality, scratch.reconstructed_quality, request)) {
     return TetEditStatus::kRejectedTopology;
   }
   return TetEditStatus::kApplied;
 }
-bool make_fixed_boundary_star_retriangulation(
-    const TetMesh& mesh, const TetMeshSnapshot& state,
-    std::uint64_t next_vertex_id, std::uint64_t next_cell_id,
-    TetEdit& operation) {
-  if (mesh.policy() != BoundaryPolicy::kFixed ||
-      mesh.periodic_identity().bound || state.cells.empty()) return false;
+bool make_fixed_boundary_star_retriangulation(const TetMesh& mesh, const TetMeshSnapshot& state,
+                                              std::uint64_t next_vertex_id,
+                                              std::uint64_t next_cell_id, TetEdit& operation) {
+  if (mesh.policy() != BoundaryPolicy::kFixed || mesh.periodic_identity().bound ||
+      state.cells.empty())
+    return false;
   using FaceKey64 = std::array<std::uint64_t, 3>;
   using EdgeKey64 = std::array<std::uint64_t, 2>;
   struct BoundaryTriangle {
@@ -1873,9 +1861,8 @@ bool make_fixed_boundary_star_retriangulation(
       if (!boundary_sources.emplace(face_key(triangle.ids), source).second) return false;
       for (int first = 0; first < 3; ++first) {
         for (int second = first + 1; second < 3; ++second) {
-          boundary_edges.insert(edge_key(
-              triangle.ids[static_cast<std::size_t>(first)],
-              triangle.ids[static_cast<std::size_t>(second)]));
+          boundary_edges.insert(edge_key(triangle.ids[static_cast<std::size_t>(first)],
+                                         triangle.ids[static_cast<std::size_t>(second)]));
         }
       }
       boundary.push_back(triangle);
@@ -1912,18 +1899,16 @@ bool make_fixed_boundary_star_retriangulation(
   center.ancestry.reserve(boundary_vertices.size());
   for (std::uint64_t id : boundary_vertices) {
     const std::int32_t slot = mesh.vertex_slot(id);
-    if (!mesh.live_vertex(slot) ||
-        mesh.witness(slot).stratum != SourceStratum::kNone) return false;
+    if (!mesh.live_vertex(slot) || mesh.witness(slot).stratum != SourceStratum::kNone) return false;
     center.ancestry.push_back({id, {}, weight_value});
     for (int axis = 0; axis < 3; ++axis) {
       exact_center[static_cast<std::size_t>(axis)] =
-          exact_center[static_cast<std::size_t>(axis)] +
-          Dyadic(mesh.point(slot)[axis]) * weight;
+          exact_center[static_cast<std::size_t>(axis)] + Dyadic(mesh.point(slot)[axis]) * weight;
     }
   }
   for (int axis = 0; axis < 3; ++axis) {
-    center.carrier[static_cast<std::size_t>(axis)] = exact::rounded_quotient(
-        exact_center[static_cast<std::size_t>(axis)], one);
+    center.carrier[static_cast<std::size_t>(axis)] =
+        exact::rounded_quotient(exact_center[static_cast<std::size_t>(axis)], one);
   }
   for (const BoundaryTriangle& triangle : boundary) {
     const double* a = mesh.point(triangle.slots[0]);
@@ -1937,7 +1922,8 @@ bool make_fixed_boundary_star_retriangulation(
   intersection_ids.reserve(boundary_vertices.size());
   for (std::uint64_t id : boundary_vertices) {
     if (intersection_ids.size() >=
-        static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) return false;
+        static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+      return false;
     intersection_ids.emplace(id, static_cast<std::int64_t>(intersection_ids.size()));
   }
   for (std::size_t first = 0; first < boundary.size(); ++first) {
@@ -1963,9 +1949,9 @@ bool make_fixed_boundary_star_retriangulation(
       Contact contact{};
       if (intersect_triangles(points_a.data(), points_b.data(), ids_a.data(), ids_b.data(),
                               contact) != PHX_MC_OK ||
-          (contact.kind != PHX_MC_DISJOINT &&
-           contact.kind != PHX_MC_SHARED_VERTEX &&
-           contact.kind != PHX_MC_SHARED_EDGE)) return false;
+          (contact.kind != PHX_MC_DISJOINT && contact.kind != PHX_MC_SHARED_VERTEX &&
+           contact.kind != PHX_MC_SHARED_EDGE))
+        return false;
     }
   }
 
@@ -1983,7 +1969,8 @@ bool make_fixed_boundary_star_retriangulation(
     const std::int32_t slot = mesh.vertex_slot(vertex.id);
     if (!mesh.live_vertex(slot) || mesh.protected_vertex(slot) ||
         mesh.protection_radius(slot) > 0.0 || mesh.vertex_dimension(slot) != 3 ||
-        mesh.witness(slot).stratum != SourceStratum::kNone) return false;
+        mesh.witness(slot).stratum != SourceStratum::kNone)
+      return false;
     operation.removed_vertex_ids.push_back(vertex.id);
   }
   std::sort(operation.removed_vertex_ids.begin(), operation.removed_vertex_ids.end());
@@ -2039,9 +2026,11 @@ bool face_minimum_radius_apex(const TetMesh& mesh, const std::int32_t facet[3],
   const double side = dot(normal, toward) > 0.0 ? 1.0 : -1.0;
   const double scale = side * std::sqrt(dot(offset, offset) / normal_squared);
   std::array<double, 3> displacement{};
-  for (int axis = 0; axis < 3; ++axis) displacement[axis] = offset[axis] + scale * normal[axis];
+  for (int axis = 0; axis < 3; ++axis)
+    displacement[axis] = offset[axis] + scale * normal[axis];
   if (mesh.metric_active()) displacement = mesh.metric_inverse_transform(displacement);
-  for (int axis = 0; axis < 3; ++axis) apex[axis] = a[axis] + displacement[axis];
+  for (int axis = 0; axis < 3; ++axis)
+    apex[axis] = a[axis] + displacement[axis];
   return std::all_of(apex.begin(), apex.end(), [](double value) { return std::isfinite(value); });
 }
 
@@ -2083,7 +2072,8 @@ bool cavity_kernel_point(const TetMesh& mesh, std::span<const std::int32_t> cell
         return -std::numeric_limits<double>::infinity();
       }
       CellMeasure measure;
-      if (!measure_cell(mesh, points, 0.0, measure)) return -std::numeric_limits<double>::infinity();
+      if (!measure_cell(mesh, points, 0.0, measure))
+        return -std::numeric_limits<double>::infinity();
       const double determinant = measure.relative_determinant;
       if (!std::isfinite(determinant)) return -std::numeric_limits<double>::infinity();
       smallest = std::min(smallest, determinant);
@@ -2113,7 +2103,8 @@ bool cavity_kernel_point(const TetMesh& mesh, std::span<const std::int32_t> cell
         std::array<double, 3> displacement{};
         displacement[static_cast<std::size_t>(direction / 2)] = direction % 2 == 0 ? step : -step;
         if (mesh.metric_active()) displacement = mesh.metric_inverse_transform(displacement);
-        for (int axis = 0; axis < 3; ++axis) candidate[axis] += displacement[axis];
+        for (int axis = 0; axis < 3; ++axis)
+          candidate[axis] += displacement[axis];
         const double value = clearance(candidate);
         if (value > best) {
           best = value;
@@ -2189,10 +2180,10 @@ std::int32_t flip_to_constrained_delaunay(
   std::vector<std::uint64_t> neighbors;
   const auto apply = [&](std::span<const std::int32_t> removed,
                          std::span<const LocalCell> replacements, TetEditKind kind) {
-    TetEditStatus status = prepare_quality_reconnection(mesh, removed, replacements,
-                                                        mesh.next_cell_id_, kind, operation,
-                                                        neighbors, recon_scratch);
-    if (status == TetEditStatus::kApplied) status = incidence.replace_cavity(mesh, operation, nullptr);
+    TetEditStatus status = prepare_quality_reconnection(
+        mesh, removed, replacements, mesh.next_cell_id_, kind, operation, neighbors, recon_scratch);
+    if (status == TetEditStatus::kApplied)
+      status = incidence.replace_cavity(mesh, operation, nullptr);
     if (status != TetEditStatus::kApplied) return status;
     for (std::int32_t slot : removed) {
       if (static_cast<std::size_t>(slot) < seed_slot.size()) {
@@ -2201,7 +2192,8 @@ std::int32_t flip_to_constrained_delaunay(
     }
     for (const TetEditCell& cell : operation.replacement_cells) {
       created.push_back(cell.id);
-      for (int face = 0; face < 4; ++face) pending.emplace_back(cell.id, face);
+      for (int face = 0; face < 4; ++face)
+        pending.emplace_back(cell.id, face);
     }
     return TetEditStatus::kApplied;
   };
@@ -2301,8 +2293,7 @@ static double triangle_radius_edge_ratio(const double* a, const double* b,
   const double normal[3] = {ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2],
                             ab[0] * ac[1] - ab[1] * ac[0]};
   const double twice_area = geometry::length(normal);
-  std::array<double, 3> lengths{geometry::length(ab), geometry::length(ac),
-                                geometry::length(bc)};
+  std::array<double, 3> lengths{geometry::length(ab), geometry::length(ac), geometry::length(bc)};
   std::sort(lengths.begin(), lengths.end());
   if (!(twice_area > 0.0)) return std::numeric_limits<double>::infinity();
   return lengths[1] * lengths[2] / (2.0 * twice_area);
@@ -2531,8 +2522,7 @@ static std::int32_t retessellate_coarse_boundary(TetMesh& mesh, const ImproveMes
     std::array<const double*, 4> points{};
     std::array<double, 4> sizes{};
     for (int corner = 0; corner < 3; ++corner) {
-      const std::int32_t slot = mesh.vertex_slot(
-          cell.vertices[static_cast<std::size_t>(corner)]);
+      const std::int32_t slot = mesh.vertex_slot(cell.vertices[static_cast<std::size_t>(corner)]);
       if (!mesh.live_vertex(slot)) return PHX_MC_INTERNAL_ERROR;
       points[static_cast<std::size_t>(corner)] = mesh.point(slot);
       sizes[static_cast<std::size_t>(corner)] = vertex_size(request, slot);
@@ -2540,8 +2530,7 @@ static std::int32_t retessellate_coarse_boundary(TetMesh& mesh, const ImproveMes
     points[3] = operation.changed_vertices.front().carrier.data();
     sizes[3] = center_size;
     CellMeasure measure;
-    if (!measure_cell(mesh, points, cell_size_target(sizes), measure,
-                      request.upper_angle_cosine)) {
+    if (!measure_cell(mesh, points, cell_size_target(sizes), measure, request.upper_angle_cosine)) {
       return PHX_MC_OK;
     }
     after_cavity_quality.push_back(quality_from_measure(measure, request));
@@ -2556,8 +2545,7 @@ static std::int32_t retessellate_coarse_boundary(TetMesh& mesh, const ImproveMes
       whole_minimum = std::min(whole_minimum, quality.primary);
     }
   }
-  if (!improves_quality_vector(before_cavity_quality, after_cavity_quality, 1.0,
-                               whole_minimum)) {
+  if (!improves_quality_vector(before_cavity_quality, after_cavity_quality, 1.0, whole_minimum)) {
     return PHX_MC_OK;
   }
   TetEditBatch batch;
@@ -2716,7 +2704,8 @@ static TetEditStatus apply_quality_flip(ImproveState& state,
                          state.flip_boundary_neighbors.size());
   for (const TetEditCell& cell : state.flip_operation.replacement_cells) {
     affected_cells.push_back(cell.id);
-    for (std::uint64_t vertex : cell.vertices) touch_vertex(state, vertex);
+    for (std::uint64_t vertex : cell.vertices)
+      touch_vertex(state, vertex);
   }
   affected_cells.insert(affected_cells.end(), state.flip_boundary_neighbors.begin(),
                         state.flip_boundary_neighbors.end());
@@ -2750,10 +2739,11 @@ static TetEditStatus try_edge_removal(ImproveState& state, std::int32_t first, s
   const std::int32_t start =
       state.incidence.edge_cell_outside(state.mesh, first, second, no_removed, seed);
   if (start < 0) return refuse(TetEditStatus::kRejectedTopology);
-  const TetEditStatus proposal = make_edge_removal_proposal(
-      state.mesh, state.incidence, start, first, second, state.request, state.cell_quality,
-      state.source_edges, state.edge_scratch);
-  if (proposal == TetEditStatus::kWorkspaceRefused || proposal == TetEditStatus::kIndexOverflow) return proposal;
+  const TetEditStatus proposal =
+      make_edge_removal_proposal(state.mesh, state.incidence, start, first, second, state.request,
+                                 state.cell_quality, state.source_edges, state.edge_scratch);
+  if (proposal == TetEditStatus::kWorkspaceRefused || proposal == TetEditStatus::kIndexOverflow)
+    return proposal;
   if (proposal != TetEditStatus::kApplied) return refuse(proposal);
   const TetEditKind kind = state.edge_scratch.removed_slots.size() == 3
                                ? TetEditKind::kFlip32
@@ -2804,9 +2794,8 @@ static bool measure_cone(const ImproveState& state, std::int32_t slot, const dou
 // admissible cone cells. The cone removes the buried free vertices
 // `removed` (sorted slots). `slot` is the cell being improved.
 template <class MemberSet>
-static TetEditStatus cone_insertion(ImproveState& state, std::int32_t slot,
-                                    const double* candidate, std::span<const std::int32_t> cells,
-                                    const MemberSet& members,
+static TetEditStatus cone_insertion(ImproveState& state, std::int32_t slot, const double* candidate,
+                                    std::span<const std::int32_t> cells, const MemberSet& members,
                                     std::span<const std::int32_t> removed, bool clearing) {
   for (int axis = 0; axis < 3; ++axis) {
     if (!std::isfinite(candidate[axis]) || !coordinate_in_domain(candidate[axis])) {
@@ -2838,7 +2827,8 @@ static TetEditStatus cone_insertion(ImproveState& state, std::int32_t slot,
       state.incidence.insert_cone(state.mesh, inserted, cells, removed, state.inserted_cells);
   if (status != TetEditStatus::kApplied) return status;
   // The commit erased the removed vertices' size entries.
-  for (std::int32_t vertex : removed) state.slot_sizes[static_cast<std::size_t>(vertex)] = 0.0;
+  for (std::int32_t vertex : removed)
+    state.slot_sizes[static_cast<std::size_t>(vertex)] = 0.0;
   if (candidate_size > 0.0) {
     state.access.set_vertex_size(state.mesh, state.mesh.vertex_slot(inserted.id), candidate_size);
   }
@@ -3018,8 +3008,8 @@ static TetEditStatus try_kernel_cone(ImproveState& state, std::int32_t slot,
           trial[axis] += displacement[axis];
           inside = inside && coordinate_in_domain(trial[axis]);
         }
-        if (!inside || !measure_cone(state, slot, trial.data(), cells, members,
-                                     state.trial_quality)) {
+        if (!inside ||
+            !measure_cone(state, slot, trial.data(), cells, members, state.trial_quality)) {
           continue;
         }
         const bool trial_admissible = admissible_cone(state.trial_quality);
@@ -3060,13 +3050,13 @@ static TetEditStatus try_edge_ring_insertion(ImproveState& state, std::int32_t s
   const std::span<const std::int32_t> no_removed;
   const std::int32_t start =
       state.incidence.edge_cell_outside(state.mesh, first, second, no_removed, slot);
-  if (start < 0 ||
-      !collect_edge_ring(state.mesh, start, first, second, state.ring_cells,
-                         state.ring_vertices, state.mesh.complex().tets.size())) {
+  if (start < 0 || !collect_edge_ring(state.mesh, start, first, second, state.ring_cells,
+                                      state.ring_vertices, state.mesh.complex().tets.size())) {
     return TetEditStatus::kRejectedTopology;
   }
   state.ring_members.clear();
-  for (std::int32_t cell : state.ring_cells) state.ring_members.insert(cell);
+  for (std::int32_t cell : state.ring_cells)
+    state.ring_members.insert(cell);
   std::array<std::array<double, 3>, 2> seeds{};
   const double* first_point = state.mesh.point(first);
   const double* second_point = state.mesh.point(second);
@@ -3074,7 +3064,8 @@ static TetEditStatus try_edge_ring_insertion(ImproveState& state, std::int32_t s
   for (int axis = 0; axis < 3; ++axis) {
     seeds[0][axis] = 0.5 * (first_point[axis] + second_point[axis]);
     double sum = first_point[axis] + second_point[axis];
-    for (std::int32_t vertex : state.ring_vertices) sum += state.mesh.point(vertex)[axis];
+    for (std::int32_t vertex : state.ring_vertices)
+      sum += state.mesh.point(vertex)[axis];
     seeds[1][axis] = sum / static_cast<double>(state.ring_vertices.size() + 2);
     edge_delta[axis] = second_point[axis] - first_point[axis];
   }
@@ -3096,7 +3087,8 @@ static TetEditStatus try_vertex_star_insertion(ImproveState& state, std::int32_t
   state.star_cells.assign(star.cells().begin(), star.cells().end());
   if (state.star_cells.empty()) return TetEditStatus::kRejectedTopology;
   state.star_members.clear();
-  for (std::int32_t cell : state.star_cells) state.star_members.insert(cell);
+  for (std::int32_t cell : state.star_cells)
+    state.star_members.insert(cell);
   // Seeds: the centroid of the star's cell centroids and of the cell being
   // improved; the first step is a quarter of the longest edge at `vertex`.
   std::array<std::array<double, 3>, 2> seeds{};
@@ -3114,7 +3106,8 @@ static TetEditStatus try_vertex_star_insertion(ImproveState& state, std::int32_t
     }
   }
   for (std::int32_t corner : state.mesh.tet(slot).v) {
-    for (int axis = 0; axis < 3; ++axis) seeds[1][axis] += 0.25 * state.mesh.point(corner)[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      seeds[1][axis] += 0.25 * state.mesh.point(corner)[axis];
   }
   return try_kernel_cone(state, slot, state.star_cells, state.star_members, seeds,
                          0.25 * std::sqrt(longest_squared));
@@ -3130,7 +3123,8 @@ static std::array<double, 3> face_neighborhood_centroid(const TetMesh& mesh, std
   for (std::int32_t neighbor : mesh.tet(slot).n) {
     if (!mesh.complex().live(neighbor) || is_ghost(mesh.tet(neighbor))) continue;
     const std::int32_t* neighbor_verts = mesh.tet(neighbor).v;
-    for (int corner = 0; corner < 4; ++corner) vertices[count++] = neighbor_verts[corner];
+    for (int corner = 0; corner < 4; ++corner)
+      vertices[count++] = neighbor_verts[corner];
   }
   std::sort(vertices.begin(), vertices.begin() + static_cast<std::ptrdiff_t>(count));
   count = static_cast<std::size_t>(
@@ -3139,9 +3133,11 @@ static std::array<double, 3> face_neighborhood_centroid(const TetMesh& mesh, std
   std::array<double, 3> centroid{};
   for (std::size_t index = 0; index < count; ++index) {
     const double* point = mesh.point(vertices[index]);
-    for (int axis = 0; axis < 3; ++axis) centroid[axis] += point[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      centroid[axis] += point[axis];
   }
-  for (double& value : centroid) value /= static_cast<double>(count);
+  for (double& value : centroid)
+    value /= static_cast<double>(count);
   return centroid;
 }
 
@@ -3153,23 +3149,26 @@ static std::size_t collect_topology_insertion_candidates(
   std::array<double, 3> cell_centroid{};
   for (int corner = 0; corner < 4; ++corner) {
     points[corner] = mesh.point(current[corner]);
-    for (int axis = 0; axis < 3; ++axis) cell_centroid[axis] += 0.25 * points[corner][axis];
+    for (int axis = 0; axis < 3; ++axis)
+      cell_centroid[axis] += 0.25 * points[corner][axis];
   }
   std::array<std::array<double, 3>, 4> physical{};
   std::array<const double*, 4> measured = points;
   if (mesh.metric_active()) {
     for (int corner = 1; corner < 4; ++corner) {
-      physical[corner] = mesh.metric_transform({points[corner][0] - points[0][0],
-                                                points[corner][1] - points[0][1],
-                                                points[corner][2] - points[0][2]});
+      physical[corner] =
+          mesh.metric_transform({points[corner][0] - points[0][0], points[corner][1] - points[0][1],
+                                 points[corner][2] - points[0][2]});
     }
-    for (int corner = 0; corner < 4; ++corner) measured[corner] = physical[corner].data();
+    for (int corner = 0; corner < 4; ++corner)
+      measured[corner] = physical[corner].data();
   }
   geometry::TetrahedronShape shape;
   if (geometry::tetrahedron_shape(measured.data(), shape)) {
     if (mesh.metric_active()) {
       shape.circumcenter = mesh.metric_inverse_transform(shape.circumcenter);
-      for (int axis = 0; axis < 3; ++axis) shape.circumcenter[axis] += points[0][axis];
+      for (int axis = 0; axis < 3; ++axis)
+        shape.circumcenter[axis] += points[0][axis];
     }
     candidates[candidate_count++] = shape.circumcenter;
     for (const double fraction : {0.5, 0.25}) {
@@ -3264,8 +3263,8 @@ static std::int32_t run_topology_step(ImproveState& state, std::uint64_t logical
       if (state.mesh.vertex_id(edge.first) > state.mesh.vertex_id(edge.second)) {
         std::swap(edge.first, edge.second);
       }
-      edge.key = sorted_logical_edge(state.mesh.vertex_id(edge.first),
-                                     state.mesh.vertex_id(edge.second));
+      edge.key =
+          sorted_logical_edge(state.mesh.vertex_id(edge.first), state.mesh.vertex_id(edge.second));
     }
   }
   std::sort(edges.begin(), edges.end(),
@@ -3308,8 +3307,8 @@ static std::int32_t run_topology_step(ImproveState& state, std::uint64_t logical
       }
       continue;
     }
-    const TetEditStatus status = apply_quality_flip(state, removed, replacements,
-                                                    TetEditKind::kFlip23, state.flip_affected);
+    const TetEditStatus status =
+        apply_quality_flip(state, removed, replacements, TetEditKind::kFlip23, state.flip_affected);
     const std::int32_t error = fatal_edit_error(status);
     if (error != PHX_MC_OK) return error;
     if (status == TetEditStatus::kApplied) {
@@ -3359,8 +3358,7 @@ static std::int32_t run_topology_step(ImproveState& state, std::uint64_t logical
     if (error != PHX_MC_OK) return error;
     if (status == TetEditStatus::kApplied) return requeue_current();
   }
-  if (!degenerate &&
-      std::none_of(current.begin(), current.end(), [&](std::int32_t vertex) {
+  if (!degenerate && std::none_of(current.begin(), current.end(), [&](std::int32_t vertex) {
         return free_interior_vertex(state.mesh, vertex);
       })) {
     bool applied = false;
@@ -3431,7 +3429,8 @@ static std::int32_t try_vertex_collapse(ImproveState& state, std::uint64_t verte
     operation.collapse_pairs.push_back({vertex_id, state.mesh.vertex_id(survivor)});
     operation.removed_vertex_ids.push_back(vertex_id);
     operation.removed_cell_ids.reserve(star.size());
-    for (std::int32_t slot : star) operation.removed_cell_ids.push_back(state.mesh.cell_id(slot));
+    for (std::int32_t slot : star)
+      operation.removed_cell_ids.push_back(state.mesh.cell_id(slot));
     operation.replacement_cells = state.replacement_cells;
     for (std::size_t index = 0; index < operation.replacement_cells.size(); ++index) {
       operation.replacement_cells[index].id = *state.access.next_cell_id + index;
@@ -3449,7 +3448,8 @@ static std::int32_t try_vertex_collapse(ImproveState& state, std::uint64_t verte
       }
       for (const TetEditCell& cell : operation.replacement_cells) {
         state.changed_slots.push_back(state.mesh.cell_slot(cell.id));
-        for (std::uint64_t vertex : cell.vertices) touch_vertex(state, vertex);
+        for (std::uint64_t vertex : cell.vertices)
+          touch_vertex(state, vertex);
       }
       if (!enqueue_vertex_edit(state, state.changed_slots)) return PHX_MC_INTERNAL_ERROR;
       // The edit erased the removed vertex's size entry.
@@ -3477,7 +3477,8 @@ static std::int32_t try_vertex_relocation(ImproveState& state, std::uint64_t ver
   std::vector<std::array<double, 3>> targets(1, std::array<double, 3>{});
   for (std::int32_t neighbor : state.vertex_neighbors) {
     const double* point = state.mesh.point(neighbor);
-    for (int axis = 0; axis < 3; ++axis) targets.front()[axis] += point[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      targets.front()[axis] += point[axis];
   }
   if (state.vertex_neighbors.empty()) return PHX_MC_OK;
   for (double& value : targets.front()) {
@@ -3631,7 +3632,8 @@ static std::int32_t try_target_meeting_relocation(ImproveState& state, std::int3
                                                        corners[index][1] - corners[0][1],
                                                        corners[index][2] - corners[0][2]});
       }
-      for (int index = 0; index < 3; ++index) corners[index] = physical[index].data();
+      for (int index = 0; index < 3; ++index)
+        corners[index] = physical[index].data();
     }
     if (triangle_radius_edge_ratio(corners[0], corners[1], corners[2]) >
         state.request.radius_edge_bound) {
@@ -3746,8 +3748,7 @@ static std::int32_t try_target_meeting_relocation(ImproveState& state, std::int3
 // again until its star changes; every accepted edit queues each vertex
 // whose star it changed in the vertex worklist, and popping a vertex there
 // clears its refusal (shape_refused).
-static std::int32_t run_shape_step(ImproveState& state, std::uint64_t logical_id,
-                                   bool& relocated) {
+static std::int32_t run_shape_step(ImproveState& state, std::uint64_t logical_id, bool& relocated) {
   relocated = false;
   const std::int32_t slot = state.mesh.cell_slot(logical_id);
   if (!state.mesh.complex().live(slot) || is_ghost(state.mesh.tet(slot))) return PHX_MC_OK;
@@ -3943,7 +3944,8 @@ static std::int32_t build_unmet_records(ImproveState& state, std::int64_t& unmet
                                                         corners[corner][1] - corners[0][1],
                                                         corners[corner][2] - corners[0][2]});
       }
-      for (int corner = 0; corner < 3; ++corner) corners[corner] = physical[corner].data();
+      for (int corner = 0; corner < 3; ++corner)
+        corners[corner] = physical[corner].data();
     }
     const double ratio = triangle_radius_edge_ratio(corners[0], corners[1], corners[2]);
     if (ratio > state.request.radius_edge_bound) {
@@ -3981,8 +3983,8 @@ static std::int32_t build_unmet_records(ImproveState& state, std::int64_t& unmet
       points[corner] = state.mesh.point(slots[corner]);
     }
     if (!live || orient3d(points[0], points[1], points[2], points[3]) <= 0) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_VALIDITY,
-                         PHX_MC_TET_UNMET_NONREPRESENTABLE, 0.0});
+      records.push_back(
+          {cell.id, PHX_MC_TET_UNMET_VALIDITY, PHX_MC_TET_UNMET_NONREPRESENTABLE, 0.0});
       ++unmet_cells;
       continue;
     }
@@ -3993,27 +3995,28 @@ static std::int32_t build_unmet_records(ImproveState& state, std::int64_t& unmet
                                                         points[corner][1] - points[0][1],
                                                         points[corner][2] - points[0][2]});
       }
-      for (int corner = 0; corner < 4; ++corner) points[corner] = physical[corner].data();
+      for (int corner = 0; corner < 4; ++corner)
+        points[corner] = physical[corner].data();
     }
     bool cell_unmet = false;
     geometry::TetrahedronShape shape;
     if (!geometry::tetrahedron_shape(points.data(), shape)) {
       // Exactly positive (checked above) with a circumsphere that floating
       // point cannot represent: the ratio exceeds every representable bound.
-      records.push_back({cell.id, state.request.radius_edge_bound == 0.0
-                                      ? PHX_MC_TET_UNMET_CONSTRUCTION
-                                      : PHX_MC_TET_UNMET_RADIUS_EDGE,
+      records.push_back({cell.id,
+                         state.request.radius_edge_bound == 0.0 ? PHX_MC_TET_UNMET_CONSTRUCTION
+                                                                : PHX_MC_TET_UNMET_RADIUS_EDGE,
                          PHX_MC_TET_UNMET_NONREPRESENTABLE,
                          std::numeric_limits<double>::infinity()});
       cell_unmet = true;
     } else if (state.request.radius_edge_bound > 0.0 &&
                shape.radius_edge_ratio > state.request.radius_edge_bound) {
       const ForcingFacet forcing = forcing_facet(cell);
-      TetUnmetRecord record{cell.id, PHX_MC_TET_UNMET_RADIUS_EDGE,
-                            static_cast<std::int32_t>(forcing.id == kNoUnmetFacet
-                                                          ? PHX_MC_TET_UNMET_NO_IMPROVEMENT
-                                                          : PHX_MC_TET_UNMET_FIXED_BOUNDARY),
-                            shape.radius_edge_ratio};
+      TetUnmetRecord record{
+          cell.id, PHX_MC_TET_UNMET_RADIUS_EDGE,
+          static_cast<std::int32_t>(forcing.id == kNoUnmetFacet ? PHX_MC_TET_UNMET_NO_IMPROVEMENT
+                                                                : PHX_MC_TET_UNMET_FIXED_BOUNDARY),
+          shape.radius_edge_ratio};
       record.facet_id = forcing.id;
       record.facet_ratio = forcing.ratio;
       records.push_back(record);
@@ -4023,28 +4026,27 @@ static std::int32_t build_unmet_records(ImproveState& state, std::int64_t& unmet
     const double angle = geometry::minimum_dihedral_degrees(
         points.data(), state.request.upper_angle_cosine > -1.0 ? &minimum_cosine : nullptr);
     if (!std::isfinite(angle)) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_CONSTRUCTION,
-                         PHX_MC_TET_UNMET_NONREPRESENTABLE, angle});
+      records.push_back(
+          {cell.id, PHX_MC_TET_UNMET_CONSTRUCTION, PHX_MC_TET_UNMET_NONREPRESENTABLE, angle});
       cell_unmet = true;
     } else if (angle < state.request.minimum_dihedral_degrees) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_DIHEDRAL,
-                         PHX_MC_TET_UNMET_NO_IMPROVEMENT, angle});
+      records.push_back(
+          {cell.id, PHX_MC_TET_UNMET_DIHEDRAL, PHX_MC_TET_UNMET_NO_IMPROVEMENT, angle});
       cell_unmet = true;
     }
     if (std::isfinite(angle) && minimum_cosine < state.request.upper_angle_cosine) {
       const double upper_angle = angle::arccosine(minimum_cosine) * (180.0 / angle::kPi);
-      records.push_back({cell.id, PHX_MC_TET_UNMET_UPPER_DIHEDRAL,
-                         PHX_MC_TET_UNMET_NO_IMPROVEMENT, upper_angle});
+      records.push_back(
+          {cell.id, PHX_MC_TET_UNMET_UPPER_DIHEDRAL, PHX_MC_TET_UNMET_NO_IMPROVEMENT, upper_angle});
       cell_unmet = true;
     }
     const double determinant = geometry::relative_determinant(points.data());
     if (!std::isfinite(determinant)) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_CONSTRUCTION,
-                         PHX_MC_TET_UNMET_NONREPRESENTABLE, determinant});
+      records.push_back(
+          {cell.id, PHX_MC_TET_UNMET_CONSTRUCTION, PHX_MC_TET_UNMET_NONREPRESENTABLE, determinant});
       cell_unmet = true;
     } else if (determinant <= state.request.minimum_relative_determinant) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_VALIDITY,
-                         PHX_MC_TET_UNMET_NO_IMPROVEMENT,
+      records.push_back({cell.id, PHX_MC_TET_UNMET_VALIDITY, PHX_MC_TET_UNMET_NO_IMPROVEMENT,
                          determinant - state.request.minimum_relative_determinant});
       cell_unmet = true;
     }
@@ -4055,25 +4057,20 @@ static std::int32_t build_unmet_records(ImproveState& state, std::int64_t& unmet
 }
 
 std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
-                          std::span<const double> vertex_sizes,
-                          std::int64_t& inserted_vertices,
-                          std::int64_t& collapsed_vertices,
-                          std::int64_t& relocated_vertices,
+                          std::span<const double> vertex_sizes, std::int64_t& inserted_vertices,
+                          std::int64_t& collapsed_vertices, std::int64_t& relocated_vertices,
                           std::int64_t& unmet_cells) {
   inserted_vertices = 0;
   collapsed_vertices = 0;
   relocated_vertices = 0;
   unmet_cells = 0;
-  if (!std::isfinite(requested.radius_edge_bound) ||
-      requested.radius_edge_bound < 0.0 ||
+  if (!std::isfinite(requested.radius_edge_bound) || requested.radius_edge_bound < 0.0 ||
       !std::isfinite(requested.minimum_dihedral_degrees) ||
-      requested.minimum_dihedral_degrees < 0.0 ||
-      requested.minimum_dihedral_degrees >= 70.5 ||
+      requested.minimum_dihedral_degrees < 0.0 || requested.minimum_dihedral_degrees >= 70.5 ||
       !std::isfinite(requested.minimum_relative_determinant) ||
       requested.minimum_relative_determinant < 0.0 ||
       requested.minimum_relative_determinant >= 1.0 ||
-      !std::isfinite(requested.upper_angle_cosine) ||
-      requested.upper_angle_cosine < -1.0 ||
+      !std::isfinite(requested.upper_angle_cosine) || requested.upper_angle_cosine < -1.0 ||
       requested.upper_angle_cosine >= 1.0) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -4105,8 +4102,7 @@ std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
     return target.insertion_cavity(start, point, keep_walk, cavity, segment_index);
   };
 
-  if (const std::int32_t status =
-          retessellate_coarse_boundary(mesh, access, request, slot_sizes);
+  if (const std::int32_t status = retessellate_coarse_boundary(mesh, access, request, slot_sizes);
       status != PHX_MC_OK) {
     return status;
   }
@@ -4141,7 +4137,8 @@ std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
   }
   for (std::uint64_t id : state.violating_ids) {
     const Tetrahedron& tet = mesh.tet(mesh.cell_slot(id));
-    for (std::int32_t vertex : tet.v) state.pending_vertices.push(mesh.vertex_id(vertex));
+    for (std::int32_t vertex : tet.v)
+      state.pending_vertices.push(mesh.vertex_id(vertex));
   }
 
   if (const std::int32_t loop_status = run_improvement_loop(state); loop_status != PHX_MC_OK) {
@@ -4160,11 +4157,13 @@ std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
   return unmet_cells == 0 ? PHX_MC_OK : PHX_MC_UNRESOLVED;
 }
 
-std::int32_t repair_boundary_quality(
-    TetMesh& mesh, const TetQualityRequest& request, std::span<const double> vertex_sizes,
-    std::span<const std::uint64_t> original_vertex_ids,
-    std::int64_t& inserted_vertices, std::int64_t& collapsed_vertices,
-    std::int64_t& relocated_vertices, std::int64_t& unmet_cells, bool& applied) {
+std::int32_t repair_boundary_quality(TetMesh& mesh, const TetQualityRequest& request,
+                                     std::span<const double> vertex_sizes,
+                                     std::span<const std::uint64_t> original_vertex_ids,
+                                     std::int64_t& inserted_vertices,
+                                     std::int64_t& collapsed_vertices,
+                                     std::int64_t& relocated_vertices, std::int64_t& unmet_cells,
+                                     bool& applied) {
   inserted_vertices = collapsed_vertices = relocated_vertices = unmet_cells = 0;
   applied = false;
   if (mesh.policy() != BoundaryPolicy::kConforming || mesh.periodic_identity().bound ||
@@ -4186,7 +4185,8 @@ std::int32_t repair_boundary_quality(
     }
   }
   TetMeshSnapshot initial;
-  if (mesh.snapshot_internal(initial, false) != TetEditStatus::kApplied) return PHX_MC_INTERNAL_ERROR;
+  if (mesh.snapshot_internal(initial, false) != TetEditStatus::kApplied)
+    return PHX_MC_INTERNAL_ERROR;
   if (!vertex_sizes.empty() && vertex_sizes.size() != initial.vertices.size()) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -4194,7 +4194,8 @@ std::int32_t repair_boundary_quality(
   if (!vertex_sizes.empty()) {
     supplied_sizes.reserve(vertex_sizes.size());
     for (std::size_t row = 0; row < vertex_sizes.size(); ++row) {
-      if (!std::isfinite(vertex_sizes[row]) || vertex_sizes[row] < 0.0) return PHX_MC_INVALID_ARGUMENT;
+      if (!std::isfinite(vertex_sizes[row]) || vertex_sizes[row] < 0.0)
+        return PHX_MC_INVALID_ARGUMENT;
       supplied_sizes.emplace(initial.vertices[row].id, vertex_sizes[row]);
     }
   }
@@ -4219,17 +4220,22 @@ std::int32_t repair_boundary_quality(
   }
   FlatHashSet<std::uint64_t> unmet_ids;
   unmet_ids.reserve(initial_quality.size());
-  for (const auto& record : initial_quality) unmet_ids.insert(record.cell_id);
+  for (const auto& record : initial_quality)
+    unmet_ids.insert(record.cell_id);
   unmet_cells = static_cast<std::int64_t>(unmet_ids.size());
   detail::LocalIncidence incidence;
   if (!incidence.initialize(mesh)) return PHX_MC_INTERNAL_ERROR;
   using Face = std::array<std::uint64_t, 3>;
-  const auto face_key = [](Face face) { std::sort(face.begin(), face.end()); return face; };
+  const auto face_key = [](Face face) {
+    std::sort(face.begin(), face.end());
+    return face;
+  };
   FlatHashMap<Face, TetSnapshotFacet> facet_by_key;
   facet_by_key.reserve(initial.constrained_facets.size());
   FlatHashSet<std::uint64_t> segment_vertices;
   segment_vertices.reserve(2 * initial.constrained_segments.size());
-  for (const auto& facet : initial.constrained_facets) facet_by_key.emplace(face_key(facet.vertices), facet);
+  for (const auto& facet : initial.constrained_facets)
+    facet_by_key.emplace(face_key(facet.vertices), facet);
   for (const auto& segment : initial.constrained_segments) {
     segment_vertices.insert(segment.vertices[0]);
     segment_vertices.insert(segment.vertices[1]);
@@ -4246,15 +4252,17 @@ std::int32_t repair_boundary_quality(
     std::array<std::array<double, 3>, 3> physical{};
     if (mesh.metric_active()) {
       for (int i = 1; i < 3; ++i) {
-        physical[i] = mesh.metric_transform({corners[i][0] - corners[0][0],
-                                             corners[i][1] - corners[0][1],
-                                             corners[i][2] - corners[0][2]});
+        physical[i] =
+            mesh.metric_transform({corners[i][0] - corners[0][0], corners[i][1] - corners[0][1],
+                                   corners[i][2] - corners[0][2]});
       }
-      for (int i = 0; i < 3; ++i) corners[i] = physical[i].data();
+      for (int i = 0; i < 3; ++i)
+        corners[i] = physical[i].data();
     }
     if (request.radius_edge_bound == 0.0 ||
         !(triangle_radius_edge_ratio(corners[0], corners[1], corners[2]) >
-          request.radius_edge_bound)) continue;
+          request.radius_edge_bound))
+      continue;
     for (const auto id : facet.vertices) {
       const auto slot = mesh.vertex_slot(id);
       if (!original.contains(id) && !segment_vertices.contains(id) &&
@@ -4282,15 +4290,20 @@ std::int32_t repair_boundary_quality(
     neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
     std::vector<TetSnapshotFacet> incident_facets;
     for (const auto& facet : initial.constrained_facets) {
-      if (std::find(facet.vertices.begin(), facet.vertices.end(), site) == facet.vertices.end()) continue;
-      if (facet.protected_facet) { incident_facets.clear(); break; }
+      if (std::find(facet.vertices.begin(), facet.vertices.end(), site) == facet.vertices.end())
+        continue;
+      if (facet.protected_facet) {
+        incident_facets.clear();
+        break;
+      }
       incident_facets.push_back(facet);
     }
     if (incident_facets.empty()) continue;
     for (const auto keep : neighbors) {
       const auto keep_slot = mesh.vertex_slot(keep);
       if (!mesh.live_vertex(keep_slot) || mesh.vertex_dimension(keep_slot) != 2 ||
-          mesh.protected_vertex(keep_slot) || mesh.protection_radius(keep_slot) > 0.0) continue;
+          mesh.protected_vertex(keep_slot) || mesh.protection_radius(keep_slot) > 0.0)
+        continue;
       TetEdit operation;
       operation.kind = TetEditKind::kCollapse;
       operation.collapse_pairs.push_back({site, keep});
@@ -4305,13 +4318,16 @@ std::int32_t repair_boundary_quality(
       bool valid = true;
       for (const auto& facet : incident_facets) {
         operation.removed_facet_ids.push_back(facet.id);
-        if (std::find(facet.vertices.begin(), facet.vertices.end(), keep) != facet.vertices.end()) continue;
-        if (mesh.next_facet_id_ > std::numeric_limits<std::uint64_t>::max() -
-                                     operation.replacement_facets.size() - 1) return PHX_MC_INDEX_RANGE_ERROR;
+        if (std::find(facet.vertices.begin(), facet.vertices.end(), keep) != facet.vertices.end())
+          continue;
+        if (mesh.next_facet_id_ >
+            std::numeric_limits<std::uint64_t>::max() - operation.replacement_facets.size() - 1)
+          return PHX_MC_INDEX_RANGE_ERROR;
         TetEditFacet replacement;
         replacement.id = mesh.next_facet_id_ + operation.replacement_facets.size();
         replacement.vertices = facet.vertices;
-        for (auto& id : replacement.vertices) if (id == site) id = keep;
+        for (auto& id : replacement.vertices)
+          if (id == site) id = keep;
         replacement.source = facet.source;
         replacement.orientation = facet.orientation;
         if (!future_faces.emplace(face_key(replacement.vertices), replacement.source).second) {
@@ -4325,8 +4341,9 @@ std::int32_t repair_boundary_quality(
         const auto& old = mesh.tet(slot);
         operation.removed_cell_ids.push_back(mesh.cell_id(slot));
         if (std::find(old.v, old.v + 4, keep_slot) != old.v + 4) continue;
-        if (mesh.next_cell_id_ > std::numeric_limits<std::uint64_t>::max() -
-                                    operation.replacement_cells.size() - 1) return PHX_MC_INDEX_RANGE_ERROR;
+        if (mesh.next_cell_id_ >
+            std::numeric_limits<std::uint64_t>::max() - operation.replacement_cells.size() - 1)
+          return PHX_MC_INDEX_RANGE_ERROR;
         TetEditCell replacement;
         replacement.id = mesh.next_cell_id_ + operation.replacement_cells.size();
         replacement.region = mesh.complex().region(slot);
@@ -4336,18 +4353,20 @@ std::int32_t repair_boundary_quality(
         }
         for (int opposite = 0; opposite < 4; ++opposite) {
           Face face{};
-          for (int i = 0, j = 0; i < 4; ++i) if (i != opposite) face[j++] = replacement.vertices[i];
+          for (int i = 0, j = 0; i < 4; ++i)
+            if (i != opposite) face[j++] = replacement.vertices[i];
           const auto found = future_faces.find(face_key(face));
-          replacement.facet_sources[opposite] = found == future_faces.end() ? kNoConstraint : found->second;
+          replacement.facet_sources[opposite] =
+              found == future_faces.end() ? kNoConstraint : found->second;
         }
         operation.replacement_cells.push_back(std::move(replacement));
       }
       if (operation.replacement_cells.empty()) continue;
       TetMesh staged(mesh.policy());
       mesh.copy_state_to(staged);
-      TetEditBatch batch{staged.generation(), staged.source_revision(), staged.frame_id(),
-                         staged.identity_bound(), {std::move(operation)}, staged.source_id(),
-                         staged.source_map_id(), staged.periodic_identity(), std::nullopt};
+      TetEditBatch batch{staged.generation(),     staged.source_revision(),   staged.frame_id(),
+                         staged.identity_bound(), {std::move(operation)},     staged.source_id(),
+                         staged.source_map_id(),  staged.periodic_identity(), std::nullopt};
       std::vector<TetEditResult> results;
       const TetEditStatus status = staged.apply_edit_batch(batch, results);
       if (status == TetEditStatus::kAllocationFailure) return PHX_MC_ALLOCATION_FAILURE;
@@ -4356,14 +4375,16 @@ std::int32_t repair_boundary_quality(
       std::vector<double> staged_sizes;
       if (!vertex_sizes.empty()) {
         TetMeshSnapshot staged_snapshot;
-        if (staged.snapshot_internal(staged_snapshot, false) != TetEditStatus::kApplied) return PHX_MC_INTERNAL_ERROR;
+        if (staged.snapshot_internal(staged_snapshot, false) != TetEditStatus::kApplied)
+          return PHX_MC_INTERNAL_ERROR;
         staged_sizes.reserve(staged_snapshot.vertices.size());
         for (const auto& vertex : staged_snapshot.vertices) {
           staged_sizes.push_back(supplied_sizes.find(vertex.id)->second);
         }
       }
       std::int64_t inserted = 0, collapsed = 0, relocated = 0, remaining = 0;
-      const auto improved = improve_mesh(staged, request, staged_sizes, inserted, collapsed, relocated, remaining);
+      const auto improved =
+          improve_mesh(staged, request, staged_sizes, inserted, collapsed, relocated, remaining);
       if (improved != PHX_MC_OK && improved != PHX_MC_UNRESOLVED) return improved;
       std::vector<TetUnmetRecord> final_quality;
       const auto final_status = evaluate_mesh_quality(staged, request, final_quality);
@@ -4374,7 +4395,8 @@ std::int32_t repair_boundary_quality(
         if (!mesh.live_vertex(before) || !staged.live_vertex(after)) return PHX_MC_INTERNAL_ERROR;
         for (int axis = 0; axis < 3; ++axis) {
           if (std::bit_cast<std::uint64_t>(mesh.point(before)[axis]) !=
-              std::bit_cast<std::uint64_t>(staged.point(after)[axis])) return PHX_MC_INTERNAL_ERROR;
+              std::bit_cast<std::uint64_t>(staged.point(after)[axis]))
+            return PHX_MC_INTERNAL_ERROR;
         }
       }
       mesh.swap_state(staged);
@@ -4394,13 +4416,11 @@ std::int32_t evaluate_mesh_quality(const TetMesh& mesh, const TetQualityRequest&
                                    std::vector<TetUnmetRecord>& records,
                                    std::span<const double> snapshot_points) {
   if (!std::isfinite(request.radius_edge_bound) || request.radius_edge_bound < 0.0 ||
-      !std::isfinite(request.minimum_dihedral_degrees) ||
-      request.minimum_dihedral_degrees < 0.0 || request.minimum_dihedral_degrees >= 70.5 ||
+      !std::isfinite(request.minimum_dihedral_degrees) || request.minimum_dihedral_degrees < 0.0 ||
+      request.minimum_dihedral_degrees >= 70.5 ||
       !std::isfinite(request.minimum_relative_determinant) ||
-      request.minimum_relative_determinant < 0.0 ||
-      request.minimum_relative_determinant >= 1.0 ||
-      !std::isfinite(request.upper_angle_cosine) ||
-      request.upper_angle_cosine < -1.0 ||
+      request.minimum_relative_determinant < 0.0 || request.minimum_relative_determinant >= 1.0 ||
+      !std::isfinite(request.upper_angle_cosine) || request.upper_angle_cosine < -1.0 ||
       request.upper_angle_cosine >= 1.0) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -4431,15 +4451,16 @@ std::int32_t evaluate_mesh_quality(const TetMesh& mesh, const TetQualityRequest&
         live = false;
         break;
       }
-      points[corner] = snapshot_points.empty()
-          ? mesh.point(slot)
-          : snapshot_points.data() + 3 * candidate_rows.find(cell.vertices[corner])->second;
+      points[corner] =
+          snapshot_points.empty()
+              ? mesh.point(slot)
+              : snapshot_points.data() + 3 * candidate_rows.find(cell.vertices[corner])->second;
       corner_sizes[corner] = mesh.vertex_size(slot);
       sized = sized && corner_sizes[corner] > 0.0;
     }
     if (!live || orient3d(points[0], points[1], points[2], points[3]) <= 0) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_VALIDITY,
-                         PHX_MC_TET_UNMET_NONREPRESENTABLE, 0.0});
+      records.push_back(
+          {cell.id, PHX_MC_TET_UNMET_VALIDITY, PHX_MC_TET_UNMET_NONREPRESENTABLE, 0.0});
       continue;
     }
     std::array<std::array<double, 3>, 4> physical{};
@@ -4449,31 +4470,31 @@ std::int32_t evaluate_mesh_quality(const TetMesh& mesh, const TetQualityRequest&
                                                   points[corner][1] - points[0][1],
                                                   points[corner][2] - points[0][2]});
       }
-      for (int corner = 0; corner < 4; ++corner) points[corner] = physical[corner].data();
+      for (int corner = 0; corner < 4; ++corner)
+        points[corner] = physical[corner].data();
     }
     geometry::TetrahedronShape shape;
     const bool representable = geometry::tetrahedron_shape(points.data(), shape);
     if (!representable) {
-      records.push_back({cell.id, request.radius_edge_bound == 0.0
-                                      ? PHX_MC_TET_UNMET_CONSTRUCTION
-                                      : PHX_MC_TET_UNMET_RADIUS_EDGE,
+      records.push_back({cell.id,
+                         request.radius_edge_bound == 0.0 ? PHX_MC_TET_UNMET_CONSTRUCTION
+                                                          : PHX_MC_TET_UNMET_RADIUS_EDGE,
                          PHX_MC_TET_UNMET_NONREPRESENTABLE,
                          std::numeric_limits<double>::infinity()});
     } else if (request.radius_edge_bound > 0.0 &&
                shape.radius_edge_ratio > request.radius_edge_bound) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_RADIUS_EDGE,
-                         PHX_MC_TET_UNMET_NO_IMPROVEMENT, shape.radius_edge_ratio});
+      records.push_back({cell.id, PHX_MC_TET_UNMET_RADIUS_EDGE, PHX_MC_TET_UNMET_NO_IMPROVEMENT,
+                         shape.radius_edge_ratio});
     }
     if (sized) {
       const double target = cell_size_target(corner_sizes);
       if (std::isfinite(target)) {
         if (!representable) {
-          records.push_back({cell.id, PHX_MC_TET_UNMET_SIZE,
-                             PHX_MC_TET_UNMET_NONREPRESENTABLE,
+          records.push_back({cell.id, PHX_MC_TET_UNMET_SIZE, PHX_MC_TET_UNMET_NONREPRESENTABLE,
                              std::numeric_limits<double>::infinity()});
         } else if (shape.circumradius > target) {
-          records.push_back({cell.id, PHX_MC_TET_UNMET_SIZE,
-                             PHX_MC_TET_UNMET_NO_IMPROVEMENT, shape.circumradius / target});
+          records.push_back({cell.id, PHX_MC_TET_UNMET_SIZE, PHX_MC_TET_UNMET_NO_IMPROVEMENT,
+                             shape.circumradius / target});
         }
       }
     }
@@ -4481,24 +4502,24 @@ std::int32_t evaluate_mesh_quality(const TetMesh& mesh, const TetQualityRequest&
     const double angle = geometry::minimum_dihedral_degrees(
         points.data(), request.upper_angle_cosine > -1.0 ? &minimum_cosine : nullptr);
     if (!std::isfinite(angle)) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_CONSTRUCTION,
-                         PHX_MC_TET_UNMET_NONREPRESENTABLE, angle});
+      records.push_back(
+          {cell.id, PHX_MC_TET_UNMET_CONSTRUCTION, PHX_MC_TET_UNMET_NONREPRESENTABLE, angle});
     } else if (angle < request.minimum_dihedral_degrees) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_DIHEDRAL,
-                         PHX_MC_TET_UNMET_NO_IMPROVEMENT, angle});
+      records.push_back(
+          {cell.id, PHX_MC_TET_UNMET_DIHEDRAL, PHX_MC_TET_UNMET_NO_IMPROVEMENT, angle});
     }
     if (std::isfinite(angle) && minimum_cosine < request.upper_angle_cosine) {
       const double upper_angle = angle::arccosine(minimum_cosine) * (180.0 / angle::kPi);
-      records.push_back({cell.id, PHX_MC_TET_UNMET_UPPER_DIHEDRAL,
-                         PHX_MC_TET_UNMET_NO_IMPROVEMENT, upper_angle});
+      records.push_back(
+          {cell.id, PHX_MC_TET_UNMET_UPPER_DIHEDRAL, PHX_MC_TET_UNMET_NO_IMPROVEMENT, upper_angle});
     }
     const double determinant = geometry::relative_determinant(points.data());
     if (!std::isfinite(determinant)) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_CONSTRUCTION,
-                         PHX_MC_TET_UNMET_NONREPRESENTABLE, determinant});
+      records.push_back(
+          {cell.id, PHX_MC_TET_UNMET_CONSTRUCTION, PHX_MC_TET_UNMET_NONREPRESENTABLE, determinant});
     } else if (determinant <= floor) {
-      records.push_back({cell.id, PHX_MC_TET_UNMET_VALIDITY,
-                         PHX_MC_TET_UNMET_NO_IMPROVEMENT, determinant - floor});
+      records.push_back({cell.id, PHX_MC_TET_UNMET_VALIDITY, PHX_MC_TET_UNMET_NO_IMPROVEMENT,
+                         determinant - floor});
     }
   }
   return PHX_MC_OK;

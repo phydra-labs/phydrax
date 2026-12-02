@@ -70,7 +70,8 @@ struct Arithmetic {
 
 double dot3(Arithmetic& op, const double* a, const double* b) noexcept {
   double result = 0.0;
-  for (int k = 0; k < 3; ++k) result = op.add(result, op.mul(a[k], b[k]));
+  for (int k = 0; k < 3; ++k)
+    result = op.add(result, op.mul(a[k], b[k]));
   return result;
 }
 
@@ -79,7 +80,8 @@ void evaluate(Arithmetic& op, const double* coefficients, const double* values,
   for (int axis = 0; axis < 3; ++axis) {
     const double* c = coefficients + 10 * axis;
     double total = op.mul(c[0], values[0]);
-    for (int k = 1; k < 10; ++k) total = op.add(total, op.mul(c[k], values[k]));
+    for (int k = 1; k < 10; ++k)
+      total = op.add(total, op.mul(c[k], values[k]));
     result[axis] = total;
   }
 }
@@ -90,29 +92,49 @@ double clip(double value) noexcept {
   return value;
 }
 
-void proposal(Arithmetic& op, const double* c, const double* p,
-              double& first, double& second) noexcept {
-  for (int k = 0; k < 30; ++k) op.checked(c[k]);
-  for (int k = 0; k < 3; ++k) op.checked(p[k]);
+void proposal(Arithmetic& op, const double* c, const double* p, double& first,
+              double& second) noexcept {
+  for (int k = 0; k < 30; ++k)
+    op.checked(c[k]);
+  for (int k = 0; k < 3; ++k)
+    op.checked(p[k]);
   first = 1.0 / 3.0;
   second = 1.0 / 3.0;
   for (int iter = 0; iter < 8; ++iter) {
-    const double m[10] = {
-        1.0, first, second, op.mul(first, first), op.mul(first, second),
-        op.mul(second, second), op.mul(op.mul(first, first), first),
-        op.mul(op.mul(first, first), second), op.mul(op.mul(first, second), second),
-        op.mul(op.mul(second, second), second)};
-    const double u[10] = {
-        0.0, 1.0, 0.0, op.mul(2.0, first), second, 0.0,
-        op.mul(op.mul(3.0, first), first), op.mul(op.mul(2.0, first), second),
-        op.mul(second, second), 0.0};
-    const double v[10] = {
-        0.0, 0.0, 1.0, 0.0, first, op.mul(2.0, second), 0.0,
-        op.mul(first, first), op.mul(op.mul(2.0, first), second),
-        op.mul(op.mul(3.0, second), second)};
+    const double m[10] = {1.0,
+                          first,
+                          second,
+                          op.mul(first, first),
+                          op.mul(first, second),
+                          op.mul(second, second),
+                          op.mul(op.mul(first, first), first),
+                          op.mul(op.mul(first, first), second),
+                          op.mul(op.mul(first, second), second),
+                          op.mul(op.mul(second, second), second)};
+    const double u[10] = {0.0,
+                          1.0,
+                          0.0,
+                          op.mul(2.0, first),
+                          second,
+                          0.0,
+                          op.mul(op.mul(3.0, first), first),
+                          op.mul(op.mul(2.0, first), second),
+                          op.mul(second, second),
+                          0.0};
+    const double v[10] = {0.0,
+                          0.0,
+                          1.0,
+                          0.0,
+                          first,
+                          op.mul(2.0, second),
+                          0.0,
+                          op.mul(first, first),
+                          op.mul(op.mul(2.0, first), second),
+                          op.mul(op.mul(3.0, second), second)};
     double residual[3], du[3], dv[3];
     evaluate(op, c, m, residual);
-    for (int k = 0; k < 3; ++k) residual[k] = op.sub(residual[k], p[k]);
+    for (int k = 0; k < 3; ++k)
+      residual[k] = op.sub(residual[k], p[k]);
     evaluate(op, c, u, du);
     evaluate(op, c, v, dv);
     const double a11 = dot3(op, du, du), a12 = dot3(op, du, dv), a22 = dot3(op, dv, dv);
@@ -139,20 +161,22 @@ void proposal(Arithmetic& op, const double* c, const double* p,
 
 }  // namespace
 
-extern "C" int32_t phx_mc_implicit_face_proposals(
-    const double* coefficients, int64_t face_count, const int64_t* face_rows,
-    const double* points, int64_t count, double* first, double* second, int32_t* handled) {
+extern "C" int32_t phx_mc_implicit_face_proposals(const double* coefficients, int64_t face_count,
+                                                  const int64_t* face_rows, const double* points,
+                                                  int64_t count, double* first, double* second,
+                                                  int32_t* handled) {
   using phx::mc::addressable;
-  if (!addressable(face_count, 30, sizeof(double)) ||
-      !addressable(count, 3, sizeof(double)) ||
-      !addressable(count, 1, sizeof(int64_t))) return PHX_MC_INVALID_ARGUMENT;
+  if (!addressable(face_count, 30, sizeof(double)) || !addressable(count, 3, sizeof(double)) ||
+      !addressable(count, 1, sizeof(int64_t)))
+    return PHX_MC_INVALID_ARGUMENT;
   Span inputs[3], outputs[3];
   if (!span(coefficients, static_cast<std::size_t>(face_count) * 30 * sizeof(double), inputs[0]) ||
       !span(face_rows, static_cast<std::size_t>(count) * sizeof(int64_t), inputs[1]) ||
       !span(points, static_cast<std::size_t>(count) * 3 * sizeof(double), inputs[2]) ||
       !span(first, static_cast<std::size_t>(count) * sizeof(double), outputs[0]) ||
       !span(second, static_cast<std::size_t>(count) * sizeof(double), outputs[1]) ||
-      !span(handled, sizeof(int32_t), outputs[2])) return PHX_MC_INVALID_ARGUMENT;
+      !span(handled, sizeof(int32_t), outputs[2]))
+    return PHX_MC_INVALID_ARGUMENT;
   for (int i = 0; i < 3; ++i) {
     for (const Span input : inputs)
       if (overlaps(outputs[i], input)) return PHX_MC_INVALID_ARGUMENT;

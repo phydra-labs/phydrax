@@ -21,8 +21,7 @@ struct CadCubicShape {
 
 // Numerical shape on the degree-six simplex lattice, independent of exact
 // map validity and the source certificate. Empty cells means all cells.
-CadCubicShape sample_cad_cubic_shape(const CadQuadraticInput& input,
-                                    const CadCubicMesh& mesh,
-                                    std::span<const std::int64_t> cells = {});
+CadCubicShape sample_cad_cubic_shape(const CadQuadraticInput& input, const CadCubicMesh& mesh,
+                                     std::span<const std::int64_t> cells = {});
 
 }  // namespace phx::mc

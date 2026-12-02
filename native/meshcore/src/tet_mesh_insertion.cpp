@@ -36,7 +36,6 @@
 namespace phx::mc {
 namespace {
 
-
 using SortedFace = std::array<std::int32_t, 3>;
 using SortedEdge = std::array<std::int32_t, 2>;
 using SortedTet = std::array<std::int32_t, 4>;
@@ -47,9 +46,7 @@ SortedFace sorted_face(const std::int32_t* vertices) {
   return key;
 }
 
-SortedEdge sorted_edge(std::int32_t a, std::int32_t b) {
-  return {std::min(a, b), std::max(a, b)};
-}
+SortedEdge sorted_edge(std::int32_t a, std::int32_t b) { return {std::min(a, b), std::max(a, b)}; }
 
 SortedTet sorted_tet(const std::int32_t* vertices) {
   SortedTet key{vertices[0], vertices[1], vertices[2], vertices[3]};
@@ -72,8 +69,8 @@ bool measurable_cone(const TetMesh& mesh, const std::array<const double*, 4>& co
   std::array<const double*, 4> points = cone;
   if (mesh.metric_active()) {
     for (int i = 0; i < 4; ++i) {
-      world[i] = mesh.metric_transform({cone[i][0] - cone[0][0], cone[i][1] - cone[0][1],
-                                        cone[i][2] - cone[0][2]});
+      world[i] = mesh.metric_transform(
+          {cone[i][0] - cone[0][0], cone[i][1] - cone[0][1], cone[i][2] - cone[0][2]});
       points[i] = world[i].data();
     }
     if (mesh.metric_orientation() < 0) std::swap(points[1], points[2]);
@@ -84,11 +81,9 @@ bool measurable_cone(const TetMesh& mesh, const std::array<const double*, 4>& co
          std::isfinite(geometry::minimum_dihedral_degrees(points.data()));
 }
 
-Dyadic projected_twice_area(const double* a, const double* b, const double* c,
-                            int u, int v) {
+Dyadic projected_twice_area(const double* a, const double* b, const double* c, int u, int v) {
   const Dyadic au(a[u]), av(a[v]);
-  return (Dyadic(b[u]) - au) * (Dyadic(c[v]) - av) -
-         (Dyadic(b[v]) - av) * (Dyadic(c[u]) - au);
+  return (Dyadic(b[u]) - au) * (Dyadic(c[v]) - av) - (Dyadic(b[v]) - av) * (Dyadic(c[u]) - au);
 }
 
 Dyadic boundary_determinant(const TetMesh& mesh, const std::int32_t* face) {
@@ -117,7 +112,8 @@ struct RectangularSourceChart {
     for (int corner = 0; corner < 3; ++corner) {
       for (int coordinate = 0; coordinate < 3; ++coordinate) {
         if (!(low[coordinate] <= points[corner][coordinate] &&
-              points[corner][coordinate] <= high[coordinate])) return false;
+              points[corner][coordinate] <= high[coordinate]))
+          return false;
       }
     }
     const int u = (axis + 1) % 3;
@@ -143,8 +139,8 @@ std::optional<RectangularSourceChart> rectangular_source_chart(
     return points.data() + 3 * static_cast<std::size_t>(slot);
   };
   const double* first = point(triangles.front()[0]);
-  RectangularSourceChart chart{{first[0], first[1], first[2]},
-                               {first[0], first[1], first[2]}, -1, 0};
+  RectangularSourceChart chart{
+      {first[0], first[1], first[2]}, {first[0], first[1], first[2]}, -1, 0};
   for (const auto& triangle : triangles) {
     for (std::int32_t slot : triangle) {
       const double* p = point(slot);
@@ -163,8 +159,7 @@ std::optional<RectangularSourceChart> rectangular_source_chart(
   const int u = (chart.axis + 1) % 3;
   const int v = (chart.axis + 2) % 3;
   const auto on_rim = [&](const double* a, const double* b, int axis) {
-    return a[axis] == b[axis] &&
-           (a[axis] == chart.low[axis] || a[axis] == chart.high[axis]);
+    return a[axis] == b[axis] && (a[axis] == chart.low[axis] || a[axis] == chart.high[axis]);
   };
   edges.clear();
   edges.reserve(3 * triangles.size());
@@ -200,18 +195,22 @@ std::optional<RectangularSourceChart> rectangular_source_chart(
   return chart;
 }
 
-
 TetEditStatus translate_edit_status(EditStatus status) {
   switch (status) {
-    case EditStatus::kOk: return TetEditStatus::kApplied;
-    case EditStatus::kSlotLimit: return TetEditStatus::kIndexOverflow;
-    case EditStatus::kInverted: return TetEditStatus::kInvalidGeometry;
-    case EditStatus::kConstraintViolation: return TetEditStatus::kRejectedProtected;
+    case EditStatus::kOk:
+      return TetEditStatus::kApplied;
+    case EditStatus::kSlotLimit:
+      return TetEditStatus::kIndexOverflow;
+    case EditStatus::kInverted:
+      return TetEditStatus::kInvalidGeometry;
+    case EditStatus::kConstraintViolation:
+      return TetEditStatus::kRejectedProtected;
     case EditStatus::kNotLive:
     case EditStatus::kDuplicate:
     case EditStatus::kNonManifold:
     case EditStatus::kBoundaryMismatch:
-    case EditStatus::kInternal: return TetEditStatus::kRejectedTopology;
+    case EditStatus::kInternal:
+      return TetEditStatus::kRejectedTopology;
   }
   return TetEditStatus::kRejectedTopology;
 }
@@ -276,14 +275,15 @@ bool exact_split_coverage(const TetMesh& mesh, const std::int32_t* parent_face,
 
 }  // namespace
 
-int TetMesh::metric_insphere(const double* a, const double* b, const double* c,
-                             const double* d, const double* e) const {
+int TetMesh::metric_insphere(const double* a, const double* b, const double* c, const double* d,
+                             const double* e) const {
   if (!metric_active_) return insphere_filtered(a, b, c, d, e);
   const double* points[4]{a, b, c, d};
   std::array<std::array<Dyadic, 3>, 4> delta{};
   std::array<Dyadic, 4> lift{};
   for (int i = 0; i < 4; ++i) {
-    for (int j = 0; j < 3; ++j) delta[i][j] = Dyadic(points[i][j]) - Dyadic(e[j]);
+    for (int j = 0; j < 3; ++j)
+      delta[i][j] = Dyadic(points[i][j]) - Dyadic(e[j]);
     for (int row = 0; row < 3; ++row) {
       Dyadic component;
       for (int col = 0; col < 3; ++col) {
@@ -295,8 +295,9 @@ int TetMesh::metric_insphere(const double* a, const double* b, const double* c,
   const auto det = [&](int i, int j, int k) {
     return exact::det3(delta[i].data(), delta[j].data(), delta[k].data());
   };
-  return (lift[0] * det(1, 2, 3) - lift[1] * det(0, 2, 3) +
-          lift[2] * det(0, 1, 3) - lift[3] * det(0, 1, 2)).sign();
+  return (lift[0] * det(1, 2, 3) - lift[1] * det(0, 2, 3) + lift[2] * det(0, 1, 3) -
+          lift[3] * det(0, 1, 2))
+      .sign();
 }
 
 TetEditStatus TetMesh::apply_edit_batch(const TetEditBatch& batch,
@@ -304,13 +305,13 @@ TetEditStatus TetMesh::apply_edit_batch(const TetEditBatch& batch,
                                         std::span<const std::uint64_t> original_vertex_ids) {
   clear_implicit_facet_refusal();
   try {
-    if (batch.expected_generation != generation_ ||
-        batch.identity_bound != identity_bound_ ||
+    if (batch.expected_generation != generation_ || batch.identity_bound != identity_bound_ ||
         batch.source_id != source_id_ || batch.source_revision != source_revision_ ||
         batch.source_map_id != source_map_id_ || batch.frame_id != frame_id_ ||
         batch.periodic_identity != periodic_identity_) {
       std::vector<TetEditResult> stale(batch.operations.size());
-      for (TetEditResult& result : stale) result.status = TetEditStatus::kStaleGeneration;
+      for (TetEditResult& result : stale)
+        result.status = TetEditStatus::kStaleGeneration;
       results.swap(stale);
       return TetEditStatus::kStaleGeneration;
     }
@@ -320,9 +321,8 @@ TetEditStatus TetMesh::apply_edit_batch(const TetEditBatch& batch,
          batch.operations.front().kind != TetEditKind::kRetriangulate ||
          batch.operations.front().removed_cell_ids.size() !=
              static_cast<std::size_t>(complex_.finite_count) ||
-         !std::ranges::equal(original_vertex_ids, vertex_ids_) ||
-         points_ != source_points_ || cell_ancestry_block_ ||
-         !cell_ancestry_.empty() || !vertex_ancestry_.empty() ||
+         !std::ranges::equal(original_vertex_ids, vertex_ids_) || points_ != source_points_ ||
+         cell_ancestry_block_ || !cell_ancestry_.empty() || !vertex_ancestry_.empty() ||
          std::ranges::find(vertex_live_, 0) != vertex_live_.end())) {
       results.assign(batch.operations.size(), TetEditResult{});
       return TetEditStatus::kRejectedTopology;
@@ -336,8 +336,7 @@ TetEditStatus TetMesh::apply_edit_batch(const TetEditBatch& batch,
     if (batch.target_periodic_identity.has_value() &&
         (batch.target_periodic_identity->bound != periodic_identity_.bound ||
          std::any_of(batch.target_periodic_identity->ids.begin(),
-                     batch.target_periodic_identity->ids.end(),
-                     [&](const std::string& id) {
+                     batch.target_periodic_identity->ids.end(), [&](const std::string& id) {
                        return batch.target_periodic_identity->bound && id.empty();
                      }))) {
       results.assign(batch.operations.size(), TetEditResult{});
@@ -370,13 +369,15 @@ TetEditStatus TetMesh::apply_edit_batch(const TetEditBatch& batch,
     }
     if (generation_ == std::numeric_limits<std::uint64_t>::max()) {
       staged_results.assign(batch.operations.size(), TetEditResult{});
-      for (TetEditResult& result : staged_results) result.status = TetEditStatus::kIndexOverflow;
+      for (TetEditResult& result : staged_results)
+        result.status = TetEditStatus::kIndexOverflow;
       results.swap(staged_results);
       return TetEditStatus::kIndexOverflow;
     }
     if (!staged.audit_state()) {
       staged_results.assign(batch.operations.size(), TetEditResult{});
-      for (TetEditResult& result : staged_results) result.status = TetEditStatus::kRejectedTopology;
+      for (TetEditResult& result : staged_results)
+        result.status = TetEditStatus::kRejectedTopology;
       results.swap(staged_results);
       return TetEditStatus::kRejectedTopology;
     }
@@ -401,12 +402,12 @@ TetEditStatus TetMesh::apply_one_edit(const TetEdit& operation, TetEditResult& r
   return validate_and_commit(*this, operation, result, original_retessellation);
 }
 
-TetEditStatus TetMesh::split_edge(
-    std::uint64_t first, std::uint64_t second, const TetEditVertex& inserted,
-    std::span<const std::uint64_t> removed_cells,
-    std::span<const TetEditCell> replacement_cells,
-    std::span<const TetEditFacet> replacement_facets,
-    std::span<const TetEditSegment> replacement_segments) {
+TetEditStatus TetMesh::split_edge(std::uint64_t first, std::uint64_t second,
+                                  const TetEditVertex& inserted,
+                                  std::span<const std::uint64_t> removed_cells,
+                                  std::span<const TetEditCell> replacement_cells,
+                                  std::span<const TetEditFacet> replacement_facets,
+                                  std::span<const TetEditSegment> replacement_segments) {
   TetEdit operation;
   operation.kind = TetEditKind::kSplit;
   operation.split_edges.push_back({first, second});
@@ -415,50 +416,46 @@ TetEditStatus TetMesh::split_edge(
   operation.replacement_cells.assign(replacement_cells.begin(), replacement_cells.end());
   operation.replacement_facets.assign(replacement_facets.begin(), replacement_facets.end());
   operation.replacement_segments.assign(replacement_segments.begin(), replacement_segments.end());
-  TetEditBatch batch{generation_, source_revision_, frame_id_, identity_bound_,
-                     {std::move(operation)}, source_id_, source_map_id_, periodic_identity_,
-                     std::nullopt};
+  TetEditBatch batch{generation_,     source_revision_,       frame_id_,
+                     identity_bound_, {std::move(operation)}, source_id_,
+                     source_map_id_,  periodic_identity_,     std::nullopt};
   std::vector<TetEditResult> result;
   const TetEditStatus status = apply_edit_batch(batch, result);
   return status == TetEditStatus::kApplied ? result.front().status : status;
 }
 
-
-TetEditStatus TetMesh::reconnect(
-    std::span<const std::uint64_t> removed_cells,
-    std::span<const TetEditCell> replacement_cells,
-    std::span<const TetEditFacet> replacement_facets,
-    std::span<const TetEditSegment> replacement_segments) {
+TetEditStatus TetMesh::reconnect(std::span<const std::uint64_t> removed_cells,
+                                 std::span<const TetEditCell> replacement_cells,
+                                 std::span<const TetEditFacet> replacement_facets,
+                                 std::span<const TetEditSegment> replacement_segments) {
   TetEdit operation;
   operation.kind = TetEditKind::kRingReconnect;
   operation.removed_cell_ids.assign(removed_cells.begin(), removed_cells.end());
   operation.replacement_cells.assign(replacement_cells.begin(), replacement_cells.end());
   operation.replacement_facets.assign(replacement_facets.begin(), replacement_facets.end());
   operation.replacement_segments.assign(replacement_segments.begin(), replacement_segments.end());
-  TetEditBatch batch{generation_, source_revision_, frame_id_, identity_bound_,
-                     {std::move(operation)}, source_id_, source_map_id_, periodic_identity_,
-                     std::nullopt};
+  TetEditBatch batch{generation_,     source_revision_,       frame_id_,
+                     identity_bound_, {std::move(operation)}, source_id_,
+                     source_map_id_,  periodic_identity_,     std::nullopt};
   std::vector<TetEditResult> result;
   const TetEditStatus status = apply_edit_batch(batch, result);
   return status == TetEditStatus::kApplied ? result.front().status : status;
 }
 
-TetEditStatus TetMesh::relocate(
-    std::span<const TetEditVertex> moved_vertices,
-    std::span<const std::uint64_t> affected_cells) {
+TetEditStatus TetMesh::relocate(std::span<const TetEditVertex> moved_vertices,
+                                std::span<const std::uint64_t> affected_cells) {
   return relocate_impl(moved_vertices, affected_cells, {}, false);
 }
 
-TetEditStatus TetMesh::relocate_with_complete_star(
-    std::span<const TetEditVertex> moved_vertices,
-    std::span<const std::int32_t> star_slots) {
+TetEditStatus TetMesh::relocate_with_complete_star(std::span<const TetEditVertex> moved_vertices,
+                                                   std::span<const std::int32_t> star_slots) {
   return relocate_impl(moved_vertices, {}, star_slots, true);
 }
 
-TetEditStatus TetMesh::relocate_impl(
-    std::span<const TetEditVertex> moved_vertices,
-    std::span<const std::uint64_t> affected_cells,
-    std::span<const std::int32_t> complete_star, bool star_verified) {
+TetEditStatus TetMesh::relocate_impl(std::span<const TetEditVertex> moved_vertices,
+                                     std::span<const std::uint64_t> affected_cells,
+                                     std::span<const std::int32_t> complete_star,
+                                     bool star_verified) {
   clear_implicit_facet_refusal();
   // This pure-relocation path is separate from atomic mixed/topology batches.
   try {
@@ -529,9 +526,7 @@ TetEditStatus TetMesh::relocate_impl(
         return TetEditStatus::kIndexOverflow;
       }
       if (std::any_of(candidates.begin(), candidates.end(),
-                      [&](const Candidate& prior) {
-                        return prior.edit->id == vertex.id;
-                      })) {
+                      [&](const Candidate& prior) { return prior.edit->id == vertex.id; })) {
         return TetEditStatus::kRejectedTopology;
       }
       const std::int32_t slot = vertex_slot(vertex.id);
@@ -551,17 +546,13 @@ TetEditStatus TetMesh::relocate_impl(
         return TetEditStatus::kRejectedProtected;
       }
       TetEditVertex checked_vertex = vertex;
-      if (!checked_vertex.edge_witness_supplied &&
-          !checked_vertex.has_edge_parameter &&
+      if (!checked_vertex.edge_witness_supplied && !checked_vertex.has_edge_parameter &&
           vertex_has_edge_parameter_[static_cast<std::size_t>(slot)] != 0) {
         checked_vertex.has_edge_parameter = true;
-        checked_vertex.edge_endpoints =
-            vertex_edge_endpoints_[static_cast<std::size_t>(slot)];
-        checked_vertex.edge_parameter =
-            vertex_edge_parameters_[static_cast<std::size_t>(slot)];
+        checked_vertex.edge_endpoints = vertex_edge_endpoints_[static_cast<std::size_t>(slot)];
+        checked_vertex.edge_parameter = vertex_edge_parameters_[static_cast<std::size_t>(slot)];
       }
-      if (!std::isfinite(vertex.protection_radius) ||
-          vertex.protection_radius < 0.0 ||
+      if (!std::isfinite(vertex.protection_radius) || vertex.protection_radius < 0.0 ||
           !source_carrier_valid(checked_vertex)) {
         return TetEditStatus::kInvalidGeometry;
       }
@@ -594,8 +585,7 @@ TetEditStatus TetMesh::relocate_impl(
       moved_slots.push_back(candidate.slot);
     }
     std::sort(moved_slots.begin(), moved_slots.end());
-    if (std::adjacent_find(moved_slots.begin(), moved_slots.end()) !=
-        moved_slots.end()) {
+    if (std::adjacent_find(moved_slots.begin(), moved_slots.end()) != moved_slots.end()) {
       return TetEditStatus::kRejectedTopology;
     }
 
@@ -622,8 +612,7 @@ TetEditStatus TetMesh::relocate_impl(
         for (std::int32_t vertex : tet(cell).v) {
           affected = affected || moved_slot(vertex);
         }
-        if (affected &&
-            !std::binary_search(affected_slots.begin(), affected_slots.end(), cell)) {
+        if (affected && !std::binary_search(affected_slots.begin(), affected_slots.end(), cell)) {
           return TetEditStatus::kRejectedTopology;
         }
       }
@@ -666,8 +655,10 @@ TetEditStatus TetMesh::relocate_impl(
     }
     if (implicit_source_ && !star_verified) {
       std::unordered_set<std::uint64_t> changed;
-      for (const auto& vertex : moved_vertices) changed.insert(vertex.id);
-      if (!implicit_facets_embedded(facets_, implicit_source_->groups, nullptr, &changed, &overlay)) {
+      for (const auto& vertex : moved_vertices)
+        changed.insert(vertex.id);
+      if (!implicit_facets_embedded(facets_, implicit_source_->groups, nullptr, &changed,
+                                    &overlay)) {
         return TetEditStatus::kInvalidGeometry;
       }
     }
@@ -686,8 +677,7 @@ TetEditStatus TetMesh::relocate_impl(
     for (const Candidate& candidate : candidates) {
       const TetEditVertex& vertex = *candidate.edit;
       const std::size_t slot = static_cast<std::size_t>(candidate.slot);
-      std::copy(vertex.carrier.begin(), vertex.carrier.end(),
-                points_.begin() + 3 * slot);
+      std::copy(vertex.carrier.begin(), vertex.carrier.end(), points_.begin() + 3 * slot);
       witnesses_[slot] = vertex.witness;
       vertex_ancestry_.erase(vertex.id);
       if (vertex.has_edge_parameter) {
@@ -726,20 +716,19 @@ TetEditStatus TetMesh::relocate_impl(
 // segment. All allocation precedes the first topology write; staged ID records
 // are rolled back if the commit cannot start.
 TetEditStatus TetMesh::replace_local_cavity(const TetEdit& operation,
-                                             const TetSegmentIndex* segment_index) {
+                                            const TetSegmentIndex* segment_index) {
   clear_implicit_facet_refusal();
   try {
     const bool collapse = operation.kind == TetEditKind::kCollapse;
     const bool reconnection = operation.kind == TetEditKind::kFlip23 ||
                               operation.kind == TetEditKind::kFlip32 ||
                               operation.kind == TetEditKind::kRingReconnect;
-    if ((!collapse && !reconnection) || periodic_identity_.bound ||
-        !periodic_orbits_.empty() || !quotient_cells_.empty() ||
-        operation.removed_cell_ids.empty() || operation.replacement_cells.empty() ||
+    if ((!collapse && !reconnection) || periodic_identity_.bound || !periodic_orbits_.empty() ||
+        !quotient_cells_.empty() || operation.removed_cell_ids.empty() ||
+        operation.replacement_cells.empty() ||
         operation.changed_vertices.size() > (collapse ? 1U : 0U) ||
-        !operation.split_edges.empty() ||
-        !operation.removed_facet_ids.empty() || !operation.replacement_facets.empty() ||
-        !operation.removed_segment_ids.empty() ||
+        !operation.split_edges.empty() || !operation.removed_facet_ids.empty() ||
+        !operation.replacement_facets.empty() || !operation.removed_segment_ids.empty() ||
         !operation.replacement_segments.empty() || !operation.periodic_members.empty() ||
         !operation.removed_periodic_orbit_ids.empty() ||
         !operation.replacement_periodic_orbits.empty() ||
@@ -750,8 +739,7 @@ TetEditStatus TetMesh::replace_local_cavity(const TetEdit& operation,
     }
     std::int32_t removed_vertex = -1;
     if (collapse) {
-      if (operation.removed_vertex_ids.size() != 1 ||
-          operation.collapse_pairs.size() != 1 ||
+      if (operation.removed_vertex_ids.size() != 1 || operation.collapse_pairs.size() != 1 ||
           operation.collapse_pairs.front().removed_vertex_id !=
               operation.removed_vertex_ids.front()) {
         return TetEditStatus::kRejectedTopology;
@@ -759,8 +747,7 @@ TetEditStatus TetMesh::replace_local_cavity(const TetEdit& operation,
       removed_vertex = vertex_slot(operation.removed_vertex_ids.front());
       const std::int32_t survivor =
           vertex_slot(operation.collapse_pairs.front().survivor_vertex_id);
-      if (!live_vertex(removed_vertex) || !live_vertex(survivor) ||
-          removed_vertex == survivor) {
+      if (!live_vertex(removed_vertex) || !live_vertex(survivor) || removed_vertex == survivor) {
         return TetEditStatus::kRejectedTopology;
       }
       if (protected_vertex(removed_vertex) || protection_radius(removed_vertex) > 0.0) {
@@ -779,8 +766,8 @@ TetEditStatus TetMesh::replace_local_cavity(const TetEdit& operation,
           return TetEditStatus::kIndexOverflow;
         }
         if (moved.id != operation.collapse_pairs.front().survivor_vertex_id ||
-            vertex_dimension(survivor) != 3 ||
-            witness(survivor).stratum != SourceStratum::kNone || !moved.ancestry.empty()) {
+            vertex_dimension(survivor) != 3 || witness(survivor).stratum != SourceStratum::kNone ||
+            !moved.ancestry.empty()) {
           return TetEditStatus::kRejectedTopology;
         }
         if (protected_vertex(survivor) || protection_radius(survivor) > 0.0 ||
@@ -819,8 +806,7 @@ TetEditStatus TetMesh::replace_local_cavity(const TetEdit& operation,
     }
     std::vector<std::int32_t> sorted_removed = removed_slots;
     std::sort(sorted_removed.begin(), sorted_removed.end());
-    if (std::adjacent_find(sorted_removed.begin(), sorted_removed.end()) !=
-        sorted_removed.end()) {
+    if (std::adjacent_find(sorted_removed.begin(), sorted_removed.end()) != sorted_removed.end()) {
       return TetEditStatus::kRejectedTopology;
     }
 
@@ -830,8 +816,8 @@ TetEditStatus TetMesh::replace_local_cavity(const TetEdit& operation,
     std::set<std::uint64_t> replacement_edges;
     for (std::size_t row = 0; row < created; ++row) {
       const TetEditCell& cell = operation.replacement_cells[row];
-      if (cell.id == std::numeric_limits<std::uint64_t>::max() ||
-          cell_index_.used(cell.id) || cell.region != region) {
+      if (cell.id == std::numeric_limits<std::uint64_t>::max() || cell_index_.used(cell.id) ||
+          cell.region != region) {
         return TetEditStatus::kRejectedTopology;
       }
       for (std::size_t prior = 0; prior < row; ++prior) {
@@ -869,9 +855,9 @@ TetEditStatus TetMesh::replace_local_cavity(const TetEdit& operation,
     }
 
     const RelocationOverlay overlay{operation.changed_vertices};
-    const TetEditStatus committed = commit_local_cells(
-        operation, replacement_vertices, removed_slots, {}, {},
-        operation.changed_vertices.empty() ? nullptr : &overlay);
+    const TetEditStatus committed =
+        commit_local_cells(operation, replacement_vertices, removed_slots, {}, {},
+                           operation.changed_vertices.empty() ? nullptr : &overlay);
     if (committed != TetEditStatus::kApplied) return committed;
     for (const TetEditVertex& moved : operation.changed_vertices) {
       const auto at = static_cast<std::size_t>(vertex_slot(moved.id));
@@ -908,8 +894,7 @@ TetEditStatus TetMesh::replace_local_cavity(const TetEdit& operation,
 TetEditStatus TetMesh::commit_local_cells(
     const TetEdit& operation, std::span<const std::int32_t> replacement_vertices,
     std::span<const std::int32_t> removed, std::span<const LocalGhostCell> ghosts,
-    std::span<const std::pair<std::int32_t, int>> cleared_sides,
-    const RelocationOverlay* overlay) {
+    std::span<const std::pair<std::int32_t, int>> cleared_sides, const RelocationOverlay* overlay) {
   const std::size_t created = operation.replacement_cells.size();
   edit_.begin();
   for (std::int32_t slot : removed) {
@@ -929,8 +914,7 @@ TetEditStatus TetMesh::commit_local_cells(
     }
   }
   for (const LocalGhostCell& ghost : ghosts) {
-    const std::int32_t constraints[4] = {ghost.source, kNoConstraint, kNoConstraint,
-                                         kNoConstraint};
+    const std::int32_t constraints[4] = {ghost.source, kNoConstraint, kNoConstraint, kNoConstraint};
     const EditStatus status = edit_.add(ghost.vertices.data(), constraints, kNoRegion);
     if (status != EditStatus::kOk) {
       edit_.rollback();
@@ -984,9 +968,9 @@ TetEditStatus TetMesh::commit_local_cells(
       const TetEditCell& cell = operation.replacement_cells[staged++];
       cell_index_.bind(cell.id, TetIdIndex::kPending);
       cell_ancestry_.emplace(
-          cell.id, TetCellAncestryRecord{static_cast<std::int32_t>(operation.kind),
-                                         std::make_shared<const std::vector<std::uint64_t>>(
-                                             cell.ancestor_cell_ids)});
+          cell.id, TetCellAncestryRecord{
+                       static_cast<std::int32_t>(operation.kind),
+                       std::make_shared<const std::vector<std::uint64_t>>(cell.ancestor_cell_ids)});
     }
     committed = edit_.commit();
   } catch (...) {
@@ -1002,7 +986,8 @@ TetEditStatus TetMesh::commit_local_cells(
     return translate_edit_status(committed);
   }
 
-  for (std::uint64_t id : operation.removed_cell_ids) cell_index_.retire(id);
+  for (std::uint64_t id : operation.removed_cell_ids)
+    cell_index_.retire(id);
   for (std::int32_t slot : removed) {
     cell_ids_[static_cast<std::size_t>(slot)] = std::numeric_limits<std::uint64_t>::max();
   }
@@ -1038,13 +1023,14 @@ bool TetMesh::removes_constrained_segment(std::span<const std::int32_t> removed_
         }
         const std::uint64_t id_a = vertex_id(a);
         const std::uint64_t id_b = vertex_id(b);
-        const bool constrained = segment_index != nullptr
-            ? segment_index->contains({std::min(id_a, id_b), std::max(id_a, id_b)})
-            : std::any_of(segments_.begin(), segments_.end(),
-                          [&](const TetSnapshotSegment& segment) {
-                            return (segment.vertices[0] == id_a && segment.vertices[1] == id_b) ||
-                                   (segment.vertices[0] == id_b && segment.vertices[1] == id_a);
-                          });
+        const bool constrained =
+            segment_index != nullptr
+                ? segment_index->contains({std::min(id_a, id_b), std::max(id_a, id_b)})
+                : std::any_of(
+                      segments_.begin(), segments_.end(), [&](const TetSnapshotSegment& segment) {
+                        return (segment.vertices[0] == id_a && segment.vertices[1] == id_b) ||
+                               (segment.vertices[0] == id_b && segment.vertices[1] == id_a);
+                      });
         if (constrained) {
           return true;
         }
@@ -1074,10 +1060,9 @@ TetEditStatus TetMesh::insert_local_cone(const TetEditVertex& vertex,
         cavity.empty()) {
       return TetEditStatus::kRejectedTopology;
     }
-    if (vertex.id == std::numeric_limits<std::uint64_t>::max() ||
-        vertex_index_.used(vertex.id) || !vertex.ancestry.empty() ||
-        vertex.witness.stratum != SourceStratum::kNone || vertex.protected_vertex ||
-        vertex.protection_radius != 0.0 || vertex.has_edge_parameter) {
+    if (vertex.id == std::numeric_limits<std::uint64_t>::max() || vertex_index_.used(vertex.id) ||
+        !vertex.ancestry.empty() || vertex.witness.stratum != SourceStratum::kNone ||
+        vertex.protected_vertex || vertex.protection_radius != 0.0 || vertex.has_edge_parameter) {
       return TetEditStatus::kRejectedTopology;
     }
     for (double coordinate : vertex.carrier) {
@@ -1237,15 +1222,16 @@ TetEditStatus TetMesh::insert_local_cone(const TetEditVertex& vertex,
       }
       created_cells.reserve(created);
       inserted = insert_checked_cone(
-          complex_, edit_, [this](const std::int32_t* v) { return positive(v); }, center,
-          cavity, boundary, !removed_vertices.empty());
+          complex_, edit_, [this](const std::int32_t* v) { return positive(v); }, center, cavity,
+          boundary, !removed_vertices.empty());
     } catch (...) {
       edit_.rollback();
       unstage();
       throw;
     }
     switch (inserted) {
-      case ConeInsertion::kApplied: break;
+      case ConeInsertion::kApplied:
+        break;
       case ConeInsertion::kInvertedCell:
         unstage();
         return TetEditStatus::kInvalidGeometry;
@@ -1325,17 +1311,15 @@ TetEditStatus TetMesh::insert_local_boundary_point(const TetEditVertex& vertex,
   try {
     if (policy_ == BoundaryPolicy::kFixed) return TetEditStatus::kRejectedProtected;
     if (periodic_identity_.bound || !periodic_orbits_.empty() || !quotient_cells_.empty() ||
-        cavity.empty() || (facet_rows.empty() && segment_rows.empty()) ||
-        segment_rows.size() > 1) {
+        cavity.empty() || (facet_rows.empty() && segment_rows.empty()) || segment_rows.size() > 1) {
       return TetEditStatus::kRejectedTopology;
     }
-    const SourceStratum stratum =
-        !segment_rows.empty() ? SourceStratum::kSegment
-        : vertex.witness.stratum == SourceStratum::kPlane ? SourceStratum::kPlane
-                                                          : SourceStratum::kFacet;
-    if (vertex.id == std::numeric_limits<std::uint64_t>::max() ||
-        vertex_index_.used(vertex.id) || vertex.protected_vertex ||
-        vertex.protection_radius != 0.0 || vertex.has_edge_parameter ||
+    const SourceStratum stratum = !segment_rows.empty() ? SourceStratum::kSegment
+                                  : vertex.witness.stratum == SourceStratum::kPlane
+                                      ? SourceStratum::kPlane
+                                      : SourceStratum::kFacet;
+    if (vertex.id == std::numeric_limits<std::uint64_t>::max() || vertex_index_.used(vertex.id) ||
+        vertex.protected_vertex || vertex.protection_radius != 0.0 || vertex.has_edge_parameter ||
         !vertex.ancestry.empty() || vertex.witness.stratum != stratum ||
         !source_carrier_valid(vertex)) {
       return TetEditStatus::kRejectedTopology;
@@ -1647,7 +1631,8 @@ TetEditStatus TetMesh::insert_local_boundary_point(const TetEditVertex& vertex,
       cell_ids_.resize(complex_.tets.size() + fresh, max_id);
       facets_.reserve(facet_count + fan.size() - facet_rows.size());
       segments_.reserve(segment_count + segment_rows.size());
-      while (staged_facets < fan.size()) facet_index_.mark_used(next_facet_id_ + staged_facets++);
+      while (staged_facets < fan.size())
+        facet_index_.mark_used(next_facet_id_ + staged_facets++);
       while (staged_segments < 2 * segment_rows.size()) {
         segment_index_.mark_used(next_segment_id_ + staged_segments++);
       }
@@ -1673,8 +1658,10 @@ TetEditStatus TetMesh::insert_local_boundary_point(const TetEditVertex& vertex,
       throw;
     }
 
-    for (std::int32_t slot : finite) cell_index_.retire(cell_id(slot));
-    for (std::int32_t slot : sorted_cavity) cell_ids_[static_cast<std::size_t>(slot)] = max_id;
+    for (std::int32_t slot : finite)
+      cell_index_.retire(cell_id(slot));
+    for (std::int32_t slot : sorted_cavity)
+      cell_ids_[static_cast<std::size_t>(slot)] = max_id;
     const std::span<const std::int32_t> created_slots = edit_.created();
     for (std::size_t row = 0; row < created_slots.size(); ++row) {
       const std::int32_t slot = created_slots[row];
@@ -1729,8 +1716,7 @@ TetEditStatus TetMesh::insert_local_boundary_point(const TetEditVertex& vertex,
 // constrained segment stays on the cavity boundary. The root contains
 // `point`, so its cone is positive unless `point` is too close to its faces,
 // in which case the cavity is refused.
-TetCavityStatus TetMesh::insertion_cavity(std::int32_t start, const double* point,
-                                          bool keep_walk,
+TetCavityStatus TetMesh::insertion_cavity(std::int32_t start, const double* point, bool keep_walk,
                                           TetInsertionCavity& cavity,
                                           const TetSegmentIndex* segment_index) const {
   cavity.cells.clear();
@@ -1748,8 +1734,8 @@ TetCavityStatus TetMesh::insertion_cavity(std::int32_t start, const double* poin
     for (int face = 0; face < 4 && exit_face < 0; ++face) {
       std::int32_t facet[3];
       oriented_facet(cell.v, face, facet);
-      if (orient3d(this->point(facet[0]), this->point(facet[1]), this->point(facet[2]),
-                   point) < 0) {
+      if (orient3d(this->point(facet[0]), this->point(facet[1]), this->point(facet[2]), point) <
+          0) {
         exit_face = face;
       }
     }
@@ -1814,8 +1800,7 @@ TetCavityStatus TetMesh::insertion_cavity(std::int32_t start, const double* poin
           cone[static_cast<std::size_t>(corner)] =
               corner == face ? point : this->point(tetrahedron.v[corner]);
         }
-        if (orient3d(cone[0], cone[1], cone[2], cone[3]) <= 0 ||
-            !measurable_cone(*this, cone)) {
+        if (orient3d(cone[0], cone[1], cone[2], cone[3]) <= 0 || !measurable_cone(*this, cone)) {
           drop = cell;
           break;
         }
@@ -1831,9 +1816,9 @@ TetCavityStatus TetMesh::insertion_cavity(std::int32_t start, const double* poin
     if (drop < 0) {
       for (std::int32_t cell : cells) {
         if (cell == root) continue;
-        const bool loses_vertex = std::any_of(
-            tet(cell).v, tet(cell).v + 4,
-            [&](std::int32_t vertex) { return !boundary_vertices.contains(vertex); });
+        const bool loses_vertex =
+            std::any_of(tet(cell).v, tet(cell).v + 4,
+                        [&](std::int32_t vertex) { return !boundary_vertices.contains(vertex); });
         const std::int32_t single[1]{cell};
         if (loses_vertex || removes_constrained_segment(single, kept_edges, segment_index)) {
           drop = cell;
@@ -1983,8 +1968,8 @@ TetCavityStatus TetMesh::boundary_insertion_cavity(
               return vertex >= 0 && !boundary_vertices.contains(vertex);
             });
         const std::int32_t single[1]{cell};
-        if (drop < 0 && (loses_vertex ||
-                         removes_constrained_segment(single, kept_edges, segment_index))) {
+        if (drop < 0 &&
+            (loses_vertex || removes_constrained_segment(single, kept_edges, segment_index))) {
           drop = cell;
         }
       }
@@ -2103,11 +2088,10 @@ bool TetMesh::split_face_covered(const std::int32_t* parent_face, std::int32_t s
          declared_split_children(source, parent_face, first_child, second_child);
 }
 
-TetEditStatus TetMesh::unconstrained_split_point_status(std::int32_t a, std::int32_t b,
-                                                        const std::array<std::uint64_t, 2>& edge,
-                                                        const TetEditVertex& inserted,
-                                                        std::span<const std::int32_t> cells,
-                                                        const TetSegmentIndex* segment_index) const {
+TetEditStatus TetMesh::unconstrained_split_point_status(
+    std::int32_t a, std::int32_t b, const std::array<std::uint64_t, 2>& edge,
+    const TetEditVertex& inserted, std::span<const std::int32_t> cells,
+    const TetSegmentIndex* segment_index) const {
   if (inserted.has_edge_parameter && inserted.edge_endpoints != edge) {
     return TetEditStatus::kInvalidGeometry;
   }
@@ -2123,7 +2107,8 @@ TetEditStatus TetMesh::unconstrained_split_point_status(std::int32_t a, std::int
   int dominant = 0;
   for (int axis = 1; axis < 3; ++axis) {
     if (std::abs(point(b)[axis] - point(a)[axis]) >
-        std::abs(point(b)[dominant] - point(a)[dominant])) dominant = axis;
+        std::abs(point(b)[dominant] - point(a)[dominant]))
+      dominant = axis;
   }
   const double lo = std::min(point(a)[dominant], point(b)[dominant]);
   const double hi = std::max(point(a)[dominant], point(b)[dominant]);
@@ -2159,103 +2144,99 @@ bool TetMesh::validate_regions_and_constraints(
     }
     return found;
   };
-  const auto replacement_oriented_face =
-      [&](const std::array<std::int32_t, 3>& expected,
-          std::int32_t expected_region) {
-        bool found = false;
-        for (const TetEditCell& cell : operation.replacement_cells) {
-          if (cell.region != expected_region) continue;
-          std::int32_t local[4];
-          for (int corner = 0; corner < 4; ++corner) {
-            local[corner] = vertex_slot(cell.vertices[corner]);
-            if (!live_vertex(local[corner])) return false;
-          }
-          for (int slot = 0; slot < 4; ++slot) {
-            std::int32_t actual[3];
-            oriented_facet(local, slot, actual);
-            if (sorted_face(actual) != sorted_face(expected.data())) continue;
-            if (!(FacetKey::of(actual) == FacetKey::of(expected.data()))) {
-              return false;
-            }
-            found = true;
-          }
-        }
-        return found;
-      };
-  const auto replacement_boundary_face =
-      [&](const Tetrahedron& parent, int face_slot, std::int32_t region, std::int32_t source) {
-        std::int32_t face[3];
-        oriented_facet(parent.v, face_slot, face);
-        std::size_t split_index = operation.split_edges.size();
-        std::int32_t edge_first = -1;
-        std::int32_t edge_second = -1;
-        for (std::size_t edge = 0; edge < operation.split_edges.size(); ++edge) {
-          const std::int32_t first =
-              vertex_slot(operation.split_edges[edge][0]);
-          const std::int32_t second =
-              vertex_slot(operation.split_edges[edge][1]);
-          bool has_first = false;
-          bool has_second = false;
-          for (int corner = 0; corner < 3; ++corner) {
-            has_first = has_first || face[corner] == first;
-            has_second = has_second || face[corner] == second;
-          }
-          if (!has_first || !has_second) continue;
-          if (split_index != operation.split_edges.size()) return false;
-          split_index = edge;
-          edge_first = first;
-          edge_second = second;
-        }
-        if (split_index == operation.split_edges.size()) {
-          return replacement_face(sorted_face(face), region, true);
-        }
-        if (split_index >= operation.changed_vertices.size()) return false;
-        const std::int32_t inserted =
-            vertex_slot(operation.changed_vertices[split_index].id);
-        if (!live_vertex(inserted)) return false;
-        std::array<std::int32_t, 3> first_child{};
-        std::array<std::int32_t, 3> second_child{};
-        bool directed_edge_found = false;
-        for (int offset = 0; offset < 3; ++offset) {
-          const std::int32_t first = face[offset];
-          const std::int32_t second = face[(offset + 1) % 3];
-          if (!((first == edge_first && second == edge_second) ||
-                (first == edge_second && second == edge_first))) {
-            continue;
-          }
-          const std::int32_t third = face[(offset + 2) % 3];
-          first_child = {first, inserted, third};
-          second_child = {inserted, second, third};
-          directed_edge_found = true;
-          break;
-        }
-        if (!directed_edge_found) return false;
-        bool implicit_boundary = false;
-        if (implicit_source_ && is_ghost(tet(parent.n[face_slot]))) {
-          const auto parent_key = sorted_face(face);
-          for (const TetSnapshotFacet& facet : facets_) {
-            if (!std::binary_search(implicit_source_->groups.begin(), implicit_source_->groups.end(),
-                                    facet.source)) continue;
-            std::int32_t source_slots[3];
-            for (int corner = 0; corner < 3; ++corner) {
-              source_slots[corner] = vertex_slot(facet.vertices[static_cast<std::size_t>(corner)]);
-            }
-            if (sorted_face(source_slots) == parent_key) {
-              implicit_boundary = true;
-              break;
-            }
-          }
-        }
-        // An implicit boundary may move by carrier rounding: both replacement
-        // facets are separately admitted by its interval source below.
-        if (!implicit_boundary &&
-            !split_face_covered(face, source, first_child, second_child, removed_slots)) {
+  const auto replacement_oriented_face = [&](const std::array<std::int32_t, 3>& expected,
+                                             std::int32_t expected_region) {
+    bool found = false;
+    for (const TetEditCell& cell : operation.replacement_cells) {
+      if (cell.region != expected_region) continue;
+      std::int32_t local[4];
+      for (int corner = 0; corner < 4; ++corner) {
+        local[corner] = vertex_slot(cell.vertices[corner]);
+        if (!live_vertex(local[corner])) return false;
+      }
+      for (int slot = 0; slot < 4; ++slot) {
+        std::int32_t actual[3];
+        oriented_facet(local, slot, actual);
+        if (sorted_face(actual) != sorted_face(expected.data())) continue;
+        if (!(FacetKey::of(actual) == FacetKey::of(expected.data()))) {
           return false;
         }
-        return replacement_oriented_face(first_child, region) &&
-               replacement_oriented_face(second_child, region);
-      };
-
+        found = true;
+      }
+    }
+    return found;
+  };
+  const auto replacement_boundary_face = [&](const Tetrahedron& parent, int face_slot,
+                                             std::int32_t region, std::int32_t source) {
+    std::int32_t face[3];
+    oriented_facet(parent.v, face_slot, face);
+    std::size_t split_index = operation.split_edges.size();
+    std::int32_t edge_first = -1;
+    std::int32_t edge_second = -1;
+    for (std::size_t edge = 0; edge < operation.split_edges.size(); ++edge) {
+      const std::int32_t first = vertex_slot(operation.split_edges[edge][0]);
+      const std::int32_t second = vertex_slot(operation.split_edges[edge][1]);
+      bool has_first = false;
+      bool has_second = false;
+      for (int corner = 0; corner < 3; ++corner) {
+        has_first = has_first || face[corner] == first;
+        has_second = has_second || face[corner] == second;
+      }
+      if (!has_first || !has_second) continue;
+      if (split_index != operation.split_edges.size()) return false;
+      split_index = edge;
+      edge_first = first;
+      edge_second = second;
+    }
+    if (split_index == operation.split_edges.size()) {
+      return replacement_face(sorted_face(face), region, true);
+    }
+    if (split_index >= operation.changed_vertices.size()) return false;
+    const std::int32_t inserted = vertex_slot(operation.changed_vertices[split_index].id);
+    if (!live_vertex(inserted)) return false;
+    std::array<std::int32_t, 3> first_child{};
+    std::array<std::int32_t, 3> second_child{};
+    bool directed_edge_found = false;
+    for (int offset = 0; offset < 3; ++offset) {
+      const std::int32_t first = face[offset];
+      const std::int32_t second = face[(offset + 1) % 3];
+      if (!((first == edge_first && second == edge_second) ||
+            (first == edge_second && second == edge_first))) {
+        continue;
+      }
+      const std::int32_t third = face[(offset + 2) % 3];
+      first_child = {first, inserted, third};
+      second_child = {inserted, second, third};
+      directed_edge_found = true;
+      break;
+    }
+    if (!directed_edge_found) return false;
+    bool implicit_boundary = false;
+    if (implicit_source_ && is_ghost(tet(parent.n[face_slot]))) {
+      const auto parent_key = sorted_face(face);
+      for (const TetSnapshotFacet& facet : facets_) {
+        if (!std::binary_search(implicit_source_->groups.begin(), implicit_source_->groups.end(),
+                                facet.source))
+          continue;
+        std::int32_t source_slots[3];
+        for (int corner = 0; corner < 3; ++corner) {
+          source_slots[corner] = vertex_slot(facet.vertices[static_cast<std::size_t>(corner)]);
+        }
+        if (sorted_face(source_slots) == parent_key) {
+          implicit_boundary = true;
+          break;
+        }
+      }
+    }
+    // An implicit boundary may move by carrier rounding: both replacement
+    // facets are separately admitted by its interval source below.
+    if (!implicit_boundary &&
+        !split_face_covered(face, source, first_child, second_child, removed_slots)) {
+      return false;
+    }
+    return replacement_oriented_face(first_child, region) &&
+           replacement_oriented_face(second_child, region);
+  };
 
   // A non-split edit may retire constrained boundary facets (a boundary vertex
   // collapse or a coplanar boundary swap): a removed cell side on the ghost
@@ -2281,8 +2262,9 @@ bool TetMesh::validate_regions_and_constraints(
       }
     } else {
       for (std::uint64_t id : operation.removed_facet_ids) {
-        const auto found = std::find_if(facets_.begin(), facets_.end(),
-            [&](const TetSnapshotFacet& facet) { return facet.id == id; });
+        const auto found =
+            std::find_if(facets_.begin(), facets_.end(),
+                         [&](const TetSnapshotFacet& facet) { return facet.id == id; });
         if (found == facets_.end() || !bind_retired(*found)) return false;
       }
     }
@@ -2329,7 +2311,8 @@ bool TetMesh::validate_regions_and_constraints(
     if (!facet_by_face.emplace(sorted_face(local), &facet).second) return false;
   }
   std::unordered_set<std::uint64_t> unbound_facets;
-  for (const TetEditFacet& facet : operation.replacement_facets) unbound_facets.insert(facet.id);
+  for (const TetEditFacet& facet : operation.replacement_facets)
+    unbound_facets.insert(facet.id);
   for (const TetEditCell& cell : operation.replacement_cells) {
     std::int32_t local[4];
     unsigned off_facet = 0;
@@ -2342,8 +2325,9 @@ bool TetMesh::validate_regions_and_constraints(
     }
     for (int face_slot = 0; face_slot < 4; ++face_slot) {
       const std::int32_t source = cell.facet_sources[face_slot];
-      if (source < 0 && (operation.replacement_facets.empty() ||
-                         (off_facet & ~(1U << face_slot)) != 0)) continue;
+      if (source < 0 &&
+          (operation.replacement_facets.empty() || (off_facet & ~(1U << face_slot)) != 0))
+        continue;
       std::int32_t face[3];
       oriented_facet(local, face_slot, face);
       const auto record = facet_by_face.find(sorted_face(face));
@@ -2364,9 +2348,8 @@ bool TetMesh::validate_regions_and_constraints(
         facet_vertices[corner] = vertex_slot(record->second->vertices[corner]);
         if (!live_vertex(facet_vertices[corner])) return false;
       }
-      const int direction =
-          (FacetKey::of(face) == FacetKey::of(facet_vertices) ? 1 : -1) *
-          record->second->orientation;
+      const int direction = (FacetKey::of(face) == FacetKey::of(facet_vertices) ? 1 : -1) *
+                            record->second->orientation;
       const auto expected = source_regions.find({source, direction});
       if (expected == source_regions.end() || expected->second != cell.region) return false;
     }
@@ -2465,12 +2448,10 @@ TetEditStatus validate_edit_preconditions(const TetEdit& operation, const EditKi
   if (operation.replacement_cells.empty() && !flags.relocation) {
     return TetEditStatus::kRejectedTopology;
   }
-  if (flags.relocation && (!operation.replacement_cells.empty() ||
-                           !operation.replacement_facets.empty() ||
-                           !operation.replacement_segments.empty() ||
-                           !operation.removed_vertex_ids.empty() ||
-                           !operation.removed_facet_ids.empty() ||
-                           !operation.removed_segment_ids.empty())) {
+  if (flags.relocation &&
+      (!operation.replacement_cells.empty() || !operation.replacement_facets.empty() ||
+       !operation.replacement_segments.empty() || !operation.removed_vertex_ids.empty() ||
+       !operation.removed_facet_ids.empty() || !operation.removed_segment_ids.empty())) {
     return TetEditStatus::kRejectedTopology;
   }
   if (flags.collapse && (operation.removed_vertex_ids.empty() ||
@@ -2874,12 +2855,15 @@ TetEditStatus resolve_removed_facets(const TetMesh& mesh, const TetEdit& operati
   // A whole-source retessellation retires every finite owner. Bind its
   // constrained sides once, not by traversing the volume for each wall.
   std::multimap<SortedFace, std::pair<std::int32_t, int>> retired_sides;
-  std::vector<const TetSnapshotFacet*> retired_facets_by_id;
+  std::vector<std::size_t> retired_facets_by_id;
   if (flags.original_retessellation) {
     retired_facets_by_id.reserve(facets.size());
-    for (const auto& facet : facets) retired_facets_by_id.push_back(&facet);
+    for (std::size_t idx = 0; idx < facets.size(); ++idx)
+      retired_facets_by_id.push_back(idx);
     std::sort(retired_facets_by_id.begin(), retired_facets_by_id.end(),
-              [](const TetSnapshotFacet* a, const TetSnapshotFacet* b) { return a->id < b->id; });
+              [&](std::size_t a, std::size_t b) {
+                return facets[a].id != facets[b].id ? facets[a].id < facets[b].id : a < b;
+              });
     for (std::int32_t cell : state.removed_slots) {
       const Tetrahedron& owner = mesh.tet(cell);
       if (owner.constrained == 0) continue;
@@ -2897,8 +2881,8 @@ TetEditStatus resolve_removed_facets(const TetMesh& mesh, const TetEdit& operati
     if (flags.original_retessellation) {
       const auto it = std::lower_bound(
           retired_facets_by_id.begin(), retired_facets_by_id.end(), id,
-          [](const TetSnapshotFacet* facet, std::uint64_t key) { return facet->id < key; });
-      if (it != retired_facets_by_id.end() && (*it)->id == id) found = *it;
+          [&](std::size_t index, std::uint64_t key) { return facets[index].id < key; });
+      if (it != retired_facets_by_id.end() && facets[*it].id == id) found = &facets[*it];
     } else {
       const auto it = std::find_if(facets.begin(), facets.end(),
                                    [&](const TetSnapshotFacet& facet) { return facet.id == id; });
@@ -2919,7 +2903,8 @@ TetEditStatus resolve_removed_facets(const TetMesh& mesh, const TetEdit& operati
     if (flags.original_retessellation) {
       const auto [first, last] = retired_sides.equal_range(key);
       if (first == last) return TetEditStatus::kRejectedTopology;
-      for (auto side = first; side != last; ++side) state.cleared_facet_sides.push_back(side->second);
+      for (auto side = first; side != last; ++side)
+        state.cleared_facet_sides.push_back(side->second);
       retired_sides.erase(first, last);
       continue;
     }
@@ -3028,10 +3013,9 @@ TetEditStatus validate_segments_and_moved_boundary(
   const bool fixed = mesh.policy() == BoundaryPolicy::kFixed;
   for (std::uint64_t id : operation.removed_segment_ids) {
     if (!state.removed_segments.insert(id).second) return TetEditStatus::kRejectedTopology;
-    const auto found = std::find_if(segments.begin(), segments.end(),
-                                    [&](const TetSnapshotSegment& segment) {
-                                      return segment.id == id;
-                                    });
+    const auto found =
+        std::find_if(segments.begin(), segments.end(),
+                     [&](const TetSnapshotSegment& segment) { return segment.id == id; });
     if (found == segments.end()) return TetEditStatus::kRejectedTopology;
     if (found->protected_segment || fixed) return TetEditStatus::kRejectedProtected;
   }
@@ -3090,15 +3074,12 @@ TetEditStatus validate_segments_and_moved_boundary(
 
 template <class IsSeamFacet, class ValidateFace, class FaceRefusal, class ValidateSegment,
           class CheckImplicit, class UpdatePeriodic>
-TetEditStatus commit_relocation_edit(const TetMesh& mesh, const TetEdit& operation,
-                                     StagedVertexBanks& banks,
-                                     std::span<const TetSnapshotFacet> facets,
-                                     std::span<const TetSnapshotSegment> segments,
-                                     const CommitWorkState& state, IsSeamFacet&& is_seam_facet,
-                                     ValidateFace&& validate_face, FaceRefusal&& face_refusal,
-                                     ValidateSegment&& validate_segment,
-                                     CheckImplicit&& check_implicit,
-                                     UpdatePeriodic&& update_periodic, TetEditResult& result) {
+TetEditStatus commit_relocation_edit(
+    const TetMesh& mesh, const TetEdit& operation, StagedVertexBanks& banks,
+    std::span<const TetSnapshotFacet> facets, std::span<const TetSnapshotSegment> segments,
+    const CommitWorkState& state, IsSeamFacet&& is_seam_facet, ValidateFace&& validate_face,
+    FaceRefusal&& face_refusal, ValidateSegment&& validate_segment, CheckImplicit&& check_implicit,
+    UpdatePeriodic&& update_periodic, TetEditResult& result) {
   for (const TetEditVertex& vertex : operation.changed_vertices) {
     const std::int32_t slot = mesh.vertex_slot(vertex.id);
     const std::size_t index = static_cast<std::size_t>(slot);
@@ -3120,9 +3101,9 @@ TetEditStatus commit_relocation_edit(const TetMesh& mesh, const TetEdit& operati
   // The source banks and bindings are immutable for this operation; the
   // unchanged entities retain their admitted exact-source evidence.
   for (const TetSnapshotFacet& facet : facets) {
-    const bool affected = std::any_of(
-        facet.vertices.begin(), facet.vertices.end(),
-        [&](std::uint64_t id) { return state.changed_vertex_ids.contains(id); });
+    const bool affected =
+        std::any_of(facet.vertices.begin(), facet.vertices.end(),
+                    [&](std::uint64_t id) { return state.changed_vertex_ids.contains(id); });
     if (!affected) continue;
     TetEditFacet check;
     check.id = facet.id;
@@ -3132,9 +3113,9 @@ TetEditStatus commit_relocation_edit(const TetMesh& mesh, const TetEdit& operati
     if (!is_seam_facet(facet) && !validate_face(check)) return face_refusal();
   }
   for (const TetSnapshotSegment& segment : segments) {
-    const bool affected = std::any_of(
-        segment.vertices.begin(), segment.vertices.end(),
-        [&](std::uint64_t id) { return state.changed_vertex_ids.contains(id); });
+    const bool affected =
+        std::any_of(segment.vertices.begin(), segment.vertices.end(),
+                    [&](std::uint64_t id) { return state.changed_vertex_ids.contains(id); });
     if (!affected) continue;
     TetEditSegment check;
     check.id = segment.id;
@@ -3187,7 +3168,8 @@ TetEditStatus validate_replacement_cells_and_volume(const TetMesh& mesh, const T
   if (!flags.original_retessellation) {
     for (std::size_t t = 0; t < complex.tets.size(); ++t) {
       const std::int32_t slot = static_cast<std::int32_t>(t);
-      if (!complex.live(slot) || is_ghost(mesh.tet(slot)) || state.removed_slot_set.contains(slot)) {
+      if (!complex.live(slot) || is_ghost(mesh.tet(slot)) ||
+          state.removed_slot_set.contains(slot)) {
         continue;
       }
       CandidateCell cell;
@@ -3234,9 +3216,9 @@ TetEditStatus validate_replacement_cells_and_volume(const TetMesh& mesh, const T
       const bool retired = flags.original_retessellation ? mesh.cell_slot(id) >= 0
                                                          : state.removed_cell_ids.contains(id);
       if (!retired ||
-          (sorted_ancestry ? ancestor > 0 && replacement.ancestor_cell_ids[ancestor - 1] == id
-                           : has_id(std::span(replacement.ancestor_cell_ids).first(ancestor),
-                                    id))) {
+          (sorted_ancestry
+               ? ancestor > 0 && replacement.ancestor_cell_ids[ancestor - 1] == id
+               : has_id(std::span(replacement.ancestor_cell_ids).first(ancestor), id))) {
         return TetEditStatus::kRejectedTopology;
       }
     }
@@ -3303,8 +3285,9 @@ TetEditStatus validate_candidate_topology(const TetMesh& mesh, const EditKindFla
       oriented_facet(cell.vertices.data(), a, oriented);
       const SortedFace key = sorted_face(oriented);
       const auto [found, inserted] = state.candidate_faces.emplace(
-          key, CandidateFace{{oriented[0], oriented[1], oriented[2]}, cell.constraints[face_idx], 1,
-                             cell.region});
+          key,
+          CandidateFace{
+              {oriented[0], oriented[1], oriented[2]}, cell.constraints[face_idx], 1, cell.region});
       if (!inserted) {
         CandidateFace& previous = found->second;
         const bool reversed =
@@ -3384,10 +3367,9 @@ TetEditStatus stage_and_commit_cavity_edit(const TetMesh& mesh, CavityEdit& edit
   for (const auto& [key, face] : state.candidate_faces) {
     (void)key;
     if (face.count != 1) continue;
-    const std::int32_t ghost_vertices[4] = {
-        kGhostVertex, face.oriented[0], face.oriented[1], face.oriented[2]};
-    std::int32_t ghost_constraints[4] = {
-        face.source, kNoConstraint, kNoConstraint, kNoConstraint};
+    const std::int32_t ghost_vertices[4] = {kGhostVertex, face.oriented[0], face.oriented[1],
+                                            face.oriented[2]};
+    std::int32_t ghost_constraints[4] = {face.source, kNoConstraint, kNoConstraint, kNoConstraint};
     if (face.source == kNoConstraint) return TetEditStatus::kRejectedProtected;
     const EditStatus status = edit.add(ghost_vertices, ghost_constraints, kNoRegion);
     if (status != EditStatus::kOk) return translate_edit_status(status);
@@ -3426,11 +3408,13 @@ TetEditStatus stage_and_commit_cavity_edit(const TetMesh& mesh, CavityEdit& edit
 }
 
 template <class BindContiguousAncestry, class UpdatePeriodic, class AuditState>
-TetEditStatus finalize_committed_state(
-    const TetMesh& mesh, const TetEdit& operation, const EditKindFlags& flags,
-    std::span<const std::int32_t> created_slots, CommitWorkState& state, StagedCommitBanks& banks,
-    BindContiguousAncestry&& bind_contiguous_ancestry, UpdatePeriodic&& update_periodic,
-    AuditState&& audit_state, TetEditResult& result) {
+TetEditStatus finalize_committed_state(const TetMesh& mesh, const TetEdit& operation,
+                                       const EditKindFlags& flags,
+                                       std::span<const std::int32_t> created_slots,
+                                       CommitWorkState& state, StagedCommitBanks& banks,
+                                       BindContiguousAncestry&& bind_contiguous_ancestry,
+                                       UpdatePeriodic&& update_periodic, AuditState&& audit_state,
+                                       TetEditResult& result) {
   const std::size_t created_cell_count = operation.replacement_cells.size();
   result.accepted_cell_ids.reserve(created_cell_count);
   result.accepted_vertex_ids.reserve(operation.changed_vertices.size());
@@ -3438,7 +3422,8 @@ TetEditStatus finalize_committed_state(
   if (flags.original_retessellation && !state.contiguous_replacement_ids) {
     banks.cell_ancestry.reserve(created_cell_count);
   }
-  for (std::uint64_t id : operation.removed_cell_ids) banks.cell_index.retire(id);
+  for (std::uint64_t id : operation.removed_cell_ids)
+    banks.cell_index.retire(id);
   // Clear retired slots first: commit can reuse them for finite cells or ghosts.
   for (std::int32_t slot : state.removed_slots) {
     banks.cell_ids[static_cast<std::size_t>(slot)] = std::numeric_limits<std::uint64_t>::max();
@@ -3455,9 +3440,9 @@ TetEditStatus finalize_committed_state(
       banks.cell_index.bind(id, slot);
       banks.next_cell_id = std::max(banks.next_cell_id, id + 1);
       banks.cell_ancestry.emplace(
-          id, TetCellAncestryRecord{
-                  edit_kind, std::make_shared<const std::vector<std::uint64_t>>(
-                                 operation.replacement_cells[i].ancestor_cell_ids)});
+          id,
+          TetCellAncestryRecord{edit_kind, std::make_shared<const std::vector<std::uint64_t>>(
+                                               operation.replacement_cells[i].ancestor_cell_ids)});
     }
     result.accepted_cell_ids.push_back(id);
   }
@@ -3467,14 +3452,16 @@ TetEditStatus finalize_committed_state(
   }
   banks.facets.swap(state.future_facets);
   banks.segments.swap(state.future_segments);
-  for (std::uint64_t id : operation.removed_facet_ids) banks.facet_index.mark_used(id);
+  for (std::uint64_t id : operation.removed_facet_ids)
+    banks.facet_index.mark_used(id);
   for (const TetEditFacet& facet : operation.replacement_facets) {
     banks.facet_index.mark_used(facet.id);
     if (facet.id >= banks.next_facet_id && facet.id != std::numeric_limits<std::uint64_t>::max()) {
       banks.next_facet_id = facet.id + 1;
     }
   }
-  for (std::uint64_t id : operation.removed_segment_ids) banks.segment_index.mark_used(id);
+  for (std::uint64_t id : operation.removed_segment_ids)
+    banks.segment_index.mark_used(id);
   for (const TetEditSegment& segment : operation.replacement_segments) {
     banks.segment_index.mark_used(segment.id);
     if (segment.id >= banks.next_segment_id &&
@@ -3548,7 +3535,8 @@ TetEditStatus TetMesh::validate_and_commit(TetMesh& staged, const TetEdit& opera
                                            TetEditResult& result, bool original_retessellation) {
   TetMesh& mesh = staged;
   const EditKindFlags flags = classify_edit_kind(operation, original_retessellation);
-  TetEditStatus status = validate_edit_preconditions(operation, flags, mesh.periodic_identity_.bound);
+  TetEditStatus status =
+      validate_edit_preconditions(operation, flags, mesh.periodic_identity_.bound);
   if (status != TetEditStatus::kApplied) return status;
 
   CommitWorkState state;
@@ -3564,11 +3552,18 @@ TetEditStatus TetMesh::validate_and_commit(TetMesh& staged, const TetEdit& opera
   const auto face_valid = [&mesh](const TetEditFacet& f) { return mesh.source_face_valid(f); };
   const auto face_refusal = [&mesh]() { return mesh.source_face_refusal_status(); };
   const auto seg_valid = [&mesh](const TetEditSegment& s) { return mesh.source_segment_valid(s); };
-  StagedVertexBanks vertex_banks{
-      mesh.points_, mesh.vertex_ids_, mesh.vertex_live_, mesh.vertex_dimension_,
-      mesh.protection_radii_, mesh.protected_vertices_, mesh.witnesses_,
-      mesh.vertex_has_edge_parameter_, mesh.vertex_edge_endpoints_, mesh.vertex_edge_parameters_,
-      mesh.vertex_index_, mesh.vertex_ancestry_};
+  StagedVertexBanks vertex_banks{mesh.points_,
+                                 mesh.vertex_ids_,
+                                 mesh.vertex_live_,
+                                 mesh.vertex_dimension_,
+                                 mesh.protection_radii_,
+                                 mesh.protected_vertices_,
+                                 mesh.witnesses_,
+                                 mesh.vertex_has_edge_parameter_,
+                                 mesh.vertex_edge_endpoints_,
+                                 mesh.vertex_edge_parameters_,
+                                 mesh.vertex_index_,
+                                 mesh.vertex_ancestry_};
 
   status = validate_changed_vertices(
       mesh, operation, flags, vertex_banks,
@@ -3595,7 +3590,8 @@ TetEditStatus TetMesh::validate_and_commit(TetMesh& staged, const TetEdit& opera
   std::map<std::int32_t, std::unique_ptr<TetMesh::PreparedFacetGroup>> prepared_groups;
   if (!flags.relocation && operation.replacement_facets.size() >= kPreparedGroupFacets) {
     std::map<std::int32_t, std::size_t> group_facets;
-    for (const TetEditFacet& facet : operation.replacement_facets) ++group_facets[facet.source];
+    for (const TetEditFacet& facet : operation.replacement_facets)
+      ++group_facets[facet.source];
     for (const auto& [source, uses] : group_facets) {
       const auto declared = mesh.declared_groups_.find(source);
       if (uses < kPreparedGroupFacets || declared == mesh.declared_groups_.end()) continue;
@@ -3620,7 +3616,8 @@ TetEditStatus TetMesh::validate_and_commit(TetMesh& staged, const TetEdit& opera
   if (status != TetEditStatus::kApplied) return status;
   if (!flags.relocation && mesh.implicit_source_) {
     std::unordered_set<std::uint64_t> changed_facets;
-    for (const auto& facet : operation.replacement_facets) changed_facets.insert(facet.id);
+    for (const auto& facet : operation.replacement_facets)
+      changed_facets.insert(facet.id);
     if (!mesh.implicit_facets_embedded(state.future_facets, mesh.implicit_source_->groups,
                                        &changed_facets, &state.changed_vertex_ids)) {
       return TetEditStatus::kInvalidGeometry;
@@ -3670,9 +3667,9 @@ TetEditStatus TetMesh::validate_and_commit(TetMesh& staged, const TetEdit& opera
   if (status != TetEditStatus::kApplied) return status;
 
   StagedCommitBanks commit_banks{
-      mesh.cell_ids_, mesh.cell_index_, mesh.next_cell_id_, mesh.cell_ancestry_,
-      mesh.facets_, mesh.segments_, mesh.facet_index_, mesh.next_facet_id_,
-      mesh.segment_index_, mesh.next_segment_id_, mesh.next_vertex_id_, mesh.protected_vertices_,
+      mesh.cell_ids_,         mesh.cell_index_,      mesh.next_cell_id_,   mesh.cell_ancestry_,
+      mesh.facets_,           mesh.segments_,        mesh.facet_index_,    mesh.next_facet_id_,
+      mesh.segment_index_,    mesh.next_segment_id_, mesh.next_vertex_id_, mesh.protected_vertices_,
       mesh.vertex_dimension_, mesh.periodic_orbits_, mesh.quotient_cells_};
   return finalize_committed_state(
       mesh, operation, flags, mesh.edit_.created(), state, commit_banks,
@@ -3689,7 +3686,8 @@ TetEditStatus TetMesh::validate_and_commit(TetMesh& staged, const TetEdit& opera
           block->offsets.push_back(block->ancestor_ids.size());
         }
         mesh.cell_index_.bind_new_contiguous(block->first_id, finite_created_slots);
-        mesh.next_cell_id_ = std::max(mesh.next_cell_id_, operation.replacement_cells.back().id + 1);
+        mesh.next_cell_id_ =
+            std::max(mesh.next_cell_id_, operation.replacement_cells.back().id + 1);
         mesh.cell_ancestry_block_ = std::move(block);
       },
       [&mesh, &operation](const std::vector<TetPeriodicOrbit>& future_orbits,
@@ -3704,14 +3702,14 @@ bool TetMesh::link_interior_cone(std::uint32_t local_count) {
   const std::size_t count = cone_faces_.size();
   if (local_count <= kDenseConeVertices) {
     std::size_t side = 1;
-    while (side < local_count) side <<= 1;
+    while (side < local_count)
+      side <<= 1;
     if (cone_edge_owners_.size() < side * side) cone_edge_owners_.resize(side * side, 0U);
     const std::uint64_t mark = static_cast<std::uint64_t>(cone_epoch_) << 32;
     for (std::size_t row = 0; row < count; ++row) {
       const auto& local = cone_faces_[row].locals;
       for (std::size_t j = 0; j < 3; ++j) {
-        cone_edge_owners_[local[(j + 1) % 3] * side + local[(j + 2) % 3]] =
-            mark | (4 * row + j);
+        cone_edge_owners_[local[(j + 1) % 3] * side + local[(j + 2) % 3]] = mark | (4 * row + j);
       }
     }
     for (std::size_t row = 0; row < count; ++row) {
@@ -3732,7 +3730,8 @@ bool TetMesh::link_interior_cone(std::uint32_t local_count) {
   }
 
   std::size_t table = 16;
-  while (table < 4 * count) table *= 2;
+  while (table < 4 * count)
+    table *= 2;
   cone_edges_.assign(table, ConeEdge{});
   const std::size_t mask = table - 1;
   std::size_t unmatched = 0;
@@ -3771,10 +3770,11 @@ bool TetMesh::link_interior_cone(std::uint32_t local_count) {
   return unmatched == 0;
 }
 
-TetEditStatus TetMesh::insert_interior_vertex(
-    const double* point, double size, std::span<const std::int32_t> cells,
-    std::span<const BoundaryFacet> boundary, std::span<const std::int32_t> vertices,
-    std::vector<std::int32_t>& created) {
+TetEditStatus TetMesh::insert_interior_vertex(const double* point, double size,
+                                              std::span<const std::int32_t> cells,
+                                              std::span<const BoundaryFacet> boundary,
+                                              std::span<const std::int32_t> vertices,
+                                              std::vector<std::int32_t>& created) {
   created.clear();
   if (periodic_identity_.bound || !periodic_orbits_.empty() || !quotient_cells_.empty() ||
       cells.empty() || boundary.size() < 4) {
@@ -3805,7 +3805,8 @@ TetEditStatus TetMesh::insert_interior_vertex(
   std::size_t staged_cells = 0;
   bool vertex_staged = false;
   const auto unstage = [&]() noexcept {
-    for (std::size_t row = 0; row < staged_cells; ++row) cell_index_.forget(next_cell_id_ + row);
+    for (std::size_t row = 0; row < staged_cells; ++row)
+      cell_index_.forget(next_cell_id_ + row);
     if (vertex_staged) vertex_index_.forget(vertex_id);
   };
   try {
@@ -3934,7 +3935,8 @@ TetEditStatus TetMesh::insert_interior_vertex(
     const std::int32_t slot = row < cells.size() ? cells[row] : complex_.allocate();
     created.push_back(slot);
   }
-  for (std::size_t row = cone_faces_.size(); row < cells.size(); ++row) complex_.release(cells[row]);
+  for (std::size_t row = cone_faces_.size(); row < cells.size(); ++row)
+    complex_.release(cells[row]);
   if (cell_ids_.size() < complex_.tets.size()) {
     cell_ids_.resize(complex_.tets.size(), std::numeric_limits<std::uint64_t>::max());
   }
@@ -3946,9 +3948,14 @@ TetEditStatus TetMesh::insert_interior_vertex(
     const std::int32_t slot = created[row];
     Tetrahedron& tet = complex_.tets[static_cast<std::size_t>(slot)];
     tet = Tetrahedron{{cone.vertices[0], cone.vertices[1], cone.vertices[2], cone.vertices[3]},
-                      {-1, -1, -1, -1}, 0, 0, 0, region};
+                      {-1, -1, -1, -1},
+                      0,
+                      0,
+                      0,
+                      region};
     tet.n[cone.apex] = cone.outside;
-    for (int j = 0; j < 3; ++j) tet.n[kOrientedFacet[cone.apex][j]] = created[cone.locals[j]];
+    for (int j = 0; j < 3; ++j)
+      tet.n[kOrientedFacet[cone.apex][j]] = created[cone.locals[j]];
     complex_.tets[static_cast<std::size_t>(cone.outside)].n[cone.outside_face] = slot;
     if (cone.constraint != kNoConstraint) {
       complex_.set_cell_face_constraint(slot, cone.apex, cone.constraint);
@@ -3958,8 +3965,8 @@ TetEditStatus TetMesh::insert_interior_vertex(
     cell_index_.set_slot(id, slot);
   }
   next_cell_id_ += cone_faces_.size();
-  complex_.finite_count += static_cast<std::int64_t>(cone_faces_.size()) -
-                           static_cast<std::int64_t>(cells.size());
+  complex_.finite_count +=
+      static_cast<std::int64_t>(cone_faces_.size()) - static_cast<std::int64_t>(cells.size());
   ++generation_;
   unmet_records_.clear();
   return TetEditStatus::kApplied;

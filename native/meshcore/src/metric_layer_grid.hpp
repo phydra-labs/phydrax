@@ -23,19 +23,22 @@ struct MetricBoxGrid {
 // For a box with constant Cartesian tangential metrics and one varying normal
 // metric, generate and measure a graded grid. The transaction owner proves
 // the box and its source groups; neither generator nor scales identify faces.
-std::optional<MetricBoxGrid> propose_metric_layer_grid(
-    const AdaptInput& input, const CarrierSource& source,
-    const std::array<double, 3>& low, const std::array<double, 3>& high);
-std::optional<MetricBoxGrid> propose_scalar_box_grid(
-    const AdaptInput& input, const CarrierSource& source,
-    const std::array<double, 3>& low, const std::array<double, 3>& high);
+std::optional<MetricBoxGrid> propose_metric_layer_grid(const AdaptInput& input,
+                                                       const CarrierSource& source,
+                                                       const std::array<double, 3>& low,
+                                                       const std::array<double, 3>& high);
+std::optional<MetricBoxGrid> propose_scalar_box_grid(const AdaptInput& input,
+                                                     const CarrierSource& source,
+                                                     const std::array<double, 3>& low,
+                                                     const std::array<double, 3>& high);
 
 // An ineligible source or unusable proposal leaves state and output unchanged.
 // A committed whole-volume operation writes its genuine stencil, cell
 // ancestry, generation and status evidence. Fatal transaction errors propagate.
-std::optional<TetEditStatus> adapt_metric_box(
-    TetMesh& mesh, const AdaptInput& input, const CarrierSource& source, bool scalar,
-    AdaptOutput& output, const TetMeshSnapshot* existing_snapshot = nullptr,
-    bool trusted_roundings = false);
+std::optional<TetEditStatus> adapt_metric_box(TetMesh& mesh, const AdaptInput& input,
+                                              const CarrierSource& source, bool scalar,
+                                              AdaptOutput& output,
+                                              const TetMeshSnapshot* existing_snapshot = nullptr,
+                                              bool trusted_roundings = false);
 
 }  // namespace phx::mc::metric

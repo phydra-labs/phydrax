@@ -70,8 +70,8 @@ struct CarrierSimplex {
 // use a single bucket; the caller still checks each box and exact location.
 class CarrierBoxGrid {
  public:
-  void prepare(std::span<const double> lower, std::span<const double> upper,
-               std::uint8_t axes, std::size_t membership_limit);
+  void prepare(std::span<const double> lower, std::span<const double> upper, std::uint8_t axes,
+               std::size_t membership_limit);
   bool indexed() const noexcept { return !offsets_.empty(); }
   std::size_t membership_count() const noexcept { return rows_.size(); }
   std::span<const std::int64_t> candidates(const double* target) const noexcept;
@@ -114,9 +114,7 @@ class CarrierSource {
   const double* point(std::int64_t row) const noexcept {
     return points_.data() + 3 * static_cast<std::size_t>(row);
   }
-  std::int64_t cell_count() const noexcept {
-    return static_cast<std::int64_t>(cells_.size() / 4);
-  }
+  std::int64_t cell_count() const noexcept { return static_cast<std::int64_t>(cells_.size() / 4); }
   // Spatial bucket index over all source cell AABBs, built lazily on first use.
   const CarrierBoxGrid& cell_grid() const;
 
@@ -128,8 +126,8 @@ class CarrierSource {
 
   bool matches_roundings(std::span<const double> points, std::span<const std::int64_t> cells) const;
   // Correctly rounded image of one coordinate of a dyadic stencil.
-  double stencil_coordinate(std::span<const StencilTerm> stencil, int axis,
-                            bool require_exact, bool& admitted) const;
+  double stencil_coordinate(std::span<const StencilTerm> stencil, int axis, bool require_exact,
+                            bool& admitted) const;
 
   // Carriers of `target` closer to it than `current`, at most `limit`, in the
   // order of `order`.
@@ -153,9 +151,8 @@ class CarrierSource {
   // A carrier is returned when its rounded image is closer to the goal than
   // `current` is (squared binary64 distances, summed x, y, z) and, on a
   // simplex, when the image is exact or the simplex is declared.
-  std::vector<Carrier> carriers(const double* target, const double* current,
-                                CarrierChartView chart, std::int64_t cell,
-                                CarrierOrder order, std::int64_t limit) const;
+  std::vector<Carrier> carriers(const double* target, const double* current, CarrierChartView chart,
+                                std::int64_t cell, CarrierOrder order, std::int64_t limit) const;
 
  private:
   std::vector<double> points_;

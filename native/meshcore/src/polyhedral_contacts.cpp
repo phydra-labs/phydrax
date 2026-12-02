@@ -381,7 +381,8 @@ class Stratum {
     for (std::size_t i = 0; i < key.size() && i < static_cast<std::size_t>(set.size); ++i) {
       const int64_t id = set.ids[i];
       std::size_t slot = i;
-      for (; slot > 0 && key[slot - 1] > id; --slot) key[slot] = key[slot - 1];
+      for (; slot > 0 && key[slot - 1] > id; --slot)
+        key[slot] = key[slot - 1];
       key[slot] = id;
     }
     for (const auto& [known, verdict] : cache_) {
@@ -597,9 +598,11 @@ void fan_triangles(PointTable& points, const CellView& cell, const std::vector<V
   }
   const Dyadic size(static_cast<double>(count));
   Vec sum{};
-  for (const Vec& row : rows) sum = {sum[0] + row[0], sum[1] + row[1], sum[2] + row[2]};
+  for (const Vec& row : rows)
+    sum = {sum[0] + row[0], sum[1] + row[1], sum[2] + row[2]};
   // Spokes P_i - c scaled by the vertex count.
   std::vector<Vec> spokes;
+  spokes.reserve(count);
   for (const Vec& row : rows) {
     spokes.push_back(sub({row[0] * size, row[1] * size, row[2] * size}, sum));
   }
@@ -618,7 +621,9 @@ void fan_triangles(PointTable& points, const CellView& cell, const std::vector<V
   // Every consecutive turn is forward, so `before(u_i, u_i+1)` of the
   // rational loop is half(u_i) <= half(u_i+1).
   std::vector<int> halves;
-  for (const Vec& spoke : spokes) halves.push_back(half(spoke));
+  halves.reserve(spokes.size());
+  for (const Vec& spoke : spokes)
+    halves.push_back(half(spoke));
   std::size_t wraps = 0;
   for (std::size_t index = 0; index < count; ++index) {
     wraps += halves[index] > halves[(index + 1) % count] ? 1 : 0;
@@ -646,7 +651,8 @@ Stratum declared_stratum(PointTable& points, const CellView& first, const CellVi
   std::sort(shared.begin(), shared.end());
   if (shared.empty()) return stratum;
   auto point = [&](int64_t vertex) { return first.corner_points[corner_of(first, vertex)]; };
-  for (const int64_t vertex : shared) stratum.vertices.push_back(point(vertex));
+  for (const int64_t vertex : shared)
+    stratum.vertices.push_back(point(vertex));
   const auto first_edges = loop_edges(first, shared);
   const auto second_edges = loop_edges(second, shared);
   for (const auto& edge : first_edges) {
@@ -673,14 +679,12 @@ Stratum declared_stratum(PointTable& points, const CellView& first, const CellVi
       loop_rows.push_back({rows.value(3 * row), rows.value(3 * row + 1), rows.value(3 * row + 2)});
       polygon.points.push_back(first.corner_points[corner]);
     }
-    const bool decided =
-        size > 3 ? convex_loop(identifiers, loop_rows, polygon.normal)
-                 : nonzero(polygon.normal = area_vector(loop_rows));
+    const bool decided = size > 3 ? convex_loop(identifiers, loop_rows, polygon.normal)
+                                  : nonzero(polygon.normal = area_vector(loop_rows));
     if (decided) {
       stratum.polygons.push_back(std::move(polygon));
     } else if (size > 3) {
-      fan_triangles(points, first, loop_rows, polygon.points, rows.value(first.scale_row),
-                    stratum);
+      fan_triangles(points, first, loop_rows, polygon.points, rows.value(first.scale_row), stratum);
     }
   }
   return stratum;
@@ -688,7 +692,8 @@ Stratum declared_stratum(PointTable& points, const CellView& first, const CellVi
 
 PointSet tet_points(const int64_t* tet) {
   PointSet set;
-  for (int corner = 0; corner < 4; ++corner) set.add(tet[corner]);
+  for (int corner = 0; corner < 4; ++corner)
+    set.add(tet[corner]);
   return set;
 }
 
@@ -729,8 +734,8 @@ bool narrowed_contact(PointTable& points, Plane& plane, const Separation& contac
       return lower && upper;
     };
     PointSet overlap;
-    for (const auto& [own, other] : {std::pair{&narrow.first, &narrow.second},
-                                     std::pair{&narrow.second, &narrow.first}}) {
+    for (const auto& [own, other] :
+         {std::pair{&narrow.first, &narrow.second}, std::pair{&narrow.second, &narrow.first}}) {
       for (int index = 0; index < own->size; ++index) {
         const int64_t point = own->ids[static_cast<std::size_t>(index)];
         if (overlap.size < 4 && within(point, *other) &&
@@ -781,12 +786,13 @@ Tetrahedron prepared_tetrahedron(PointTable& points, const int64_t* corners) {
     double norm = 0.0;
     for (std::size_t axis = 0; axis < 3; ++axis) {
       normal[axis] = 0.5 * tet.normals[face][axis].lower + 0.5 * tet.normals[face][axis].upper;
-      apex += normal[axis] * (tet.centers[face][axis] -
-                              tet.centers[static_cast<std::size_t>(route[0])][axis]);
+      apex += normal[axis] *
+              (tet.centers[face][axis] - tet.centers[static_cast<std::size_t>(route[0])][axis]);
       norm += normal[axis] * normal[axis];
     }
     const double scale = (apex > 0.0 ? -1.0 : 1.0) / std::sqrt(norm);
-    for (std::size_t axis = 0; axis < 3; ++axis) tet.outward[face][axis] = normal[axis] * scale;
+    for (std::size_t axis = 0; axis < 3; ++axis)
+      tet.outward[face][axis] = normal[axis] * scale;
   }
   Plane base = Plane::face(corners[1], corners[2], corners[3], tet.normals[0]);
   int orientation = base.enclosed_side(points, corners[0]);
@@ -845,8 +851,8 @@ bool declared_tetrahedron_contact(PointTable& points, const Tetrahedron& first,
     const Tetrahedron& tet = index < 4 ? first : second;
     const std::size_t face = index % 4;
     const int* route = kFaceCorners[face];
-    Plane plane = Plane::face(tet.corners[route[0]], tet.corners[route[1]],
-                              tet.corners[route[2]], tet.normals[face]);
+    Plane plane = Plane::face(tet.corners[route[0]], tet.corners[route[1]], tet.corners[route[2]],
+                              tet.normals[face]);
     if (proves(plane)) return true;
   }
   const int64_t* a_corners = first.corners;
@@ -871,6 +877,7 @@ class TetrahedronCache {
     auto found = cells_.find(cell);
     if (found == cells_.end()) {
       std::vector<Tetrahedron> tets;
+      tets.reserve(static_cast<std::size_t>(view.tet_count));
       for (int64_t tet = 0; tet < view.tet_count; ++tet) {
         tets.push_back(prepared_tetrahedron(points, view.tets + 4 * tet));
       }
@@ -919,17 +926,16 @@ extern "C" int32_t phx_mc_polyhedral_declared_contacts(
     const int64_t* cell_corner_offsets, const int64_t* corner_points,
     const int64_t* corner_vertices, const int64_t* row_word_offsets, const uint32_t* row_words,
     const int8_t* row_signs, const int64_t* cell_face_offsets, const int64_t* face_offsets,
-    const int64_t* face_corners, int64_t pair_count,
-    const int64_t* pairs, int8_t* declared, int32_t parallelism) {
+    const int64_t* face_corners, int64_t pair_count, const int64_t* pairs, int8_t* declared,
+    int32_t parallelism) {
   return phx::mc::guarded([&]() -> int32_t {
     if (point_count < 0 || cell_count < 0 || pair_count < 0 || cell_tet_offsets == nullptr ||
-        cell_corner_offsets == nullptr || cell_face_offsets == nullptr ||
-        face_offsets == nullptr ||
+        cell_corner_offsets == nullptr || cell_face_offsets == nullptr || face_offsets == nullptr ||
         (pair_count > 0 && (pairs == nullptr || declared == nullptr)) ||
         (point_count > 0 && (point_lower == nullptr || point_upper == nullptr)) ||
         !valid_bank(4 * point_count, point_word_offsets, point_words, point_signs) ||
-        !valid_bank(3 * cell_corner_offsets[cell_count] + cell_count, row_word_offsets,
-                    row_words, row_signs) ||
+        !valid_bank(3 * cell_corner_offsets[cell_count] + cell_count, row_word_offsets, row_words,
+                    row_signs) ||
         parallelism < 1) {
       return PHX_MC_INVALID_ARGUMENT;
     }
@@ -989,18 +995,17 @@ extern "C" int32_t phx_mc_polyhedral_declared_contacts(
         phx::mc::ParallelRequest{kPairChunk, static_cast<uint32_t>(parallelism)},
         [&](std::size_t begin, std::size_t end, phx::mc::ChunkContext&) -> int32_t {
           const phx::mc::GradualNearestScope chunk_mode;
-          PointTable points(IntegerBank{point_word_offsets, point_words, point_signs},
-                            point_count, point_lower, point_upper);
+          PointTable points(IntegerBank{point_word_offsets, point_words, point_signs}, point_count,
+                            point_lower, point_upper);
           TetrahedronCache tetrahedra;
           for (int64_t pair = static_cast<int64_t>(begin); pair < static_cast<int64_t>(end);
                ++pair) {
             const CellView first = view(pairs[2 * pair]);
             const CellView second = view(pairs[2 * pair + 1]);
-            declared[pair] =
-                first.tet_count > 0 && second.tet_count > 0 &&
-                declared_pair(points, rows, first, second,
-                              tetrahedra.of(points, pairs[2 * pair], first),
-                              tetrahedra.of(points, pairs[2 * pair + 1], second));
+            declared[pair] = first.tet_count > 0 && second.tet_count > 0 &&
+                             declared_pair(points, rows, first, second,
+                                           tetrahedra.of(points, pairs[2 * pair], first),
+                                           tetrahedra.of(points, pairs[2 * pair + 1], second));
           }
           return PHX_MC_OK;
         });

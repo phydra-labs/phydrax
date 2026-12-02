@@ -21,8 +21,8 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr std::size_t kParallelQueryCount = 4099;
-using Locator = std::unique_ptr<phx_mc_affine_tet_locator,
-                                decltype(&phx_mc_affine_tet_locator_free)>;
+using Locator =
+    std::unique_ptr<phx_mc_affine_tet_locator, decltype(&phx_mc_affine_tet_locator_free)>;
 
 struct Tree {
   std::vector<double> node_min, node_max, node_size;
@@ -90,9 +90,8 @@ Tree build_tree(const std::vector<double>& vertices, const std::vector<int32_t>&
       tree.leaf[static_cast<std::size_t>(node)] =
           static_cast<int64_t>(tree.leaf_items.size()) / tree.leaf_width;
       for (int64_t slot = 0; slot < tree.leaf_width; ++slot) {
-        tree.leaf_items.push_back(slot < static_cast<int64_t>(items.size())
-                                      ? items[static_cast<std::size_t>(slot)]
-                                      : -1);
+        tree.leaf_items.push_back(
+            slot < static_cast<int64_t>(items.size()) ? items[static_cast<std::size_t>(slot)] : -1);
       }
       return node;
     }
@@ -114,7 +113,8 @@ Tree build_tree(const std::vector<double>& vertices, const std::vector<int32_t>&
     return node;
   };
   std::vector<int64_t> items(count);
-  for (std::size_t item = 0; item < count; ++item) items[item] = static_cast<int64_t>(item);
+  for (std::size_t item = 0; item < count; ++item)
+    items[item] = static_cast<int64_t>(item);
   build(build, items);
   return tree;
 }
@@ -155,7 +155,9 @@ double triangle_distance(const double* p, const double* a, const double* b, cons
     v[axis] = c[axis] - a[axis];
     w[axis] = p[axis] - a[axis];
   }
-  const auto dot = [](const double* x, const double* y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
+  const auto dot = [](const double* x, const double* y) {
+    return x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+  };
   const double uu = dot(u, u), uv = dot(u, v), vv = dot(v, v), wu = dot(w, u), wv = dot(w, v);
   const double det = uu * vv - uv * uv;
   const double s = (vv * wu - uv * wv) / det;
@@ -163,7 +165,8 @@ double triangle_distance(const double* p, const double* a, const double* b, cons
   double best = INFINITY;
   if (s >= 0.0 && t >= 0.0 && s + t <= 1.0) {
     double q[3];
-    for (int axis = 0; axis < 3; ++axis) q[axis] = a[axis] + s * u[axis] + t * v[axis] - p[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      q[axis] = a[axis] + s * u[axis] + t * v[axis] - p[axis];
     best = dot(q, q);
   }
   const double* corners[3] = {a, b, c};
@@ -177,7 +180,8 @@ double triangle_distance(const double* p, const double* a, const double* b, cons
     }
     const double along = std::clamp(dot(o, d) / dot(d, d), 0.0, 1.0);
     double q[3];
-    for (int axis = 0; axis < 3; ++axis) q[axis] = start[axis] + along * d[axis] - p[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      q[axis] = start[axis] + along * d[axis] - p[axis];
     best = std::min(best, dot(q, q));
   }
   return best;
@@ -190,7 +194,9 @@ double solid_angle(const double* p, const double* x, const double* y, const doub
     b[axis] = y[axis] - p[axis];
     c[axis] = z[axis] - p[axis];
   }
-  const auto dot = [](const double* s, const double* t) { return s[0] * t[0] + s[1] * t[1] + s[2] * t[2]; };
+  const auto dot = [](const double* s, const double* t) {
+    return s[0] * t[0] + s[1] * t[1] + s[2] * t[2];
+  };
   const double la = std::sqrt(dot(a, a)), lb = std::sqrt(dot(b, b)), lc = std::sqrt(dot(c, c));
   const double triple = a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) +
                         a[2] * (b[0] * c[1] - b[1] * c[0]);
@@ -205,7 +211,8 @@ std::vector<double> random_points(std::size_t count, double extent, unsigned see
   std::mt19937_64 random(seed);
   std::uniform_real_distribution<double> position(-extent, extent);
   std::vector<double> points(3 * count);
-  for (double& value : points) value = position(random);
+  for (double& value : points)
+    value = position(random);
   return points;
 }
 
@@ -217,15 +224,16 @@ void check_query_workers(Query query, std::vector<T>&... serial) {
       [&](auto&... output) {
         for (const int32_t workers : {0, -1}) {
           PHX_CHECK(query(workers, output...) == PHX_MC_INVALID_ARGUMENT);
-          PHX_CHECK((std::all_of(output.begin(), output.end(),
-                                 [](auto value) { return value == 42; }) && ...));
+          PHX_CHECK(
+              (std::all_of(output.begin(), output.end(), [](auto value) { return value == 42; }) &&
+               ...));
         }
         PHX_CHECK(query(1, serial...) == PHX_MC_OK);
         for (const int32_t workers : {2, 3, 4, 8}) {
           (std::fill(output.begin(), output.end(), T{42}), ...);
           PHX_CHECK(query(workers, output...) == PHX_MC_OK);
-          PHX_CHECK(((std::memcmp(serial.data(), output.data(), serial.size() * sizeof(T)) == 0) &&
-                     ...));
+          PHX_CHECK(
+              ((std::memcmp(serial.data(), output.data(), serial.size() * sizeof(T)) == 0) && ...));
         }
       },
       trial);
@@ -250,6 +258,7 @@ void test_nearest_matches_brute_force() {
   const std::size_t face_count = faces.size() / 3;
   for (std::size_t query = 0; query < count; ++query) {
     std::vector<std::pair<double, int32_t>> ranked;
+    ranked.reserve(face_count);
     for (std::size_t face = 0; face < face_count; ++face) {
       ranked.emplace_back(triangle_distance(&points[3 * query], corner(vertices, faces[3 * face]),
                                             corner(vertices, faces[3 * face + 1]),
@@ -263,7 +272,8 @@ void test_nearest_matches_brute_force() {
       PHX_CHECK(features[entry] >= 0 && features[entry] < PHX_MC_BVH_FEATURE_COUNT);
       double offset = 0.0;
       for (int axis = 0; axis < 3; ++axis) {
-        const double d = closest[3 * entry + static_cast<std::size_t>(axis)] - points[3 * query + static_cast<std::size_t>(axis)];
+        const double d = closest[3 * entry + static_cast<std::size_t>(axis)] -
+                         points[3 * query + static_cast<std::size_t>(axis)];
         offset += d * d;
       }
       PHX_CHECK_NEAR(offset, squared[entry], 1.0e-12);
@@ -291,9 +301,9 @@ void test_nearest_ties_and_padding() {
   std::vector<int8_t> features(kParallelQueryCount * k);
   check_query_workers(
       [&](int32_t workers, auto&... output) {
-        return phx_mc_bvh_query_nearest_triangles(
-            &view, 3, vertices.data(), faces.data(), static_cast<int64_t>(kParallelQueryCount),
-            points.data(), k, output.data()..., workers);
+        return phx_mc_bvh_query_nearest_triangles(&view, 3, vertices.data(), faces.data(),
+                                                  static_cast<int64_t>(kParallelQueryCount),
+                                                  points.data(), k, output.data()..., workers);
       },
       found, squared, closest, features);
   for (std::size_t row = 0; row < kParallelQueryCount; ++row) {
@@ -315,9 +325,9 @@ void test_nearest_ties_and_padding() {
   }
   // Corner and edge features: beyond corner b, beside edge (a, b).
   const double beyond[6] = {2.0, -1.0, 0.0, 0.5, -1.0, 0.0};
-  PHX_CHECK(phx_mc_bvh_query_nearest_triangles(
-                &view, 3, vertices.data(), faces.data(), 2, beyond, 1, found.data(),
-                squared.data(), closest.data(), features.data(), 1) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_bvh_query_nearest_triangles(&view, 3, vertices.data(), faces.data(), 2, beyond,
+                                               1, found.data(), squared.data(), closest.data(),
+                                               features.data(), 1) == PHX_MC_OK);
   PHX_CHECK(features[0] == 5 && features[1] == 1);
   PHX_CHECK(phx_mc_bvh_query_nearest_triangles(
                 &view, 3, vertices.data(), faces.data(), 1, samples[0], 0, found.data(),
@@ -346,7 +356,8 @@ std::vector<double> feature_normals(const std::vector<double>& vertices,
     n[1] = u[2] * v[0] - u[0] * v[2];
     n[2] = u[0] * v[1] - u[1] * v[0];
     const double length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-    for (int axis = 0; axis < 3; ++axis) unit[3 * face + static_cast<std::size_t>(axis)] = n[axis] / length;
+    for (int axis = 0; axis < 3; ++axis)
+      unit[3 * face + static_cast<std::size_t>(axis)] = n[axis] / length;
     for (int k = 0; k < 3; ++k) {
       const double* o = p[k];
       const double* x = p[(k + 1) % 3];
@@ -356,19 +367,22 @@ std::vector<double> feature_normals(const std::vector<double>& vertices,
         e[axis] = x[axis] - o[axis];
         f[axis] = y[axis] - o[axis];
       }
-      const double angle = std::acos(std::clamp(
-          (e[0] * f[0] + e[1] * f[1] + e[2] * f[2]) /
-              std::sqrt((e[0] * e[0] + e[1] * e[1] + e[2] * e[2]) * (f[0] * f[0] + f[1] * f[1] + f[2] * f[2])),
-          -1.0, 1.0));
+      const double angle =
+          std::acos(std::clamp((e[0] * f[0] + e[1] * f[1] + e[2] * f[2]) /
+                                   std::sqrt((e[0] * e[0] + e[1] * e[1] + e[2] * e[2]) *
+                                             (f[0] * f[0] + f[1] * f[1] + f[2] * f[2])),
+                               -1.0, 1.0));
       for (int axis = 0; axis < 3; ++axis) {
-        vertex[3 * static_cast<std::size_t>(faces[3 * face + static_cast<std::size_t>(k)]) + static_cast<std::size_t>(axis)] +=
+        vertex[3 * static_cast<std::size_t>(faces[3 * face + static_cast<std::size_t>(k)]) +
+               static_cast<std::size_t>(axis)] +=
             angle * unit[3 * face + static_cast<std::size_t>(axis)];
       }
       const int32_t s = faces[3 * face + static_cast<std::size_t>(k)];
       const int32_t t = faces[3 * face + static_cast<std::size_t>((k + 1) % 3)];
       auto& sum = edge[{std::min(s, t), std::max(s, t)}];
       sum.resize(3, 0.0);
-      for (int axis = 0; axis < 3; ++axis) sum[static_cast<std::size_t>(axis)] += unit[3 * face + static_cast<std::size_t>(axis)];
+      for (int axis = 0; axis < 3; ++axis)
+        sum[static_cast<std::size_t>(axis)] += unit[3 * face + static_cast<std::size_t>(axis)];
     }
   }
   std::vector<double> table;
@@ -381,7 +395,8 @@ std::vector<double> feature_normals(const std::vector<double>& vertices,
       table.insert(table.end(), sum.begin(), sum.end());
     }
     for (int k = 0; k < 3; ++k) {
-      const double* n = &vertex[3 * static_cast<std::size_t>(faces[3 * face + static_cast<std::size_t>(k)])];
+      const double* n =
+          &vertex[3 * static_cast<std::size_t>(faces[3 * face + static_cast<std::size_t>(k)])];
       table.insert(table.end(), n, n + 3);
     }
   }
@@ -419,8 +434,8 @@ void test_signed_distance_sign() {
 }
 
 // Oriented boundary chain of every node's patch as (offsets, edges).
-void closing_fans(const Tree& tree, const std::vector<int32_t>& faces, std::vector<int64_t>& offsets,
-                  std::vector<int32_t>& edges) {
+void closing_fans(const Tree& tree, const std::vector<int32_t>& faces,
+                  std::vector<int64_t>& offsets, std::vector<int32_t>& edges) {
   offsets.assign(1, 0);
   for (const auto& items : tree.node_items) {
     std::map<std::pair<int32_t, int32_t>, int> net;
@@ -461,11 +476,11 @@ void test_winding_routes() {
     std::vector<double> exact(count);
     check_query_workers(
         [&](int32_t workers, auto&... output) {
-          return phx_mc_bvh_query_winding(
-              &view, static_cast<int64_t>(vertices.size() / 3), vertices.data(), surface.data(),
-              PHX_MC_WINDING_EXACT, offsets.data(), static_cast<int64_t>(edges.size() / 2),
-              edges.data(), nullptr, 0.0, static_cast<int64_t>(count), points.data(),
-              output.data()..., workers);
+          return phx_mc_bvh_query_winding(&view, static_cast<int64_t>(vertices.size() / 3),
+                                          vertices.data(), surface.data(), PHX_MC_WINDING_EXACT,
+                                          offsets.data(), static_cast<int64_t>(edges.size() / 2),
+                                          edges.data(), nullptr, 0.0, static_cast<int64_t>(count),
+                                          points.data(), output.data()..., workers);
         },
         exact);
     for (std::size_t query = 0; query < 150; ++query) {
@@ -507,8 +522,9 @@ void test_winding_routes() {
     double reach = 0.0;
     for (int axis = 0; axis < 3; ++axis) {
       center[axis] /= area;
-      const double r = std::max(std::fabs(tree.node_max[3 * node + static_cast<std::size_t>(axis)] - center[axis]),
-                                std::fabs(center[axis] - tree.node_min[3 * node + static_cast<std::size_t>(axis)]));
+      const double r = std::max(
+          std::fabs(tree.node_max[3 * node + static_cast<std::size_t>(axis)] - center[axis]),
+          std::fabs(center[axis] - tree.node_min[3 * node + static_cast<std::size_t>(axis)]));
       reach += r * r;
     }
     dipoles.insert(dipoles.end(), {normal[0], normal[1], normal[2], center[0], center[1], center[2],
@@ -518,38 +534,38 @@ void test_winding_routes() {
   const std::vector<double> points = random_points(count, 1.5, 9);
   std::vector<double> opened(400), fast(count);
   const int64_t vertex_count = static_cast<int64_t>(vertices.size() / 3);
-  PHX_CHECK(phx_mc_bvh_query_winding(
-                &view, vertex_count, vertices.data(), faces.data(), PHX_MC_WINDING_FAST_DIPOLE,
-                nullptr, 0, nullptr, dipoles.data(), 1.0e9, static_cast<int64_t>(opened.size()),
-                points.data(), opened.data(), 1) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_bvh_query_winding(&view, vertex_count, vertices.data(), faces.data(),
+                                     PHX_MC_WINDING_FAST_DIPOLE, nullptr, 0, nullptr,
+                                     dipoles.data(), 1.0e9, static_cast<int64_t>(opened.size()),
+                                     points.data(), opened.data(), 1) == PHX_MC_OK);
   check_query_workers(
       [&](int32_t workers, auto&... output) {
-        return phx_mc_bvh_query_winding(
-            &view, vertex_count, vertices.data(), faces.data(), PHX_MC_WINDING_FAST_DIPOLE,
-            nullptr, 0, nullptr, dipoles.data(), 2.0, static_cast<int64_t>(count), points.data(),
-            output.data()..., workers);
+        return phx_mc_bvh_query_winding(&view, vertex_count, vertices.data(), faces.data(),
+                                        PHX_MC_WINDING_FAST_DIPOLE, nullptr, 0, nullptr,
+                                        dipoles.data(), 2.0, static_cast<int64_t>(count),
+                                        points.data(), output.data()..., workers);
       },
       fast);
   int mismatched = 0;
   for (std::size_t query = 0; query < opened.size(); ++query) {
     double reference = 0.0;
     for (std::size_t face = 0; face < faces.size() / 3; ++face) {
-      reference += solid_angle(&points[3 * query], corner(vertices, faces[3 * face]),
-                               corner(vertices, faces[3 * face + 1]),
-                               corner(vertices, faces[3 * face + 2]));
+      reference +=
+          solid_angle(&points[3 * query], corner(vertices, faces[3 * face]),
+                      corner(vertices, faces[3 * face + 1]), corner(vertices, faces[3 * face + 2]));
     }
     PHX_CHECK_NEAR(opened[query], reference / (4.0 * kPi), 1.0e-10);
     const double truth = torus_distance(&points[3 * query]);
     if (std::fabs(truth) > 0.05 && (fast[query] > 0.5) != (truth < 0.0)) ++mismatched;
   }
   PHX_CHECK(mismatched == 0);
-  PHX_CHECK(phx_mc_bvh_query_winding(
-                &view, vertex_count, vertices.data(), faces.data(), 2, nullptr, 0, nullptr,
-                dipoles.data(), 2.0, 1, points.data(), fast.data(), 1) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_bvh_query_winding(
-                &view, vertex_count, vertices.data(), faces.data(), PHX_MC_WINDING_FAST_DIPOLE,
-                nullptr, 0, nullptr, dipoles.data(), 0.0, 1, points.data(), fast.data(), 1) ==
-            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_bvh_query_winding(&view, vertex_count, vertices.data(), faces.data(), 2, nullptr,
+                                     0, nullptr, dipoles.data(), 2.0, 1, points.data(), fast.data(),
+                                     1) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_bvh_query_winding(&view, vertex_count, vertices.data(), faces.data(),
+                                     PHX_MC_WINDING_FAST_DIPOLE, nullptr, 0, nullptr,
+                                     dipoles.data(), 0.0, 1, points.data(), fast.data(),
+                                     1) == PHX_MC_INVALID_ARGUMENT);
 }
 
 // Barycentric reference coordinates of a point in one tetrahedron by Cramer's rule.
@@ -558,9 +574,11 @@ std::vector<double> reference_of(const std::vector<double>& vertices, const int3
   const double* o = corner(vertices, cell[0]);
   double e[3][3], q[3];
   for (int column = 0; column < 3; ++column) {
-    for (int axis = 0; axis < 3; ++axis) e[column][axis] = corner(vertices, cell[column + 1])[axis] - o[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      e[column][axis] = corner(vertices, cell[column + 1])[axis] - o[axis];
   }
-  for (int axis = 0; axis < 3; ++axis) q[axis] = point[axis] - o[axis];
+  for (int axis = 0; axis < 3; ++axis)
+    q[axis] = point[axis] - o[axis];
   const auto det = [](const double* a, const double* b, const double* c) {
     return a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) +
            a[2] * (b[0] * c[1] - b[1] * c[0]);
@@ -575,10 +593,13 @@ void test_tetrahedron_locate() {
   std::vector<double> vertices;
   for (int i = 0; i <= n; ++i) {
     for (int j = 0; j <= n; ++j) {
-      for (int k = 0; k <= n; ++k) vertices.insert(vertices.end(), {double(i), double(j), double(k)});
+      for (int k = 0; k <= n; ++k)
+        vertices.insert(vertices.end(), {double(i), double(j), double(k)});
     }
   }
-  const auto id = [&](int i, int j, int k) { return static_cast<int32_t>((i * (n + 1) + j) * (n + 1) + k); };
+  const auto id = [&](int i, int j, int k) {
+    return static_cast<int32_t>((i * (n + 1) + j) * (n + 1) + k);
+  };
   std::vector<int32_t> cells;
   const int paths[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
   for (int i = 0; i < n; ++i) {
@@ -595,7 +616,8 @@ void test_tetrahedron_locate() {
           const double* o = corner(vertices, cell[0]);
           double e[3][3];
           for (int c = 0; c < 3; ++c) {
-            for (int axis = 0; axis < 3; ++axis) e[c][axis] = corner(vertices, cell[static_cast<std::size_t>(c + 1)])[axis] - o[axis];
+            for (int axis = 0; axis < 3; ++axis)
+              e[c][axis] = corner(vertices, cell[static_cast<std::size_t>(c + 1)])[axis] - o[axis];
           }
           const double volume = e[0][0] * (e[1][1] * e[2][2] - e[1][2] * e[2][1]) -
                                 e[0][1] * (e[1][0] * e[2][2] - e[1][2] * e[2][0]) +
@@ -609,7 +631,8 @@ void test_tetrahedron_locate() {
   Tree tree = build_tree(vertices, cells, 4, 4);
   const phx_mc_bvh_tree_view view = tree.view();
   std::vector<double> points = random_points(kParallelQueryCount - 3, 1.6, 13);
-  for (double& value : points) value += 1.5;
+  for (double& value : points)
+    value += 1.5;
   // A shared vertex, a shared face point, and a nonfinite point.
   points.insert(points.end(), {1.0, 1.0, 1.0, 0.5, 0.5, 0.5, NAN, 0.0, 0.0});
   const std::size_t count = points.size() / 3;
@@ -620,8 +643,8 @@ void test_tetrahedron_locate() {
       candidate_reference(3 * count * capacity);
   const int64_t vertex_count = static_cast<int64_t>(vertices.size() / 3);
   phx_mc_affine_tet_locator* handle = nullptr;
-  const int32_t prepared = phx_mc_affine_tet_locator_prepare(
-      &view, vertex_count, vertices.data(), cells.data(), tolerance, &handle);
+  const int32_t prepared = phx_mc_affine_tet_locator_prepare(&view, vertex_count, vertices.data(),
+                                                             cells.data(), tolerance, &handle);
   PHX_CHECK(prepared == PHX_MC_OK);
   if (prepared != PHX_MC_OK) return;
   const Locator locator(handle, phx_mc_affine_tet_locator_free);
@@ -629,13 +652,12 @@ void test_tetrahedron_locate() {
   std::fill(tree.node_min.begin(), tree.node_min.end(), INFINITY);
   std::fill(tree.left.begin(), tree.left.end(), -1);
   const auto locate = [&](const uint8_t* mask, int32_t workers, auto&... output) {
-    return phx_mc_affine_tet_locator_query(
-        locator.get(), mask, static_cast<int64_t>(count), points.data(), capacity,
-        output.data()..., workers);
+    return phx_mc_affine_tet_locator_query(locator.get(), mask, static_cast<int64_t>(count),
+                                           points.data(), capacity, output.data()..., workers);
   };
   check_query_workers(
-      [&](int32_t workers, auto&... output) { return locate(nullptr, workers, output...); },
-      found, reference, residual, condition, status, containing, candidates, candidate_reference);
+      [&](int32_t workers, auto&... output) { return locate(nullptr, workers, output...); }, found,
+      reference, residual, condition, status, containing, candidates, candidate_reference);
   const std::size_t cell_count = cells.size() / 4;
   // Keep the brute-force reference bounded, including the two shared-boundary points.
   constexpr std::size_t random_reference_count = 300;
@@ -691,15 +713,14 @@ void test_tetrahedron_locate() {
   if (flat_prepared != PHX_MC_OK) return;
   const Locator flat_locator(flat_handle, phx_mc_affine_tet_locator_free);
   const double inside[3] = {0.2, 0.2, 0.0};
-  PHX_CHECK(phx_mc_affine_tet_locator_query(
-                flat_locator.get(), nullptr, 1, inside, 1,
-                found.data(), reference.data(), residual.data(), condition.data(), status.data(),
-                containing.data(), candidates.data(), candidate_reference.data(), 1) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_affine_tet_locator_query(flat_locator.get(), nullptr, 1, inside, 1, found.data(),
+                                            reference.data(), residual.data(), condition.data(),
+                                            status.data(), containing.data(), candidates.data(),
+                                            candidate_reference.data(), 1) == PHX_MC_OK);
   PHX_CHECK(status[0] == PHX_MC_LOCATE_DEGENERATE_CELL && found[0] == -1);
   phx_mc_affine_tet_locator* rejected = nullptr;
-  PHX_CHECK(phx_mc_affine_tet_locator_prepare(
-                &flat_view, 4, flat.data(), flat_cell.data(), -1.0, &rejected) ==
-            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_affine_tet_locator_prepare(&flat_view, 4, flat.data(), flat_cell.data(), -1.0,
+                                              &rejected) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(rejected == nullptr);
 }
 
@@ -711,9 +732,8 @@ void test_tetrahedron_locate_refuses_malformed_input_without_writes() {
   const auto check_invalid = [&](const phx_mc_bvh_tree_view& view,
                                  const std::vector<int32_t>& rows) {
     phx_mc_affine_tet_locator* locator = nullptr;
-    PHX_CHECK(phx_mc_affine_tet_locator_prepare(
-                  &view, 5, vertices.data(), rows.data(), 0.0, &locator) ==
-              PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(phx_mc_affine_tet_locator_prepare(&view, 5, vertices.data(), rows.data(), 0.0,
+                                                &locator) == PHX_MC_INVALID_ARGUMENT);
     PHX_CHECK(locator == nullptr);
   };
   auto bad_cells = cells;
@@ -732,8 +752,8 @@ void test_tetrahedron_locate_refuses_malformed_input_without_writes() {
 void test_tetrahedron_locate_handles_empty_tree_item_banks() {
   const double lower[]{0, 0, 0}, upper[]{1, 1, 1};
   const int64_t absent = -1, leaf = 0;
-  const phx_mc_bvh_tree_view view{1, 1, 1, 0, lower, upper, nullptr, &absent, &absent,
-                                  &leaf, &absent, nullptr, nullptr};
+  const phx_mc_bvh_tree_view view{1,       1,       1,     0,       lower,   upper,  nullptr,
+                                  &absent, &absent, &leaf, &absent, nullptr, nullptr};
   phx_mc_affine_tet_locator* handle = nullptr;
   const int32_t prepared =
       phx_mc_affine_tet_locator_prepare(&view, 0, nullptr, nullptr, 0.0, &handle);
@@ -744,8 +764,8 @@ void test_tetrahedron_locate_handles_empty_tree_item_banks() {
   int32_t found[2], status[2], containing[2], candidates[2];
   double reference[6], residual[2], condition[2], candidate_reference[6];
   const int32_t result = phx_mc_affine_tet_locator_query(
-      locator.get(), nullptr, 2, points, 1, found, reference, residual,
-      condition, status, containing, candidates, candidate_reference, 1);
+      locator.get(), nullptr, 2, points, 1, found, reference, residual, condition, status,
+      containing, candidates, candidate_reference, 1);
   PHX_CHECK(result == PHX_MC_OK);
   if (result != PHX_MC_OK) return;
   PHX_CHECK(status[0] == PHX_MC_LOCATE_OUTSIDE);
@@ -767,7 +787,8 @@ void test_ray_queries() {
   std::vector<double> origins = random_points(count, 2.5, 19);
   std::vector<double> targets = random_points(count, 0.8, 23);
   std::vector<double> directions(3 * count);
-  for (std::size_t idx = 0; idx < 3 * count; ++idx) directions[idx] = targets[idx] - origins[idx];
+  for (std::size_t idx = 0; idx < 3 * count; ++idx)
+    directions[idx] = targets[idx] - origins[idx];
   // Inject edge cases in the last 3 rows: nonfinite origin, zero direction, -inf max_distance.
   origins[3 * (count - 3)] = NAN;
   directions[3 * (count - 2) + 0] = 0.0;
@@ -846,13 +867,12 @@ void test_ray_queries() {
       any_status(200);
   std::vector<double> any_dist(200), any_pts(600), any_bary(600), any_norm(600), any_margin(200);
   std::vector<uint8_t> any_front(200);
-  PHX_CHECK(phx_mc_bvh_query_rays(&view, vertex_count, vertices.data(), faces.data(), nullptr, 200,
-                                  origins.data(), directions.data(), nullptr, 1, 64, 0, 1.0e-12,
-                                  1.0e-10, 1.0e-9, 1.0e-9, any_tri.data(), any_ent.data(),
-                                  any_dist.data(), any_pts.data(), any_bary.data(), any_norm.data(),
-                                  any_front.data(), any_tie.data(), any_margin.data(),
-                                  any_steps.data(), any_tests.data(), any_status.data(), 2) ==
-            PHX_MC_OK);
+  PHX_CHECK(phx_mc_bvh_query_rays(
+                &view, vertex_count, vertices.data(), faces.data(), nullptr, 200, origins.data(),
+                directions.data(), nullptr, 1, 64, 0, 1.0e-12, 1.0e-10, 1.0e-9, 1.0e-9,
+                any_tri.data(), any_ent.data(), any_dist.data(), any_pts.data(), any_bary.data(),
+                any_norm.data(), any_front.data(), any_tie.data(), any_margin.data(),
+                any_steps.data(), any_tests.data(), any_status.data(), 2) == PHX_MC_OK);
   for (std::size_t q = 0; q < 200; ++q) {
     if (status[q] == PHX_MC_RAY_SUCCESS) {
       PHX_CHECK(any_status[q] == PHX_MC_RAY_SUCCESS);
@@ -877,41 +897,41 @@ void test_ray_queries() {
   uint8_t qf[3];
   PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), same_ent, 3,
                                   tie_orig, tie_dir, nullptr, 0, 16, 0, 1.0e-12, 1.0e-10, 1.0e-9,
-                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
-            PHX_MC_OK);
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs,
+                                  1) == PHX_MC_OK);
   PHX_CHECK(qs[0] == PHX_MC_RAY_SUCCESS && qtie[0] == 2 && qe[0] == 7 && qf[0] == 1);
   PHX_CHECK(qs[1] == PHX_MC_RAY_MISS);  // origin on plane, forward_tolerance > 0
   PHX_CHECK(qs[2] == PHX_MC_RAY_MISS);  // grazing ray parallel to plane
 
   PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), diff_ent, 1,
                                   tie_orig, tie_dir, nullptr, 0, 16, 0, 1.0e-12, 1.0e-10, 1.0e-9,
-                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
-            PHX_MC_OK);
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs,
+                                  1) == PHX_MC_OK);
   PHX_CHECK(qs[0] == PHX_MC_RAY_AMBIGUOUS_HIT && qtie[0] == 2);
 
   // Stack overflow (stack_capacity = 1 on a 2-leaf tree) and step cap (max_traversal_steps = 1).
   PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), same_ent, 1,
                                   tie_orig, tie_dir, nullptr, 0, 1, 0, 1.0e-12, 1.0e-10, 1.0e-9,
-                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
-            PHX_MC_OK);
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs,
+                                  1) == PHX_MC_OK);
   PHX_CHECK(qs[0] == PHX_MC_RAY_TRAVERSAL_CAPACITY_EXHAUSTED);
 
   PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), same_ent, 1,
                                   tie_orig, tie_dir, nullptr, 0, 16, 1, 1.0e-12, 1.0e-10, 1.0e-9,
-                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
-            PHX_MC_OK);
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs,
+                                  1) == PHX_MC_OK);
   PHX_CHECK(qs[0] == PHX_MC_RAY_TRAVERSAL_CAPACITY_EXHAUSTED);
 
   // Argument validation.
   PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), same_ent, 1,
                                   tie_orig, tie_dir, nullptr, 2, 16, 0, 1.0e-12, 1.0e-10, 1.0e-9,
-                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
-            PHX_MC_INVALID_ARGUMENT);
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs,
+                                  1) == PHX_MC_INVALID_ARGUMENT);
   const int32_t neg_ent[2] = {-1, 0};
-  PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), neg_ent, 1,
-                                  tie_orig, tie_dir, nullptr, 0, 16, 0, 1.0e-12, 1.0e-10, 1.0e-9,
-                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
-            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), neg_ent, 1, tie_orig,
+                                  tie_dir, nullptr, 0, 16, 0, 1.0e-12, 1.0e-10, 1.0e-9, 1.0e-9, qt,
+                                  qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs,
+                                  1) == PHX_MC_INVALID_ARGUMENT);
 }
 
 }  // namespace

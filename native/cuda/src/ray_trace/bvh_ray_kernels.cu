@@ -60,15 +60,15 @@ __device__ Real tie_band(Real distance, Real tolerance) {
 }
 
 template <class Real>
-__device__ bool box_hit(const TraversalBuffers<Real>& data, const Ray<Real>& ray,
-                        int32_t node, Real limit, Real tolerance, Real& near) {
+__device__ bool box_hit(const TraversalBuffers<Real>& data, const Ray<Real>& ray, int32_t node,
+                        Real limit, Real tolerance, Real& near) {
   near = Real{0};
   Real far = kInfinity<Real>;
   const Real origin[3] = {ray.origin.x, ray.origin.y, ray.origin.z};
   const Real direction[3] = {ray.direction.x, ray.direction.y, ray.direction.z};
   const Real* lower = data.bbox_min + 3 * static_cast<int64_t>(node);
   const Real* upper = data.bbox_max + 3 * static_cast<int64_t>(node);
-  #pragma unroll
+#pragma unroll
   for (int axis = 0; axis < 3; ++axis) {
     if (direction[axis] == Real{0}) {
       if (origin[axis] < lower[axis] || origin[axis] > upper[axis]) return false;
@@ -106,7 +106,8 @@ __device__ Real triangle_distance(const TraversalBuffers<Real>& data, const Ray<
   return u >= -bary_tol && v >= -bary_tol && u + v <= Real{1} + bary_tol &&
                  distance > static_cast<Real>(config.forward_tolerance) &&
                  distance <= ray.max_distance && isfinite(distance)
-             ? distance : kInfinity<Real>;
+             ? distance
+             : kInfinity<Real>;
 }
 
 template <class Real>
@@ -124,8 +125,8 @@ __device__ bool in_tie_band(Real distance, Real nearest, Real tolerance) {
 }
 
 template <class Real>
-__device__ void merge_hit(const int32_t* entities, Real distance, int32_t triangle,
-                          Real tie_anchor, Real tolerance, Candidate<Real>& best) {
+__device__ void merge_hit(const int32_t* entities, Real distance, int32_t triangle, Real tie_anchor,
+                          Real tolerance, Candidate<Real>& best) {
   if (!isfinite(tie_anchor) && distance < best.nearest) {
     best.second = best.nearest;
     best.nearest = distance;
@@ -134,7 +135,7 @@ __device__ void merge_hit(const int32_t* entities, Real distance, int32_t triang
     best.ambiguous = false;
   }
   const bool tied = isfinite(tie_anchor) ? in_tie_band(distance, tie_anchor, tolerance)
-                                        : distance == best.nearest;
+                                         : distance == best.nearest;
   if (!tied) {
     best.second = fmin(best.second, distance);
     return;
@@ -201,7 +202,7 @@ __global__ void traverse(TraversalConfig config, TraversalBuffers<Real> data) {
   bool complete = true;
   if (data.active[index]) {
     const Ray<Real> ray = {load_vec3(data.origins, index), load_vec3(data.unit_directions, index),
-                          data.max_distances[index]};
+                           data.max_distances[index]};
     const Real tolerance = static_cast<Real>(config.tie_tolerance);
     int32_t stack[kMaxStackCapacity];
     complete = traverse_pass(config, data, ray, kInfinity<Real>, stack, best, steps, tests);
@@ -217,8 +218,10 @@ __global__ void traverse(TraversalConfig config, TraversalBuffers<Real> data) {
   data.second_distance[index] = best.second;
   data.steps[index] = steps;
   data.tests[index] = tests;
-  data.status[index] = !complete ? kTraversalCapacityExhausted
-      : best.ambiguous ? kAmbiguousHit : best.triangle >= 0 ? kSuccess : kMiss;
+  data.status[index] = !complete            ? kTraversalCapacityExhausted
+                       : best.ambiguous     ? kAmbiguousHit
+                       : best.triangle >= 0 ? kSuccess
+                                            : kMiss;
 }
 
 }  // namespace
@@ -234,7 +237,9 @@ cudaError_t launch_traversal(cudaStream_t stream, TraversalConfig config,
   return cudaGetLastError();
 }
 
-template cudaError_t launch_traversal<float>(cudaStream_t, TraversalConfig, TraversalBuffers<float>);
-template cudaError_t launch_traversal<double>(cudaStream_t, TraversalConfig, TraversalBuffers<double>);
+template cudaError_t launch_traversal<float>(cudaStream_t, TraversalConfig,
+                                             TraversalBuffers<float>);
+template cudaError_t launch_traversal<double>(cudaStream_t, TraversalConfig,
+                                              TraversalBuffers<double>);
 
 }  // namespace phx::cuda::ray_trace

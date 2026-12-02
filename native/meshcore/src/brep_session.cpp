@@ -30,22 +30,18 @@ namespace {
 
 inline double clean_zero(double x) noexcept { return x == 0.0 ? 0.0 : x; }
 
-inline double snap_tiny(double x) noexcept {
-  return std::fabs(x) < 0x1p-110 ? 0.0 : clean_zero(x);
-}
+inline double snap_tiny(double x) noexcept { return std::fabs(x) < 0x1p-110 ? 0.0 : clean_zero(x); }
 
 inline bool boxes_overlap_3d(const double* a_min, const double* a_max, const double* b_min,
                              const double* b_max, double tol) noexcept {
-  return a_min[0] <= b_max[0] + tol && b_min[0] <= a_max[0] + tol &&
-         a_min[1] <= b_max[1] + tol && b_min[1] <= a_max[1] + tol &&
-         a_min[2] <= b_max[2] + tol && b_min[2] <= a_max[2] + tol;
+  return a_min[0] <= b_max[0] + tol && b_min[0] <= a_max[0] + tol && a_min[1] <= b_max[1] + tol &&
+         b_min[1] <= a_max[1] + tol && a_min[2] <= b_max[2] + tol && b_min[2] <= a_max[2] + tol;
 }
 
 inline bool ray_plus_x_hits_box(const double origin[3], const double* b_min, const double* b_max,
                                 double tol) noexcept {
   return origin[1] >= b_min[1] - tol && origin[1] <= b_max[1] + tol &&
-         origin[2] >= b_min[2] - tol && origin[2] <= b_max[2] + tol &&
-         b_max[0] >= origin[0] - tol;
+         origin[2] >= b_min[2] - tol && origin[2] <= b_max[2] + tol && b_max[0] >= origin[0] - tol;
 }
 
 // Exact sign of det([v - u, q + (eps, eps^2) - u]) in 2D (y, z) plane.
@@ -120,15 +116,13 @@ int32_t ray_plus_x_triangle_winding(const double q[3], const double a[3], const 
 
 namespace {
 
-inline bool same_point_2d(const std::array<double, 2>& a,
-                          const std::array<double, 2>& b) noexcept {
+inline bool same_point_2d(const std::array<double, 2>& a, const std::array<double, 2>& b) noexcept {
   return a[0] == b[0] && a[1] == b[1];
 }
 
 // Check if vertex `q` lies in the open cone strictly between directed edges (b->c) and (b->a)
 // around a convex corner `(a, b, c)` (orient2d(a, b, c) > 0).
-inline bool ray_enters_convex_corner(const std::array<double, 2>& a,
-                                     const std::array<double, 2>& b,
+inline bool ray_enters_convex_corner(const std::array<double, 2>& a, const std::array<double, 2>& b,
                                      const std::array<double, 2>& c,
                                      const std::array<double, 2>& q) noexcept {
   return orient2d_filtered(b.data(), c.data(), q.data()) > 0 &&
@@ -191,8 +185,7 @@ void splice_hole_into_polygon(const std::vector<std::array<double, 2>>& points,
     // For a CCW outer polygon, an edge to the right of an interior point crosses
     // upward across y = m_pt[1] (a[1] <= m_pt[1] < b[1] or b[1] <= m_pt[1] < a[1]).
     // Check upward edges (a[1] < b[1]) first; also accept crossing edges generally.
-    const bool crosses = (a[1] < m_pt[1] && b[1] > m_pt[1]) ||
-                         (b[1] < m_pt[1] && a[1] > m_pt[1]);
+    const bool crosses = (a[1] < m_pt[1] && b[1] > m_pt[1]) || (b[1] < m_pt[1] && a[1] > m_pt[1]);
     if (!crosses) continue;
     const double t = (m_pt[1] - a[1]) / (b[1] - a[1]);
     const double ix = a[0] + t * (b[0] - a[0]);
@@ -253,8 +246,8 @@ void splice_hole_into_polygon(const std::vector<std::array<double, 2>>& points,
         const double dx = vc[0] - m_pt[0];
         const double dy = vc[1] - m_pt[1];
         const double d2 = dx * dx + dy * dy;
-        const double tan2 = (dx > 0.0) ? (dy * dy) / (dx * dx)
-                                       : std::numeric_limits<double>::infinity();
+        const double tan2 =
+            (dx > 0.0) ? (dy * dy) / (dx * dx) : std::numeric_limits<double>::infinity();
         if (tan2 < best_tan2 || (tan2 == best_tan2 && d2 < best_dist2)) {
           best_tan2 = tan2;
           best_dist2 = d2;
@@ -265,16 +258,19 @@ void splice_hole_into_polygon(const std::vector<std::array<double, 2>>& points,
     bridge_pos = best_reflex;
   }
 
-  // Splice: ... outer[bridge_pos], hole[m_idx], hole[m_idx+1], ..., hole[m_idx], outer[bridge_pos], ...
+  // Splice: ... outer[bridge_pos], hole[m_idx], hole[m_idx+1], ..., hole[m_idx], outer[bridge_pos],
+  // ...
   std::vector<int32_t> merged;
   merged.reserve(outer.size() + hole.size() + 2);
-  for (std::size_t i = 0; i <= bridge_pos; ++i) merged.push_back(outer[i]);
+  for (std::size_t i = 0; i <= bridge_pos; ++i)
+    merged.push_back(outer[i]);
   for (std::size_t k = 0; k < hole.size(); ++k) {
     merged.push_back(hole[(m_idx + k) % hole.size()]);
   }
   merged.push_back(hole[m_idx]);
   merged.push_back(outer[bridge_pos]);
-  for (std::size_t i = bridge_pos + 1; i < outer.size(); ++i) merged.push_back(outer[i]);
+  for (std::size_t i = bridge_pos + 1; i < outer.size(); ++i)
+    merged.push_back(outer[i]);
   outer.swap(merged);
 }
 
@@ -290,10 +286,9 @@ void clean_loop_duplicates(const std::vector<std::array<double, 2>>& points,
     }
     cleaned.push_back(vid);
   }
-  while (cleaned.size() > 1 &&
-         (cleaned.front() == cleaned.back() ||
-          same_point_2d(points[static_cast<std::size_t>(cleaned.front())],
-                        points[static_cast<std::size_t>(cleaned.back())]))) {
+  while (cleaned.size() > 1 && (cleaned.front() == cleaned.back() ||
+                                same_point_2d(points[static_cast<std::size_t>(cleaned.front())],
+                                              points[static_cast<std::size_t>(cleaned.back())]))) {
     cleaned.pop_back();
   }
   loop.swap(cleaned);
@@ -441,12 +436,11 @@ int32_t FlatBvh3D::build(int64_t item_count, const double* item_min, const doubl
   std::vector<int64_t> level_offsets(capacity);
   int64_t level_count = 0;
 
-  const int32_t build_kind =
-      (item_count_ > 4096) ? PHX_MC_BVH_BUILD_MEDIAN : PHX_MC_BVH_BUILD_SAH;
-  const int32_t status = phx_mc_bvh_build(
-      build_kind, item_count_, 3, build_min, build_max, nullptr, leaf_width_,
-      sah_bins, order_.data(), start_.data(), stop_.data(), left_.data(), right_.data(),
-      level_offsets.data(), &node_count_, &level_count);
+  const int32_t build_kind = (item_count_ > 4096) ? PHX_MC_BVH_BUILD_MEDIAN : PHX_MC_BVH_BUILD_SAH;
+  const int32_t status =
+      phx_mc_bvh_build(build_kind, item_count_, 3, build_min, build_max, nullptr, leaf_width_,
+                       sah_bins, order_.data(), start_.data(), stop_.data(), left_.data(),
+                       right_.data(), level_offsets.data(), &node_count_, &level_count);
   if (status != PHX_MC_OK) {
     clear();
     return status;
@@ -548,7 +542,8 @@ std::vector<FacePair> FlatBvh3D::overlap_pairs(const FlatBvh3D& other, double to
   }
 
   const uint32_t workers = static_cast<uint32_t>(std::max<int32_t>(parallelism, 1));
-  const std::size_t target_frontier = std::max<std::size_t>(64, static_cast<std::size_t>(workers) * 16);
+  const std::size_t target_frontier =
+      std::max<std::size_t>(64, static_cast<std::size_t>(workers) * 16);
 
   struct NodePair {
     int64_t u;
@@ -576,13 +571,13 @@ std::vector<FacePair> FlatBvh3D::overlap_pairs(const FlatBvh3D& other, double to
         const int64_t ul = left_[u];
         const int64_t ur = right_[u];
         if (boxes_overlap_3d(&node_min_[static_cast<std::size_t>(ul) * 3],
-                             &node_max_[static_cast<std::size_t>(ul) * 3],
-                             &other.node_min_[v * 3], &other.node_max_[v * 3], tol)) {
+                             &node_max_[static_cast<std::size_t>(ul) * 3], &other.node_min_[v * 3],
+                             &other.node_max_[v * 3], tol)) {
           next_frontier.push_back({ul, np.v});
         }
         if (boxes_overlap_3d(&node_min_[static_cast<std::size_t>(ur) * 3],
-                             &node_max_[static_cast<std::size_t>(ur) * 3],
-                             &other.node_min_[v * 3], &other.node_max_[v * 3], tol)) {
+                             &node_max_[static_cast<std::size_t>(ur) * 3], &other.node_min_[v * 3],
+                             &other.node_max_[v * 3], tol)) {
           next_frontier.push_back({ur, np.v});
         }
       } else {
@@ -635,13 +630,13 @@ std::vector<FacePair> FlatBvh3D::overlap_pairs(const FlatBvh3D& other, double to
         const int64_t ul = left_[u];
         const int64_t ur = right_[u];
         if (boxes_overlap_3d(&node_min_[static_cast<std::size_t>(ur) * 3],
-                             &node_max_[static_cast<std::size_t>(ur) * 3],
-                             &other.node_min_[v * 3], &other.node_max_[v * 3], tol)) {
+                             &node_max_[static_cast<std::size_t>(ur) * 3], &other.node_min_[v * 3],
+                             &other.node_max_[v * 3], tol)) {
           stack.push_back({ur, cur.v});
         }
         if (boxes_overlap_3d(&node_min_[static_cast<std::size_t>(ul) * 3],
-                             &node_max_[static_cast<std::size_t>(ul) * 3],
-                             &other.node_min_[v * 3], &other.node_max_[v * 3], tol)) {
+                             &node_max_[static_cast<std::size_t>(ul) * 3], &other.node_min_[v * 3],
+                             &other.node_max_[v * 3], tol)) {
           stack.push_back({ul, cur.v});
         }
       } else {
@@ -662,19 +657,23 @@ std::vector<FacePair> FlatBvh3D::overlap_pairs(const FlatBvh3D& other, double to
   };
 
   if (workers == 1 || frontier.size() < 4) {
-    for (const NodePair& np : frontier) traverse_pair(np, result);
+    for (const NodePair& np : frontier)
+      traverse_pair(np, result);
   } else {
     const std::size_t chunk_size = 1;
     std::vector<std::vector<FacePair>> partials(frontier.size());
     ParallelRequest req{chunk_size, workers};
     parallel_for(frontier.size(), req, [&](std::size_t begin, std::size_t end, ChunkContext& ctx) {
       auto& out = partials[ctx.chunk_index];
-      for (std::size_t i = begin; i < end; ++i) traverse_pair(frontier[i], out);
+      for (std::size_t i = begin; i < end; ++i)
+        traverse_pair(frontier[i], out);
     });
     std::size_t total = 0;
-    for (const auto& p : partials) total += p.size();
+    for (const auto& p : partials)
+      total += p.size();
     result.reserve(total);
-    for (const auto& p : partials) result.insert(result.end(), p.begin(), p.end());
+    for (const auto& p : partials)
+      result.insert(result.end(), p.begin(), p.end());
   }
 
   std::sort(result.begin(), result.end());
@@ -686,7 +685,8 @@ std::vector<FacePair> FlatBvh3D::self_overlap_pairs(double tolerance, int32_t pa
   if (item_count_ < 2 || std::isnan(tolerance)) return result;
   const double tol = tolerance < 0.0 ? 0.0 : tolerance;
   const uint32_t workers = static_cast<uint32_t>(std::max<int32_t>(parallelism, 1));
-  const std::size_t target_frontier = std::max<std::size_t>(64, static_cast<std::size_t>(workers) * 16);
+  const std::size_t target_frontier =
+      std::max<std::size_t>(64, static_cast<std::size_t>(workers) * 16);
 
   struct NodePair {
     int64_t u;
@@ -724,13 +724,13 @@ std::vector<FacePair> FlatBvh3D::self_overlap_pairs(double tolerance, int32_t pa
         const int64_t ul = left_[u];
         const int64_t ur = right_[u];
         if (boxes_overlap_3d(&node_min_[static_cast<std::size_t>(ul) * 3],
-                             &node_max_[static_cast<std::size_t>(ul) * 3],
-                             &node_min_[v * 3], &node_max_[v * 3], tol)) {
+                             &node_max_[static_cast<std::size_t>(ul) * 3], &node_min_[v * 3],
+                             &node_max_[v * 3], tol)) {
           next_frontier.push_back({ul, np.v});
         }
         if (boxes_overlap_3d(&node_min_[static_cast<std::size_t>(ur) * 3],
-                             &node_max_[static_cast<std::size_t>(ur) * 3],
-                             &node_min_[v * 3], &node_max_[v * 3], tol)) {
+                             &node_max_[static_cast<std::size_t>(ur) * 3], &node_min_[v * 3],
+                             &node_max_[v * 3], tol)) {
           next_frontier.push_back({ur, np.v});
         }
       } else {
@@ -812,13 +812,13 @@ std::vector<FacePair> FlatBvh3D::self_overlap_pairs(double tolerance, int32_t pa
         const int64_t ul = left_[u];
         const int64_t ur = right_[u];
         if (boxes_overlap_3d(&node_min_[static_cast<std::size_t>(ur) * 3],
-                             &node_max_[static_cast<std::size_t>(ur) * 3],
-                             &node_min_[v * 3], &node_max_[v * 3], tol)) {
+                             &node_max_[static_cast<std::size_t>(ur) * 3], &node_min_[v * 3],
+                             &node_max_[v * 3], tol)) {
           stack.push_back({ur, cur.v});
         }
         if (boxes_overlap_3d(&node_min_[static_cast<std::size_t>(ul) * 3],
-                             &node_max_[static_cast<std::size_t>(ul) * 3],
-                             &node_min_[v * 3], &node_max_[v * 3], tol)) {
+                             &node_max_[static_cast<std::size_t>(ul) * 3], &node_min_[v * 3],
+                             &node_max_[v * 3], tol)) {
           stack.push_back({ul, cur.v});
         }
       } else {
@@ -839,18 +839,22 @@ std::vector<FacePair> FlatBvh3D::self_overlap_pairs(double tolerance, int32_t pa
   };
 
   if (workers == 1 || frontier.size() < 4) {
-    for (const NodePair& np : frontier) traverse_self(np, result);
+    for (const NodePair& np : frontier)
+      traverse_self(np, result);
   } else {
     std::vector<std::vector<FacePair>> partials(frontier.size());
     ParallelRequest req{1, workers};
     parallel_for(frontier.size(), req, [&](std::size_t begin, std::size_t end, ChunkContext& ctx) {
       auto& out = partials[ctx.chunk_index];
-      for (std::size_t i = begin; i < end; ++i) traverse_self(frontier[i], out);
+      for (std::size_t i = begin; i < end; ++i)
+        traverse_self(frontier[i], out);
     });
     std::size_t total = 0;
-    for (const auto& p : partials) total += p.size();
+    for (const auto& p : partials)
+      total += p.size();
     result.reserve(total);
-    for (const auto& p : partials) result.insert(result.end(), p.begin(), p.end());
+    for (const auto& p : partials)
+      result.insert(result.end(), p.begin(), p.end());
   }
 
   std::sort(result.begin(), result.end());
@@ -1143,9 +1147,8 @@ phx_mc_cad_model ExportedCadModel::view() const noexcept {
   m.use_senses = use_senses.empty() ? nullptr : use_senses.data();
   m.use_ranges = use_ranges.empty() ? nullptr : use_ranges.data();
   m.use_pcurve_nodes = use_pcurve_nodes.empty() ? nullptr : use_pcurve_nodes.data();
-  m.region_count = region_surface_offsets.empty()
-                       ? 0
-                       : static_cast<int64_t>(region_surface_offsets.size()) - 1;
+  m.region_count =
+      region_surface_offsets.empty() ? 0 : static_cast<int64_t>(region_surface_offsets.size()) - 1;
   m.region_surface_offsets =
       region_surface_offsets.empty() ? nullptr : region_surface_offsets.data();
   m.region_surfaces = region_surfaces.empty() ? nullptr : region_surfaces.data();
@@ -1297,7 +1300,8 @@ int32_t BrepSession::add_face(int32_t surface_node, int8_t orientation, const do
     face_periods_.push_back(0.0);
   }
   if (uv_domain != nullptr) {
-    for (int i = 0; i < 4; ++i) face_uv_domain_.push_back(clean_zero(uv_domain[i]));
+    for (int i = 0; i < 4; ++i)
+      face_uv_domain_.push_back(clean_zero(uv_domain[i]));
   } else {
     constexpr double kInf = std::numeric_limits<double>::infinity();
     face_uv_domain_.push_back(-kInf);
@@ -1357,8 +1361,8 @@ int32_t BrepSession::add_shell(const int32_t* faces, const int8_t* orientations,
   shell_face_count_.push_back(count);
   for (int32_t i = 0; i < count; ++i) {
     shell_faces_.push_back(faces[i]);
-    shell_face_orientations_.push_back(
-        orientations != nullptr ? orientations[i] : static_cast<int8_t>(1));
+    shell_face_orientations_.push_back(orientations != nullptr ? orientations[i]
+                                                               : static_cast<int8_t>(1));
   }
   shell_is_closed_.push_back(is_closed ? 1u : 0u);
   shell_signed_volume_sign_.push_back(signed_volume_sign);
@@ -1513,7 +1517,8 @@ bool planar_uv_matches_frame(const BrepSession& session, int32_t face_id, const 
       const auto proj_end = project_to_plane(frame, p_end);
       const std::size_t uv_off = static_cast<std::size_t>(session.coedge_uv_offset()[c_idx]) * 2;
       const double* raw = session.coedge_uv_points().data() + uv_off;
-      const double scale = std::max(1.0, std::max(geometry::length(p_start), geometry::length(p_end)));
+      const double scale =
+          std::max(1.0, std::max(geometry::length(p_start), geometry::length(p_end)));
       const double tol = 1e-5 * scale + 1e-6;
       if (std::hypot(raw[0] - proj_start[0], raw[1] - proj_start[1]) > tol) return false;
       const std::size_t last = static_cast<std::size_t>(uvc - 1) * 2;
@@ -1590,9 +1595,8 @@ void BrepSession::rebuild_face_triangulations() {
     const bool planar = face_supporting_plane_frame(f, frame);
     const int8_t f_orient = face_orientation_[fu];
     const int32_t snode = face_surface_node_[fu];
-    const bool can_eval_cad =
-        has_cad && snode >= 0 && snode < cad_nodes_.node_count() &&
-        cad_geom.node(snode).inputs == 2 && cad_geom.node(snode).outputs == 3;
+    const bool can_eval_cad = has_cad && snode >= 0 && snode < cad_nodes_.node_count() &&
+                              cad_geom.node(snode).inputs == 2 && cad_geom.node(snode).outputs == 3;
 
     // Check whether any loop on this face has <3 coedges or intermediate UV points.
     bool needs_uv_polygonal = false;
@@ -1617,8 +1621,10 @@ void BrepSession::rebuild_face_triangulations() {
     // Path 1: Curved face with bound CAD geometry or planar face with <3-coedge / curved UV trim.
     if ((!planar && can_eval_cad) || (planar && needs_uv_polygonal)) {
       if (extract_face_uv_trim_polygon(*this, f, uv_pts, outer_local, holes_local)) {
-        const bool lift_via_cad = can_eval_cad && (!planar || !planar_uv_matches_frame(*this, f, frame));
-        const bool lift_via_plane = planar && !lift_via_cad && planar_uv_matches_frame(*this, f, frame);
+        const bool lift_via_cad =
+            can_eval_cad && (!planar || !planar_uv_matches_frame(*this, f, frame));
+        const bool lift_via_plane =
+            planar && !lift_via_cad && planar_uv_matches_frame(*this, f, frame);
         if (lift_via_cad || lift_via_plane) {
           auto tris_local = triangulate_polygon_with_holes_2d(uv_pts, outer_local, holes_local);
           if (!tris_local.empty()) {
@@ -1640,9 +1646,12 @@ void BrepSession::rebuild_face_triangulations() {
                 p2 = unproject_from_plane(frame, u2[0], u2[1]);
               } else {
                 double j0[3], j1[3], j2[3];
-                if (!cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, u0.data(), 0, j0, cad_ws) ||
-                    !cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, u1.data(), 0, j1, cad_ws) ||
-                    !cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, u2.data(), 0, j2, cad_ws)) {
+                if (!cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, u0.data(), 0, j0,
+                                                    cad_ws) ||
+                    !cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, u1.data(), 0, j1,
+                                                    cad_ws) ||
+                    !cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, u2.data(), 0, j2,
+                                                    cad_ws)) {
                   all_ok = false;
                   break;
                 }
@@ -1651,20 +1660,19 @@ void BrepSession::rebuild_face_triangulations() {
                 p2 = {j2[0], j2[1], j2[2]};
               }
               emit_tri_coord(p0.data(), p1.data(), p2.data());
-              const double uv_a2 = std::fabs((u1[0] - u0[0]) * (u2[1] - u0[1]) -
-                                             (u1[1] - u0[1]) * (u2[0] - u0[0]));
+              const double uv_a2 =
+                  std::fabs((u1[0] - u0[0]) * (u2[1] - u0[1]) - (u1[1] - u0[1]) * (u2[0] - u0[0]));
               if (uv_a2 > best_uv_area2) {
                 best_uv_area2 = uv_a2;
                 constexpr double kThird = 1.0 / 3.0;
-                best_uv_mid = {(u0[0] + u1[0] + u2[0]) * kThird,
-                               (u0[1] + u1[1] + u2[1]) * kThird};
+                best_uv_mid = {(u0[0] + u1[0] + u2[0]) * kThird, (u0[1] + u1[1] + u2[1]) * kThird};
               }
             }
             if (all_ok) {
               if (lift_via_cad) {
                 double jmid[3];
                 if (cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, best_uv_mid.data(), 0,
-                                              jmid, cad_ws)) {
+                                                   jmid, cad_ws)) {
                   face_sample_points_[fu * 3 + 0] = clean_zero(jmid[0]);
                   face_sample_points_[fu * 3 + 1] = clean_zero(jmid[1]);
                   face_sample_points_[fu * 3 + 2] = clean_zero(jmid[2]);
@@ -1703,9 +1711,8 @@ void BrepSession::rebuild_face_triangulations() {
         const std::size_t c_idx = static_cast<std::size_t>(c_begin + ci);
         const int32_t e = coedge_edge_[c_idx];
         const int8_t sense = coedge_sense_[c_idx];
-        const int32_t v_start =
-            (sense > 0) ? edge_v0_[static_cast<std::size_t>(e)]
-                        : edge_v1_[static_cast<std::size_t>(e)];
+        const int32_t v_start = (sense > 0) ? edge_v0_[static_cast<std::size_t>(e)]
+                                            : edge_v1_[static_cast<std::size_t>(e)];
         const int32_t local_id = static_cast<int32_t>(uv_pts.size());
         local_to_global.push_back(v_start);
         if (planar) {
@@ -1976,8 +1983,7 @@ std::vector<int32_t> BrepSession::query_faces_near_point(const double point[3],
     bool hit = (t_begin == t_end);
     for (int64_t t = t_begin; t < t_end; ++t) {
       const auto& tri = face_tri_coords_[static_cast<std::size_t>(t)];
-      const double dist =
-          geometry::point_triangle_distance(point, &tri[0], &tri[3], &tri[6]);
+      const double dist = geometry::point_triangle_distance(point, &tri[0], &tri[3], &tri[6]);
       if (dist <= r) {
         hit = true;
         break;
@@ -2054,8 +2060,7 @@ PointLocationResult BrepSession::locate_single_point(const double point[3],
     const int64_t t_end = face_tri_coord_offsets_[fu + 1];
     for (int64_t t = t_begin; t < t_end; ++t) {
       const auto& tri = face_tri_coords_[static_cast<std::size_t>(t)];
-      const double dist =
-          geometry::point_triangle_distance(point, &tri[0], &tri[3], &tri[6]);
+      const double dist = geometry::point_triangle_distance(point, &tri[0], &tri[3], &tri[6]);
       if (dist <= tol) {
         res.status = PointSolidStatus::kOnBoundary;
         res.face_id = f;
@@ -2164,7 +2169,8 @@ double BrepSession::solid_volume(int32_t solid_id) const noexcept {
 
 double BrepSession::total_volume() const noexcept {
   double total = 0.0;
-  for (int32_t b = 0; b < solid_count(); ++b) total += solid_volume(b);
+  for (int32_t b = 0; b < solid_count(); ++b)
+    total += solid_volume(b);
   return clean_zero(total);
 }
 
@@ -2280,8 +2286,8 @@ bool curved_face_trimmed_signed_volume(const BrepSession& session, int32_t face_
       0.23931433524968323402, 0.11846344252809454376,
   };
 
-  const double eff_s =
-      static_cast<double>(session.face_orientation()[fu]) * static_cast<double>(half_face_orientation);
+  const double eff_s = static_cast<double>(session.face_orientation()[fu]) *
+                       static_cast<double>(half_face_orientation);
   const double* per = &session.face_periods()[fu * 2];
   const double* dom = &session.face_uv_domain()[fu * 4];
   cad::EvaluationWorkspace ws;
@@ -2430,8 +2436,7 @@ void pair_radial_half_faces(const BrepSession& session,
         if (ev0 == ev1) {
           const uint64_t closed_key =
               (uint64_t{1} << 63) | static_cast<uint64_t>(static_cast<uint32_t>(e));
-          const int8_t eff_sense =
-              static_cast<int8_t>((cs > 0 ? 1 : -1) * (h_orient > 0 ? 1 : -1));
+          const int8_t eff_sense = static_cast<int8_t>((cs > 0 ? 1 : -1) * (h_orient > 0 ? 1 : -1));
           double edge_dir[3] = {0.0, 0.0, 0.0};
           double inward[3] = {0.0, 0.0, 0.0};
           bool has_inward = false;
@@ -2465,7 +2470,14 @@ void pair_radial_half_faces(const BrepSession& session,
             }
           }
           const int32_t uid = static_cast<int32_t>(uses.size());
-          uses.push_back({closed_key, ev0, ev1, hf, uid, eff_sense, true, has_inward,
+          uses.push_back({closed_key,
+                          ev0,
+                          ev1,
+                          hf,
+                          uid,
+                          eff_sense,
+                          true,
+                          has_inward,
                           {edge_dir[0], edge_dir[1], edge_dir[2]},
                           {inward[0], inward[1], inward[2]}});
           ++hf_use_counts[static_cast<std::size_t>(hf)];
@@ -2511,8 +2523,15 @@ void pair_radial_half_faces(const BrepSession& session,
         }
 
         const int32_t uid = static_cast<int32_t>(uses.size());
-        uses.push_back({topology::undirected_edge(u, v), u, v, hf, uid, eff_sense, false,
-                        has_inward, {edge_dir[0], edge_dir[1], edge_dir[2]},
+        uses.push_back({topology::undirected_edge(u, v),
+                        u,
+                        v,
+                        hf,
+                        uid,
+                        eff_sense,
+                        false,
+                        has_inward,
+                        {edge_dir[0], edge_dir[1], edge_dir[2]},
                         {inward[0], inward[1], inward[2]}});
         ++hf_use_counts[static_cast<std::size_t>(hf)];
       }
@@ -2531,7 +2550,8 @@ void pair_radial_half_faces(const BrepSession& session,
   std::size_t idx = 0;
   while (idx < uses.size()) {
     std::size_t end = idx + 1;
-    while (end < uses.size() && uses[end].edge_key == uses[idx].edge_key) ++end;
+    while (end < uses.size() && uses[end].edge_key == uses[idx].edge_key)
+      ++end;
     const std::size_t m = end - idx;
 
     if (m == 2 && uses[idx].sense == -uses[idx + 1].sense) {
@@ -2564,8 +2584,8 @@ void pair_radial_half_faces(const BrepSession& session,
         const auto b0 = uses[ref_idx].inward_tangent;
 
         auto radial_half = [&](const EdgeUse& eu) -> int {
-          const int o = orient3d_filtered(origin, edge_dir.data(), b0.data(),
-                                          eu.inward_tangent.data());
+          const int o =
+              orient3d_filtered(origin, edge_dir.data(), b0.data(), eu.inward_tangent.data());
           if (o > 0) return 0;
           if (o < 0) return 1;
           const double d = geometry::dot(b0.data(), eu.inward_tangent.data());
@@ -2584,9 +2604,8 @@ void pair_radial_half_faces(const BrepSession& session,
                     const int ha = radial_half(a);
                     const int hb = radial_half(b);
                     if (ha != hb) return ha < hb;
-                    const int o = orient3d_filtered(origin, edge_dir.data(),
-                                                    a.inward_tangent.data(),
-                                                    b.inward_tangent.data());
+                    const int o = orient3d_filtered(
+                        origin, edge_dir.data(), a.inward_tangent.data(), b.inward_tangent.data());
                     if (o != 0) return o > 0;
                     if (a.sense != b.sense) return a.sense > b.sense;
                     if (a.hf_id != b.hf_id) return a.hf_id < b.hf_id;
@@ -2594,7 +2613,8 @@ void pair_radial_half_faces(const BrepSession& session,
                   });
 
         std::size_t valid_count = 0;
-        while (valid_count < m && uses[idx + valid_count].has_inward) ++valid_count;
+        while (valid_count < m && uses[idx + valid_count].has_inward)
+          ++valid_count;
         if (valid_count >= 2) {
           for (std::size_t k = 0; k < valid_count; ++k) {
             const EdgeUse& cur = uses[idx + k];
@@ -2672,17 +2692,19 @@ void compute_raw_shell_signed_volume(const BrepSession& session, const cad::CadG
     bool parallel_ok = true;
     if (workers > 1u && nf >= 4) {
       const std::size_t chunk_sz = std::max<std::size_t>(1, nf / (workers * 4u + 1u));
-      const int32_t pst = parallel_for(
-          nf, ParallelRequest{chunk_sz, workers},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-            const GradualNearestScope wscope;
-            if (!wscope.established()) return PHX_MC_INTERNAL_ERROR;
-            for (std::size_t i = begin; i < end; ++i) eval_face_vol(i);
-            return PHX_MC_OK;
-          });
+      const int32_t pst =
+          parallel_for(nf, ParallelRequest{chunk_sz, workers},
+                       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                         const GradualNearestScope wscope;
+                         if (!wscope.established()) return PHX_MC_INTERNAL_ERROR;
+                         for (std::size_t i = begin; i < end; ++i)
+                           eval_face_vol(i);
+                         return PHX_MC_OK;
+                       });
       if (pst != PHX_MC_OK) parallel_ok = false;
     } else {
-      for (std::size_t i = 0; i < nf; ++i) eval_face_vol(i);
+      for (std::size_t i = 0; i < nf; ++i)
+        eval_face_vol(i);
     }
 
     // Deterministic ascending accumulation preserves bit-identity across parallelism levels.
@@ -2717,8 +2739,8 @@ void compute_raw_shell_signed_volume(const BrepSession& session, const cad::CadG
   double vol6 = 0.0;
   double abs_det_sum = 0.0;
   int64_t tri_count = 0;
-  bool all_in_domain = coordinate_in_domain(ref[0]) && coordinate_in_domain(ref[1]) &&
-                       coordinate_in_domain(ref[2]);
+  bool all_in_domain =
+      coordinate_in_domain(ref[0]) && coordinate_in_domain(ref[1]) && coordinate_in_domain(ref[2]);
 
   for (std::size_t i = 0; i < sh.faces.size(); ++i) {
     const int32_t f = sh.faces[i];
@@ -2731,9 +2753,8 @@ void compute_raw_shell_signed_volume(const BrepSession& session, const cad::CadG
       const double* p0 = &tri[0];
       const double* p1 = h_orient > 0 ? &tri[3] : &tri[6];
       const double* p2 = h_orient > 0 ? &tri[6] : &tri[3];
-      if (all_in_domain &&
-          (!geometry::point_in_domain(p0) || !geometry::point_in_domain(p1) ||
-           !geometry::point_in_domain(p2))) {
+      if (all_in_domain && (!geometry::point_in_domain(p0) || !geometry::point_in_domain(p1) ||
+                            !geometry::point_in_domain(p2))) {
         all_in_domain = false;
       }
       double a[3], b[3], c[3], cr[3];
@@ -2742,10 +2763,9 @@ void compute_raw_shell_signed_volume(const BrepSession& session, const cad::CadG
       geometry::difference(p2, ref, c);
       geometry::cross(b, c, cr);
       vol6 += geometry::dot(a, cr);
-      abs_det_sum +=
-          std::fabs(a[0]) * (std::fabs(b[1] * c[2]) + std::fabs(b[2] * c[1])) +
-          std::fabs(a[1]) * (std::fabs(b[2] * c[0]) + std::fabs(b[0] * c[2])) +
-          std::fabs(a[2]) * (std::fabs(b[0] * c[1]) + std::fabs(b[1] * c[0]));
+      abs_det_sum += std::fabs(a[0]) * (std::fabs(b[1] * c[2]) + std::fabs(b[2] * c[1])) +
+                     std::fabs(a[1]) * (std::fabs(b[2] * c[0]) + std::fabs(b[0] * c[2])) +
+                     std::fabs(a[2]) * (std::fabs(b[0] * c[1]) + std::fabs(b[1] * c[0]));
       ++tri_count;
     }
   }
@@ -2805,8 +2825,8 @@ void nest_cavities_into_solids(const BrepSession& session, const std::vector<Raw
   for (std::size_t pi = 0; pi < pos_shells.size(); ++pi) {
     const RawShell& sh = raw_shells[static_cast<std::size_t>(pos_shells[pi])];
     for (std::size_t fi = 0; fi < sh.faces.size(); ++fi) {
-      face_pos_shells[static_cast<std::size_t>(sh.faces[fi])].emplace_back(
-          static_cast<int32_t>(pi), sh.orientations[fi]);
+      face_pos_shells[static_cast<std::size_t>(sh.faces[fi])].emplace_back(static_cast<int32_t>(pi),
+                                                                           sh.orientations[fi]);
     }
   }
 
@@ -2873,8 +2893,9 @@ void nest_cavities_into_solids(const BrepSession& session, const std::vector<Raw
 
 }  // namespace
 
-ReconstructedShells reconstruct_shells_from_oriented_faces(
-    const BrepSession& session, const uint8_t* double_sided_faces, int32_t parallelism) {
+ReconstructedShells reconstruct_shells_from_oriented_faces(const BrepSession& session,
+                                                           const uint8_t* double_sided_faces,
+                                                           int32_t parallelism) {
   const GradualNearestScope fp_scope;
   ReconstructedShells out;
   if (!fp_scope.established()) return out;
@@ -3019,7 +3040,8 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
   for (std::size_t i = 0; i < pos_shells.size(); ++i) {
     solid_shell_lists[i].push_back(pos_shells[i]);
   }
-  nest_cavities_into_solids(session, raw_shells, pos_shells, neg_shells, workers, solid_shell_lists);
+  nest_cavities_into_solids(session, raw_shells, pos_shells, neg_shells, workers,
+                            solid_shell_lists);
 
   for (auto& slist : solid_shell_lists) {
     if (slist.size() > 1) {
@@ -3046,8 +3068,10 @@ void add_planar_face_from_loops(BrepSession& s, KeyMap& edge_map, const double n
 
   const double periods[2] = {0.0, 0.0};
   double uv_dom[4] = {
-      std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
-      std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
   };
 
   const int32_t face_id = s.face_count();
@@ -3081,10 +3105,11 @@ void add_planar_face_from_loops(BrepSession& s, KeyMap& edge_map, const double n
   };
 
   emit_loop(outer_vids, true);
-  for (const auto& h : hole_vids) emit_loop(h, false);
+  for (const auto& h : hole_vids)
+    emit_loop(h, false);
 
-  s.add_face(-1, 1, periods, uv_dom, loop_offset,
-             static_cast<int32_t>(1 + hole_vids.size()), true, frame.normal, frame.offset);
+  s.add_face(-1, 1, periods, uv_dom, loop_offset, static_cast<int32_t>(1 + hole_vids.size()), true,
+             frame.normal, frame.offset);
 }
 
 }  // namespace
@@ -3097,7 +3122,8 @@ BrepSession make_box_session(const double min_pt[3], const double max_pt[3]) {
       {x0, y0, z0}, {x1, y0, z0}, {x1, y1, z0}, {x0, y1, z0},
       {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1},
   };
-  for (int i = 0; i < 8; ++i) s.add_vertex(pts[i]);
+  for (int i = 0; i < 8; ++i)
+    s.add_vertex(pts[i]);
 
   KeyMap edge_map(32);
   const std::vector<std::vector<int32_t>> no_holes;

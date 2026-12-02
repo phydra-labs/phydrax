@@ -19,7 +19,8 @@ void tetrahedron(const std::array<int64_t, 4>& v, int64_t cell, std::vector<int6
   cells.insert(cells.end(), v.begin(), v.end());
   const int faces[4][3] = {{1, 2, 3}, {0, 3, 2}, {0, 1, 3}, {0, 2, 1}};
   for (const auto& face : faces) {
-    for (const int local : face) facets.push_back(v[local]);
+    for (const int local : face)
+      facets.push_back(v[local]);
     facet_cells.push_back(cell);
   }
   const int pairs[6][2] = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
@@ -49,8 +50,8 @@ Result audit(const std::vector<std::array<int64_t, 4>>& rows, int64_t key_count,
   Result result{};
   result.boundary.assign(static_cast<std::size_t>(facet_count), -1);
   result.status = phx_mc_welded_topology(
-      3, 0, 1, 1, key_count, cell_count, cell_count, 4, cells.data(), facet_count, facet_count,
-      3, 3, facets.data(), facet_cells.data(), signs.data(), 6 * cell_count, edges.data(),
+      3, 0, 1, 1, key_count, cell_count, cell_count, 4, cells.data(), facet_count, facet_count, 3,
+      3, facets.data(), facet_cells.data(), signs.data(), 6 * cell_count, edges.data(),
       edge_cells.data(), -1, nullptr, result.counts.data(), result.boundary.data(), parallelism);
   return result;
 }
@@ -65,7 +66,8 @@ int main() {
     PHX_CHECK(result.status == PHX_MC_OK);
     PHX_CHECK((result.counts == std::array<int64_t, 7>{0, 0, 0, 0, 0, 0, 0}));
     int boundary = 0;
-    for (const int8_t value : result.boundary) boundary += value;
+    for (const int8_t value : result.boundary)
+      boundary += value;
     PHX_CHECK(boundary == 6);
   }
   // Two tetrahedra sharing only vertex 0: one pinched vertex.

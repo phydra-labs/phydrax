@@ -36,9 +36,11 @@ struct ModelBuilder {
                    const std::vector<double>& rvals) {
     const auto id = static_cast<int32_t>(node_kinds.size());
     node_kinds.push_back(kind);
-    for (int64_t v : ivals) ints.push_back(v);
+    for (int64_t v : ivals)
+      ints.push_back(v);
     int_offsets.push_back(static_cast<int64_t>(ints.size()));
-    for (double v : rvals) reals.push_back(v);
+    for (double v : rvals)
+      reals.push_back(v);
     real_offsets.push_back(static_cast<int64_t>(reals.size()));
     return id;
   }
@@ -50,7 +52,8 @@ struct ModelBuilder {
     node_kinds.push_back(PHX_MC_CAD_NODE_TEMPLATE);
     ints.push_back(tid);
     int_offsets.push_back(static_cast<int64_t>(ints.size()));
-    for (double v : coeffs) reals.push_back(v);
+    for (double v : coeffs)
+      reals.push_back(v);
     real_offsets.push_back(static_cast<int64_t>(reals.size()));
     return id;
   }
@@ -63,8 +66,7 @@ struct ModelBuilder {
   int32_t add_cylinder(double ox, double oy, double oz, double e1x, double e1y, double e1z,
                        double e2x, double e2y, double e2z, double ax, double ay, double az,
                        double radius) {
-    return add_template("cylinder",
-                        {ox, oy, oz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, radius});
+    return add_template("cylinder", {ox, oy, oz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, radius});
   }
 
   int32_t add_sphere(double cx, double cy, double cz, double e1x, double e1y, double e1z,
@@ -76,8 +78,8 @@ struct ModelBuilder {
   int32_t add_torus(double cx, double cy, double cz, double e1x, double e1y, double e1z, double e2x,
                     double e2y, double e2z, double ax, double ay, double az, double major_r,
                     double minor_r) {
-    return add_template(
-        "torus", {cx, cy, cz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, major_r, minor_r});
+    return add_template("torus",
+                        {cx, cy, cz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, major_r, minor_r});
   }
 
   int32_t add_line3(double ox, double oy, double oz, double dx, double dy, double dz) {
@@ -192,7 +194,8 @@ void test_generic_krawczyk_1d_and_4d() {
       }
     }
     if (need_jac && j_out != nullptr) {
-      for (int k = 0; k < 16; ++k) j_out[k] = point(0.0);
+      for (int k = 0; k < 16; ++k)
+        j_out[k] = point(0.0);
       for (int i = 0; i < 4; ++i) {
         j_out[4 * i + i] = multiply(point(2.0), Interval{lo[i], hi[i]});
         j_out[4 * i + ((i + 1) % 4)] = point(0.1);
@@ -214,16 +217,16 @@ void test_specialized_evaluators_2d_to_6d() {
   ModelBuilder mb;
   const int32_t line2 = mb.add_line2(0.0, 0.5, 1.0, 0.0);
   const int32_t circle2 = mb.add_circle2(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
-  const int32_t sphere = mb.add_sphere(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-                                       1.0);
-  const int32_t cyl = mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-                                      0.5);
+  const int32_t sphere =
+      mb.add_sphere(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
+  const int32_t cyl =
+      mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5);
   const int32_t ray = mb.add_line3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
   const int32_t plane_xy = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
   const int32_t plane_xz = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
   const int32_t plane_z05 = mb.add_plane(0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
-  const int32_t sphere_off = mb.add_sphere(0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
-                                           1.0, 1.0);
+  const int32_t sphere_off =
+      mb.add_sphere(0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
 
   CadGeometry geom;
   PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
@@ -327,9 +330,9 @@ void test_specialized_evaluators_2d_to_6d() {
     // cos u3 = -0.75 / cos(pi/6) = -sqrt(3)/2, sin u3 = 0.5 => u3 = 5*pi/6.
     const double u3_exp = (5.0 / 6.0) * kPi;
     const double v3_exp = kPi / 6.0;
-    const double lo[6] = {x_exp - 0.04, y_exp - 0.04, u2_exp - 0.04,
+    const double lo[6] = {x_exp - 0.04, y_exp - 0.04,  u2_exp - 0.04,
                           0.46,         u3_exp - 0.04, v3_exp - 0.04};
-    const double hi[6] = {x_exp + 0.04, y_exp + 0.04, u2_exp + 0.04,
+    const double hi[6] = {x_exp + 0.04, y_exp + 0.04,  u2_exp + 0.04,
                           0.54,         u3_exp + 0.04, v3_exp + 0.04};
     KrawczykBox out;
     PHX_CHECK(krawczyk_triple_surface_6d(geom, plane_z05, cyl, sphere_off, lo, hi, ws, out) ==
@@ -346,10 +349,10 @@ void test_normal_cones_and_loop_exclusion() {
   const int32_t plane_xy = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
   const int32_t plane_xz = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
   const int32_t plane_xy_shift = mb.add_plane(0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
-  const int32_t sphere = mb.add_sphere(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-                                       1.0);
-  const int32_t cyl = mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-                                      0.5);
+  const int32_t sphere =
+      mb.add_sphere(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
+  const int32_t cyl =
+      mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5);
   CadGeometry geom;
   PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
   IntervalEvaluationWorkspace ws;
@@ -435,7 +438,8 @@ void test_singularity_deflation() {
     PHX_CHECK_NEAR(sing.point[0], 0.0, 1e-11);
     PHX_CHECK_NEAR(sing.point[1], 1.0, 1e-11);
     PHX_CHECK_NEAR(sing.point[2], 0.0, 1e-11);
-    // Verify both 4D branch tangents map to orthogonal 45-degree 3D crossing directions in XZ plane!
+    // Verify both 4D branch tangents map to orthogonal 45-degree 3D crossing directions in XZ
+    // plane!
     EvaluationWorkspace pt_ws;
     double j1[9], j2[9];
     PHX_CHECK(geom.jets(cyl_z, sing.q, 1, j1, pt_ws));
@@ -507,7 +511,8 @@ void test_certified_ssi_marching() {
   bind_interval_workspace(iv_ws, mb.reals.data(), mb.reals.data(), nreals);
 
   // 1. Cylinder-sphere closed loop (upper branch z > 0).
-  // At u1 = 0: point (0.5, 0, z) on sphere center (0.2, 0, 0) r=1 => 0.3^2 + z^2 = 1 => z = sqrt(0.91).
+  // At u1 = 0: point (0.5, 0, z) on sphere center (0.2, 0, 0) r=1 => 0.3^2 + z^2 = 1 => z =
+  // sqrt(0.91).
   {
     const double z0 = std::sqrt(0.91);
     const double v2_0 = phx::mc::elementary::asin(z0, z0).lower;
@@ -563,8 +568,8 @@ void test_certified_ssi_marching() {
     const double b1_lo[2] = {-8.0, -1.5}, b1_hi[2] = {9.0, 1.5};
     const double b2_lo[2] = {-4.0, -4.0}, b2_hi[2] = {4.0, 4.0};
     SsiBranch branch;
-    PHX_CHECK(march_ssi_branch(geom, torus, b1_lo, b1_hi, plane_tilt, b2_lo, b2_hi,
-                               mb.reals.data(), mb.reals.data(), nreals, q_start, +1, 0.5, 256,
+    PHX_CHECK(march_ssi_branch(geom, torus, b1_lo, b1_hi, plane_tilt, b2_lo, b2_hi, mb.reals.data(),
+                               mb.reals.data(), nreals, q_start, +1, 0.5, 256,
                                branch) == PHX_MC_OK);
     PHX_CHECK(branch.complete);
     PHX_CHECK(branch.closed);
@@ -583,8 +588,8 @@ void test_parallel_bit_identity() {
   const int32_t line2 = mb.add_line2(0.0, 0.5, 1.0, 0.0);
   const int32_t circle2 = mb.add_circle2(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
   const int32_t ray = mb.add_line3(0.0, 0.0, 0.0, 1.0, 0.2, 0.1);
-  const int32_t sphere = mb.add_sphere(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-                                       1.0);
+  const int32_t sphere =
+      mb.add_sphere(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
   const int32_t cyl_z =
       mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
   const int32_t cyl_x =
@@ -592,8 +597,8 @@ void test_parallel_bit_identity() {
   const int32_t plane_z05 = mb.add_plane(0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
   const int32_t cyl_r05 =
       mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5);
-  const int32_t sphere_off = mb.add_sphere(0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
-                                           1.0, 1.0);
+  const int32_t sphere_off =
+      mb.add_sphere(0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
 
   CadGeometry geom;
   PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
@@ -650,10 +655,9 @@ void test_parallel_bit_identity() {
     opts.max_depth = 20;
     opts.parallelism = w;
     std::vector<KrawczykBox> roots, unres;
-    PHX_CHECK(isolate_triple_surface_roots(geom, plane_z05, p_lo, p_hi, cyl_r05, c_lo, c_hi,
-                                           sphere_off, so_lo, so_hi, mb.reals.data(),
-                                           mb.reals.data(), nreals, opts, roots,
-                                           &unres) == PHX_MC_OK);
+    PHX_CHECK(isolate_triple_surface_roots(
+                  geom, plane_z05, p_lo, p_hi, cyl_r05, c_lo, c_hi, sphere_off, so_lo, so_hi,
+                  mb.reals.data(), mb.reals.data(), nreals, opts, roots, &unres) == PHX_MC_OK);
     PHX_CHECK(roots.size() == 1);
     PHX_CHECK(unres.empty());
     if (w == 1u) {
@@ -713,8 +717,7 @@ void test_interval_nan_and_singularity_soundness() {
   auto add_quad_paraboloid = [&](double z0, double a_coeff, double b_coeff) -> int32_t {
     // Bezier quadratic patch on [-1, 1]^2: x = u, y = v, z = z0 + a*u^2 + b*v^2.
     // 1D Bezier basis on [-1, 1] for s^2 has control values (1, -1, 1).
-    std::vector<double> data = {-1.0, -1.0, -1.0, 1.0, 1.0, 1.0,
-                                -1.0, -1.0, -1.0, 1.0, 1.0, 1.0};
+    std::vector<double> data = {-1.0, -1.0, -1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0};
     const double u_ctrl[3] = {-1.0, 0.0, 1.0};
     const double sq_ctrl[3] = {1.0, -1.0, 1.0};
     for (int i = 0; i < 3; ++i) {

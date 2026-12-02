@@ -52,8 +52,14 @@ Basis p1_2d() {
 // Q1 hexahedron in phydrax's dof order.
 Basis q1() {
   Basis basis;
-  basis.add({{0, 0, 0, 1}, {0, 0, 1, -1}, {0, 1, 0, -1}, {0, 1, 1, 1},
-             {1, 0, 0, -1}, {1, 0, 1, 1}, {1, 1, 0, 1}, {1, 1, 1, -1}});
+  basis.add({{0, 0, 0, 1},
+             {0, 0, 1, -1},
+             {0, 1, 0, -1},
+             {0, 1, 1, 1},
+             {1, 0, 0, -1},
+             {1, 0, 1, 1},
+             {1, 1, 0, 1},
+             {1, 1, 1, -1}});
   basis.add({{1, 0, 0, 1}, {1, 0, 1, -1}, {1, 1, 0, -1}, {1, 1, 1, 1}});
   basis.add({{1, 1, 0, 1}, {1, 1, 1, -1}});
   basis.add({{0, 1, 0, 1}, {0, 1, 1, -1}, {1, 1, 0, -1}, {1, 1, 1, 1}});
@@ -105,8 +111,7 @@ struct Result {
 };
 
 Result run(int32_t domain, const Basis& basis, const char* kind, const std::vector<double>& points,
-           const std::vector<int64_t>& routes, int16_t sparse_row = -1,
-           int32_t parallelism = 1) {
+           const std::vector<int64_t>& routes, int16_t sparse_row = -1, int32_t parallelism = 1) {
   const int ambient = domain == 3 ? 2 : 3;
   std::vector<int64_t> significands;
   std::vector<int16_t> exponents;
@@ -124,13 +129,12 @@ Result run(int32_t domain, const Basis& basis, const char* kind, const std::vect
   result.upper.assign(cells, 0.0);
   result.digests.assign(16 * cells, 0);
   result.code = phx_mc_certify_cell_maps(
-      domain, dofs, basis.starts.data(), basis.exponents.data(), basis.numerators.data(), 0,
-      kind, static_cast<int64_t>(std::string(kind).size()),
-      static_cast<int64_t>(points.size() / static_cast<std::size_t>(ambient)),
-      significands.data(), exponents.data(), -32768,
-      0, nullptr, nullptr, 0, nullptr,
-      cells, routes.data(), 0x1p-35, result.decided.data(), result.status.data(),
-      result.lower.data(), result.upper.data(), result.digests.data(), parallelism);
+      domain, dofs, basis.starts.data(), basis.exponents.data(), basis.numerators.data(), 0, kind,
+      static_cast<int64_t>(std::string(kind).size()),
+      static_cast<int64_t>(points.size() / static_cast<std::size_t>(ambient)), significands.data(),
+      exponents.data(), -32768, 0, nullptr, nullptr, 0, nullptr, cells, routes.data(), 0x1p-35,
+      result.decided.data(), result.status.data(), result.lower.data(), result.upper.data(),
+      result.digests.data(), parallelism);
   return result;
 }
 
@@ -155,15 +159,15 @@ void check_wide_tetrahedra() {
   constexpr std::size_t kCellCount = 5;
   const Basis basis = p1();
   // Wide entries: + (1 + 2^-80) at y2 and - (1 + 2^-81) at y4.
-  std::array<int64_t, 21> significands{
-      0, 0, 0,  1, 1, 0,  1, 1, 0,  0, 0, 1,  1, -2, 0,  1, 0, 0,  0, 0, 0};
+  std::array<int64_t, 21> significands{0, 0, 0,  1, 1, 0, 1, 1, 0, 0, 0,
+                                       1, 1, -2, 0, 1, 0, 0, 0, 0, 0};
   std::array<int16_t, 21> exponents{};
   exponents[7] = exponents[13] = exponents[18] = kSparse;
   std::array<int16_t, 2> wide_exponents{-80, -81};
   std::array<int64_t, 3> wide_offsets{0, 2, 4};
   std::array<uint64_t, 4> wide_limbs{1, 1u << 16, 1, 1u << 17};
-  const std::array<int64_t, 4 * kCellCount> routes{
-      0, 1, 2, 3,  0, 5, 2, 3,  0, 2, 4, 3,  0, 5, 1, 3,  0, 5, 6, 3};
+  const std::array<int64_t, 4 * kCellCount> routes{0, 1, 2, 3, 0, 5, 2, 3, 0, 2,
+                                                   4, 3, 0, 5, 1, 3, 0, 5, 6, 3};
   std::array<int8_t, kCellCount> decided{};
   std::array<int32_t, kCellCount> status{};
   std::array<double, kCellCount> lower{}, upper{};
@@ -171,10 +175,9 @@ void check_wide_tetrahedra() {
   const auto certify = [&](double floor) {
     return phx_mc_certify_cell_maps(
         0, 4, basis.starts.data(), basis.exponents.data(), basis.numerators.data(), 0,
-        "tetrahedron", 11, 7, significands.data(), exponents.data(), kSparse,
-        2, wide_exponents.data(), wide_offsets.data(), 4, wide_limbs.data(), kCellCount,
-        routes.data(), floor, decided.data(), status.data(), lower.data(), upper.data(),
-        digests.data(), 1);
+        "tetrahedron", 11, 7, significands.data(), exponents.data(), kSparse, 2,
+        wide_exponents.data(), wide_offsets.data(), 4, wide_limbs.data(), kCellCount, routes.data(),
+        floor, decided.data(), status.data(), lower.data(), upper.data(), digests.data(), 1);
   };
 
   PHX_CHECK(certify(0.0) == PHX_MC_OK);
@@ -259,33 +262,33 @@ void check_arguments() {
   int32_t status = 0;
   double lower = 0.0, upper = 0.0;
   uint8_t digest[16] = {};
-  PHX_CHECK(phx_mc_certify_cell_maps(
-                4, 4, basis.starts.data(), basis.exponents.data(), basis.numerators.data(), 0,
-                "tetrahedron", 11, 4, significands.data(), exponents.data(), -32768,
-                0, nullptr, nullptr, 0, nullptr, 1, outside.data(), 0.0, &decided, &status,
-                &lower, &upper, digest, 1) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_certify_cell_maps(4, 4, basis.starts.data(), basis.exponents.data(),
+                                     basis.numerators.data(), 0, "tetrahedron", 11, 4,
+                                     significands.data(), exponents.data(), -32768, 0, nullptr,
+                                     nullptr, 0, nullptr, 1, outside.data(), 0.0, &decided, &status,
+                                     &lower, &upper, digest, 1) == PHX_MC_INVALID_ARGUMENT);
   // 2-D domain refuses basis terms with non-zero z exponent.
-  PHX_CHECK(phx_mc_certify_cell_maps(
-                3, 4, basis.starts.data(), basis.exponents.data(), basis.numerators.data(), 0,
-                "triangle", 8, 4, significands.data(), exponents.data(), -32768,
-                0, nullptr, nullptr, 0, nullptr, 1, outside.data(), 0.0, &decided, &status,
-                &lower, &upper, digest, 1) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_certify_cell_maps(
-                0, 4, basis.starts.data(), basis.exponents.data(), basis.numerators.data(), 0,
-                "tetrahedron", 11, 4, significands.data(), exponents.data(), -32768,
-                0, nullptr, nullptr, 0, nullptr, 1, outside.data(), 0.0, &decided, &status,
-                &lower, &upper, digest, 1) == PHX_MC_INVALID_INPUT);
-  PHX_CHECK(phx_mc_certify_cell_maps(
-                0, 4, basis.starts.data(), basis.exponents.data(), basis.numerators.data(), 0,
-                "tet'", 4, 4, significands.data(), exponents.data(), -32768,
-                0, nullptr, nullptr, 0, nullptr, 0, outside.data(), 0.0, &decided, &status,
-                &lower, &upper, digest, 1) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_certify_cell_maps(3, 4, basis.starts.data(), basis.exponents.data(),
+                                     basis.numerators.data(), 0, "triangle", 8, 4,
+                                     significands.data(), exponents.data(), -32768, 0, nullptr,
+                                     nullptr, 0, nullptr, 1, outside.data(), 0.0, &decided, &status,
+                                     &lower, &upper, digest, 1) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_certify_cell_maps(0, 4, basis.starts.data(), basis.exponents.data(),
+                                     basis.numerators.data(), 0, "tetrahedron", 11, 4,
+                                     significands.data(), exponents.data(), -32768, 0, nullptr,
+                                     nullptr, 0, nullptr, 1, outside.data(), 0.0, &decided, &status,
+                                     &lower, &upper, digest, 1) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_certify_cell_maps(0, 4, basis.starts.data(), basis.exponents.data(),
+                                     basis.numerators.data(), 0, "tet'", 4, 4, significands.data(),
+                                     exponents.data(), -32768, 0, nullptr, nullptr, 0, nullptr, 0,
+                                     outside.data(), 0.0, &decided, &status, &lower, &upper, digest,
+                                     1) == PHX_MC_INVALID_ARGUMENT);
   // parallelism must be positive.
-  PHX_CHECK(phx_mc_certify_cell_maps(
-                0, 4, basis.starts.data(), basis.exponents.data(), basis.numerators.data(), 0,
-                "tetrahedron", 11, 4, significands.data(), exponents.data(), -32768,
-                0, nullptr, nullptr, 0, nullptr, 0, outside.data(), 0.0, &decided, &status,
-                &lower, &upper, digest, 0) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_certify_cell_maps(0, 4, basis.starts.data(), basis.exponents.data(),
+                                     basis.numerators.data(), 0, "tetrahedron", 11, 4,
+                                     significands.data(), exponents.data(), -32768, 0, nullptr,
+                                     nullptr, 0, nullptr, 0, outside.data(), 0.0, &decided, &status,
+                                     &lower, &upper, digest, 0) == PHX_MC_INVALID_ARGUMENT);
 }
 
 // Byte-identical results for every parallelism, and across repeated runs at
@@ -329,9 +332,11 @@ void check_parallelism() {
                                           corner(x, y + 1, z),     corner(x + 1, y + 1, z),
                                           corner(x, y, z + 1),     corner(x + 1, y, z + 1),
                                           corner(x, y + 1, z + 1), corner(x + 1, y + 1, z + 1)};
-        for (const int order : {0, 1, 3, 2, 4, 5, 7, 6}) hexahedra.push_back(cube[order]);
+        for (const int order : {0, 1, 3, 2, 4, 5, 7, 6})
+          hexahedra.push_back(cube[order]);
         for (int tet = 0; tet < 2; ++tet) {
-          for (int vertex = 0; vertex < 4; ++vertex) tetrahedra.push_back(cube[next(8)]);
+          for (int vertex = 0; vertex < 4; ++vertex)
+            tetrahedra.push_back(cube[next(8)]);
         }
       }
     }
@@ -369,23 +374,23 @@ void check_triangles_2d() {
   constexpr int16_t kSparse = std::numeric_limits<int16_t>::min();
   const Basis basis = p1_2d();
   // p0=(0,0), p1=(1,1), p2=(1, 1 + 2^-80), p3=(1,0), p4=(0,1)
-  std::array<int64_t, 10> significands{0, 0,  1, 1,  1, 1,  1, 0,  0, 1};
+  std::array<int64_t, 10> significands{0, 0, 1, 1, 1, 1, 1, 0, 0, 1};
   std::array<int16_t, 10> exponents{};
   exponents[5] = kSparse;
   std::array<int16_t, 1> wide_exponents{-80};
   std::array<int64_t, 2> wide_offsets{0, 2};
   std::array<uint64_t, 2> wide_limbs{1, 1u << 16};
-  const std::array<int64_t, 6> routes{0, 1, 2,  0, 3, 4};
+  const std::array<int64_t, 6> routes{0, 1, 2, 0, 3, 4};
   std::array<int8_t, 2> decided{};
   std::array<int32_t, 2> status{};
   std::array<double, 2> lower{}, upper{};
   std::array<uint8_t, 32> digests{};
   PHX_CHECK(phx_mc_certify_cell_maps(
                 3, 3, basis.starts.data(), basis.exponents.data(), basis.numerators.data(), 0,
-                "triangle", 8, 5, significands.data(), exponents.data(), kSparse,
-                1, wide_exponents.data(), wide_offsets.data(), 2, wide_limbs.data(),
-                2, routes.data(), 0.0, decided.data(), status.data(), lower.data(), upper.data(),
-                digests.data(), 1) == PHX_MC_OK);
+                "triangle", 8, 5, significands.data(), exponents.data(), kSparse, 1,
+                wide_exponents.data(), wide_offsets.data(), 2, wide_limbs.data(), 2, routes.data(),
+                0.0, decided.data(), status.data(), lower.data(), upper.data(), digests.data(),
+                1) == PHX_MC_OK);
   PHX_CHECK(decided[0] == 1 && status[0] == 0 && lower[0] == 0x1p-80 && upper[0] == 0x1p-80);
   PHX_CHECK(decided[1] == 1 && status[1] == 0 && lower[1] == 1.0 && upper[1] == 1.0);
   // Parallelism invariance on a 2-D grid.

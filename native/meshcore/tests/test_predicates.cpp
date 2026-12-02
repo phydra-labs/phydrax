@@ -81,7 +81,8 @@ void test_orient3d_exact_zero_and_ulp() {
       const double t = (uniform(state) - 0.5) * scale;
       point[0] = t;
       point[1] = t;
-      point[2] = (uniform(state) - 0.5) * std::ldexp(1.0, static_cast<int>(uniform(state) * 80.0) - 40);
+      point[2] =
+          (uniform(state) - 0.5) * std::ldexp(1.0, static_cast<int>(uniform(state) * 80.0) - 40);
     }
     PHX_CHECK(orient3d(p[0], p[1], p[2], p[3]) == 0);
     const double a_yz[2] = {p[0][1], p[0][2]};
@@ -196,8 +197,8 @@ void test_sos_lifted_consistency() {
   // Five cospherical points in convex position: the tetrahedra whose fifth
   // point is outside form a triangulation of the hull (half the total
   // unsigned volume of the five tetrahedra).
-  const double q[5][3] = {{3.0, 0.0, 0.0}, {0.0, 3.0, 0.0}, {0.0, 0.0, 3.0},
-                          {-1.0, -2.0, -2.0}, {2.0, -1.0, 2.0}};
+  const double q[5][3] = {
+      {3.0, 0.0, 0.0}, {0.0, 3.0, 0.0}, {0.0, 0.0, 3.0}, {-1.0, -2.0, -2.0}, {2.0, -1.0, 2.0}};
   const std::int64_t qids[3][5] = {{0, 1, 2, 3, 4}, {4, 3, 2, 1, 0}, {9, 2, 7, 5, 1}};
   for (const auto& id : qids) {
     double selected = 0.0;
@@ -225,8 +226,8 @@ void test_sos_lifted_consistency() {
           6.0;
       PHX_CHECK(insphere(A, B, C, D, q[omit]) == 0);
       total += std::fabs(volume);
-      const int side = insphere_sos(A, B, C, D, q[omit], id[v[0]], id[v[1]], id[v[2]],
-                                    id[v[3]], id[omit]);
+      const int side =
+          insphere_sos(A, B, C, D, q[omit], id[v[0]], id[v[1]], id[v[2]], id[v[3]], id[omit]);
       PHX_CHECK(side != 0);
       if (side < 0) {
         selected += std::fabs(volume);
@@ -280,10 +281,8 @@ DegenerateBatches degenerate_batches() {
       a[axis] = 2.0 * uniform(state) - 1.0;
       b[axis] = 2.0 * uniform(state) - 1.0;
     }
-    const double plane[4][3] = {{a[0], a[1], a[2]},
-                                {b[0], b[1], b[2]},
-                                {-a[0], -a[1], -a[2]},
-                                {-b[0], -b[1], -b[2]}};
+    const double plane[4][3] = {
+        {a[0], a[1], a[2]}, {b[0], b[1], b[2]}, {-a[0], -a[1], -a[2]}, {-b[0], -b[1], -b[2]}};
     const double circle[4][2] = {{a[0], a[1]}, {-a[1], a[0]}, {-a[0], -a[1]}, {a[1], -a[0]}};
     const double sphere[5][3] = {{b[0], b[1], b[2]},
                                  {b[1], b[2], b[0]},
@@ -312,25 +311,24 @@ struct DegenerateSigns {
 DegenerateSigns evaluate_degenerate(const DegenerateBatches& b) {
   constexpr std::int64_t n = DegenerateBatches::kCount;
   DegenerateSigns result;
-  for (auto& signs : result.signs) signs.assign(n, 9);
+  for (auto& signs : result.signs)
+    signs.assign(n, 9);
   result.status[0] = phx_mc_orient3d(n, b.plane[0].data(), b.plane[1].data(), b.plane[2].data(),
                                      b.plane[3].data(), result.signs[0].data());
-  result.status[1] = phx_mc_incircle(n, b.circle[0].data(), b.circle[1].data(),
-                                     b.circle[2].data(), b.circle[3].data(),
-                                     result.signs[1].data());
-  result.status[2] = phx_mc_insphere(n, b.sphere[0].data(), b.sphere[1].data(),
-                                     b.sphere[2].data(), b.sphere[3].data(), b.sphere[4].data(),
-                                     result.signs[2].data());
-  result.status[3] = phx_mc_orient3d_sos(n, b.plane[0].data(), b.plane[1].data(),
-                                         b.plane[2].data(), b.plane[3].data(),
-                                         b.plane_ids.data(), result.signs[3].data());
-  result.status[4] = phx_mc_incircle_sos(n, b.circle[0].data(), b.circle[1].data(),
-                                         b.circle[2].data(), b.circle[3].data(),
-                                         b.circle_ids.data(), result.signs[4].data());
+  result.status[1] = phx_mc_incircle(n, b.circle[0].data(), b.circle[1].data(), b.circle[2].data(),
+                                     b.circle[3].data(), result.signs[1].data());
+  result.status[2] =
+      phx_mc_insphere(n, b.sphere[0].data(), b.sphere[1].data(), b.sphere[2].data(),
+                      b.sphere[3].data(), b.sphere[4].data(), result.signs[2].data());
+  result.status[3] =
+      phx_mc_orient3d_sos(n, b.plane[0].data(), b.plane[1].data(), b.plane[2].data(),
+                          b.plane[3].data(), b.plane_ids.data(), result.signs[3].data());
+  result.status[4] =
+      phx_mc_incircle_sos(n, b.circle[0].data(), b.circle[1].data(), b.circle[2].data(),
+                          b.circle[3].data(), b.circle_ids.data(), result.signs[4].data());
   result.status[5] = phx_mc_insphere_sos(n, b.sphere[0].data(), b.sphere[1].data(),
-                                         b.sphere[2].data(), b.sphere[3].data(),
-                                         b.sphere[4].data(), b.sphere_ids.data(),
-                                         result.signs[5].data());
+                                         b.sphere[2].data(), b.sphere[3].data(), b.sphere[4].data(),
+                                         b.sphere_ids.data(), result.signs[5].data());
   return result;
 }
 
@@ -366,15 +364,19 @@ SubnormalStatus evaluate_subnormal() {
 void test_floating_point_hazards() {
   const DegenerateBatches batches = degenerate_batches();
   const DegenerateSigns reference = evaluate_degenerate(batches);
-  for (int k = 0; k < 6; ++k) PHX_CHECK(reference.status[k] == PHX_MC_OK);
+  for (int k = 0; k < 6; ++k)
+    PHX_CHECK(reference.status[k] == PHX_MC_OK);
   for (int k = 0; k < 3; ++k) {
-    for (const std::int8_t sign : reference.signs[k]) PHX_CHECK(sign == 0);
+    for (const std::int8_t sign : reference.signs[k])
+      PHX_CHECK(sign == 0);
   }
   for (int k = 3; k < 6; ++k) {
-    for (const std::int8_t sign : reference.signs[k]) PHX_CHECK(sign == 1 || sign == -1);
+    for (const std::int8_t sign : reference.signs[k])
+      PHX_CHECK(sign == 1 || sign == -1);
   }
   const SubnormalStatus subnormal = evaluate_subnormal();
-  for (const std::int32_t status : subnormal.status) PHX_CHECK(status == PHX_MC_RANGE_ERROR);
+  for (const std::int32_t status : subnormal.status)
+    PHX_CHECK(status == PHX_MC_RANGE_ERROR);
 
   phx::mc::test::under_floating_point_hazards([&](const phx::mc::test::FloatingPointHazard&) {
     const DegenerateSigns hazard = evaluate_degenerate(batches);
@@ -383,7 +385,8 @@ void test_floating_point_hazards() {
       PHX_CHECK(hazard.signs[k] == reference.signs[k]);
     }
     const SubnormalStatus flushed = evaluate_subnormal();
-    for (int k = 0; k < 8; ++k) PHX_CHECK(flushed.status[k] == subnormal.status[k]);
+    for (int k = 0; k < 8; ++k)
+      PHX_CHECK(flushed.status[k] == subnormal.status[k]);
   });
 }
 
@@ -397,7 +400,8 @@ void test_insphere_exact_paths() {
   const auto compare = [&](const double* const* p) {
     Expansion e[5][3];
     for (int k = 0; k < 5; ++k) {
-      for (int axis = 0; axis < 3; ++axis) e[k][axis] = Expansion(p[k][axis]);
+      for (int axis = 0; axis < 3; ++axis)
+        e[k][axis] = Expansion(p[k][axis]);
     }
     const int expected = insphere_sign(e[0], e[1], e[2], e[3], e[4]);
     const int actual = insphere(p[0], p[1], p[2], p[3], p[4]);
@@ -409,9 +413,11 @@ void test_insphere_exact_paths() {
   std::vector<double> sphere;
   for (int i = 0; i < 400; ++i) {
     double v[3];
-    for (double& c : v) c = 2.0 * uniform(seed) - 1.0;
+    for (double& c : v)
+      c = 2.0 * uniform(seed) - 1.0;
     const double norm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    for (double c : v) sphere.push_back(c / norm);
+    for (double c : v)
+      sphere.push_back(c / norm);
   }
   for (const double scale : {1.0, 0x1p-40, 0x1p40, 3.0e-7}) {
     for (int trial = 0; trial < 4000; ++trial) {
@@ -419,7 +425,8 @@ void test_insphere_exact_paths() {
       const double* p[5];
       for (int k = 0; k < 5; ++k) {
         const auto row = static_cast<std::size_t>(splitmix64(seed++) % 400);
-        for (int axis = 0; axis < 3; ++axis) points[k][axis] = scale * sphere[3 * row + axis];
+        for (int axis = 0; axis < 3; ++axis)
+          points[k][axis] = scale * sphere[3 * row + axis];
         p[k] = points[k];
       }
       compare(p);
@@ -441,13 +448,15 @@ void test_insphere_exact_paths() {
     const double* p[5];
     for (int k = 0; k < 5; ++k) {
       const auto row = static_cast<std::size_t>(splitmix64(seed++) % rows);
-      for (int axis = 0; axis < 3; ++axis) points[k][axis] = lattice[3 * row + axis];
+      for (int axis = 0; axis < 3; ++axis)
+        points[k][axis] = lattice[3 * row + axis];
       p[k] = points[k];
     }
     if (trial % 3 == 1) points[4][trial % 3] += 1.0;
     if (trial % 5 == 2) {
       for (auto& point : points) {
-        for (double& c : point) c = c * 0x1p-30 + 0.75;  // inexact differences
+        for (double& c : point)
+          c = c * 0x1p-30 + 0.75;  // inexact differences
       }
     }
     compare(p);
@@ -457,7 +466,8 @@ void test_insphere_exact_paths() {
     double points[5][3];
     const double* p[5];
     for (int k = 0; k < 5; ++k) {
-      for (int axis = 0; axis < 3; ++axis) points[k][axis] = uniform(seed) - 0.5;
+      for (int axis = 0; axis < 3; ++axis)
+        points[k][axis] = uniform(seed) - 0.5;
       p[k] = points[k];
     }
     points[trial % 5][trial % 3] = 0x1p-90 * (uniform(seed) - 0.5);
@@ -498,7 +508,8 @@ void test_insphere_expansion_stages_agree() {
   const auto compare = [&](const double (&points)[5][3]) {
     Expansion e[5][3];
     for (int k = 0; k < 5; ++k) {
-      for (int axis = 0; axis < 3; ++axis) e[k][axis] = Expansion(points[k][axis]);
+      for (int axis = 0; axis < 3; ++axis)
+        e[k][axis] = Expansion(points[k][axis]);
     }
     const int expected = insphere_sign(e[0], e[1], e[2], e[3], e[4]);
     const InsphereDecision decision =
@@ -534,7 +545,8 @@ void test_insphere_expansion_stages_agree() {
     v[1] = y;
     v[2] = 1e-9 * (2.0 * uniform(seed) - 1.0);
     const double norm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    for (int axis = 0; axis < 3; ++axis) v[axis] /= norm;
+    for (int axis = 0; axis < 3; ++axis)
+      v[axis] /= norm;
   };
   for (const double radius : {1.0, 1e-3, 37.3}) {
     for (const std::array<double, 2> center :
@@ -578,7 +590,8 @@ void test_insphere_expansion_stages_agree() {
       points[k][1] = v[1];
       points[k][2] = v[2];
     }
-    for (double& c : points[4]) c = 0.0;
+    for (double& c : points[4])
+      c = 0.0;
     compare(points);
   }
   PHX_CHECK(checked >= 100000);
@@ -613,7 +626,8 @@ void test_power3d_stage_agrees() {
     for (const double spread : {0.0, 1.0, 1e6}) {
       for (int trial = 0; trial < 3000; ++trial) {
         double center[3], p[5][3], w[5];
-        for (double& c : center) c = scale * (uniform(seed) - 0.5);
+        for (double& c : center)
+          c = scale * (uniform(seed) - 0.5);
         const double radius = scale * (0.25 + uniform(seed));
         for (int k = 0; k < 5; ++k) {
           double squared = 0.0;
@@ -757,7 +771,8 @@ void test_incircle_stages_agree() {
     const double images[8][2] = {{u, v}, {-v, u}, {-u, -v}, {v, -u},
                                  {v, u}, {-u, v}, {-v, -u}, {u, -v}};
     const double* q[4];
-    for (auto& point : q) point = images[pick(8)];
+    for (auto& point : q)
+      point = images[pick(8)];
     compare_perturbed(q[0], q[1], q[2], q[3]);
   }
   // Regular n-gons: consecutive vertices, quarter turns and random choices.
@@ -792,7 +807,8 @@ void test_incircle_stages_agree() {
   }
   PHX_CHECK(mismatches == 0);
   PHX_CHECK(zeros > 1000);
-  for (const int count : stage_count) PHX_CHECK(count > 0);
+  for (const int count : stage_count)
+    PHX_CHECK(count > 0);
   std::printf(
       "incircle stages: %d checked, decided A %d, B compensated %d, B expansion %d, C %d, D %d, "
       "%d exact zeros, %d mismatches\n",
@@ -952,20 +968,17 @@ void test_incircle_stage_thresholds() {
   // Stage A, against the bound on its own floating value.
   for (const double* d : {exact_d, rounded_d}) {
     const auto quantities = beside(d);
-    const auto [below, above] = straddle(0x1p-30, 1.0, [&](double s) {
-      return incircle_stage_a_decides(quantities(s));
-    });
+    const auto [below, above] =
+        straddle(0x1p-30, 1.0, [&](double s) { return incircle_stage_a_decides(quantities(s)); });
     at(d, above, IncircleStage::kA, d == exact_d);
     at(d, below, IncircleStage::kBCompensated, d == exact_d);
   }
   // Compensated stage B with rounded differences; stage C decides below.
   const auto rounded = beside(rounded_d);
-  const double b_above = straddle(0x1p-30, 1.0, [&](double s) {
-    return incircle_ratio_b(rounded(s)) >= 1.0 + 0x1p-40;
-  })[1];
-  const double b_below = straddle(0x1p-30, 1.0, [&](double s) {
-    return incircle_ratio_b(rounded(s)) > 1.0 - 0x1p-40;
-  })[0];
+  const double b_above = straddle(
+      0x1p-30, 1.0, [&](double s) { return incircle_ratio_b(rounded(s)) >= 1.0 + 0x1p-40; })[1];
+  const double b_below = straddle(
+      0x1p-30, 1.0, [&](double s) { return incircle_ratio_b(rounded(s)) > 1.0 - 0x1p-40; })[0];
   at(rounded_d, b_above, IncircleStage::kBCompensated, false);
   at(rounded_d, b_below, IncircleStage::kC, false);
   // Compensated stage B with exact differences; the expansion decides below.
@@ -988,8 +1001,8 @@ void test_incircle_stage_thresholds() {
   const double c_below = straddle(0x1p-110, 0x1p-60, [&](double t) {
     return incircle_ratio_c(origin_offset(t)) > 1.0 - 0x1p-30;
   })[0];
-  for (const auto& [t, expected] : {std::pair{c_above, IncircleStage::kC},
-                                    std::pair{c_below, IncircleStage::kD}}) {
+  for (const auto& [t, expected] :
+       {std::pair{c_above, IncircleStage::kC}, std::pair{c_below, IncircleStage::kD}}) {
     const IncircleQuantities q = origin_offset(t);
     PHX_CHECK(q.rounded == 0.0 && !q.exact_differences && !incircle_stage_a_decides(q));
     const double d[2] = {t, 0.6180339887498949 * t};
@@ -1115,22 +1128,18 @@ void test_orientation_stage_thresholds() {
     const double left = (a[0] - c2[0]) * (b2[1] - c2[1]);
     const double right = (a[1] - c2[1]) * (b2[0] - c2[0]);
     const double sum = std::fabs(left) + std::fabs(right);
-    return std::array<double, 2>{
-        std::fabs(left - right) / ((3.0 + 16.0 * kUnit) * kUnit * sum),
-        std::fabs(orient2d_value(a, b2, c2, false).estimate()) /
-            ((2.0 + 12.0 * kUnit) * kUnit * sum)};
+    return std::array<double, 2>{std::fabs(left - right) / ((3.0 + 16.0 * kUnit) * kUnit * sum),
+                                 std::fabs(orient2d_value(a, b2, c2, false).estimate()) /
+                                     ((2.0 + 12.0 * kUnit) * kUnit * sum)};
   };
-  for (const double y : straddle(0.5, 0.5 + 0x1p-30, [&](double value) {
-         return orient2d_ratios(value)[0] >= 1.0;
-       })) {
+  for (const double y : straddle(0.5, 0.5 + 0x1p-30,
+                                 [&](double value) { return orient2d_ratios(value)[0] >= 1.0; })) {
     orient2d_check(y);
   }
-  orient2d_check(straddle(0.5, 0.5 + 0x1p-30, [&](double y) {
-    return orient2d_ratios(y)[1] >= 1.0 + 0x1p-40;
-  })[1]);
-  orient2d_check(straddle(0.5, 0.5 + 0x1p-30, [&](double y) {
-    return orient2d_ratios(y)[1] > 1.0 - 0x1p-40;
-  })[0]);
+  orient2d_check(straddle(0.5, 0.5 + 0x1p-30,
+                          [&](double y) { return orient2d_ratios(y)[1] >= 1.0 + 0x1p-40; })[1]);
+  orient2d_check(straddle(0.5, 0.5 + 0x1p-30,
+                          [&](double y) { return orient2d_ratios(y)[1] > 1.0 - 0x1p-40; })[0]);
 
   // orient3d: a = (0.5, 0.25, z) beside the plane z = (x + y) / 2 + 6 through
   // b, c, d; a - d rounds.
@@ -1159,12 +1168,12 @@ void test_orientation_stage_thresholds() {
   });
   orient3d_at(z_below, false);
   orient3d_at(z_above, true);
-  orient3d_at(straddle(6.375, 6.375 + 0x1p-20, [&](double z) {
-    return orient3d_ratio_b(z) >= 1.0 + 0x1p-40;
-  })[1], false);
-  orient3d_at(straddle(6.375, 6.375 + 0x1p-20, [&](double z) {
-    return orient3d_ratio_b(z) > 1.0 - 0x1p-40;
-  })[0], false);
+  orient3d_at(straddle(6.375, 6.375 + 0x1p-20,
+                       [&](double z) { return orient3d_ratio_b(z) >= 1.0 + 0x1p-40; })[1],
+              false);
+  orient3d_at(straddle(6.375, 6.375 + 0x1p-20,
+                       [&](double z) { return orient3d_ratio_b(z) > 1.0 - 0x1p-40; })[0],
+              false);
 
   // insphere: e = (45, s, 0) beside the sphere of radius 45; e's differences
   // with the y coordinates round.
@@ -1184,14 +1193,12 @@ void test_orientation_stage_thresholds() {
     const double e[3] = {45.0, s, 0.0};
     const double* p[5] = {pa, pb, pc, pd, e};
     const auto [det, permanent] = insphere_stage_a(p);
-    return std::array<double, 2>{
-        std::fabs(det) / ((16.0 + 224.0 * kUnit) * kUnit * permanent),
-        std::fabs(insphere_value(p, false).estimate()) /
-            ((5.0 + 72.0 * kUnit) * kUnit * permanent)};
+    return std::array<double, 2>{std::fabs(det) / ((16.0 + 224.0 * kUnit) * kUnit * permanent),
+                                 std::fabs(insphere_value(p, false).estimate()) /
+                                     ((5.0 + 72.0 * kUnit) * kUnit * permanent)};
   };
-  const auto [a_below, a_above] = straddle(0x1p-30, 1.0, [&](double value) {
-    return insphere_ratios(value)[0] > 1.0;
-  });
+  const auto [a_below, a_above] =
+      straddle(0x1p-30, 1.0, [&](double value) { return insphere_ratios(value)[0] > 1.0; });
   insphere_at(a_below, InsphereStage::kInteger);
   insphere_at(a_above, InsphereStage::kA);
   const auto [public_below, public_above] = straddle(0x1p-30, 1.0, [&](double s) {
@@ -1239,18 +1246,15 @@ void test_insphere_stage_c_threshold() {
     const double rounded = insphere_value(p, false).estimate();
     const double ratio = std::fabs(insphere_value(p, true).estimate()) /
                          (kInsphereBoundC * permanent + kInsphereResultBound * std::fabs(rounded));
-    return std::tuple{ratio, rounded,
-                      std::fabs(det) > (16.0 + 224.0 * kUnit) * kUnit * permanent};
+    return std::tuple{ratio, rounded, std::fabs(det) > (16.0 + 224.0 * kUnit) * kUnit * permanent};
   };
-  const double c_above = straddle(0x1p-110, 0x1p-60, [&](double t) {
-    return std::get<0>(quantities(t)) >= 1.0 + 0x1p-30;
-  })[1];
-  const double c_below = straddle(0x1p-110, 0x1p-60, [&](double t) {
-    return std::get<0>(quantities(t)) > 1.0 - 0x1p-30;
-  })[0];
+  const double c_above = straddle(
+      0x1p-110, 0x1p-60, [&](double t) { return std::get<0>(quantities(t)) >= 1.0 + 0x1p-30; })[1];
+  const double c_below = straddle(
+      0x1p-110, 0x1p-60, [&](double t) { return std::get<0>(quantities(t)) > 1.0 - 0x1p-30; })[0];
   PHX_CHECK(c_above == 0x1.188f706df4dc4p-90 && c_below == 0x1.188f70653060cp-90);
-  for (const auto& [t, expected] : {std::pair{c_above, InsphereStage::kC},
-                                    std::pair{c_below, InsphereStage::kD}}) {
+  for (const auto& [t, expected] :
+       {std::pair{c_above, InsphereStage::kC}, std::pair{c_below, InsphereStage::kD}}) {
     const auto [ratio, rounded, stage_a] = quantities(t);
     PHX_CHECK(rounded == 0.0 && !stage_a);
     const std::array<double, 3> e = query(t);
@@ -1269,30 +1273,30 @@ void test_indexed_tetrahedral_orientation() {
   const double points[12]{0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   std::vector<int32_t> cells(4 * count);
   for (int64_t row = 0; row < count; ++row) {
-    for (int corner = 0; corner < 4; ++corner) cells[4 * row + corner] = corner;
+    for (int corner = 0; corner < 4; ++corner)
+      cells[4 * row + corner] = corner;
   }
   for (const int32_t workers : {1, 2, 3, 4, 8}) {
     int8_t positive = -1;
     cells[cells.size() - 3] = 1;
     cells[cells.size() - 2] = 2;
-    PHX_CHECK(phx_mc_tetrahedra_positive_orientation(4, points, count, cells.data(),
-                                                     workers, &positive) == PHX_MC_OK);
+    PHX_CHECK(phx_mc_tetrahedra_positive_orientation(4, points, count, cells.data(), workers,
+                                                     &positive) == PHX_MC_OK);
     PHX_CHECK(positive == 1);
     cells[cells.size() - 3] = 2;
     cells[cells.size() - 2] = 1;
-    PHX_CHECK(phx_mc_tetrahedra_positive_orientation(4, points, count, cells.data(),
-                                                     workers, &positive) == PHX_MC_OK);
+    PHX_CHECK(phx_mc_tetrahedra_positive_orientation(4, points, count, cells.data(), workers,
+                                                     &positive) == PHX_MC_OK);
     PHX_CHECK(positive == 0);
   }
 }
 
 void test_indexed_tetrahedral_orientation_domain() {
-  const double points[15]{0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-                          0x1p-500, 0.0, 0.0};
+  const double points[15]{0.0, 0.0, 0.0, 1.0, 0.0,      0.0, 0.0, 1.0,
+                          0.0, 0.0, 0.0, 1.0, 0x1p-500, 0.0, 0.0};
   const int32_t cell[4]{0, 1, 2, 3};
   int8_t positive = 1;
-  PHX_CHECK(phx_mc_tetrahedra_positive_orientation(5, points, 1, cell, 1, &positive) ==
-            PHX_MC_OK);
+  PHX_CHECK(phx_mc_tetrahedra_positive_orientation(5, points, 1, cell, 1, &positive) == PHX_MC_OK);
   PHX_CHECK(positive == 0);
 }
 

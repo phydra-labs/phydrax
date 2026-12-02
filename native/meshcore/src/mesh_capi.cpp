@@ -18,8 +18,8 @@
 
 namespace {
 
-using phx::mc::GradualNearestScope;
 using phx::mc::addressable;
+using phx::mc::GradualNearestScope;
 using phx::mc::guarded;
 
 int32_t validate_plc3d_prepare_request(const phx_mc_plc3d_prepare_source_request& request) {
@@ -51,8 +51,7 @@ int32_t validate_plc3d_prepare_request(const phx_mc_plc3d_prepare_source_request
       request.polygon_facets == nullptr || request.facet_regions == nullptr ||
       (request.polygon_vertex_count > 0 && request.polygon_vertices == nullptr) ||
       (request.segment_count > 0 && request.segments == nullptr) ||
-      (request.seed_count > 0 &&
-       (request.seeds == nullptr || request.seed_regions == nullptr)) ||
+      (request.seed_count > 0 && (request.seeds == nullptr || request.seed_regions == nullptr)) ||
       (request.boundary_policy != PHX_MC_TET_MESH_BOUNDARY_FIXED &&
        request.boundary_policy != PHX_MC_TET_MESH_BOUNDARY_CONFORMING)) {
     return PHX_MC_INVALID_ARGUMENT;
@@ -70,16 +69,18 @@ int32_t validate_plc3d_prepare_request(const phx_mc_plc3d_prepare_source_request
 
 static_assert(phx::mc::kPlcSearchNodeBudget == PHX_MC_PLC3D_SEARCH_NODES_DEFAULT);
 static_assert(phx::mc::kPlcSearchByteBudget == PHX_MC_PLC3D_SEARCH_BYTES_DEFAULT);
-static_assert(sizeof(phx::mc::PlcSuppressionSearch) == PHX_MC_PLC3D_SEARCH_VALUES * sizeof(int64_t));
+static_assert(sizeof(phx::mc::PlcSuppressionSearch) ==
+              PHX_MC_PLC3D_SEARCH_VALUES * sizeof(int64_t));
 static_assert(sizeof(phx::mc::PlcSuppressionRoute) == PHX_MC_PLC3D_ROUTE_VALUES * sizeof(int64_t));
 static_assert(phx::mc::kPlcRouteSearch == PHX_MC_PLC3D_ROUTE_SEARCH &&
               phx::mc::kPlcRoutePeel == PHX_MC_PLC3D_ROUTE_PEEL &&
-              phx::mc::kPlcRoutePeelAfterInconclusive == PHX_MC_PLC3D_ROUTE_PEEL_AFTER_INCONCLUSIVE);
+              phx::mc::kPlcRoutePeelAfterInconclusive ==
+                  PHX_MC_PLC3D_ROUTE_PEEL_AFTER_INCONCLUSIVE);
 
 using PlcBuilder = int32_t (*)(const phx::mc::PlcInput&, phx::mc::PlcRecovery&);
 
-int32_t run_plc3d_request(const phx_mc_plc3d_prepare_source_request* request,
-                          PlcBuilder builder, const double* affine_metric = nullptr,
+int32_t run_plc3d_request(const phx_mc_plc3d_prepare_source_request* request, PlcBuilder builder,
+                          const double* affine_metric = nullptr,
                           const uint8_t* protected_facets = nullptr,
                           std::optional<double> uniform_radius = std::nullopt,
                           int32_t parallelism = 1) {
@@ -125,14 +126,13 @@ int32_t run_plc3d_request(const phx_mc_plc3d_prepare_source_request* request,
     if (request->search_node_budget < 0 || request->search_byte_budget < 0) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    input.search_node_budget = request->search_node_budget == 0
-        ? phx::mc::kPlcSearchNodeBudget : request->search_node_budget;
-    input.search_byte_budget = request->search_byte_budget == 0
-        ? phx::mc::kPlcSearchByteBudget : request->search_byte_budget;
+    input.search_node_budget = request->search_node_budget == 0 ? phx::mc::kPlcSearchNodeBudget
+                                                                : request->search_node_budget;
+    input.search_byte_budget = request->search_byte_budget == 0 ? phx::mc::kPlcSearchByteBudget
+                                                                : request->search_byte_budget;
     auto result = std::make_unique<phx_mc_plc3d_result>();
     const int32_t status = builder(input, result->recovery);
-    if (status == PHX_MC_OK ||
-        result->recovery.failure.reason != phx::mc::kPlcNoFailure) {
+    if (status == PHX_MC_OK || result->recovery.failure.reason != phx::mc::kPlcNoFailure) {
       *request->result = result.release();
     }
     return status;
@@ -169,8 +169,7 @@ int64_t phx_mc_mesh_input_point_count(const phx_mc_mesh* mesh) {
   return mesh == nullptr ? -1 : mesh->input_point_count;
 }
 
-int32_t phx_mc_mesh_copy_points(const phx_mc_mesh* mesh, int64_t point_capacity,
-                                double* points) {
+int32_t phx_mc_mesh_copy_points(const phx_mc_mesh* mesh, int64_t point_capacity, double* points) {
   return guarded([&]() -> int32_t {
     if (mesh == nullptr || point_capacity < 0 ||
         !addressable(point_capacity, mesh->dimension, sizeof(double))) {
@@ -205,10 +204,9 @@ int32_t phx_mc_mesh_copy_cells(const phx_mc_mesh* mesh, int64_t cell_capacity, i
 }
 
 int32_t phx_mc_mesh_copy_vertex_map(const phx_mc_mesh* mesh, int64_t point_capacity,
-                                   int32_t* vertex_map) {
+                                    int32_t* vertex_map) {
   return guarded([&]() -> int32_t {
-    if (mesh == nullptr || point_capacity < 0 ||
-        !addressable(point_capacity, 1, sizeof(int32_t))) {
+    if (mesh == nullptr || point_capacity < 0 || !addressable(point_capacity, 1, sizeof(int32_t))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     if (point_capacity < mesh->input_point_count) {
@@ -225,8 +223,7 @@ int32_t phx_mc_mesh_copy_vertex_map(const phx_mc_mesh* mesh, int64_t point_capac
 int32_t phx_mc_mesh_copy_cell_segments(const phx_mc_mesh* mesh, int64_t cell_capacity,
                                        int32_t* cell_segments) {
   return guarded([&]() -> int32_t {
-    if (mesh == nullptr || cell_capacity < 0 ||
-        !addressable(cell_capacity, 3, sizeof(int32_t))) {
+    if (mesh == nullptr || cell_capacity < 0 || !addressable(cell_capacity, 3, sizeof(int32_t))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     if (cell_capacity < mesh->cell_count()) {
@@ -247,8 +244,7 @@ int32_t phx_mc_mesh_copy_cell_segments(const phx_mc_mesh* mesh, int64_t cell_cap
 int32_t phx_mc_mesh_copy_constraint_sources(const phx_mc_mesh* mesh, int64_t point_capacity,
                                             int32_t* sources) {
   return guarded([&]() -> int32_t {
-    if (mesh == nullptr || point_capacity < 0 ||
-        !addressable(point_capacity, 1, sizeof(int32_t))) {
+    if (mesh == nullptr || point_capacity < 0 || !addressable(point_capacity, 1, sizeof(int32_t))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     if (point_capacity < mesh->point_count()) {
@@ -269,8 +265,7 @@ int32_t phx_mc_mesh_copy_constraint_sources(const phx_mc_mesh* mesh, int64_t poi
 int32_t phx_mc_mesh_copy_constraint_parents(const phx_mc_mesh* mesh, int64_t point_capacity,
                                             int32_t* parents) {
   return guarded([&]() -> int32_t {
-    if (mesh == nullptr || point_capacity < 0 ||
-        !addressable(point_capacity, 2, sizeof(int32_t))) {
+    if (mesh == nullptr || point_capacity < 0 || !addressable(point_capacity, 2, sizeof(int32_t))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     if (point_capacity < mesh->point_count()) {
@@ -291,8 +286,7 @@ int32_t phx_mc_mesh_copy_constraint_parents(const phx_mc_mesh* mesh, int64_t poi
 int32_t phx_mc_mesh_copy_constraint_ratios(const phx_mc_mesh* mesh, int64_t point_capacity,
                                            double* ratios) {
   return guarded([&]() -> int32_t {
-    if (mesh == nullptr || point_capacity < 0 ||
-        !addressable(point_capacity, 1, sizeof(double))) {
+    if (mesh == nullptr || point_capacity < 0 || !addressable(point_capacity, 1, sizeof(double))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     if (point_capacity < mesh->point_count()) {
@@ -321,10 +315,10 @@ int32_t phx_mc_mesh_shape(const phx_mc_mesh* mesh, int64_t* shape) {
   return PHX_MC_OK;
 }
 
-int32_t phx_mc_mesh_copy_all(const phx_mc_mesh* mesh, int64_t point_capacity,
-                             int64_t cell_capacity, int64_t input_capacity, double* points,
-                             int32_t* cells, int32_t* vertex_map, int32_t* cell_segments,
-                             int32_t* sources, int32_t* parents, double* ratios) {
+int32_t phx_mc_mesh_copy_all(const phx_mc_mesh* mesh, int64_t point_capacity, int64_t cell_capacity,
+                             int64_t input_capacity, double* points, int32_t* cells,
+                             int32_t* vertex_map, int32_t* cell_segments, int32_t* sources,
+                             int32_t* parents, double* ratios) {
   int32_t status = phx_mc_mesh_copy_points(mesh, point_capacity, points);
   if (status == PHX_MC_OK) status = phx_mc_mesh_copy_cells(mesh, cell_capacity, cells);
   if (status == PHX_MC_OK) status = phx_mc_mesh_copy_vertex_map(mesh, input_capacity, vertex_map);
@@ -345,19 +339,17 @@ int32_t phx_mc_mesh_copy_all(const phx_mc_mesh* mesh, int64_t point_capacity,
 
 void phx_mc_mesh_free(phx_mc_mesh* mesh) { delete mesh; }
 
-int32_t phx_mc_plc3d_prepare_source(
-    const phx_mc_plc3d_prepare_source_request* request) {
+int32_t phx_mc_plc3d_prepare_source(const phx_mc_plc3d_prepare_source_request* request) {
   return run_plc3d_request(request, phx::mc::prepare_plc_source);
 }
 
-int32_t phx_mc_plc3d_recover(
-    const phx_mc_plc3d_prepare_source_request* request) {
+int32_t phx_mc_plc3d_recover(const phx_mc_plc3d_prepare_source_request* request) {
   return run_plc3d_request(request, phx::mc::recover_plc);
 }
 
-int32_t phx_mc_plc3d_recover_uniform_sized(
-    const phx_mc_plc3d_prepare_source_request* request, double uniform_radius,
-    int32_t parallelism, double* preseeded_radius) {
+int32_t phx_mc_plc3d_recover_uniform_sized(const phx_mc_plc3d_prepare_source_request* request,
+                                           double uniform_radius, int32_t parallelism,
+                                           double* preseeded_radius) {
   if (preseeded_radius == nullptr) {
     if (request != nullptr && request->result != nullptr) *request->result = nullptr;
     return PHX_MC_INVALID_ARGUMENT;
@@ -371,8 +363,8 @@ int32_t phx_mc_plc3d_recover_uniform_sized(
   return status;
 }
 
-int32_t phx_mc_plc3d_recover_with_affine_metric(
-    const phx_mc_plc3d_prepare_source_request* request, const double* affine_metric) {
+int32_t phx_mc_plc3d_recover_with_affine_metric(const phx_mc_plc3d_prepare_source_request* request,
+                                                const double* affine_metric) {
   if (affine_metric == nullptr) {
     if (request != nullptr && request->result != nullptr) *request->result = nullptr;
     return PHX_MC_INVALID_ARGUMENT;
@@ -380,9 +372,9 @@ int32_t phx_mc_plc3d_recover_with_affine_metric(
   return run_plc3d_request(request, phx::mc::recover_plc, affine_metric);
 }
 
-int32_t phx_mc_plc3d_recover_protected(
-    const phx_mc_plc3d_prepare_source_request* request,
-    const uint8_t* protected_facets, const double* affine_metric) {
+int32_t phx_mc_plc3d_recover_protected(const phx_mc_plc3d_prepare_source_request* request,
+                                       const uint8_t* protected_facets,
+                                       const double* affine_metric) {
   if (protected_facets == nullptr) {
     if (request != nullptr && request->result != nullptr) *request->result = nullptr;
     return PHX_MC_INVALID_ARGUMENT;
@@ -407,8 +399,7 @@ int32_t phx_mc_plc3d_sizes(const phx_mc_plc3d_result* result, int64_t* sizes) {
         recovery.witnesses.size() != recovery.points.size() / 3) {
       return PHX_MC_INTERNAL_ERROR;
     }
-    const std::size_t maximum =
-        static_cast<std::size_t>(std::numeric_limits<int64_t>::max());
+    const std::size_t maximum = static_cast<std::size_t>(std::numeric_limits<int64_t>::max());
     if (recovery.points.size() > maximum || recovery.tets.size() > maximum ||
         recovery.faces.size() > maximum || recovery.segments.size() > maximum ||
         recovery.plc_edges.size() > maximum || recovery.input_triangles.size() > maximum) {
@@ -424,18 +415,17 @@ int32_t phx_mc_plc3d_sizes(const phx_mc_plc3d_result* result, int64_t* sizes) {
   });
 }
 
-int32_t phx_mc_plc3d_export(
-    const phx_mc_plc3d_result* result, int64_t point_capacity,
-    int64_t tetrahedron_capacity, int64_t face_capacity, int64_t segment_capacity,
-    int64_t edge_capacity, int64_t input_triangle_capacity, double* points,
-    int32_t* tetrahedra, int32_t* tetrahedron_regions, int32_t* faces,
-    int32_t* face_sources, int8_t* face_orientations, int32_t* segments,
-    int32_t* segment_sources, double* protection, int8_t* vertex_dimensions,
-    int32_t* plc_edges, int32_t* input_triangles, int32_t* input_polygons) {
+int32_t phx_mc_plc3d_export(const phx_mc_plc3d_result* result, int64_t point_capacity,
+                            int64_t tetrahedron_capacity, int64_t face_capacity,
+                            int64_t segment_capacity, int64_t edge_capacity,
+                            int64_t input_triangle_capacity, double* points, int32_t* tetrahedra,
+                            int32_t* tetrahedron_regions, int32_t* faces, int32_t* face_sources,
+                            int8_t* face_orientations, int32_t* segments, int32_t* segment_sources,
+                            double* protection, int8_t* vertex_dimensions, int32_t* plc_edges,
+                            int32_t* input_triangles, int32_t* input_polygons) {
   return guarded([&]() -> int32_t {
-    if (result == nullptr || point_capacity < 0 || tetrahedron_capacity < 0 ||
-        face_capacity < 0 || segment_capacity < 0 || edge_capacity < 0 ||
-        input_triangle_capacity < 0 ||
+    if (result == nullptr || point_capacity < 0 || tetrahedron_capacity < 0 || face_capacity < 0 ||
+        segment_capacity < 0 || edge_capacity < 0 || input_triangle_capacity < 0 ||
         !addressable(point_capacity, 3, sizeof(double)) ||
         !addressable(point_capacity, 1, sizeof(double)) ||
         !addressable(point_capacity, 1, sizeof(int8_t)) ||
@@ -470,8 +460,7 @@ int32_t phx_mc_plc3d_export(
     const int64_t face_count = static_cast<int64_t>(recovery.faces.size() / 3);
     const int64_t segment_count = static_cast<int64_t>(recovery.segments.size() / 2);
     const int64_t edge_count = static_cast<int64_t>(recovery.plc_edges.size() / 2);
-    const int64_t input_triangle_count =
-        static_cast<int64_t>(recovery.input_triangles.size() / 3);
+    const int64_t input_triangle_count = static_cast<int64_t>(recovery.input_triangles.size() / 3);
     if (point_capacity < point_count || tetrahedron_capacity < tet_count ||
         face_capacity < face_count || segment_capacity < segment_count ||
         edge_capacity < edge_count || input_triangle_capacity < input_triangle_count) {
@@ -509,9 +498,9 @@ int32_t phx_mc_plc3d_export(
   });
 }
 
-int32_t phx_mc_plc3d_source_witnesses(
-    const phx_mc_plc3d_result* result, int64_t point_capacity, int8_t* strata,
-    int32_t* entities, double* parameters, double* deviations) {
+int32_t phx_mc_plc3d_source_witnesses(const phx_mc_plc3d_result* result, int64_t point_capacity,
+                                      int8_t* strata, int32_t* entities, double* parameters,
+                                      double* deviations) {
   return guarded([&]() -> int32_t {
     if (result == nullptr || point_capacity < 0 ||
         !addressable(point_capacity, 1, sizeof(int8_t)) ||
@@ -521,13 +510,11 @@ int32_t phx_mc_plc3d_source_witnesses(
       return PHX_MC_INVALID_ARGUMENT;
     }
     const auto& recovery = result->recovery;
-    if (recovery.witnesses.size() != recovery.points.size() / 3)
-      return PHX_MC_INTERNAL_ERROR;
+    if (recovery.witnesses.size() != recovery.points.size() / 3) return PHX_MC_INTERNAL_ERROR;
     if (point_capacity < static_cast<int64_t>(recovery.witnesses.size()))
       return PHX_MC_CAPACITY_EXCEEDED;
-    if (!recovery.witnesses.empty() &&
-        (strata == nullptr || entities == nullptr || parameters == nullptr ||
-         deviations == nullptr)) {
+    if (!recovery.witnesses.empty() && (strata == nullptr || entities == nullptr ||
+                                        parameters == nullptr || deviations == nullptr)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     for (std::size_t vertex = 0; vertex < recovery.witnesses.size(); ++vertex) {
@@ -542,10 +529,9 @@ int32_t phx_mc_plc3d_source_witnesses(
   });
 }
 
-int32_t phx_mc_plc3d_failure(
-    const phx_mc_plc3d_result* result, int32_t* reason, int32_t* first_kind,
-    int64_t* first, int32_t* second_kind, int64_t* second, double* certified_deviation,
-    double* declared_bound) {
+int32_t phx_mc_plc3d_failure(const phx_mc_plc3d_result* result, int32_t* reason,
+                             int32_t* first_kind, int64_t* first, int32_t* second_kind,
+                             int64_t* second, double* certified_deviation, double* declared_bound) {
   if (result == nullptr || reason == nullptr || first_kind == nullptr || first == nullptr ||
       second_kind == nullptr || second == nullptr || certified_deviation == nullptr ||
       declared_bound == nullptr) {

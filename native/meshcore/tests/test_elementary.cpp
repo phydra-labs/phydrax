@@ -85,9 +85,12 @@ void constants_are_consistent() {
   // DW pairs are normalized: high = RN(high + low).
   const auto normalized = [](DoubleWord value) { return value.high + value.low == value.high; };
   PHX_CHECK(normalized(kHalfPi));
-  for (const DoubleWord& value : kInverseFactorial) PHX_CHECK(normalized(value));
-  for (const DoubleWord& value : kInverseOdd) PHX_CHECK(normalized(value));
-  for (const DoubleWord& value : kArctangent) PHX_CHECK(normalized(value));
+  for (const DoubleWord& value : kInverseFactorial)
+    PHX_CHECK(normalized(value));
+  for (const DoubleWord& value : kInverseOdd)
+    PHX_CHECK(normalized(value));
+  for (const DoubleWord& value : kArctangent)
+    PHX_CHECK(normalized(value));
   // Cody-Waite ln 2: a 42-bit head and strictly decreasing parts.
   PHX_CHECK((bits(kLn2[0]) & ((std::uint64_t{1} << 11) - 1)) == 0);
   PHX_CHECK(std::fabs(kLn2[1]) < 0x1p-42 && std::fabs(kLn2[2]) < 0x1p-96);
@@ -165,8 +168,8 @@ void special_values() {
   PHX_CHECK(exactly(point(Function::kCos, 0x1p-40), down(1.0), 1.0));
   PHX_CHECK(exactly(point(Function::kSin, kHalfPiRounded), down(1.0), 1.0));
   // Exact rational Taylor bounds just below the first anchor midpoint.
-  PHX_CHECK(exactly(point(Function::kSin, down(0x1p-8)), 0x1.ffffaaaaaeeedp-9,
-                    0x1.ffffaaaaaeeeep-9));
+  PHX_CHECK(
+      exactly(point(Function::kSin, down(0x1p-8)), 0x1.ffffaaaaaeeedp-9, 0x1.ffffaaaaaeeeep-9));
   // sin(10^22) = -0.85220084976718880177..., cos(10^22) = 0.52321478539513894549...
   const Enclosure sin_huge = point(Function::kSin, 1e22);
   const Enclosure cos_huge = point(Function::kCos, 1e22);
@@ -217,7 +220,8 @@ void extremum_and_pole_decisions() {
   const Enclosure below_pole = elementary::tan(1.5, kHalfPiRounded);
   PHX_CHECK(std::isfinite(below_pole.upper) && below_pole.upper > 1.6e16);
   PHX_CHECK(exactly(elementary::tan(1.5, up(kHalfPiRounded)), -kInfinity, kInfinity));
-  PHX_CHECK(exactly(elementary::tan(up(kHalfPiRounded), 3.0), point(Function::kTan, up(kHalfPiRounded)).lower,
+  PHX_CHECK(exactly(elementary::tan(up(kHalfPiRounded), 3.0),
+                    point(Function::kTan, up(kHalfPiRounded)).lower,
                     point(Function::kTan, 3.0).upper));
   PHX_CHECK(exactly(elementary::tan(-1.0, 1.0), point(Function::kTan, -1.0).lower,
                     point(Function::kTan, 1.0).upper));
@@ -284,7 +288,8 @@ void identities_and_widths() {
     widest[5] = std::max(widest[5], steps(arctangent));
     widest[6] = std::max(widest[6], steps(hyperbolic));
   }
-  for (const std::uint64_t width : widest) PHX_CHECK(width <= 4);
+  for (const std::uint64_t width : widest)
+    PHX_CHECK(width <= 4);
 }
 
 void interval_containment() {
@@ -347,7 +352,8 @@ std::vector<double> mixed_inputs(std::size_t count) {
 void deterministic_across_parallelism() {
   const std::vector<double> lower = mixed_inputs(5000);
   std::vector<double> upper(lower.size());
-  for (std::size_t item = 0; item < lower.size(); ++item) upper[item] = lower[item] + 0.25;
+  for (std::size_t item = 0; item < lower.size(); ++item)
+    upper[item] = lower[item] + 0.25;
   for (int32_t function = PHX_MC_ELEMENTARY_EXP; function <= PHX_MC_ELEMENTARY_ACOS; ++function) {
     std::vector<double> serial_lower(lower.size()), serial_upper(lower.size());
     std::vector<double> parallel_lower(lower.size()), parallel_upper(lower.size());
@@ -355,8 +361,8 @@ void deterministic_across_parallelism() {
                                          upper.data(), serial_lower.data(), serial_upper.data(),
                                          1) == PHX_MC_OK);
     PHX_CHECK(phx_mc_interval_elementary(function, static_cast<int64_t>(lower.size()), lower.data(),
-                                         upper.data(), parallel_lower.data(),
-                                         parallel_upper.data(), 4) == PHX_MC_OK);
+                                         upper.data(), parallel_lower.data(), parallel_upper.data(),
+                                         4) == PHX_MC_OK);
     for (std::size_t item = 0; item < lower.size(); ++item) {
       PHX_CHECK(same(serial_lower[item], parallel_lower[item]));
       PHX_CHECK(same(serial_upper[item], parallel_upper[item]));
@@ -443,7 +449,8 @@ void inverse_sine_and_cosine() {
   std::mt19937_64 random(11);
   std::uniform_real_distribution<double> unit(-1.0, 1.0);
   for (int sample = 0; sample < 20000; ++sample) {
-    const double x = sample % 3 == 0 ? unit(random) * std::ldexp(1.0, -(sample % 60)) : unit(random);
+    const double x =
+        sample % 3 == 0 ? unit(random) * std::ldexp(1.0, -(sample % 60)) : unit(random);
     const Enclosure arcsine = point(asin, x);
     const Enclosure arccosine = point(acos, x);
     PHX_CHECK(contains(elementary::sin(arcsine.lower, arcsine.upper), x));

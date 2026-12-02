@@ -135,8 +135,7 @@ class RelocationSearch {
   bool raw_goal(double* goal);
   bool floor_oriented(const double* position, double* determinants = nullptr) const noexcept;
   void prepare_quality();
-  Verdict evaluate(const double* position, const double* metric, double* lengths,
-                   double& quality);
+  Verdict evaluate(const double* position, const double* metric, double* lengths, double& quality);
 
   const CarrierSource& source_;
   const double* source_metrics_;

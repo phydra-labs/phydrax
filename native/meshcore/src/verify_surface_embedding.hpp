@@ -19,5 +19,4 @@ struct SurfaceContact {
 // first < second. Requires the caller's GradualNearestScope and in-domain coordinates.
 int32_t surface_embedding_contacts(const double* points, int64_t triangle_count,
                                    const int64_t* triangles, std::vector<SurfaceContact>& out);
-}
-
+}  // namespace phx::mc

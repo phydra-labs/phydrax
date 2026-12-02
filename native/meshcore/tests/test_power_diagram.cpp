@@ -26,8 +26,7 @@ void single_site_tetrahedron() {
   constexpr double weights[] = {0.0};
   constexpr int64_t neighbor_offsets[] = {0, 0};
   constexpr int8_t split_sites[] = {0};
-  constexpr double points[] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
-                                0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  constexpr double points[] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   constexpr int32_t tets[] = {0, 1, 2, 3};
   constexpr int32_t regions[] = {0};
   constexpr int32_t facets[] = {0, 1, 2, 3};
@@ -96,9 +95,9 @@ void single_site_tetrahedron() {
 
   std::vector<int64_t> witness_offsets(static_cast<std::size_t>(sizes[0] + 1));
   std::vector<int32_t> witness_sites(static_cast<std::size_t>(witness_count));
-  PHX_CHECK(phx_mc_power_cells_export_vertex_sites(
-                handle, sizes[0] + 1, sizes[0], witness_count,
-                witness_offsets.data(), witness_sites.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_power_cells_export_vertex_sites(handle, sizes[0] + 1, sizes[0], witness_count,
+                                                   witness_offsets.data(),
+                                                   witness_sites.data()) == PHX_MC_OK);
   PHX_CHECK(witness_offsets.front() == 0);
   PHX_CHECK(witness_offsets.back() == witness_count);
   PHX_CHECK(std::all_of(witness_sites.begin(), witness_sites.end(),
@@ -164,8 +163,7 @@ struct Domain {
   std::vector<int32_t> facets;
 };
 
-int32_t facet_on_face(const std::vector<double>& points,
-                      const std::array<int32_t, 3>& face) {
+int32_t facet_on_face(const std::vector<double>& points, const std::array<int32_t, 3>& face) {
   for (int axis = 0; axis < 3; ++axis) {
     const double lower = 0.0;
     const double upper = axis == 0 ? 2.0 : 1.0;
@@ -178,19 +176,18 @@ int32_t facet_on_face(const std::vector<double>& points,
     if (on_upper) return 2 * axis + 1;
   }
   bool interface = true;
-  for (int32_t vertex : face) interface = interface && points[3 * vertex] == 1.0;
+  for (int32_t vertex : face)
+    interface = interface && points[3 * vertex] == 1.0;
   return interface ? 6 : -1;
 }
 
 Domain unit_cube_box() {
   Domain domain;
   constexpr double points[] = {
-      0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1,
-      1, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1,
+      0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1,
   };
   constexpr int32_t tets[] = {
-      0, 4, 6, 7, 0, 5, 4, 7, 0, 6, 2, 7,
-      0, 2, 3, 7, 0, 1, 5, 7, 0, 3, 1, 7,
+      0, 4, 6, 7, 0, 5, 4, 7, 0, 6, 2, 7, 0, 2, 3, 7, 0, 1, 5, 7, 0, 3, 1, 7,
   };
   domain.points.assign(std::begin(points), std::end(points));
   domain.tets.assign(std::begin(tets), std::end(tets));
@@ -244,8 +241,7 @@ void exact_clipper_classifies_constructed_vertices_against_base_faces() {
                                coordinates.data()) == PHX_MC_OK);
   PHX_CHECK(!polytope.empty());
   bool saw_supported_three_plane_vertex = false;
-  for (int32_t vertex = 0; vertex < static_cast<int32_t>(polytope.vertices.size() / 3);
-       ++vertex) {
+  for (int32_t vertex = 0; vertex < static_cast<int32_t>(polytope.vertices.size() / 3); ++vertex) {
     int base_support_count = 0;
     bool off_face = false;
     for (int32_t face = 0; face < 4; ++face) {
@@ -257,31 +253,29 @@ void exact_clipper_classifies_constructed_vertices_against_base_faces() {
     }
     int tied_power_planes = 0;
     for (const int32_t neighbor : neighbors) {
-      const int side = clipper.vertex_power_side(
-          vertex, sites, weights[0], sites + 3 * neighbor, weights[neighbor],
-          coordinates.data(), coordinates.data() + neighbor);
+      const int side = clipper.vertex_power_side(vertex, sites, weights[0], sites + 3 * neighbor,
+                                                 weights[neighbor], coordinates.data(),
+                                                 coordinates.data() + neighbor);
       PHX_CHECK(side >= -1 && side <= 1);
       PHX_CHECK(side >= 0);
       tied_power_planes += side == 0;
     }
     PHX_CHECK(base_support_count > 0 && off_face);
     saw_supported_three_plane_vertex =
-        saw_supported_three_plane_vertex ||
-        (base_support_count == 1 && tied_power_planes == 2);
+        saw_supported_three_plane_vertex || (base_support_count == 1 && tied_power_planes == 2);
   }
   PHX_CHECK(saw_supported_three_plane_vertex);
 }
 
 void exact_power_clip_rounds_constructed_vertex_to_nearest_binary64() {
   constexpr double tetrahedron[] = {
-      -0x1.b5f71a9c61e91p-1, -0x1.9df71a9c61e91p-1, -0x1.b5f71a9c61e91p-1,
-      0x1.007dc6a7187a5p+1,  -0x1.9df71a9c61e91p-1, -0x1.b5f71a9c61e91p-1,
-      0x1.007dc6a7187a5p+1,  0x1.eafb8d4e30f49p+0,  -0x1.b5f71a9c61e91p-1,
-      0x1.007dc6a7187a5p+1,  0x1.eafb8d4e30f49p+0,  0x1.077dc6a7187a5p+1,
+      -0x1.b5f71a9c61e91p-1, -0x1.9df71a9c61e91p-1, -0x1.b5f71a9c61e91p-1, 0x1.007dc6a7187a5p+1,
+      -0x1.9df71a9c61e91p-1, -0x1.b5f71a9c61e91p-1, 0x1.007dc6a7187a5p+1,  0x1.eafb8d4e30f49p+0,
+      -0x1.b5f71a9c61e91p-1, 0x1.007dc6a7187a5p+1,  0x1.eafb8d4e30f49p+0,  0x1.077dc6a7187a5p+1,
   };
   constexpr double sites[] = {
-      0.640625, 0.203125, 0.15625, 1.28125, 0.4765625, -0.171875,
-      0.8671875, 0.546875, 0.046875, 0.6953125, -0.09375, -0.484375,
+      0.640625,  0.203125, 0.15625,  1.28125,   0.4765625, -0.171875,
+      0.8671875, 0.546875, 0.046875, 0.6953125, -0.09375,  -0.484375,
   };
   constexpr double weights[] = {0.015, 0.02, -0.015, 0.005};
   constexpr int32_t neighbors[] = {1, 2, 3};
@@ -301,17 +295,17 @@ void exact_power_clip_rounds_constructed_vertex_to_nearest_binary64() {
                                coordinates.data()) == PHX_MC_OK);
   // Correctly-rounded coordinates of the unique exact four-site/carrier root.
   constexpr std::array<std::uint64_t, 3> expected_bits{
-      4606230517804646053ULL, 4597121506750838735ULL, 13820808751096205813ULL,
+      4606230517804646053ULL,
+      4597121506750838735ULL,
+      13820808751096205813ULL,
   };
   int32_t exact_vertex = -1;
-  for (int32_t vertex = 0; vertex < static_cast<int32_t>(polytope.vertices.size() / 3);
-       ++vertex) {
+  for (int32_t vertex = 0; vertex < static_cast<int32_t>(polytope.vertices.size() / 3); ++vertex) {
     bool active = true;
     for (const int32_t neighbor : neighbors) {
-      active = active &&
-               clipper.vertex_power_side(vertex, sites, weights[0], sites + 3 * neighbor,
-                                         weights[neighbor], coordinates.data(),
-                                         coordinates.data() + neighbor) == 0;
+      active = active && clipper.vertex_power_side(vertex, sites, weights[0], sites + 3 * neighbor,
+                                                   weights[neighbor], coordinates.data(),
+                                                   coordinates.data() + neighbor) == 0;
     }
     for (int32_t face = 0; face < 4; ++face) {
       active = active && clipper.vertex_base_side(vertex, face) > 0;
@@ -381,8 +375,7 @@ void exact_weighted_periodic_cube_images_match_owner_volumes() {
         for (int32_t owner = 0; owner < 2; ++owner) {
           image_owners.push_back(owner);
           for (int axis = 0; axis < 3; ++axis) {
-            coordinate_components.push_back(original_sites[3 * owner + axis] +
-                                            translation[axis]);
+            coordinate_components.push_back(original_sites[3 * owner + axis] + translation[axis]);
             coordinate_offsets.push_back(static_cast<int64_t>(coordinate_components.size()));
           }
         }
@@ -482,8 +475,7 @@ Domain two_region_box() {
         corner[permutation[step]] = 1;
         tet[step + 1] = id(cube + corner[0], corner[1], corner[2]);
       }
-      if (phx::mc::orient3d(domain.points.data() + 3 * tet[0],
-                            domain.points.data() + 3 * tet[1],
+      if (phx::mc::orient3d(domain.points.data() + 3 * tet[0], domain.points.data() + 3 * tet[1],
                             domain.points.data() + 3 * tet[2],
                             domain.points.data() + 3 * tet[3]) < 0) {
         std::swap(tet[0], tet[1]);
@@ -603,13 +595,13 @@ PowerSnapshot snapshot_power_cells(phx_mc_power_cells* handle) {
   s.remote_sites.resize(nf);
   s.remote_tets.resize(nf);
   PHX_CHECK(phx_mc_power_cells_export(
-      handle, nv, nf + 1, nf, ne, nc, np, s.vertices.data(), s.offsets.data(),
-      s.face_vertices.data(), s.face_cells.data(), s.facets.data(), s.sites.data(),
-      s.regions.data(), s.volumes.data(), s.moments.data(), s.second.data(),
-      s.piece_sites.data(), s.piece_tets.data(), s.piece_cells.data(),
-      s.piece_volumes.data(), s.piece_moments.data()) == PHX_MC_OK);
-  PHX_CHECK(phx_mc_power_cells_export_face_remotes(
-      handle, nf, s.remote_sites.data(), s.remote_tets.data()) == PHX_MC_OK);
+                handle, nv, nf + 1, nf, ne, nc, np, s.vertices.data(), s.offsets.data(),
+                s.face_vertices.data(), s.face_cells.data(), s.facets.data(), s.sites.data(),
+                s.regions.data(), s.volumes.data(), s.moments.data(), s.second.data(),
+                s.piece_sites.data(), s.piece_tets.data(), s.piece_cells.data(),
+                s.piece_volumes.data(), s.piece_moments.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_power_cells_export_face_remotes(handle, nf, s.remote_sites.data(),
+                                                   s.remote_tets.data()) == PHX_MC_OK);
   return s;
 }
 
@@ -621,8 +613,7 @@ std::vector<CoordinateLoop> canonical_cell_faces(const PowerSnapshot& snapshot, 
     if (snapshot.face_cells[2 * face] != cell && snapshot.face_cells[2 * face + 1] != cell)
       continue;
     CoordinateLoop loop;
-    for (int64_t corner = snapshot.offsets[face]; corner < snapshot.offsets[face + 1];
-         ++corner) {
+    for (int64_t corner = snapshot.offsets[face]; corner < snapshot.offsets[face + 1]; ++corner) {
       const int32_t vertex = snapshot.face_vertices[corner];
       loop.push_back({std::bit_cast<uint64_t>(snapshot.vertices[3 * vertex]),
                       std::bit_cast<uint64_t>(snapshot.vertices[3 * vertex + 1]),
@@ -658,15 +649,28 @@ void exact_selected_cells_and_remote_evidence() {
   phx_mc_power_cells* handle = nullptr;
   int64_t failed_coordinate = -1, failed_component = -1;
   phx_mc_restricted_power_cells_exact_request request{
-      .original_site_count = 2, .original_sites = sites, .original_weights = weights,
-      .image_count = 2, .image_site_owners = owners, .image_coordinate_offsets = coordinates,
-      .component_count = 6, .image_coordinate_components = sites,
-      .neighbor_offsets = neighbor_offsets, .neighbors = neighbors, .split_sites = split_sites,
-      .point_count = 8, .points = domain.points.data(), .tet_count = 6,
-      .tets = domain.tets.data(), .tet_regions = domain.regions.data(),
-      .tet_face_facets = domain.facets.data(), .result = &handle,
-      .failed_image_coordinate = &failed_coordinate, .failed_component = &failed_component,
-      .selected_site_count = -1, .selected_sites = nullptr,
+      .original_site_count = 2,
+      .original_sites = sites,
+      .original_weights = weights,
+      .image_count = 2,
+      .image_site_owners = owners,
+      .image_coordinate_offsets = coordinates,
+      .component_count = 6,
+      .image_coordinate_components = sites,
+      .neighbor_offsets = neighbor_offsets,
+      .neighbors = neighbors,
+      .split_sites = split_sites,
+      .point_count = 8,
+      .points = domain.points.data(),
+      .tet_count = 6,
+      .tets = domain.tets.data(),
+      .tet_regions = domain.regions.data(),
+      .tet_face_facets = domain.facets.data(),
+      .result = &handle,
+      .failed_image_coordinate = &failed_coordinate,
+      .failed_component = &failed_component,
+      .selected_site_count = -1,
+      .selected_sites = nullptr,
   };
   const auto run = [&]() {
     handle = nullptr;
@@ -713,10 +717,9 @@ void exact_selected_cells_and_remote_evidence() {
     for (int64_t vertex = 0; vertex < local.sizes[0]; ++vertex) {
       bool matched = false;
       for (int64_t other = 0; other < full.sizes[0]; ++other)
-        matched = matched ||
-            (local.vertices[3 * vertex] == full.vertices[3 * other] &&
-             local.vertices[3 * vertex + 1] == full.vertices[3 * other + 1] &&
-             local.vertices[3 * vertex + 2] == full.vertices[3 * other + 2]);
+        matched = matched || (local.vertices[3 * vertex] == full.vertices[3 * other] &&
+                              local.vertices[3 * vertex + 1] == full.vertices[3 * other + 1] &&
+                              local.vertices[3 * vertex + 2] == full.vertices[3 * other + 2]);
       PHX_CHECK(matched);
     }
     for (int64_t piece = 0; piece < local.sizes[4]; ++piece) {
@@ -724,12 +727,12 @@ void exact_selected_cells_and_remote_evidence() {
       bool matched = false;
       for (int64_t other = 0; other < full.sizes[4]; ++other) {
         if (full.piece_sites[other] != selected ||
-            full.piece_tets[other] != local.piece_tets[piece]) continue;
+            full.piece_tets[other] != local.piece_tets[piece])
+          continue;
         matched = true;
         PHX_CHECK(local.piece_volumes[piece] == full.piece_volumes[other]);
         for (int axis = 0; axis < 3; ++axis)
-          PHX_CHECK(local.piece_moments[3 * piece + axis] ==
-                    full.piece_moments[3 * other + axis]);
+          PHX_CHECK(local.piece_moments[3 * piece + axis] == full.piece_moments[3 * other + axis]);
       }
       PHX_CHECK(matched);
     }
@@ -742,9 +745,8 @@ void exact_selected_cells_and_remote_evidence() {
         PHX_CHECK(local.remote_sites[face] == 1 - selected);
         bool found_piece = false;
         for (int64_t piece = 0; piece < full.sizes[4]; ++piece)
-          found_piece = found_piece ||
-              (full.piece_sites[piece] == local.remote_sites[face] &&
-               full.piece_tets[piece] == local.remote_tets[face]);
+          found_piece = found_piece || (full.piece_sites[piece] == local.remote_sites[face] &&
+                                        full.piece_tets[piece] == local.remote_tets[face]);
         PHX_CHECK(found_piece);
       } else if (local.face_cells[2 * face + 1] < 0) {
         saw_exterior = true;
@@ -789,15 +791,28 @@ void selected_bisector_on_constrained_carrier() {
   phx_mc_power_cells* handle = nullptr;
   int64_t failed_coordinate = -1, failed_component = -1;
   phx_mc_restricted_power_cells_exact_request request{
-      .original_site_count = 2, .original_sites = sites, .original_weights = weights,
-      .image_count = 2, .image_site_owners = owners, .image_coordinate_offsets = coordinates,
-      .component_count = 6, .image_coordinate_components = sites,
-      .neighbor_offsets = neighbor_offsets, .neighbors = neighbors, .split_sites = split_sites,
-      .point_count = 12, .points = domain.points.data(), .tet_count = 12,
-      .tets = domain.tets.data(), .tet_regions = domain.regions.data(),
-      .tet_face_facets = domain.facets.data(), .result = &handle,
-      .failed_image_coordinate = &failed_coordinate, .failed_component = &failed_component,
-      .selected_site_count = 1, .selected_sites = nullptr,
+      .original_site_count = 2,
+      .original_sites = sites,
+      .original_weights = weights,
+      .image_count = 2,
+      .image_site_owners = owners,
+      .image_coordinate_offsets = coordinates,
+      .component_count = 6,
+      .image_coordinate_components = sites,
+      .neighbor_offsets = neighbor_offsets,
+      .neighbors = neighbors,
+      .split_sites = split_sites,
+      .point_count = 12,
+      .points = domain.points.data(),
+      .tet_count = 12,
+      .tets = domain.tets.data(),
+      .tet_regions = domain.regions.data(),
+      .tet_face_facets = domain.facets.data(),
+      .result = &handle,
+      .failed_image_coordinate = &failed_coordinate,
+      .failed_component = &failed_component,
+      .selected_site_count = 1,
+      .selected_sites = nullptr,
   };
   for (int32_t selected = 0; selected < 2; ++selected) {
     request.selected_sites = &selected;
@@ -854,22 +869,42 @@ void floating_point_hazards() {
   phx_mc_power_cells* handle = nullptr;
   int64_t failed_coordinate = -2, failed_component = -2;
   const phx_mc_restricted_power_cells_request request{
-      .site_count = 2, .sites = sites.data(), .weights = weights.data(),
-      .neighbor_offsets = neighbor_offsets, .neighbors = neighbors, .split_sites = split_sites,
-      .point_count = 8, .points = domain.points.data(), .tet_count = 6,
-      .tets = domain.tets.data(), .tet_regions = domain.regions.data(),
-      .tet_face_facets = domain.facets.data(), .result = &handle,
+      .site_count = 2,
+      .sites = sites.data(),
+      .weights = weights.data(),
+      .neighbor_offsets = neighbor_offsets,
+      .neighbors = neighbors,
+      .split_sites = split_sites,
+      .point_count = 8,
+      .points = domain.points.data(),
+      .tet_count = 6,
+      .tets = domain.tets.data(),
+      .tet_regions = domain.regions.data(),
+      .tet_face_facets = domain.facets.data(),
+      .result = &handle,
   };
   const phx_mc_restricted_power_cells_exact_request exact_request{
-      .original_site_count = 2, .original_sites = sites.data(),
-      .original_weights = weights.data(), .image_count = 2, .image_site_owners = owners,
-      .image_coordinate_offsets = coordinates, .component_count = 6,
-      .image_coordinate_components = sites.data(), .neighbor_offsets = neighbor_offsets,
-      .neighbors = neighbors, .split_sites = split_sites, .point_count = 8,
-      .points = domain.points.data(), .tet_count = 6, .tets = domain.tets.data(),
-      .tet_regions = domain.regions.data(), .tet_face_facets = domain.facets.data(),
-      .result = &handle, .failed_image_coordinate = &failed_coordinate,
-      .failed_component = &failed_component, .selected_site_count = -1,
+      .original_site_count = 2,
+      .original_sites = sites.data(),
+      .original_weights = weights.data(),
+      .image_count = 2,
+      .image_site_owners = owners,
+      .image_coordinate_offsets = coordinates,
+      .component_count = 6,
+      .image_coordinate_components = sites.data(),
+      .neighbor_offsets = neighbor_offsets,
+      .neighbors = neighbors,
+      .split_sites = split_sites,
+      .point_count = 8,
+      .points = domain.points.data(),
+      .tet_count = 6,
+      .tets = domain.tets.data(),
+      .tet_regions = domain.regions.data(),
+      .tet_face_facets = domain.facets.data(),
+      .result = &handle,
+      .failed_image_coordinate = &failed_coordinate,
+      .failed_component = &failed_component,
+      .selected_site_count = -1,
       .selected_sites = nullptr,
   };
   const auto run = [&](bool exact) {

@@ -25,56 +25,48 @@
 
 extern "C" {
 
-__attribute__((weak_import)) CFDictionaryRef IOReportCopyAllChannels(
-    uint64_t a, uint64_t b);
+__attribute__((weak_import)) CFDictionaryRef IOReportCopyAllChannels(uint64_t a, uint64_t b);
 
-__attribute__((weak_import)) CFDictionaryRef IOReportCopyChannelsInGroup(
-    CFStringRef group, CFStringRef subgroup, uint64_t a, uint64_t b, uint64_t c);
+__attribute__((weak_import)) CFDictionaryRef IOReportCopyChannelsInGroup(CFStringRef group,
+                                                                         CFStringRef subgroup,
+                                                                         uint64_t a, uint64_t b,
+                                                                         uint64_t c);
 
-__attribute__((weak_import)) void IOReportMergeChannels(
-    CFMutableDictionaryRef dst, CFDictionaryRef src, CFTypeRef unused);
+__attribute__((weak_import)) void IOReportMergeChannels(CFMutableDictionaryRef dst,
+                                                        CFDictionaryRef src, CFTypeRef unused);
 
 __attribute__((weak_import)) CFTypeRef IOReportCreateSubscription(
     CFAllocatorRef allocator, CFMutableDictionaryRef desired_channels,
-    CFMutableDictionaryRef* subscribed_channels, uint64_t channel_id,
-    CFTypeRef unused);
+    CFMutableDictionaryRef* subscribed_channels, uint64_t channel_id, CFTypeRef unused);
 
 __attribute__((weak_import)) CFDictionaryRef IOReportCreateSamples(
-    CFTypeRef subscription, CFMutableDictionaryRef subscribed_channels,
-    CFTypeRef unused);
+    CFTypeRef subscription, CFMutableDictionaryRef subscribed_channels, CFTypeRef unused);
 
 __attribute__((weak_import)) CFDictionaryRef IOReportCreateSamplesDelta(
-    CFDictionaryRef before_samples, CFDictionaryRef after_samples,
-    CFTypeRef unused);
+    CFDictionaryRef before_samples, CFDictionaryRef after_samples, CFTypeRef unused);
 
-__attribute__((weak_import)) CFStringRef IOReportChannelGetGroup(
-    CFDictionaryRef channel);
+__attribute__((weak_import)) CFStringRef IOReportChannelGetGroup(CFDictionaryRef channel);
 
-__attribute__((weak_import)) CFStringRef IOReportChannelGetSubGroup(
-    CFDictionaryRef channel);
+__attribute__((weak_import)) CFStringRef IOReportChannelGetSubGroup(CFDictionaryRef channel);
 
-__attribute__((weak_import)) CFStringRef IOReportChannelGetChannelName(
-    CFDictionaryRef channel);
+__attribute__((weak_import)) CFStringRef IOReportChannelGetChannelName(CFDictionaryRef channel);
 
-__attribute__((weak_import)) CFStringRef IOReportChannelGetUnitLabel(
-    CFDictionaryRef channel);
+__attribute__((weak_import)) CFStringRef IOReportChannelGetUnitLabel(CFDictionaryRef channel);
 
-__attribute__((weak_import)) uint8_t IOReportChannelGetFormat(
-    CFDictionaryRef channel);
+__attribute__((weak_import)) uint8_t IOReportChannelGetFormat(CFDictionaryRef channel);
 
-__attribute__((weak_import)) int64_t IOReportSimpleGetIntegerValue(
-    CFDictionaryRef channel, int32_t index);
+__attribute__((weak_import)) int64_t IOReportSimpleGetIntegerValue(CFDictionaryRef channel,
+                                                                   int32_t index);
 
-__attribute__((weak_import)) int32_t IOReportStateGetCount(
-    CFDictionaryRef channel);
+__attribute__((weak_import)) int32_t IOReportStateGetCount(CFDictionaryRef channel);
 
-__attribute__((weak_import)) CFStringRef IOReportStateGetNameForIndex(
-    CFDictionaryRef channel, int32_t index);
+__attribute__((weak_import)) CFStringRef IOReportStateGetNameForIndex(CFDictionaryRef channel,
+                                                                      int32_t index);
 
 // Exported by macOS libIOReport; returns state residency duration in ticks
 // (24 MHz ticks on Apple Silicon GPU Performance States).
-__attribute__((weak_import)) int64_t IOReportStateGetResidency(
-    CFDictionaryRef channel, int32_t index);
+__attribute__((weak_import)) int64_t IOReportStateGetResidency(CFDictionaryRef channel,
+                                                               int32_t index);
 
 }  // extern "C"
 
@@ -126,20 +118,13 @@ class CFRef {
 };
 
 bool ioreport_symbols_available() noexcept {
-  return (&IOReportCopyAllChannels != nullptr) &&
-         (&IOReportCopyChannelsInGroup != nullptr) &&
-         (&IOReportMergeChannels != nullptr) &&
-         (&IOReportCreateSubscription != nullptr) &&
-         (&IOReportCreateSamples != nullptr) &&
-         (&IOReportCreateSamplesDelta != nullptr) &&
-         (&IOReportChannelGetGroup != nullptr) &&
-         (&IOReportChannelGetSubGroup != nullptr) &&
-         (&IOReportChannelGetChannelName != nullptr) &&
-         (&IOReportChannelGetUnitLabel != nullptr) &&
-         (&IOReportChannelGetFormat != nullptr) &&
-         (&IOReportSimpleGetIntegerValue != nullptr) &&
-         (&IOReportStateGetCount != nullptr) &&
-         (&IOReportStateGetNameForIndex != nullptr) &&
+  return (&IOReportCopyAllChannels != nullptr) && (&IOReportCopyChannelsInGroup != nullptr) &&
+         (&IOReportMergeChannels != nullptr) && (&IOReportCreateSubscription != nullptr) &&
+         (&IOReportCreateSamples != nullptr) && (&IOReportCreateSamplesDelta != nullptr) &&
+         (&IOReportChannelGetGroup != nullptr) && (&IOReportChannelGetSubGroup != nullptr) &&
+         (&IOReportChannelGetChannelName != nullptr) && (&IOReportChannelGetUnitLabel != nullptr) &&
+         (&IOReportChannelGetFormat != nullptr) && (&IOReportSimpleGetIntegerValue != nullptr) &&
+         (&IOReportStateGetCount != nullptr) && (&IOReportStateGetNameForIndex != nullptr) &&
          (&IOReportStateGetResidency != nullptr);
 }
 
@@ -157,8 +142,7 @@ std::string cf_string_to_std(CFStringRef value) {
     return std::string(direct);
   }
   const CFIndex length = CFStringGetLength(value);
-  const CFIndex max_bytes =
-      CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
+  const CFIndex max_bytes = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
   if (max_bytes <= 1) {
     return "";
   }
@@ -229,8 +213,8 @@ bool is_target_group(std::string_view group) noexcept {
   return false;
 }
 
-bool is_meter_channel(std::string_view group, std::string_view subgroup,
-                      std::string_view name, std::string_view unit) noexcept {
+bool is_meter_channel(std::string_view group, std::string_view subgroup, std::string_view name,
+                      std::string_view unit) noexcept {
   if (group == "Energy Model") {
     return contains(name, "GPU") || contains(name, "DRAM") || contains(name, "DCS") ||
            contains(name, "AMCC");
@@ -247,8 +231,8 @@ bool is_meter_channel(std::string_view group, std::string_view subgroup,
     if (!matches_name) {
       return false;
     }
-    return unit == "B" || unit == "KB" || unit == "KiB" || unit == "MB" ||
-           unit == "MiB" || unit == "GB" || unit == "GiB";
+    return unit == "B" || unit == "KB" || unit == "KiB" || unit == "MB" || unit == "MiB" ||
+           unit == "GB" || unit == "GiB";
   }
   return false;
 }
@@ -299,8 +283,7 @@ CFRef<CFMutableDictionaryRef> copy_channels_for_mode(bool meter_mode) {
     if (spec.preferred_subgroup != nullptr) {
       CFRef<CFStringRef> subgroup_cf = make_cf_string(spec.preferred_subgroup);
       if (subgroup_cf) {
-        group_dict.reset(
-            IOReportCopyChannelsInGroup(group_cf.get(), subgroup_cf.get(), 0, 0, 0));
+        group_dict.reset(IOReportCopyChannelsInGroup(group_cf.get(), subgroup_cf.get(), 0, 0, 0));
       }
     }
     if (!group_dict) {
@@ -408,17 +391,16 @@ std::vector<ChannelRecord> collect_records(CFDictionaryRef sample, bool meter_mo
     }
     records.push_back(std::move(rec));
   }
-  std::stable_sort(
-      records.begin(), records.end(),
-      [](const ChannelRecord& lhs, const ChannelRecord& rhs) {
-        return std::tie(lhs.group, lhs.subgroup, lhs.name, lhs.format, lhs.unit) <
-               std::tie(rhs.group, rhs.subgroup, rhs.name, rhs.format, rhs.unit);
-      });
+  std::stable_sort(records.begin(), records.end(),
+                   [](const ChannelRecord& lhs, const ChannelRecord& rhs) {
+                     return std::tie(lhs.group, lhs.subgroup, lhs.name, lhs.format, lhs.unit) <
+                            std::tie(rhs.group, rhs.subgroup, rhs.name, rhs.format, rhs.unit);
+                   });
   return records;
 }
 
-std::string serialize_records(const std::vector<ChannelRecord>& records,
-                              bool include_elapsed, double elapsed_seconds) {
+std::string serialize_records(const std::vector<ChannelRecord>& records, bool include_elapsed,
+                              double elapsed_seconds) {
   std::ostringstream out;
   out << "{\"available\": true, \"scope\": " << json_escape(kScopeValue)
       << ", \"not_process_isolated\": true";
@@ -439,8 +421,7 @@ std::string serialize_records(const std::vector<ChannelRecord>& records,
     }
     out << "{\"group\": " << json_escape(rec.group)
         << ", \"subgroup\": " << json_escape(rec.subgroup)
-        << ", \"name\": " << json_escape(rec.name)
-        << ", \"format\": " << rec.format
+        << ", \"name\": " << json_escape(rec.name) << ", \"format\": " << rec.format
         << ", \"unit\": " << json_escape(rec.unit);
     if (rec.has_value) {
       out << ", \"value\": " << rec.value;
@@ -450,8 +431,7 @@ std::string serialize_records(const std::vector<ChannelRecord>& records,
         if (state_idx > 0) {
           out << ", ";
         }
-        out << json_escape(rec.states[state_idx].first) << ": "
-            << rec.states[state_idx].second;
+        out << json_escape(rec.states[state_idx].first) << ": " << rec.states[state_idx].second;
       }
       out << "}";
     }
@@ -465,8 +445,7 @@ std::string serialize_unavailable(std::string_view reason, bool include_elapsed,
                                   double elapsed_seconds) {
   std::ostringstream out;
   out << "{\"available\": false, \"unavailable_reason\": " << json_escape(reason)
-      << ", \"scope\": " << json_escape(kScopeValue)
-      << ", \"not_process_isolated\": true";
+      << ", \"scope\": " << json_escape(kScopeValue) << ", \"not_process_isolated\": true";
   if (include_elapsed) {
     char elapsed_buf[64];
     if (std::isfinite(elapsed_seconds)) {
@@ -482,8 +461,7 @@ std::string serialize_unavailable(std::string_view reason, bool include_elapsed,
 
 int run_list_channels() {
   if (!ioreport_symbols_available()) {
-    std::cout << serialize_unavailable(
-                     "libIOReport symbols unavailable on this host", false, 0.0)
+    std::cout << serialize_unavailable("libIOReport symbols unavailable on this host", false, 0.0)
               << '\n';
     std::cout.flush();
     return 0;
@@ -491,18 +469,16 @@ int run_list_channels() {
   SubscriptionHandle handle = create_subscription(false);
   if (!handle.subscription || !handle.subscribed_channels) {
     std::cout << serialize_unavailable(
-                     "IOReport subscription returned no target channels on this host",
-                     false, 0.0)
+                     "IOReport subscription returned no target channels on this host", false, 0.0)
               << '\n';
     std::cout.flush();
     return 0;
   }
   CFRef<CFDictionaryRef> sample(
-      IOReportCreateSamples(handle.subscription.get(), handle.subscribed_channels.get(),
-                            nullptr));
+      IOReportCreateSamples(handle.subscription.get(), handle.subscribed_channels.get(), nullptr));
   if (!sample) {
-    std::cout << serialize_unavailable(
-                     "IOReportCreateSamples returned null on this host", false, 0.0)
+    std::cout << serialize_unavailable("IOReportCreateSamples returned null on this host", false,
+                                       0.0)
               << '\n';
     std::cout.flush();
     return 0;
@@ -522,8 +498,7 @@ int run_meter() {
   } else {
     handle = create_subscription(true);
     if (!handle.subscription || !handle.subscribed_channels) {
-      unavailable_reason =
-          "IOReport subscription returned no target channels on this host";
+      unavailable_reason = "IOReport subscription returned no target channels on this host";
     }
   }
 
@@ -540,8 +515,8 @@ int run_meter() {
       start_time = std::chrono::steady_clock::now();
       started = true;
       if (unavailable_reason.empty()) {
-        before_sample.reset(IOReportCreateSamples(
-            handle.subscription.get(), handle.subscribed_channels.get(), nullptr));
+        before_sample.reset(IOReportCreateSamples(handle.subscription.get(),
+                                                  handle.subscribed_channels.get(), nullptr));
       } else {
         before_sample.reset();
       }
@@ -552,37 +527,30 @@ int run_meter() {
       const double elapsed_seconds =
           started ? std::chrono::duration<double>(stop_time - start_time).count() : 0.0;
       if (!started) {
-        std::cout << serialize_unavailable("STOP received without preceding START",
-                                           true, 0.0)
+        std::cout << serialize_unavailable("STOP received without preceding START", true, 0.0)
                   << '\n';
       } else if (!unavailable_reason.empty()) {
-        std::cout << serialize_unavailable(unavailable_reason, true, elapsed_seconds)
-                  << '\n';
+        std::cout << serialize_unavailable(unavailable_reason, true, elapsed_seconds) << '\n';
       } else if (!before_sample) {
-        std::cout << serialize_unavailable(
-                         "IOReportCreateSamples returned null at START", true,
-                         elapsed_seconds)
+        std::cout << serialize_unavailable("IOReportCreateSamples returned null at START", true,
+                                           elapsed_seconds)
                   << '\n';
       } else {
         CFRef<CFDictionaryRef> after_sample(IOReportCreateSamples(
             handle.subscription.get(), handle.subscribed_channels.get(), nullptr));
         if (!after_sample) {
-          std::cout << serialize_unavailable(
-                           "IOReportCreateSamples returned null at STOP", true,
-                           elapsed_seconds)
+          std::cout << serialize_unavailable("IOReportCreateSamples returned null at STOP", true,
+                                             elapsed_seconds)
                     << '\n';
         } else {
           CFRef<CFDictionaryRef> delta(
-              IOReportCreateSamplesDelta(before_sample.get(), after_sample.get(),
-                                         nullptr));
+              IOReportCreateSamplesDelta(before_sample.get(), after_sample.get(), nullptr));
           if (!delta) {
-            std::cout << serialize_unavailable(
-                             "IOReportCreateSamplesDelta returned null", true,
-                             elapsed_seconds)
+            std::cout << serialize_unavailable("IOReportCreateSamplesDelta returned null", true,
+                                               elapsed_seconds)
                       << '\n';
           } else {
-            const std::vector<ChannelRecord> records =
-                collect_records(delta.get(), true);
+            const std::vector<ChannelRecord> records = collect_records(delta.get(), true);
             std::cout << serialize_records(records, true, elapsed_seconds) << '\n';
           }
         }

@@ -124,8 +124,8 @@ std::array<double, 4> cubic_bezier_from_samples(double y0, double y1, double y2,
   // B(1)   = c3
   const double c0 = y0;
   const double c3 = y3;
-  const double r1 = 27.0 * y1 - 8.0 * c0 - c3;   // = 12 c1 + 6 c2
-  const double r2 = 27.0 * y2 - c0 - 8.0 * c3;   // = 6 c1 + 12 c2
+  const double r1 = 27.0 * y1 - 8.0 * c0 - c3;  // = 12 c1 + 6 c2
+  const double r2 = 27.0 * y2 - c0 - 8.0 * c3;  // = 6 c1 + 12 c2
   const double c1 = (2.0 * r1 - r2) / 18.0;
   const double c2 = (2.0 * r2 - r1) / 18.0;
   return {c0, c1, c2, c3};
@@ -165,8 +165,7 @@ struct ModelBuilder {
   int32_t add_cylinder(double ox, double oy, double oz, double e1x, double e1y, double e1z,
                        double e2x, double e2y, double e2z, double ax, double ay, double az,
                        double radius) {
-    return add_template("cylinder",
-                        {ox, oy, oz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, radius});
+    return add_template("cylinder", {ox, oy, oz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, radius});
   }
 
   int32_t add_line3(double ox, double oy, double oz, double dx, double dy, double dz) {
@@ -198,7 +197,8 @@ struct ModelBuilder {
         r.push_back(ctrl[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)]);
       }
     }
-    for (int i = 0; i < 4; ++i) r.push_back(1.0);
+    for (int i = 0; i < 4; ++i)
+      r.push_back(1.0);
     return add_raw(PHX_MC_CAD_NODE_BSPLINE_CURVE, {3, 4, 3}, r);
   }
 
@@ -213,7 +213,8 @@ struct ModelBuilder {
       for (int j = 0; j < 4; ++j) {
         const double v = v0 + (v1 - v0) * (static_cast<double>(j) / 3.0);
         const auto p = fn(u, v);
-        for (int c = 0; c < 3; ++c) grid[i][j][c] = p[static_cast<std::size_t>(c)];
+        for (int c = 0; c < 3; ++c)
+          grid[i][j][c] = p[static_cast<std::size_t>(c)];
       }
     }
     // Transform along v first, then along u.
@@ -222,23 +223,27 @@ struct ModelBuilder {
       for (int c = 0; c < 3; ++c) {
         const auto cv =
             cubic_bezier_from_samples(grid[i][0][c], grid[i][1][c], grid[i][2][c], grid[i][3][c]);
-        for (int j = 0; j < 4; ++j) tmp[i][j][c] = cv[static_cast<std::size_t>(j)];
+        for (int j = 0; j < 4; ++j)
+          tmp[i][j][c] = cv[static_cast<std::size_t>(j)];
       }
     }
     for (int j = 0; j < 4; ++j) {
       for (int c = 0; c < 3; ++c) {
         const auto cu =
             cubic_bezier_from_samples(tmp[0][j][c], tmp[1][j][c], tmp[2][j][c], tmp[3][j][c]);
-        for (int i = 0; i < 4; ++i) ctrl[i][j][c] = cu[static_cast<std::size_t>(i)];
+        for (int i = 0; i < 4; ++i)
+          ctrl[i][j][c] = cu[static_cast<std::size_t>(i)];
       }
     }
     std::vector<double> r = {u0, u0, u0, u0, u1, u1, u1, u1, v0, v0, v0, v0, v1, v1, v1, v1};
     for (int i = 0; i < 4; ++i) {
       for (int j = 0; j < 4; ++j) {
-        for (int c = 0; c < 3; ++c) r.push_back(ctrl[i][j][c]);
+        for (int c = 0; c < 3; ++c)
+          r.push_back(ctrl[i][j][c]);
       }
     }
-    for (int k = 0; k < 16; ++k) r.push_back(1.0);
+    for (int k = 0; k < 16; ++k)
+      r.push_back(1.0);
     return add_raw(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {3, 3, 4, 4}, r);
   }
 
@@ -281,7 +286,8 @@ double measure_g2_curvature_mismatch(const CadGeometry& geom, int32_t surf_node,
   double rn[3];
   cross3(rjet + 3, rjet + 6, rn);
   PHX_CHECK(normalize3(rn, rn));
-  for (int c = 0; c < 3; ++c) rn[c] *= ribbon_orient;
+  for (int c = 0; c < 3; ++c)
+    rn[c] *= ribbon_orient;
   const double ru2 = dot3(rjet + 3, rjet + 3);
   const double k_rib = dot3(rjet + 9, rn) / ru2;
 
@@ -413,7 +419,8 @@ void test_plane_to_plane_constant_g1() {
     double j_cad[18], j_eval[18];
     PHX_CHECK(geom2.jets(patch_node, uv_test, 2, j_cad, ws));
     PHX_CHECK(evaluate_blend_surface(res.ribbon, uv_test[0], uv_test[1], 2, j_eval));
-    for (int k = 0; k < 18; ++k) PHX_CHECK_NEAR(j_cad[k], j_eval[k], 1e-13);
+    for (int k = 0; k < 18; ++k)
+      PHX_CHECK_NEAR(j_cad[k], j_eval[k], 1e-13);
   }
 
   // Verify standalone solve_rolling_ball_station and seed-only guide (edge_node < 0).
@@ -445,8 +452,7 @@ void test_plane_to_cylinder_g1_and_g2() {
   const int32_t cyl =
       mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
   const int32_t plane_xy = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
-  const int32_t edge_arc =
-      mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
+  const int32_t edge_arc = mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
 
   CadGeometry geom;
   PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
@@ -524,10 +530,10 @@ void test_plane_to_cylinder_g1_and_g2() {
     PHX_CHECK(surface_differential(sjet, sd));
     const double orient = (dot3(rn, sd.normal) >= 0.0) ? 1.0 : -1.0;
     for (double v : {0.1, 0.35, 0.5, 0.72, 0.9}) {
-      PHX_CHECK(measure_g2_curvature_mismatch(geom, cyl, 1, res.ribbon, res.rail1, 0.0, orient,
+      PHX_CHECK(measure_g2_curvature_mismatch(geom, cyl, 1, res.ribbon, res.rail1, 0.0, orient, v) <
+                1e-5);
+      PHX_CHECK(measure_g2_curvature_mismatch(geom, plane_xy, 1, res.ribbon, res.rail2, 1.0, orient,
                                               v) < 1e-5);
-      PHX_CHECK(measure_g2_curvature_mismatch(geom, plane_xy, 1, res.ribbon, res.rail2, 1.0,
-                                              orient, v) < 1e-5);
     }
   }
 }
@@ -544,9 +550,8 @@ void test_nurbs_to_plane_g1_g2_and_variable_radius() {
         return {u, y, v};
       });
   const int32_t plane_z0 = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
-  const int32_t edge = mb.add_cubic_bspline_curve3(0.0, 1.0, [](double t) -> std::array<double, 3> {
-    return {t, 0.12 * t * (1.0 - t), 0.0};
-  });
+  const int32_t edge = mb.add_cubic_bspline_curve3(
+      0.0, 1.0, [](double t) -> std::array<double, 3> { return {t, 0.12 * t * (1.0 - t), 0.0}; });
 
   CadGeometry geom;
   PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
@@ -737,7 +742,8 @@ void test_nurbs_to_nurbs_freeform() {
     PHX_CHECK(res.non_self_intersection_certified);
     PHX_CHECK(res.certified_position_bound < 1e-6);
     PHX_CHECK(res.certified_g1_angle_bound < 1e-4);
-    for (const auto& smp : res.samples) PHX_CHECK(smp.krawczyk_certified);
+    for (const auto& smp : res.samples)
+      PHX_CHECK(smp.krawczyk_certified);
     if (prof == BlendProfileKind::kQuinticG2) {
       PHX_CHECK(res.certified_g2_curvature_bound < 1e-3);
     }
@@ -749,8 +755,7 @@ void test_chamfers_on_cylinder_plane_edge() {
   const int32_t cyl =
       mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
   const int32_t plane_xy = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
-  const int32_t edge_arc =
-      mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
+  const int32_t edge_arc = mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
 
   CadGeometry geom;
   PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
@@ -825,8 +830,7 @@ void test_curvature_limit_refusal() {
   const int32_t cyl =
       mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, r_cyl);
   const int32_t plane_xy = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
-  const int32_t edge_arc =
-      mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, r_cyl);
+  const int32_t edge_arc = mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, r_cyl);
 
   CadGeometry geom;
   PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
@@ -909,9 +913,8 @@ void test_parallel_worker_invariance() {
         return {u, y, v};
       });
   const int32_t plane_z0 = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
-  const int32_t edge = mb.add_cubic_bspline_curve3(0.0, 1.0, [](double t) -> std::array<double, 3> {
-    return {t, 0.12 * t * (1.0 - t), 0.0};
-  });
+  const int32_t edge = mb.add_cubic_bspline_curve3(
+      0.0, 1.0, [](double t) -> std::array<double, 3> { return {t, 0.12 * t * (1.0 - t), 0.0}; });
 
   CadGeometry geom;
   PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
@@ -959,8 +962,9 @@ void test_edge_case_regressions() {
       0.0, 1.0, 0.0, 1.0, [](double u, double v) -> std::array<double, 3> { return {u, 0.0, v}; });
   const int32_t plane_z0 = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
   const int32_t edge_x = mb.add_line3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-  // Clamped B-spline plane starting at v = 0.200000001 (true rolling-ball contact for R=0.20 is v=0.20,
-  // strictly outside the spline knot domain -> Krawczyk MUST NOT falsely certify via kContracted!).
+  // Clamped B-spline plane starting at v = 0.200000001 (true rolling-ball contact for R=0.20 is
+  // v=0.20, strictly outside the spline knot domain -> Krawczyk MUST NOT falsely certify via
+  // kContracted!).
   const int32_t bsp_wall = mb.add_bicubic_bspline_surface(
       -0.2, 1.2, 0.200000001, 1.2,
       [](double u, double v) -> std::array<double, 3> { return {u, 0.0, v}; });
@@ -968,8 +972,8 @@ void test_edge_case_regressions() {
   // vertical wall folds sharply at u = 0.5 along the blend rail path.
   int32_t bsp_creased = -1;
   {
-    std::vector<double> data = {0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0,
-                                0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0};
+    std::vector<double> data = {0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0,
+                                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0};
     const double u_x[7] = {0.0, 1.0 / 6.0, 1.0 / 3.0, 0.5, 2.0 / 3.0, 5.0 / 6.0, 1.0};
     const double u_y[7] = {0.0, 0.0, 0.0, 0.0, 0.08, 0.16, 0.24};
     for (int i = 0; i < 7; ++i) {
@@ -1043,9 +1047,8 @@ void test_edge_case_regressions() {
     opts.sign1 = -1;
     opts.sign2 = 1;
     BlendRibbonSample sample{};
-    const BlendStatus st = solve_rolling_ball_station(geom, bsp_wall, plane_z0, guide, opts, 0.5,
-                                                      nullptr, nullptr, nullptr, nullptr, 0,
-                                                      sample);
+    const BlendStatus st = solve_rolling_ball_station(
+        geom, bsp_wall, plane_z0, guide, opts, 0.5, nullptr, nullptr, nullptr, nullptr, 0, sample);
     PHX_CHECK(st != BlendStatus::kCertified || !sample.krawczyk_certified);
   }
 
@@ -1083,8 +1086,10 @@ void test_edge_case_regressions() {
     req.surf2 = plane_z0;
     req.edge_node = edge_x;
     req.edge_t0 = 0.1, req.edge_t1 = 0.9;
-    req.domain1_lo[0] = 0.0, req.domain1_hi[0] = 1.0, req.domain1_lo[1] = 0.0, req.domain1_hi[1] = 1.0;
-    req.domain2_lo[0] = -1.0, req.domain2_hi[0] = 2.0, req.domain2_lo[1] = -1.0, req.domain2_hi[1] = 2.0;
+    req.domain1_lo[0] = 0.0, req.domain1_hi[0] = 1.0, req.domain1_lo[1] = 0.0,
+    req.domain1_hi[1] = 1.0;
+    req.domain2_lo[0] = -1.0, req.domain2_hi[0] = 2.0, req.domain2_lo[1] = -1.0,
+    req.domain2_hi[1] = 2.0;
     req.r0 = 0.2;
     req.position_tolerance = std::numeric_limits<double>::quiet_NaN();
     phx_mc_cad_blend_result* handle = nullptr;
@@ -1130,8 +1135,7 @@ void test_edge_case_regressions() {
     }
     r_top.insert(r_top.end(), 20, 1.0);
     const int32_t raw_top = mb_b.add_raw(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {3, 3, 4, 5}, r_top);
-    const std::vector<double> id_aff = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
-                                        0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+    const std::vector<double> id_aff = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
     const int32_t aff_top = mb_b.add_raw(PHX_MC_CAD_NODE_AFFINE, {raw_top, 3}, id_aff);
     const int32_t raw_right = mb_b.add_plane(2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
     const int32_t aff_right = mb_b.add_raw(PHX_MC_CAD_NODE_AFFINE, {raw_right, 3}, id_aff);
@@ -1155,9 +1159,8 @@ void test_edge_case_regressions() {
     guide.domain2_lo[0] = -0.1, guide.domain2_lo[1] = -0.1;
     guide.domain2_hi[0] = 3.1, guide.domain2_hi[1] = 4.6;
 
-    for (BlendProfileKind prof :
-         {BlendProfileKind::kCircularG1, BlendProfileKind::kQuinticG2,
-          BlendProfileKind::kChamferTwoDistance}) {
+    for (BlendProfileKind prof : {BlendProfileKind::kCircularG1, BlendProfileKind::kQuinticG2,
+                                  BlendProfileKind::kChamferTwoDistance}) {
       BlendOptions opts;
       opts.profile = prof;
       opts.radius_law.kind = RadiusLawKind::kConstant;
@@ -1168,8 +1171,7 @@ void test_edge_case_regressions() {
       opts.sign2 = -1;
       opts.position_tolerance = 1e-6;
       opts.angular_tolerance = 1e-4;
-      const BlendRibbonResult res =
-          trace_rolling_ball_ribbon(g_b, aff_top, aff_right, guide, opts);
+      const BlendRibbonResult res = trace_rolling_ball_ribbon(g_b, aff_top, aff_right, guide, opts);
       PHX_CHECK(res.status == BlendStatus::kCertified);
       PHX_CHECK(res.regularity_certified);
       PHX_CHECK(res.non_self_intersection_certified);
@@ -1184,12 +1186,14 @@ void test_edge_case_regressions() {
                                    const double c[3]) -> int32_t {
       double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
       const double l1 = std::sqrt(e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]);
-      for (int k = 0; k < 3; ++k) e1[k] /= l1;
+      for (int k = 0; k < 3; ++k)
+        e1[k] /= l1;
       const double ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
       double n[3] = {e1[1] * ac[2] - e1[2] * ac[1], e1[2] * ac[0] - e1[0] * ac[2],
                      e1[0] * ac[1] - e1[1] * ac[0]};
       const double ln = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-      for (int k = 0; k < 3; ++k) n[k] /= ln;
+      for (int k = 0; k < 3; ++k)
+        n[k] /= ln;
       const double e2[3] = {n[1] * e1[2] - n[2] * e1[1], n[2] * e1[0] - n[0] * e1[2],
                             n[0] * e1[1] - n[1] * e1[0]};
       return mb_pyr.add_plane(a[0], a[1], a[2], e1[0], e1[1], e1[2], e2[0], e2[1], e2[2]);

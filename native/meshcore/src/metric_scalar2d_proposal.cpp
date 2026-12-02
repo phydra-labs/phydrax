@@ -157,7 +157,8 @@ bool collect_edges_linear(std::size_t vertices, std::span<const Tri2> cells,
     ++degree[static_cast<std::size_t>(std::min(b, c)) + 1];
     ++degree[static_cast<std::size_t>(std::min(c, a)) + 1];
   }
-  for (std::size_t v = 1; v <= vertices; ++v) degree[v] += degree[v - 1];
+  for (std::size_t v = 1; v <= vertices; ++v)
+    degree[v] += degree[v - 1];
   std::vector<Row> targets(degree[vertices]);
   std::vector<std::uint32_t> cursor(degree.begin(), degree.end() - 1);
   for (const auto& [a, b, c] : cells) {
@@ -340,7 +341,8 @@ bool build_wall_sites(const ScalarField2D& field, int wall_id, std::vector<Point
     }
   }
   double total_mass = 0.0;
-  for (const auto& seg : segments) total_mass += seg.mass;
+  for (const auto& seg : segments)
+    total_mass += seg.mass;
   if (!positive_finite(total_mass) || total_mass > 65'536.5) return false;
   std::size_t n = std::max<std::size_t>(1, round_even(total_mass));
   if (total_mass / static_cast<double>(n) > 1.35) ++n;
@@ -387,9 +389,12 @@ bool seed_scalar_box_2d(const ScalarField2D& field, ScalarSites2D& sites) {
   std::size_t nx = raw_nx >= 256.0 ? 256 : std::clamp<std::size_t>(round_even(raw_nx), 1, 256);
   std::size_t ny = raw_ny >= 256.0 ? 256 : std::clamp<std::size_t>(round_even(raw_ny), 1, 256);
   while (nx * ny > 65'536) {
-    if (nx >= ny && nx > 1) nx = (nx + 1) / 2;
-    else if (ny > 1) ny = (ny + 1) / 2;
-    else break;
+    if (nx >= ny && nx > 1)
+      nx = (nx + 1) / 2;
+    else if (ny > 1)
+      ny = (ny + 1) / 2;
+    else
+      break;
   }
 
   const std::size_t v_init = (nx + 1) * (ny + 1);
@@ -399,14 +404,20 @@ bool seed_scalar_box_2d(const ScalarField2D& field, ScalarSites2D& sites) {
   std::vector<LogRate> rates(v_init);
   for (std::size_t j = 0; j <= ny; ++j) {
     const double ty = static_cast<double>(j) / static_cast<double>(ny);
-    const double y = j == 0 ? field.low[1] : (j == ny ? field.high[1] : std::lerp(field.low[1], field.high[1], ty));
+    const double y = j == 0
+                         ? field.low[1]
+                         : (j == ny ? field.high[1] : std::lerp(field.low[1], field.high[1], ty));
     for (std::size_t i = 0; i <= nx; ++i) {
       const double tx = static_cast<double>(i) / static_cast<double>(nx);
-      const double x = i == 0 ? field.low[0] : (i == nx ? field.high[0] : std::lerp(field.low[0], field.high[0], tx));
+      const double x = i == 0
+                           ? field.low[0]
+                           : (i == nx ? field.high[0] : std::lerp(field.low[0], field.high[0], tx));
       const std::size_t row = j * (nx + 1) + i;
       sites.points[row] = {x, y};
-      if (i > 0) sites.samples[row].cell = sites.samples[row - 1].cell;
-      else if (j > 0) sites.samples[row].cell = sites.samples[row - (nx + 1)].cell;
+      if (i > 0)
+        sites.samples[row].cell = sites.samples[row - 1].cell;
+      else if (j > 0)
+        sites.samples[row].cell = sites.samples[row - (nx + 1)].cell;
       if (!field.sample(sites.points[row], sites.samples[row])) return false;
       rates[row] = make_log_rate(sites.samples[row].log_rate);
       if (!positive_finite(rates[row].rate)) return false;
@@ -435,7 +446,8 @@ bool seed_scalar_box_2d(const ScalarField2D& field, ScalarSites2D& sites) {
   const double width = separation_width_2d(field, kSeedSeparation);
   if (!positive_finite(width)) return false;
   SeparationGrid2D grid(field.low, width, std::max<std::size_t>(v_init, 1024));
-  for (std::size_t v = 0; v < v_init; ++v) grid.insert(sites.points[v], static_cast<Row>(v));
+  for (std::size_t v = 0; v < v_init; ++v)
+    grid.insert(sites.points[v], static_cast<Row>(v));
 
   struct LongEdge {
     EdgeKey key;
@@ -457,7 +469,8 @@ bool seed_scalar_box_2d(const ScalarField2D& field, ScalarSites2D& sites) {
     // Collect long edges only from active triangles, deduplicating with a small KeyMap.
     proposals.clear();
     std::size_t active_count = 0;
-    for (std::uint8_t a : active) active_count += a;
+    for (std::uint8_t a : active)
+      active_count += a;
     if (active_count == 0) break;
     KeyMap seen_long(std::max<std::size_t>(active_count, 64));
     for (std::size_t c = 0; c < sites.cells.size(); ++c) {
@@ -466,9 +479,8 @@ bool seed_scalar_box_2d(const ScalarField2D& field, ScalarSites2D& sites) {
       const Row e[3][2] = {{tri[0], tri[1]}, {tri[1], tri[2]}, {tri[2], tri[0]}};
       for (int k = 0; k < 3; ++k) {
         const Row a = e[k][0], b = e[k][1];
-        const double len =
-            dist(sites.points[a], sites.points[b]) *
-            mean_rate(rates[a].log, rates[a].rate, rates[b].log, rates[b].rate);
+        const double len = dist(sites.points[a], sites.points[b]) *
+                           mean_rate(rates[a].log, rates[a].rate, rates[b].log, rates[b].rate);
         if (!positive_finite(len)) return false;
         if (len <= kUpperLength) continue;
         const EdgeKey key = topology::undirected_edge(a, b);
@@ -488,9 +500,9 @@ bool seed_scalar_box_2d(const ScalarField2D& field, ScalarSites2D& sites) {
     for (const auto& prop : proposals) {
       const auto a = static_cast<Row>(prop.key >> 32);
       const auto b = static_cast<Row>(static_cast<std::uint32_t>(prop.key));
-      const double t =
-          static_cast<double>(round_even(1024.0 * metric_fraction(rates[b].log - rates[a].log, 0.5))) /
-          1024.0;
+      const double t = static_cast<double>(
+                           round_even(1024.0 * metric_fraction(rates[b].log - rates[a].log, 0.5))) /
+                       1024.0;
       if (t <= 0.0 || t >= 1.0) continue;
       Point2 p{std::lerp(sites.points[a][0], sites.points[b][0], t),
                std::lerp(sites.points[a][1], sites.points[b][1], t)};
@@ -607,9 +619,8 @@ bool seed_scalar_box_2d(const ScalarField2D& field, ScalarSites2D& sites) {
   for (std::size_t i = 0; i < sites.points.size(); ++i) {
     if (wall_mask(field, sites.points[i]) != 0) continue;
     const SeparationProbe2D probe(sites.points[i], rates[i], minimum, kWallClearance);
-    if (wall_grid.any(sites.points[i], probe.radius, [&](Row w) {
-          return probe.conflicts(clean_points[w], wall_rates[w]);
-        })) {
+    if (wall_grid.any(sites.points[i], probe.radius,
+                      [&](Row w) { return probe.conflicts(clean_points[w], wall_rates[w]); })) {
       continue;
     }
     clean_points.push_back(sites.points[i]);
@@ -668,8 +679,8 @@ bool relax_scalar_box_2d(const ScalarField2D& field, ScalarSites2D& sites, int s
   sites.samples.resize(count);
   for (std::size_t v = 0; v < count; ++v) {
     const auto& p = sites.points[v];
-    if (!(p[0] >= field.low[0] && p[0] <= field.high[0] &&
-          p[1] >= field.low[1] && p[1] <= field.high[1])) {
+    if (!(p[0] >= field.low[0] && p[0] <= field.high[0] && p[1] >= field.low[1] &&
+          p[1] <= field.high[1])) {
       return false;
     }
     walls[v] = wall_mask(field, p);
@@ -815,9 +826,8 @@ std::int64_t split_scalar_edges_2d(const ScalarField2D& field, ScalarSites2D& si
   };
   std::vector<Proposal> proposals;
   for (const auto [a, b] : edges) {
-    const double len =
-        dist(sites.points[a], sites.points[b]) *
-        mean_rate(rates[a].log, rates[a].rate, rates[b].log, rates[b].rate);
+    const double len = dist(sites.points[a], sites.points[b]) *
+                       mean_rate(rates[a].log, rates[a].rate, rates[b].log, rates[b].rate);
     if (!positive_finite(len)) return -1;
     if (len > threshold) proposals.push_back({topology::undirected_edge(a, b), len});
   }
@@ -829,7 +839,8 @@ std::int64_t split_scalar_edges_2d(const ScalarField2D& field, ScalarSites2D& si
   const double width = separation_width_2d(field, separation);
   if (!positive_finite(width)) return -1;
   SeparationGrid2D grid(field.low, width, count);
-  for (std::size_t v = 0; v < count; ++v) grid.insert(sites.points[v], static_cast<Row>(v));
+  for (std::size_t v = 0; v < count; ++v)
+    grid.insert(sites.points[v], static_cast<Row>(v));
 
   struct Accepted {
     EdgeKey key;
@@ -842,9 +853,9 @@ std::int64_t split_scalar_edges_2d(const ScalarField2D& field, ScalarSites2D& si
   for (const auto& prop : proposals) {
     const auto a = static_cast<Row>(prop.key >> 32);
     const auto b = static_cast<Row>(static_cast<std::uint32_t>(prop.key));
-    const double t =
-        static_cast<double>(round_even(1024.0 * metric_fraction(rates[b].log - rates[a].log, 0.5))) /
-        1024.0;
+    const double t = static_cast<double>(
+                         round_even(1024.0 * metric_fraction(rates[b].log - rates[a].log, 0.5))) /
+                     1024.0;
     if (t <= 0.0 || t >= 1.0) continue;
     Point2 p{std::lerp(sites.points[a][0], sites.points[b][0], t),
              std::lerp(sites.points[a][1], sites.points[b][1], t)};
@@ -868,9 +879,8 @@ std::int64_t split_scalar_edges_2d(const ScalarField2D& field, ScalarSites2D& si
     grid.insert(p, first + static_cast<Row>(accepted.size()));
     accepted.push_back({prop.key, p, sample, lr});
   }
-  std::sort(accepted.begin(), accepted.end(), [](const Accepted& a, const Accepted& b) {
-    return a.key < b.key;
-  });
+  std::sort(accepted.begin(), accepted.end(),
+            [](const Accepted& a, const Accepted& b) { return a.key < b.key; });
   for (const auto& item : accepted) {
     sites.points.push_back(item.point);
     sites.samples.push_back(item.sample);
@@ -884,21 +894,22 @@ std::int64_t thin_short_edges_2d(const ScalarField2D& field, ScalarSites2D& site
   std::vector<Edge> edges;
   if (!collect_edges_linear(count, sites.cells, edges)) return -1;
   std::vector<LogRate> rates(count);
-  for (std::size_t v = 0; v < count; ++v) rates[v] = make_log_rate(sites.samples[v].log_rate);
+  for (std::size_t v = 0; v < count; ++v)
+    rates[v] = make_log_rate(sites.samples[v].log_rate);
   struct ShortEdge {
     EdgeKey key;
     double length;
   };
   std::vector<ShortEdge> short_edges;
   for (const auto [a, b] : edges) {
-    const double len =
-        dist(sites.points[a], sites.points[b]) *
-        mean_rate(rates[a].log, rates[a].rate, rates[b].log, rates[b].rate);
+    const double len = dist(sites.points[a], sites.points[b]) *
+                       mean_rate(rates[a].log, rates[a].rate, rates[b].log, rates[b].rate);
     if (len < threshold) short_edges.push_back({topology::undirected_edge(a, b), len});
   }
   if (short_edges.empty()) return 0;
   std::vector<unsigned> walls(count);
-  for (std::size_t v = 0; v < count; ++v) walls[v] = wall_mask(field, sites.points[v]);
+  for (std::size_t v = 0; v < count; ++v)
+    walls[v] = wall_mask(field, sites.points[v]);
   std::sort(short_edges.begin(), short_edges.end(), [](const ShortEdge& a, const ShortEdge& b) {
     return a.length == b.length ? a.key < b.key : a.length < b.length;
   });
@@ -914,17 +925,23 @@ std::int64_t thin_short_edges_2d(const ScalarField2D& field, ScalarSites2D& site
     Row victim = -1;
     Row survivor = -1;
     if (wa == 0 && wb == 0) {
-      victim = b; survivor = a;
+      victim = b;
+      survivor = a;
     } else if (wa == 0) {
-      victim = a; survivor = b;
+      victim = a;
+      survivor = b;
     } else if (wb == 0) {
-      victim = b; survivor = a;
+      victim = b;
+      survivor = a;
     } else if (wa == 1 && wb == 1 && walls[a] == walls[b]) {
-      victim = b; survivor = a;
+      victim = b;
+      survivor = a;
     } else if (wa == 1 && wb >= 2) {
-      victim = a; survivor = b;
+      victim = a;
+      survivor = b;
     } else if (wb == 1 && wa >= 2) {
-      victim = b; survivor = a;
+      victim = b;
+      survivor = a;
     }
     if (victim < 0) continue;
     drop[victim] = 1;
@@ -956,9 +973,8 @@ double long_edge_fraction_2d(const ScalarSites2D& sites, double threshold) {
   }
   std::size_t longer = 0;
   for (const auto [a, b] : edges) {
-    const double len =
-        dist(sites.points[a], sites.points[b]) *
-        mean_rate(rates[a].log, rates[a].rate, rates[b].log, rates[b].rate);
+    const double len = dist(sites.points[a], sites.points[b]) *
+                       mean_rate(rates[a].log, rates[a].rate, rates[b].log, rates[b].rate);
     if (!positive_finite(len)) return -1.0;
     if (len > threshold) ++longer;
   }
@@ -1001,8 +1017,8 @@ class ScalarRepair2D {
   };
 
   bool select_dofs(std::span<const std::uint8_t> selected);
-  bool update_edge(const Point2& pa, double lra, double ra, const Point2& pb, double lrb,
-                   double rb, EdgeData& edge) const;
+  bool update_edge(const Point2& pa, double lra, double ra, const Point2& pb, double lrb, double rb,
+                   EdgeData& edge) const;
   bool update_shape(const Point2& a, const Point2& b, const Point2& c, double limit,
                     ShapeData& shape) const;
 
@@ -1124,7 +1140,8 @@ bool ScalarRepair2D::prepare(bool local) {
     }
     for (std::size_t c = 0; c < m; ++c) {
       if (shapes_[c].quality < kShapeTarget2D) {
-        for (const Row v : sites_.cells[c]) seed[v] = 1;
+        for (const Row v : sites_.cells[c])
+          seed[v] = 1;
       }
     }
     selected = seed;
@@ -1139,7 +1156,8 @@ bool ScalarRepair2D::prepare(bool local) {
       selected.swap(next);
     }
     std::size_t chosen = 0;
-    for (std::uint8_t s : selected) chosen += s;
+    for (std::uint8_t s : selected)
+      chosen += s;
     if (chosen * 4 >= 3 * n) {
       std::fill(selected.begin(), selected.end(), 1);
       local = false;
@@ -1458,8 +1476,7 @@ bool ScalarField2D::sample(const Point2& x, ScalarSample2D& out) const {
     const auto& tri = tris_[id];
     const double dx = x[0] - tri.origin[0], dy = x[1] - tri.origin[1];
     for (int k = 0; k < 3; ++k) {
-      const double b =
-          (k == 0 ? 1.0 : 0.0) + tri.gradients[k][0] * dx + tri.gradients[k][1] * dy;
+      const double b = (k == 0 ? 1.0 : 0.0) + tri.gradients[k][0] * dx + tri.gradients[k][1] * dy;
       if (b < -1.e-10) return false;
     }
     const double val = tri.log_rate + tri.log_gradient[0] * dx + tri.log_gradient[1] * dy;

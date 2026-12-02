@@ -38,7 +38,8 @@ struct Graph {
     for (Slot slot = 0; slot < 2 * edge_count; ++slot) {
       ++offsets[edges[slot] + 1];
     }
-    for (Row row = 0; row < rows; ++row) offsets[row + 1] += offsets[row];
+    for (Row row = 0; row < rows; ++row)
+      offsets[row + 1] += offsets[row];
     auto cursor = offsets;
     neighbors = std::make_unique_for_overwrite<Neighbor[]>(2 * edge_count);
     // Match the stable incidence order: first endpoints in input order,
@@ -110,15 +111,17 @@ double directed_quotient(double value, double root, double target_inverse_root,
 
 // In the coordinate eigenbasis the largest eigenvalue of
 // M_target^(-1/2) G_source M_target^(-1/2) is just the maximum axis quotient.
-double maximum_quotient(const Graph& graph, const double* values, int32_t axes,
-                        const double* roots, const double* inverse_roots) noexcept {
+double maximum_quotient(const Graph& graph, const double* values, int32_t axes, const double* roots,
+                        const double* inverse_roots) noexcept {
   double maximum = 1.0;
   for (Slot edge = 0; edge < graph.edge_count; ++edge) {
     const int64_t p = graph.edges[2 * edge];
     const int64_t q = graph.edges[2 * edge + 1];
     const double step = graph.steps[edge];
-    maximum = std::max(maximum, directed_quotient(values[p * axes], roots[p], inverse_roots[q], step));
-    maximum = std::max(maximum, directed_quotient(values[q * axes], roots[q], inverse_roots[p], step));
+    maximum =
+        std::max(maximum, directed_quotient(values[p * axes], roots[p], inverse_roots[q], step));
+    maximum =
+        std::max(maximum, directed_quotient(values[q * axes], roots[q], inverse_roots[p], step));
   }
   return maximum;
 }
@@ -131,8 +134,7 @@ bool within_bounds(const double* values, int32_t axes, const double* bounds) noe
 }
 
 void grade_diagonal(Graph& graph, int32_t axes, const double* initial, const double* bounds,
-                    double minimum_step, double* graded, int64_t* stats,
-                    double& violation) {
+                    double minimum_step, double* graded, int64_t* stats, double& violation) {
   auto labels = std::make_unique_for_overwrite<double[]>(graph.rows);
   auto roots = std::make_unique_for_overwrite<double[]>(graph.rows);
   auto inverse_roots = std::make_unique_for_overwrite<double[]>(graph.rows);
@@ -151,7 +153,8 @@ void grade_diagonal(Graph& graph, int32_t axes, const double* initial, const dou
       // Every quotient is a monotone decreasing function of the step on this
       // axis; use the shortest step without reconstructing any eigenvalues.
       const double root = std::sqrt(initial[axis]);
-      quotient = std::max(quotient, directed_quotient(initial[axis], root, 1.0 / root, minimum_step));
+      quotient =
+          std::max(quotient, directed_quotient(initial[axis], root, 1.0 / root, minimum_step));
       continue;
     }
     // The physical growth l/(1 + sqrt(l)*step)^2 is h' = h + step for
@@ -176,8 +179,8 @@ void grade_diagonal(Graph& graph, int32_t axes, const double* initial, const dou
         inverse_roots[row] = 1.0 / roots[row];
       }
     }
-    quotient = std::max(quotient, maximum_quotient(graph, graded + axis, axes,
-                                                 roots.get(), inverse_roots.get()));
+    quotient = std::max(
+        quotient, maximum_quotient(graph, graded + axis, axes, roots.get(), inverse_roots.get()));
   }
   violation = quotient - 1.0;
   for (Row row = 0; row < graph.rows; ++row) {
@@ -189,10 +192,11 @@ void grade_diagonal(Graph& graph, int32_t axes, const double* initial, const dou
 
 }  // namespace
 
-extern "C" int32_t phx_mc_metric_grade_physical(
-    int64_t row_count, int32_t axes, const double* initial, int64_t edge_count,
-    const int64_t* edges, const double* steps, const double* bounds, double* graded,
-    int64_t* stats, double* maximum_violation) {
+extern "C" int32_t phx_mc_metric_grade_physical(int64_t row_count, int32_t axes,
+                                                const double* initial, int64_t edge_count,
+                                                const int64_t* edges, const double* steps,
+                                                const double* bounds, double* graded,
+                                                int64_t* stats, double* maximum_violation) {
   using phx::mc::addressable;
   if (axes < 1 || axes > 3 || !addressable(row_count, axes, sizeof(double)) ||
       !addressable(edge_count, 2, sizeof(int64_t)) ||
@@ -200,15 +204,15 @@ extern "C" int32_t phx_mc_metric_grade_physical(
       edge_count > std::numeric_limits<Slot>::max() / 2 ||
       (row_count > 0 && (initial == nullptr || graded == nullptr || initial == graded)) ||
       (edge_count > 0 && (edges == nullptr || steps == nullptr)) ||
-      (axes == 1 ? bounds != nullptr : bounds == nullptr) ||
-      stats == nullptr || maximum_violation == nullptr) {
+      (axes == 1 ? bounds != nullptr : bounds == nullptr) || stats == nullptr ||
+      maximum_violation == nullptr) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   const phx::mc::GradualNearestScope mode;
   if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-  if (axes != 1 && (!std::isfinite(bounds[0]) || !std::isfinite(bounds[1]) ||
-                    !std::isfinite(bounds[2]) || !(0.0 < bounds[0] && bounds[0] <= bounds[1]) ||
-                    bounds[2] < 1.0)) {
+  if (axes != 1 &&
+      (!std::isfinite(bounds[0]) || !std::isfinite(bounds[1]) || !std::isfinite(bounds[2]) ||
+       !(0.0 < bounds[0] && bounds[0] <= bounds[1]) || bounds[2] < 1.0)) {
     return PHX_MC_INVALID_INPUT;
   }
   for (int64_t index = 0; index < row_count * axes; ++index) {
@@ -241,7 +245,8 @@ extern "C" int32_t phx_mc_metric_grade_physical(
       std::copy_n(initial, row_count * axes, graded);
       if (axes == 1) {
         stats[1] = Relaxation{}.solve(graph, graded);
-        for (int64_t row = 0; row < row_count; ++row) stats[2] += graded[row] < initial[row];
+        for (int64_t row = 0; row < row_count; ++row)
+          stats[2] += graded[row] < initial[row];
       } else {
         for (int64_t row = 0; row < row_count; ++row) {
           stats[3] &= static_cast<int64_t>(within_bounds(graded + row * axes, axes, bounds));

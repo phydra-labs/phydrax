@@ -20,7 +20,8 @@ bool visit_box_edges(std::size_t vertices, std::span<const std::array<std::int32
   for (const auto& c : cells) {
     for (int k = 0; k < 4; ++k) {
       if (c[k] < 0 || static_cast<std::size_t>(c[k]) >= vertices) return false;
-      for (int j = 0; j < k; ++j) if (c[j] == c[k]) return false;
+      for (int j = 0; j < k; ++j)
+        if (c[j] == c[k]) return false;
       ++offsets[static_cast<std::size_t>(c[k]) + 1];
     }
   }
@@ -29,7 +30,8 @@ bool visit_box_edges(std::size_t vertices, std::span<const std::array<std::int32
   {
     auto cursor = offsets;
     for (std::uint32_t row = 0; row < cells.size(); ++row) {
-      for (auto v : cells[row]) incidence[cursor[v]++] = row;
+      for (auto v : cells[row])
+        incidence[cursor[v]++] = row;
     }
   }
   std::vector<std::int32_t> visited(vertices, -1), adjacent;
@@ -43,7 +45,8 @@ bool visit_box_edges(std::size_t vertices, std::span<const std::array<std::int32
       }
     }
     std::sort(adjacent.begin(), adjacent.end());
-    for (auto b : adjacent) emit(std::array{a, b});
+    for (auto b : adjacent)
+      emit(std::array{a, b});
   }
   return true;
 }

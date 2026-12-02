@@ -43,8 +43,7 @@ double squared_distance(const double* a, const double* b) noexcept {
 // ball) are the ball of the last evaluated boundary set.
 class EnclosingBall {
  public:
-  EnclosingBall(const std::vector<double>& mapped, double slack)
-      : mapped_(mapped), slack_(slack) {}
+  EnclosingBall(const std::vector<double>& mapped, double slack) : mapped_(mapped), slack_(slack) {}
 
   bool run(double* center) {
     struct Frame {
@@ -80,7 +79,8 @@ class EnclosingBall {
         stack.push_back(without);
       }
     }
-    for (std::size_t axis = 0; axis < 3; ++axis) center[axis] = center_[axis];
+    for (std::size_t axis = 0; axis < 3; ++axis)
+      center[axis] = center_[axis];
     return true;
   }
 
@@ -132,17 +132,18 @@ class EnclosingBall {
       radius_ = -1.0;
       return true;
     }
-    double best_center[3] = {point(boundary[0])[0], point(boundary[0])[1],
-                             point(boundary[0])[2]};
+    double best_center[3] = {point(boundary[0])[0], point(boundary[0])[1], point(boundary[0])[2]};
     double best_radius = std::numeric_limits<double>::infinity();
     for (int subset = 1; subset <= size; ++subset) {
       int chosen[4] = {0, 1, 2, 3};
       while (true) {
         std::int64_t selected[4];
-        for (int index = 0; index < subset; ++index) selected[index] = boundary[chosen[index]];
+        for (int index = 0; index < subset; ++index)
+          selected[index] = boundary[chosen[index]];
         double center[3];
         if (subset == 1) {
-          for (std::size_t axis = 0; axis < 3; ++axis) center[axis] = point(selected[0])[axis];
+          for (std::size_t axis = 0; axis < 3; ++axis)
+            center[axis] = point(selected[0])[axis];
         } else if (!circumcenter(selected, subset, center)) {
           return false;
         }
@@ -153,11 +154,13 @@ class EnclosingBall {
         }
         if (radius < best_radius) {
           best_radius = radius;
-          for (std::size_t axis = 0; axis < 3; ++axis) best_center[axis] = center[axis];
+          for (std::size_t axis = 0; axis < 3; ++axis)
+            best_center[axis] = center[axis];
         }
         // The next combination of `subset` positions out of `size`.
         int position = subset - 1;
-        while (position >= 0 && chosen[position] == size - subset + position) --position;
+        while (position >= 0 && chosen[position] == size - subset + position)
+          --position;
         if (position < 0) break;
         chosen[position] += 1;
         for (int index = position + 1; index < subset; ++index) {
@@ -165,7 +168,8 @@ class EnclosingBall {
         }
       }
     }
-    for (std::size_t axis = 0; axis < 3; ++axis) center_[axis] = best_center[axis];
+    for (std::size_t axis = 0; axis < 3; ++axis)
+      center_[axis] = best_center[axis];
     radius_ = best_radius;
     return true;
   }
@@ -231,7 +235,8 @@ bool enclosing_center(std::int64_t count, const double* points, const double* me
   double result[3];
   deterministic::solve_upper3(factor, mapped_center, result);
   if (!finite3(result)) return false;
-  for (std::size_t axis = 0; axis < 3; ++axis) center[axis] = result[axis];
+  for (std::size_t axis = 0; axis < 3; ++axis)
+    center[axis] = result[axis];
   return true;
 }
 
@@ -240,7 +245,8 @@ bool hull_projection(int corner_count, const double* corners, const double* goal
   const int order = corner_count - 1;
   double directions[2][3];
   double offset[3];
-  for (std::size_t axis = 0; axis < 3; ++axis) offset[axis] = goal[axis] - corners[axis];
+  for (std::size_t axis = 0; axis < 3; ++axis)
+    offset[axis] = goal[axis] - corners[axis];
   for (int row = 0; row < order; ++row) {
     for (std::size_t axis = 0; axis < 3; ++axis) {
       directions[row][axis] = corners[3 * (row + 1) + axis] - corners[axis];
@@ -261,11 +267,13 @@ bool hull_projection(int corner_count, const double* corners, const double* goal
   double result[3];
   for (std::size_t axis = 0; axis < 3; ++axis) {
     double step = coefficients[0] * directions[0][axis];
-    for (int row = 1; row < order; ++row) step = step + coefficients[row] * directions[row][axis];
+    for (int row = 1; row < order; ++row)
+      step = step + coefficients[row] * directions[row][axis];
     result[axis] = corners[axis] + step;
   }
   if (!finite3(result)) return false;
-  for (std::size_t axis = 0; axis < 3; ++axis) projected[axis] = result[axis];
+  for (std::size_t axis = 0; axis < 3; ++axis)
+    projected[axis] = result[axis];
   return true;
 }
 
@@ -277,8 +285,7 @@ void survivor_goals(std::int64_t count, const double* points, const double* metr
   const double fractions[2] = {parameter, 0.5 * parameter};
   for (std::size_t goal = 0; goal < 2; ++goal) {
     for (std::size_t axis = 0; axis < 3; ++axis) {
-      goals[3 * goal + axis] =
-          survivor[axis] + fractions[goal] * (removed[axis] - survivor[axis]);
+      goals[3 * goal + axis] = survivor[axis] + fractions[goal] * (removed[axis] - survivor[axis]);
     }
     valid[goal] = finite3(goals + 3 * goal);
   }
@@ -291,13 +298,13 @@ void survivor_goals(std::int64_t count, const double* points, const double* metr
       valid[goal] = hull_projection(corner_count, corners, goals + 3 * goal, goals + 3 * goal);
     }
     if (!valid[goal]) {
-      for (std::size_t axis = 0; axis < 3; ++axis) goals[3 * goal + axis] = 0.0;
+      for (std::size_t axis = 0; axis < 3; ++axis)
+        goals[3 * goal + axis] = 0.0;
     }
   }
 }
 
-int hull_frame(int corner_count, const double* corners, double* basis,
-               double* projector) noexcept {
+int hull_frame(int corner_count, const double* corners, double* basis, double* projector) noexcept {
   const int order = corner_count - 1;
   double directions[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   for (int row = 0; row < order; ++row) {
@@ -371,7 +378,8 @@ std::int64_t relocation_pulls(std::int64_t count, const double* points, const do
       outside.push_back(spoke);
     }
   }
-  for (double& value : mean) value = value / static_cast<double>(count);
+  for (double& value : mean)
+    value = value / static_cast<double>(count);
   const bool searching = deep && !outside.empty();
 
   if (searching && jacobian != nullptr && basis_count > 0) {
@@ -404,7 +412,8 @@ std::int64_t relocation_pulls(std::int64_t count, const double* points, const do
       double joint[3];
       for (std::size_t axis = 0; axis < 3; ++axis) {
         double sum = step[0] * basis[axis];
-        for (std::size_t row = 1; row < order; ++row) sum = sum + step[row] * basis[3 * row + axis];
+        for (std::size_t row = 1; row < order; ++row)
+          sum = sum + step[row] * basis[3 * row + axis];
         joint[axis] = sum;
       }
       if (joint[0] != 0.0 || joint[1] != 0.0 || joint[2] != 0.0) emit(joint);
@@ -430,7 +439,8 @@ std::int64_t relocation_pulls(std::int64_t count, const double* points, const do
   }
 
   if (!deep) emit(mean);
-  for (const std::size_t spoke : outside) emit(forces.data() + 3 * spoke);
+  for (const std::size_t spoke : outside)
+    emit(forces.data() + 3 * spoke);
   if (deep) emit(mean);
 
   if (searching) {
@@ -438,11 +448,11 @@ std::int64_t relocation_pulls(std::int64_t count, const double* points, const do
     // edge first (ties in spoke order): a normal points toward its neighbor,
     // so motion along it shortens the spoke.
     const auto row_times = [](const double* row, const double* matrix, double* product) {
-      const double result[3] = {
-          (row[0] * matrix[0] + row[1] * matrix[3]) + row[2] * matrix[6],
-          (row[0] * matrix[1] + row[1] * matrix[4]) + row[2] * matrix[7],
-          (row[0] * matrix[2] + row[1] * matrix[5]) + row[2] * matrix[8]};
-      for (std::size_t axis = 0; axis < 3; ++axis) product[axis] = result[axis];
+      const double result[3] = {(row[0] * matrix[0] + row[1] * matrix[3]) + row[2] * matrix[6],
+                                (row[0] * matrix[1] + row[1] * matrix[4]) + row[2] * matrix[7],
+                                (row[0] * matrix[2] + row[1] * matrix[5]) + row[2] * matrix[8]};
+      for (std::size_t axis = 0; axis < 3; ++axis)
+        product[axis] = result[axis];
     };
     std::vector<std::size_t> active;
     std::vector<double> margins(size, std::numeric_limits<double>::infinity());
@@ -471,8 +481,7 @@ std::int64_t relocation_pulls(std::int64_t count, const double* points, const do
         const double squared = dot3(normal, normal);
         const double component = dot3(direction, normal);
         const double length = lengths[active[index]];
-        const bool crosses =
-            (length < 1.0 && component > 0.0) || (length > 1.0 && component < 0.0);
+        const bool crosses = (length < 1.0 && component > 0.0) || (length > 1.0 && component < 0.0);
         if (!(crosses && squared > 0.0)) continue;
         const double share = component / squared;
         const double tangent[3] = {direction[0] - share * normal[0],
@@ -490,8 +499,7 @@ std::int64_t relocation_pulls(std::int64_t count, const double* points, const do
           const double squared = dot3(crossed, crossed);
           if (!(squared > 0.0)) continue;
           const double share = dot3(direction, crossed) / squared;
-          const double tangent[3] = {share * crossed[0], share * crossed[1],
-                                     share * crossed[2]};
+          const double tangent[3] = {share * crossed[0], share * crossed[1], share * crossed[2]};
           emit(tangent);
         }
       }
@@ -504,10 +512,9 @@ namespace {
 
 // Evaluate the residual and, only out of band, its unscaled length
 // direction in the two frozen endpoint tensors.
-bool frozen_tensor_residual(const std::array<double, 9>& a,
-                            const std::array<double, 9>& b,
-                            const std::array<double, 3>& delta, double scale,
-                            double lower, double upper, double& residual,
+bool frozen_tensor_residual(const std::array<double, 9>& a, const std::array<double, 9>& b,
+                            const std::array<double, 3>& delta, double scale, double lower,
+                            double upper, double& residual,
                             std::array<double, 3>& direction) noexcept {
   const auto apply = [&](const std::array<double, 9>& tensor) -> std::array<double, 3> {
     return {dot3(tensor.data(), delta.data()), dot3(tensor.data() + 3, delta.data()),
@@ -524,8 +531,7 @@ bool frozen_tensor_residual(const std::array<double, 9>& a,
   // Both means lie between the endpoint norms. Only shortcut well inside
   // the band: the margin covers the log1p and quotient/product rounding.
   constexpr double kScreenMargin = 0x1p-40;
-  if (scale * lo >= lower * (1.0 + kScreenMargin) &&
-      scale * hi <= upper * (1.0 - kScreenMargin)) {
+  if (scale * lo >= lower * (1.0 + kScreenMargin) && scale * hi <= upper * (1.0 - kScreenMargin)) {
     residual = 0.0;
     return true;
   }
@@ -558,9 +564,8 @@ bool frozen_tensor_residual(const std::array<double, 9>& a,
 
 bool propose_shape_cage(std::span<const ShapeCagePoint> points,
                         std::span<const std::array<std::size_t, 4>> cells,
-                        std::span<const ShapeCageEdge> edges, double radius,
-                        double minimum_length, double target_shape,
-                        std::span<double> displacement, bool improve_mean,
+                        std::span<const ShapeCageEdge> edges, double radius, double minimum_length,
+                        double target_shape, std::span<double> displacement, bool improve_mean,
                         std::span<const std::array<double, 9>> frozen_tensors,
                         ShapeCageBudget budget) {
   constexpr double kInset = 0.001;
@@ -587,8 +592,8 @@ bool propose_shape_cage(std::span<const ShapeCagePoint> points,
     }
   }
   for (const ShapeCageEdge& edge : edges) {
-    if (edge.rows[0] >= points.size() || edge.rows[1] >= points.size() ||
-        !(edge.scale > 0.0) || !finite(edge.scale)) {
+    if (edge.rows[0] >= points.size() || edge.rows[1] >= points.size() || !(edge.scale > 0.0) ||
+        !finite(edge.scale)) {
       return false;
     }
   }
@@ -601,8 +606,7 @@ bool propose_shape_cage(std::span<const ShapeCagePoint> points,
     return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
   };
   const auto cross = [](const Point& a, const Point& b) -> Point {
-    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0]};
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
   };
   constexpr double kInvalid = std::numeric_limits<double>::quiet_NaN();
   const auto merit = [&](std::span<const double> x, std::span<double> gradient) {
@@ -633,8 +637,8 @@ bool propose_shape_cage(std::span<const ShapeCagePoint> points,
       if (tensor_band) {
         double residual = 0.0;
         Point direction;
-        if (!frozen_tensor_residual(frozen_tensors[a], frozen_tensors[b], delta, edge.scale,
-                                    lower, kUpper, residual, direction)) {
+        if (!frozen_tensor_residual(frozen_tensors[a], frozen_tensors[b], delta, edge.scale, lower,
+                                    kUpper, residual, direction)) {
           return kInvalid;
         }
         if (residual == 0.0) continue;
@@ -704,7 +708,8 @@ bool propose_shape_cage(std::span<const ShapeCagePoint> points,
   // Each accepted step strictly decreases finite merit. A later stall or
   // invalid trial does not invalidate the last accepted position.
   if (result.steps == 0 || !finite(result.value)) return false;
-  for (double& component : position) component *= radius;
+  for (double& component : position)
+    component *= radius;
   if (std::none_of(position.begin(), position.end(), [](double x) { return x != 0.0; })) {
     return false;
   }

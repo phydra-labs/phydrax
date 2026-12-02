@@ -89,7 +89,7 @@ void explicit_cofactors(const Line& first, const Line& second, const double* poi
 
 class PolygonClipper {
  public:
-  std::vector<double> points;   // (k, 2) input points
+  std::vector<double> points;  // (k, 2) input points
   std::vector<Line> lines;
   std::vector<Vertex> vertices;
   std::vector<int> loop;        // vertex ids, counterclockwise
@@ -611,18 +611,16 @@ int32_t polygon_batch(int64_t count, int32_t first_capacity, const double* first
   for (int64_t item = 0; item < count; ++item) {
     double area = 0.0;
     double moment[2] = {0.0, 0.0};
-    const double* first = first_vertices == nullptr
-                              ? nullptr
-                              : first_vertices + 2 * item * first_capacity;
-    const double* second = second_vertices == nullptr
-                               ? nullptr
-                               : second_vertices + 2 * item * second_capacity;
-    clip::SimplexOutput out{simplex_capacity,
-                            simplices == nullptr ? nullptr : simplices + 6 * item * simplex_capacity,
-                            0};
-    int32_t status = intersect_polygons(
-        first, first_counts[item], second, second_counts[item], work, area, moment,
-        simplex_counts == nullptr ? nullptr : &out);
+    const double* first =
+        first_vertices == nullptr ? nullptr : first_vertices + 2 * item * first_capacity;
+    const double* second =
+        second_vertices == nullptr ? nullptr : second_vertices + 2 * item * second_capacity;
+    clip::SimplexOutput out{
+        simplex_capacity, simplices == nullptr ? nullptr : simplices + 6 * item * simplex_capacity,
+        0};
+    int32_t status =
+        intersect_polygons(first, first_counts[item], second, second_counts[item], work, area,
+                           moment, simplex_counts == nullptr ? nullptr : &out);
     if (status != PHX_MC_OK) {
       area = 0.0;
       moment[0] = moment[1] = 0.0;
@@ -672,17 +670,15 @@ int32_t phx_mc_polygon_intersection_simplices(
       return PHX_MC_INVALID_ARGUMENT;
     }
     return phx::mc::polygon_batch(count, first_capacity, first_vertices, first_counts,
-                                  second_capacity, second_vertices, second_counts,
-                                  simplex_capacity, simplices, simplex_counts, areas,
-                                  first_moments, item_status);
+                                  second_capacity, second_vertices, second_counts, simplex_capacity,
+                                  simplices, simplex_counts, areas, first_moments, item_status);
   });
 }
 
-int32_t phx_mc_clip_box_halfplanes(int64_t count, const double* box_lower,
-                                   const double* box_upper, int32_t plane_capacity,
-                                   const double* normals, const double* offsets,
-                                   const int32_t* plane_counts, int32_t vertex_capacity,
-                                   double* vertices, int32_t* edge_labels,
+int32_t phx_mc_clip_box_halfplanes(int64_t count, const double* box_lower, const double* box_upper,
+                                   int32_t plane_capacity, const double* normals,
+                                   const double* offsets, const int32_t* plane_counts,
+                                   int32_t vertex_capacity, double* vertices, int32_t* edge_labels,
                                    int32_t* vertex_counts, double* areas, double* first_moments,
                                    int32_t* item_status) {
   return phx::mc::guarded([&]() -> int32_t {
@@ -720,13 +716,12 @@ int32_t phx_mc_clip_box_halfplanes(int64_t count, const double* box_lower,
       double moment[2] = {0.0, 0.0};
       int32_t vertex_count = 0;
       const int32_t status = phx::mc::clip_box(
-          box_lower, box_upper,
-          normals == nullptr ? nullptr : normals + 2 * item * plane_capacity,
+          box_lower, box_upper, normals == nullptr ? nullptr : normals + 2 * item * plane_capacity,
           offsets == nullptr ? nullptr : offsets + item * plane_capacity, plane_counts[item],
           vertex_capacity, work,
           vertices == nullptr ? nullptr : vertices + 2 * item * vertex_capacity,
-          edge_labels == nullptr ? nullptr : edge_labels + item * vertex_capacity,
-          vertex_count, area, moment);
+          edge_labels == nullptr ? nullptr : edge_labels + item * vertex_capacity, vertex_count,
+          area, moment);
       if (status != PHX_MC_OK) {
         vertex_count = 0;
         area = 0.0;

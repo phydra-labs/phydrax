@@ -17,7 +17,8 @@ namespace phx::mc {
 using Limbs = std::vector<std::uint32_t>;
 
 inline void trim(Limbs& limbs) {
-  while (!limbs.empty() && limbs.back() == 0) limbs.pop_back();
+  while (!limbs.empty() && limbs.back() == 0)
+    limbs.pop_back();
 }
 
 inline int compare_magnitude(const Limbs& a, const Limbs& b) {
@@ -50,8 +51,7 @@ inline Limbs subtract_magnitude(const Limbs& a, const Limbs& b) {
   std::int64_t borrow = 0;
   for (std::size_t index = 0; index < a.size(); ++index) {
     std::int64_t difference = static_cast<std::int64_t>(a[index]) -
-                              (index < b.size() ? static_cast<std::int64_t>(b[index]) : 0) -
-                              borrow;
+                              (index < b.size() ? static_cast<std::int64_t>(b[index]) : 0) - borrow;
     borrow = difference < 0 ? 1 : 0;
     if (difference < 0) difference += std::int64_t{1} << 32;
     out[index] = static_cast<std::uint32_t>(difference);
@@ -92,9 +92,9 @@ inline Limbs shift_left(const Limbs& a, std::int64_t bits) {
 }
 
 inline std::int64_t bit_length(const Limbs& a) {
-  return a.empty() ? 0
-                   : static_cast<std::int64_t>(a.size() - 1) * 32 +
-                         (32 - std::countl_zero(a.back()));
+  return a.empty()
+             ? 0
+             : static_cast<std::int64_t>(a.size() - 1) * 32 + (32 - std::countl_zero(a.back()));
 }
 
 // Bits [start, start + 64) of a, truncating.
@@ -233,7 +233,8 @@ class Dyadic {
     } else {
       const int order = compare_magnitude(left, right);
       if (order == 0) return Dyadic();
-      result.magnitude_ = order > 0 ? subtract_magnitude(left, right) : subtract_magnitude(right, left);
+      result.magnitude_ =
+          order > 0 ? subtract_magnitude(left, right) : subtract_magnitude(right, left);
       result.negative_ = order > 0 ? a_negative : b_negative;
     }
     result.normalize();
@@ -242,7 +243,8 @@ class Dyadic {
 
   void normalize() {
     std::size_t words = 0;
-    while (words < magnitude_.size() && magnitude_[words] == 0) ++words;
+    while (words < magnitude_.size() && magnitude_[words] == 0)
+      ++words;
     if (words == magnitude_.size()) {
       magnitude_.clear();
       exponent_ = 0;
@@ -253,10 +255,10 @@ class Dyadic {
     if (words == 0 && bits == 0) return;
     Limbs out(magnitude_.size() - words, 0);
     for (std::size_t index = words; index < magnitude_.size(); ++index) {
-      const std::uint64_t pair = static_cast<std::uint64_t>(magnitude_[index]) |
-                                 (index + 1 < magnitude_.size()
-                                      ? static_cast<std::uint64_t>(magnitude_[index + 1]) << 32
-                                      : 0u);
+      const std::uint64_t pair =
+          static_cast<std::uint64_t>(magnitude_[index]) |
+          (index + 1 < magnitude_.size() ? static_cast<std::uint64_t>(magnitude_[index + 1]) << 32
+                                         : 0u);
       out[index - words] = static_cast<std::uint32_t>(pair >> bits);
     }
     trim(out);

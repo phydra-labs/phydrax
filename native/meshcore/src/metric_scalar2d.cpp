@@ -98,11 +98,16 @@ struct SourceBox2D {
   // Exact CCW inward boundary orientation for a positively oriented triangle edge a -> b.
   bool ccw_wall_edge(int wall, const Point2& a, const Point2& b) const {
     switch (wall) {
-      case 0: return a[1] > b[1];  // left wall x == low[0], interior right -> goes down
-      case 1: return a[1] < b[1];  // right wall x == high[0], interior left -> goes up
-      case 2: return a[0] < b[0];  // bottom wall y == low[1], interior above -> goes right
-      case 3: return a[0] > b[0];  // top wall y == high[1], interior below -> goes left
-      default: return false;
+      case 0:
+        return a[1] > b[1];  // left wall x == low[0], interior right -> goes down
+      case 1:
+        return a[1] < b[1];  // right wall x == high[0], interior left -> goes up
+      case 2:
+        return a[0] < b[0];  // bottom wall y == low[1], interior above -> goes right
+      case 3:
+        return a[0] > b[0];  // top wall y == high[1], interior below -> goes left
+      default:
+        return false;
     }
   }
 
@@ -181,7 +186,8 @@ bool bind_source_box_2d(const Adapt2DBoxInput& input, SourceBox2D& box,
   if (!(box.low[0] < box.high[0] && box.low[1] < box.high[1])) return false;
   if (input.next_vertex_id <= max_vid) return false;
   Id max_cid = 0;
-  for (Id cid : input.cell_ids) max_cid = std::max(max_cid, cid);
+  for (Id cid : input.cell_ids)
+    max_cid = std::max(max_cid, cid);
   if (input.next_cell_id <= max_cid) return false;
 
   for (std::size_t v = 0; v < vcount; ++v) {
@@ -228,7 +234,8 @@ bool bind_source_box_2d(const Adapt2DBoxInput& input, SourceBox2D& box,
     ++degree[static_cast<std::size_t>(std::min(r2, r0)) + 1];
     ++degree[static_cast<std::size_t>(std::min(r0, r1)) + 1];
   }
-  for (std::size_t v = 1; v <= vcount; ++v) degree[v] += degree[v - 1];
+  for (std::size_t v = 1; v <= vcount; ++v)
+    degree[v] += degree[v - 1];
   std::vector<HalfEdge> half_edges(degree[vcount]);
   std::vector<std::uint32_t> cursor(degree.begin(), degree.end() - 1);
   for (std::size_t c = 0; c < ccount; ++c) {
@@ -258,7 +265,8 @@ bool bind_source_box_2d(const Adapt2DBoxInput& input, SourceBox2D& box,
     }
     ++edeg[static_cast<std::size_t>(std::min(a, b)) + 1];
   }
-  for (std::size_t v = 1; v <= vcount; ++v) edeg[v] += edeg[v - 1];
+  for (std::size_t v = 1; v <= vcount; ++v)
+    edeg[v] += edeg[v - 1];
   std::vector<EdgeClassEntry> eclasses(edeg[vcount]);
   std::vector<std::uint32_t> ecur(edeg.begin(), edeg.end() - 1);
   for (std::size_t e = 0; e < ecount; ++e) {
@@ -287,7 +295,8 @@ bool bind_source_box_2d(const Adapt2DBoxInput& input, SourceBox2D& box,
     std::uint32_t i = begin;
     while (i < end) {
       std::uint32_t j = i + 1;
-      while (j < end && half_edges[j].hi == half_edges[i].hi) ++j;
+      while (j < end && half_edges[j].hi == half_edges[i].hi)
+        ++j;
       const std::uint32_t mult = j - i;
       const Row hi = half_edges[i].hi;
       const std::int64_t cls = lookup_class(hi);
@@ -307,8 +316,10 @@ bool bind_source_box_2d(const Adapt2DBoxInput& input, SourceBox2D& box,
         const Point2 pb{input.points[2 * b], input.points[2 * b + 1]};
         const int w = box.wall_of_edge(pa, pb);
         if (w < 0 || !box.ccw_wall_edge(w, pa, pb)) return false;
-        if (wall_classes[w] < 0) wall_classes[w] = cls;
-        else if (wall_classes[w] != cls) return false;
+        if (wall_classes[w] < 0)
+          wall_classes[w] = cls;
+        else if (wall_classes[w] != cls)
+          return false;
         const int free_axis = 1 - (w / 2);
         std::size_t lo_v = a, hi_v = b;
         double lo_c = pa[free_axis], hi_c = pb[free_axis];
@@ -370,9 +381,12 @@ bool check_already_unit(const Adapt2DBoxInput& input, double lower, Adapt2DBoxOu
     const Point2 p0{input.points[2 * r0], input.points[2 * r0 + 1]};
     const Point2 p1{input.points[2 * r1], input.points[2 * r1 + 1]};
     const Point2 p2{input.points[2 * r2], input.points[2 * r2 + 1]};
-    const double l01 = metric_edge_length_2d(p0, input.scalar_metrics[r0], p1, input.scalar_metrics[r1]);
-    const double l12 = metric_edge_length_2d(p1, input.scalar_metrics[r1], p2, input.scalar_metrics[r2]);
-    const double l20 = metric_edge_length_2d(p2, input.scalar_metrics[r2], p0, input.scalar_metrics[r0]);
+    const double l01 =
+        metric_edge_length_2d(p0, input.scalar_metrics[r0], p1, input.scalar_metrics[r1]);
+    const double l12 =
+        metric_edge_length_2d(p1, input.scalar_metrics[r1], p2, input.scalar_metrics[r2]);
+    const double l20 =
+        metric_edge_length_2d(p2, input.scalar_metrics[r2], p0, input.scalar_metrics[r0]);
     const double q = heron_quality(l01, l12, l20);
     if (!std::isfinite(q)) return false;
     min_q = std::min(min_q, q);
@@ -397,12 +411,14 @@ double exact_rounded_dot(const double* w, const double* x, int k) {
     if (lo != 0.0) term[tlen++] = lo;
     if (hi != 0.0 || tlen == 0) term[tlen++] = hi;
     if (elen == 0) {
-      for (int j = 0; j < tlen; ++j) e[j] = term[j];
+      for (int j = 0; j < tlen; ++j)
+        e[j] = term[j];
       elen = tlen;
     } else {
       double tmp[8];
       elen = fast_expansion_sum_zeroelim(elen, e, tlen, term, tmp);
-      for (int j = 0; j < elen; ++j) e[j] = tmp[j];
+      for (int j = 0; j < elen; ++j)
+        e[j] = tmp[j];
     }
   }
   if (elen == 0) return 0.0;
@@ -435,12 +451,14 @@ double exact_rounded_dot(const double* w, const double* x, int k) {
   const double hi = h[top - 1];
   const double lo = h[top - 2];
   double tail_bound = 0.0;
-  for (int i = 0; i < top - 2; ++i) tail_bound += std::abs(h[i]);
+  for (int i = 0; i < top - 2; ++i)
+    tail_bound += std::abs(h[i]);
   double res, err;
   two_sum(hi, lo, res, err);
   const double abs_res = std::abs(res);
   if (std::isfinite(res) && abs_res >= 0x1p-900) {
-    const double ulp_up = std::nextafter(abs_res, std::numeric_limits<double>::infinity()) - abs_res;
+    const double ulp_up =
+        std::nextafter(abs_res, std::numeric_limits<double>::infinity()) - abs_res;
     // Distance to nearest midpoint is at least 0.25 * ulp_up (even at powers of 2).
     if (std::abs(err) + tail_bound < 0.24 * ulp_up) {
       return res;
@@ -448,7 +466,8 @@ double exact_rounded_dot(const double* w, const double* x, int k) {
   }
   // Exact tie or extreme range: exact Dyadic fallback.
   Dyadic exact_sum;
-  for (int i = 0; i < k; ++i) exact_sum = exact_sum + Dyadic(w[i]) * Dyadic(x[i]);
+  for (int i = 0; i < k; ++i)
+    exact_sum = exact_sum + Dyadic(w[i]) * Dyadic(x[i]);
   return exact::nearest_quotient(exact_sum, Dyadic(1.0), std::isfinite(res) ? res : 0.0);
 }
 
@@ -533,28 +552,32 @@ bool bind_box_point_2d(const Adapt2DBoxInput& input, const SourceBox2D& box,
   }
 
   int wall = -1;
-  if (goal[0] == box.low[0]) wall = 0;
-  else if (goal[0] == box.high[0]) wall = 1;
-  else if (goal[1] == box.low[1]) wall = 2;
-  else if (goal[1] == box.high[1]) wall = 3;
+  if (goal[0] == box.low[0])
+    wall = 0;
+  else if (goal[0] == box.high[0])
+    wall = 1;
+  else if (goal[1] == box.low[1])
+    wall = 2;
+  else if (goal[1] == box.high[1])
+    wall = 3;
   if (wall >= 0) {
     const int fixed_axis = wall / 2;
     const int free_axis = 1 - fixed_axis;
     const double fixed_val = (wall % 2 == 0) ? box.low[fixed_axis] : box.high[fixed_axis];
     const double g = goal[free_axis];
     const auto& segs = box.walls[wall];
-    const auto it = std::upper_bound(
-        segs.begin(), segs.end(), g,
-        [](double val, const WallSegment& seg) { return val < seg.high; });
+    const auto it =
+        std::upper_bound(segs.begin(), segs.end(), g,
+                         [](double val, const WallSegment& seg) { return val < seg.high; });
     const auto& seg = (it == segs.end()) ? segs.back() : *it;
     if (!(g >= seg.low && g <= seg.high)) return false;
     const double t = std::clamp((g - seg.low) / (seg.high - seg.low), 0.0, 1.0);
-    const auto w1 = static_cast<std::uint64_t>(std::clamp(std::rint(t * kCarrierScaleDbl), 0.0, kCarrierScaleDbl));
+    const auto w1 = static_cast<std::uint64_t>(
+        std::clamp(std::rint(t * kCarrierScaleDbl), 0.0, kCarrierScaleDbl));
     const std::uint64_t w0 = kCarrierScale - w1;
-    if (!finalize_stencil_vertex(input, log_rates,
-                                 {static_cast<Row>(seg.a), static_cast<Row>(seg.b), -1},
-                                 {w0, w1, 0}, 2, fixed_axis, fixed_val, box.vertex_cell[seg.a],
-                                 out)) {
+    if (!finalize_stencil_vertex(
+            input, log_rates, {static_cast<Row>(seg.a), static_cast<Row>(seg.b), -1}, {w0, w1, 0},
+            2, fixed_axis, fixed_val, box.vertex_cell[seg.a], out)) {
       return false;
     }
     return out.point[fixed_axis] == fixed_val && out.point[free_axis] > box.low[free_axis] &&
@@ -572,17 +595,16 @@ bool bind_box_point_2d(const Adapt2DBoxInput& input, const SourceBox2D& box,
 
   const double den = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
   if (!(den > 0.0) || !std::isfinite(den)) return false;
-  const double u0 =
-      std::clamp(((p1[0] - goal[0]) * (p2[1] - goal[1]) - (p1[1] - goal[1]) * (p2[0] - goal[0])) /
-                     den,
-                 0.0, 1.0);
-  const double u1 =
-      std::clamp(((p2[0] - goal[0]) * (p0[1] - goal[1]) - (p2[1] - goal[1]) * (p0[0] - goal[0])) /
-                     den,
-                 0.0, 1.0 - u0);
-  const auto c1 = static_cast<std::uint64_t>(std::clamp(std::rint(u0 * kCarrierScaleDbl), 0.0, kCarrierScaleDbl));
-  const auto c2 = static_cast<std::uint64_t>(
-      std::clamp(std::rint((u0 + u1) * kCarrierScaleDbl), static_cast<double>(c1), kCarrierScaleDbl));
+  const double u0 = std::clamp(
+      ((p1[0] - goal[0]) * (p2[1] - goal[1]) - (p1[1] - goal[1]) * (p2[0] - goal[0])) / den, 0.0,
+      1.0);
+  const double u1 = std::clamp(
+      ((p2[0] - goal[0]) * (p0[1] - goal[1]) - (p2[1] - goal[1]) * (p0[0] - goal[0])) / den, 0.0,
+      1.0 - u0);
+  const auto c1 = static_cast<std::uint64_t>(
+      std::clamp(std::rint(u0 * kCarrierScaleDbl), 0.0, kCarrierScaleDbl));
+  const auto c2 = static_cast<std::uint64_t>(std::clamp(std::rint((u0 + u1) * kCarrierScaleDbl),
+                                                        static_cast<double>(c1), kCarrierScaleDbl));
   const std::uint64_t w0 = c1;
   const std::uint64_t w1 = c2 - c1;
   const std::uint64_t w2 = kCarrierScale - c2;
@@ -591,8 +613,8 @@ bool bind_box_point_2d(const Adapt2DBoxInput& input, const SourceBox2D& box,
                                out)) {
     return false;
   }
-  return out.point[0] > box.low[0] && out.point[0] < box.high[0] &&
-         out.point[1] > box.low[1] && out.point[1] < box.high[1];
+  return out.point[0] > box.low[0] && out.point[0] < box.high[0] && out.point[1] > box.low[1] &&
+         out.point[1] < box.high[1];
 }
 
 // Lazy exact lifted coordinate cache for exact orient2d checks on near-collinear pairs.
@@ -681,7 +703,8 @@ bool verify_target_mesh_and_walls(const SourceBox2D& box, const std::vector<Boun
     ++degree[static_cast<std::size_t>(std::min(r2, r0)) + 1];
     ++degree[static_cast<std::size_t>(std::min(r0, r1)) + 1];
   }
-  for (std::size_t v = 1; v <= vcount; ++v) degree[v] += degree[v - 1];
+  for (std::size_t v = 1; v <= vcount; ++v)
+    degree[v] += degree[v - 1];
   std::vector<TargetHalfEdge> half_edges(degree[vcount]);
   std::vector<std::uint32_t> cursor(degree.begin(), degree.end() - 1);
   for (std::size_t c = 0; c < ccount; ++c) {
@@ -709,7 +732,8 @@ bool verify_target_mesh_and_walls(const SourceBox2D& box, const std::vector<Boun
     std::uint32_t i = begin;
     while (i < end) {
       std::uint32_t j = i + 1;
-      while (j < end && half_edges[j].hi == half_edges[i].hi) ++j;
+      while (j < end && half_edges[j].hi == half_edges[i].hi)
+        ++j;
       const std::uint32_t mult = j - i;
       const auto hi = static_cast<std::size_t>(half_edges[i].hi);
       const double len = metric_edge_length_2d(verts[lo].point, verts[lo].scalar_metric,
@@ -790,14 +814,15 @@ void write_wall_edge_relations(const SourceBox2D& box,
     const auto& tgt = target_walls[w];
     std::size_t si = 0;
     for (const auto& t : tgt) {
-      const double t_lo_pad = std::nextafter(
-          std::nextafter(t.low, -std::numeric_limits<double>::infinity()),
-          -std::numeric_limits<double>::infinity());
-      while (si < src.size() && src[si].high <= t_lo_pad) ++si;
+      const double t_lo_pad =
+          std::nextafter(std::nextafter(t.low, -std::numeric_limits<double>::infinity()),
+                         -std::numeric_limits<double>::infinity());
+      while (si < src.size() && src[si].high <= t_lo_pad)
+        ++si;
       for (std::size_t sj = si; sj < src.size(); ++sj) {
-        const double t_hi_pad = std::nextafter(
-            std::nextafter(t.high, std::numeric_limits<double>::infinity()),
-            std::numeric_limits<double>::infinity());
+        const double t_hi_pad =
+            std::nextafter(std::nextafter(t.high, std::numeric_limits<double>::infinity()),
+                           std::numeric_limits<double>::infinity());
         if (src[sj].low >= t_hi_pad) break;
         bool overlaps = std::max(src[sj].low, t.low) < std::min(src[sj].high, t.high);
         if (!overlaps) {
@@ -834,8 +859,8 @@ void write_wall_edge_relations(const SourceBox2D& box,
 // Exact 2D triangle-triangle positive-area SAT over all 6 CCW edges (both rounded
 // and exact lifted), with strict-separation early exit so non-borderline pairs
 // never construct Dyadic lifted coordinates.
-bool positive_area_overlap_2d(const double* t0, const double* t1, const double* t2,
-                              Row tv0, Row tv1, Row tv2, const double* s0, const double* s1,
+bool positive_area_overlap_2d(const double* t0, const double* t1, const double* t2, Row tv0,
+                              Row tv1, Row tv2, const double* s0, const double* s1,
                               const double* s2, LiftedCache& lifted,
                               std::array<bool, 3>& cross_source_edge) {
   const double* tp[3] = {t0, t1, t2};
@@ -904,7 +929,9 @@ bool positive_area_overlap_2d(const double* t0, const double* t1, const double* 
   if (!borderline_sep) return false;
 
   // Rare borderline case: decide exact lifted overlap in Dyadic.
-  auto src_dyadic = [](const double* p) { return std::array<Dyadic, 2>{Dyadic(p[0]), Dyadic(p[1])}; };
+  auto src_dyadic = [](const double* p) {
+    return std::array<Dyadic, 2>{Dyadic(p[0]), Dyadic(p[1])};
+  };
   for (int e = 0; e < 3; ++e) {
     const int e1 = (e + 1) % 3;
     bool any_pos = false;
@@ -951,8 +978,10 @@ bool write_cell_ancestry_2d(const Adapt2DBoxInput& input, const SourceBox2D& box
     const double* p1 = input.points.data() + 2 * static_cast<std::size_t>(input.cells[3 * s + 1]);
     const double* p2 = input.points.data() + 2 * static_cast<std::size_t>(input.cells[3 * s + 2]);
     sboxes[s] = {
-        std::min({p0[0], p1[0], p2[0]}), std::min({p0[1], p1[1], p2[1]}),
-        std::max({p0[0], p1[0], p2[0]}), std::max({p0[1], p1[1], p2[1]}),
+        std::min({p0[0], p1[0], p2[0]}),
+        std::min({p0[1], p1[1], p2[1]}),
+        std::max({p0[0], p1[0], p2[0]}),
+        std::max({p0[1], p1[1], p2[1]}),
     };
   }
 
@@ -978,18 +1007,18 @@ bool write_cell_ancestry_2d(const Adapt2DBoxInput& input, const SourceBox2D& box
     const double raw_ly = std::min({t0[1], t1[1], t2[1]});
     const double raw_hx = std::max({t0[0], t1[0], t2[0]});
     const double raw_hy = std::max({t0[1], t1[1], t2[1]});
-    const double pad_lx = std::nextafter(
-        std::nextafter(raw_lx, -std::numeric_limits<double>::infinity()),
-        -std::numeric_limits<double>::infinity());
-    const double pad_ly = std::nextafter(
-        std::nextafter(raw_ly, -std::numeric_limits<double>::infinity()),
-        -std::numeric_limits<double>::infinity());
-    const double pad_hx = std::nextafter(
-        std::nextafter(raw_hx, std::numeric_limits<double>::infinity()),
-        std::numeric_limits<double>::infinity());
-    const double pad_hy = std::nextafter(
-        std::nextafter(raw_hy, std::numeric_limits<double>::infinity()),
-        std::numeric_limits<double>::infinity());
+    const double pad_lx =
+        std::nextafter(std::nextafter(raw_lx, -std::numeric_limits<double>::infinity()),
+                       -std::numeric_limits<double>::infinity());
+    const double pad_ly =
+        std::nextafter(std::nextafter(raw_ly, -std::numeric_limits<double>::infinity()),
+                       -std::numeric_limits<double>::infinity());
+    const double pad_hx =
+        std::nextafter(std::nextafter(raw_hx, std::numeric_limits<double>::infinity()),
+                       std::numeric_limits<double>::infinity());
+    const double pad_hy =
+        std::nextafter(std::nextafter(raw_hy, std::numeric_limits<double>::infinity()),
+                       std::numeric_limits<double>::infinity());
 
     if (++stamp == 0) {
       std::fill(seen.begin(), seen.end(), 0);
@@ -1019,8 +1048,8 @@ bool write_cell_ancestry_2d(const Adapt2DBoxInput& input, const SourceBox2D& box
         const double* s2 =
             input.points.data() + 2 * static_cast<std::size_t>(input.cells[3 * s + 2]);
         std::array<bool, 3> cross_edge{};
-        const bool hit = positive_area_overlap_2d(t0, t1, t2, tv0, tv1, tv2, s0, s1, s2, lifted,
-                                                  cross_edge);
+        const bool hit =
+            positive_area_overlap_2d(t0, t1, t2, tv0, tv1, tv2, s0, s1, s2, lifted, cross_edge);
         if (hit) {
           ancestors.push_back(input.cell_ids[s]);
           for (int slot = 0; slot < 3; ++slot) {
@@ -1028,8 +1057,7 @@ bool write_cell_ancestry_2d(const Adapt2DBoxInput& input, const SourceBox2D& box
             const Row nb = box.neighbors[3 * static_cast<std::size_t>(s) + slot];
             if (nb >= 0 && seen[nb] != stamp) {
               const auto& nbox = sboxes[nb];
-              if (!(nbox.hx < pad_lx || nbox.lx > pad_hx || nbox.hy < pad_ly ||
-                    nbox.ly > pad_hy)) {
+              if (!(nbox.hx < pad_lx || nbox.lx > pad_hx || nbox.hy < pad_ly || nbox.ly > pad_hy)) {
                 seen[nb] = stamp;
                 queue.push_back(nb);
               }
@@ -1040,8 +1068,7 @@ bool write_cell_ancestry_2d(const Adapt2DBoxInput& input, const SourceBox2D& box
             const Row nb = box.neighbors[3 * static_cast<std::size_t>(s) + slot];
             if (nb >= 0 && seen[nb] != stamp) {
               const auto& nbox = sboxes[nb];
-              if (!(nbox.hx < pad_lx || nbox.lx > pad_hx || nbox.hy < pad_ly ||
-                    nbox.ly > pad_hy)) {
+              if (!(nbox.hx < pad_lx || nbox.lx > pad_hx || nbox.hy < pad_ly || nbox.ly > pad_hy)) {
                 seen[nb] = stamp;
                 queue.push_back(nb);
               }
@@ -1092,10 +1119,10 @@ Adapt2DBoxOutcome adapt_metric_2d_box(const Adapt2DBoxInput& input, Adapt2DBoxOu
                            bound[v])) {
       return Adapt2DBoxOutcome::kDeclined;
     }
-    if (bound[v].target_id == 0 && !(bound[v].count == 1 &&
-                                     input.vertex_ids[bound[v].rows[0]] == 0 &&
-                                     bound[v].point[0] == input.points[2 * bound[v].rows[0]] &&
-                                     bound[v].point[1] == input.points[2 * bound[v].rows[0] + 1])) {
+    if (bound[v].target_id == 0 &&
+        !(bound[v].count == 1 && input.vertex_ids[bound[v].rows[0]] == 0 &&
+          bound[v].point[0] == input.points[2 * bound[v].rows[0]] &&
+          bound[v].point[1] == input.points[2 * bound[v].rows[0] + 1])) {
       if (!fits_ids(next_vid, 1)) return Adapt2DBoxOutcome::kDeclined;
       bound[v].target_id = next_vid++;
     }
@@ -1196,9 +1223,8 @@ int32_t phx_mc_metric_adapt_2d_box(const phx_mc_metric_adapt2d_box_request* requ
        (request->points == nullptr || request->scalar_metrics == nullptr ||
         request->vertex_ids == nullptr || request->fixed_vertices == nullptr)) ||
       (request->cell_count > 0 && (request->cells == nullptr || request->cell_ids == nullptr)) ||
-      (request->edge_count > 0 &&
-       (request->edges == nullptr || request->edge_classes == nullptr ||
-        request->protected_edges == nullptr))) {
+      (request->edge_count > 0 && (request->edges == nullptr || request->edge_classes == nullptr ||
+                                   request->protected_edges == nullptr))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   return phx::mc::guarded([&]() -> int32_t {
@@ -1208,18 +1234,10 @@ int32_t phx_mc_metric_adapt_2d_box(const phx_mc_metric_adapt2d_box_request* requ
     const auto c = static_cast<std::size_t>(request->cell_count);
     const auto e = static_cast<std::size_t>(request->edge_count);
     phx::mc::metric::Adapt2DBoxInput input{
-        {request->points, 2 * v},
-        {request->scalar_metrics, v},
-        {request->vertex_ids, v},
-        {request->fixed_vertices, v},
-        {request->cells, 3 * c},
-        {request->cell_ids, c},
-        {request->edges, 2 * e},
-        {request->edge_classes, e},
-        {request->protected_edges, e},
-        request->next_vertex_id,
-        request->next_cell_id,
-        request->lower,
+        {request->points, 2 * v},     {request->scalar_metrics, v}, {request->vertex_ids, v},
+        {request->fixed_vertices, v}, {request->cells, 3 * c},      {request->cell_ids, c},
+        {request->edges, 2 * e},      {request->edge_classes, e},   {request->protected_edges, e},
+        request->next_vertex_id,      request->next_cell_id,        request->lower,
     };
     auto owned = std::make_unique<phx_mc_metric_adapt2d_box>();
     const auto res = phx::mc::metric::adapt_metric_2d_box(input, owned->output);

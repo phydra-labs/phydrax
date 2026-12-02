@@ -38,7 +38,6 @@ namespace {
 using phx::mc::Dyadic;
 using Cell = std::array<int32_t, 4>;
 
-
 struct LevelSetRoots {
   std::vector<std::array<int32_t, 2>> sources;
   std::vector<std::array<double, 2>> weights;
@@ -46,7 +45,6 @@ struct LevelSetRoots {
   std::vector<double> points;
   std::vector<int64_t> edges;  // crossing edge row of each vertex; -1 for source vertices
 };
-
 
 // Whether the request publishes binary64 carriers and their deviations.
 bool publishes_carriers(const phx_mc_level_set_split_3d_request& request) {
@@ -91,16 +89,14 @@ int32_t validate_level_set_request(const phx_mc_level_set_split_3d_request& requ
       !phx::mc::addressable(request.out_point_capacity, 2, sizeof(double)) ||
       !phx::mc::addressable(request.out_cell_capacity, 4, sizeof(int32_t)) ||
       !phx::mc::addressable(request.out_cell_capacity, 1, sizeof(int32_t)) ||
-      (carriers &&
-       !phx::mc::addressable(request.out_point_capacity, 1, sizeof(double)))) {
+      (carriers && !phx::mc::addressable(request.out_point_capacity, 1, sizeof(double)))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   return PHX_MC_OK;
 }
 
 int32_t prepare_level_set_sources(const phx_mc_level_set_split_3d_request& request,
-                                  std::vector<int32_t>& regions,
-                                  std::vector<int32_t>& face_sources,
+                                  std::vector<int32_t>& regions, std::vector<int32_t>& face_sources,
                                   std::vector<int32_t>& edge_sources) {
   for (int64_t i = 0; i < request.point_count; ++i) {
     if (!std::isfinite(request.values[i])) return PHX_MC_INVALID_INPUT;
@@ -108,12 +104,14 @@ int32_t prepare_level_set_sources(const phx_mc_level_set_split_3d_request& reque
       if (!phx::mc::coordinate_in_domain(request.points[3 * i + k])) return PHX_MC_INVALID_INPUT;
     }
   }
-  for (int32_t i = 0; i < request.cell_count; ++i) regions[static_cast<std::size_t>(i)] = i;
-  for (int32_t i = 0; i < request.face_count; ++i) face_sources[static_cast<std::size_t>(i)] = i;
-  for (int32_t i = 0; i < request.edge_count; ++i) edge_sources[static_cast<std::size_t>(i)] = i;
+  for (int32_t i = 0; i < request.cell_count; ++i)
+    regions[static_cast<std::size_t>(i)] = i;
+  for (int32_t i = 0; i < request.face_count; ++i)
+    face_sources[static_cast<std::size_t>(i)] = i;
+  for (int32_t i = 0; i < request.edge_count; ++i)
+    edge_sources[static_cast<std::size_t>(i)] = i;
   return PHX_MC_OK;
 }
-
 
 bool even_significand(double value) { return (std::bit_cast<std::uint64_t>(value) & 1U) == 0; }
 
@@ -127,9 +125,9 @@ double quotient_estimate(const Dyadic& numerator, const Dyadic& denominator) {
   const double top = numerator.fraction(numerator_exponent);
   if (top == 0.0) return 0.0;
   const double bottom = denominator.fraction(denominator_exponent);
-  const auto shift = std::clamp<std::int64_t>(numerator_exponent - denominator_exponent,
-                                              std::numeric_limits<int>::min(),
-                                              std::numeric_limits<int>::max());
+  const auto shift =
+      std::clamp<std::int64_t>(numerator_exponent - denominator_exponent,
+                               std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
   const double candidate = std::ldexp(top / bottom, static_cast<int>(shift));
   return std::isfinite(candidate) ? candidate
                                   : std::copysign(std::numeric_limits<double>::max(), candidate);
@@ -172,9 +170,9 @@ double outward_quotient(const Dyadic& numerator, const Dyadic& denominator) {
       phx::mc::geometry::next_up(std::fabs(numerator.fraction(numerator_exponent)));
   const double lower = std::nextafter(std::fabs(denominator.fraction(denominator_exponent)), 0.0);
   const double ratio = phx::mc::geometry::next_up(upper / lower);
-  const auto shift = std::clamp<std::int64_t>(numerator_exponent - denominator_exponent,
-                                              std::numeric_limits<int>::min(),
-                                              std::numeric_limits<int>::max());
+  const auto shift =
+      std::clamp<std::int64_t>(numerator_exponent - denominator_exponent,
+                               std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
   return phx::mc::geometry::next_up(std::ldexp(ratio, static_cast<int>(shift)));
 }
 
@@ -254,11 +252,12 @@ class LevelSetSplit {
     parents_.reserve(static_cast<std::size_t>(request_.cell_count));
     incident_.resize(count);
     for (int32_t c = 0; c < request_.cell_count; ++c) {
-      const Cell cell{request_.cells[4 * c], request_.cells[4 * c + 1],
-                      request_.cells[4 * c + 2], request_.cells[4 * c + 3]};
+      const Cell cell{request_.cells[4 * c], request_.cells[4 * c + 1], request_.cells[4 * c + 2],
+                      request_.cells[4 * c + 3]};
       cells_.push_back(cell);
       parents_.push_back(c);
-      for (int32_t v : cell) incident_[static_cast<std::size_t>(v)].push_back(c);
+      for (int32_t v : cell)
+        incident_[static_cast<std::size_t>(v)].push_back(c);
     }
     return PHX_MC_OK;
   }
@@ -298,8 +297,7 @@ class LevelSetSplit {
     if (star_.empty()) return PHX_MC_INTERNAL_ERROR;
     const int64_t vertex = static_cast<int64_t>(roots_.sources.size());
     if (vertex >= std::numeric_limits<int32_t>::max() - 1 ||
-        static_cast<int64_t>(cells_.size() + star_.size()) >
-            std::numeric_limits<int32_t>::max()) {
+        static_cast<int64_t>(cells_.size() + star_.size()) > std::numeric_limits<int32_t>::max()) {
       return PHX_MC_INDEX_RANGE_ERROR;
     }
     if (vertex >= request_.out_point_capacity ||
@@ -352,16 +350,16 @@ class LevelSetSplit {
       return PHX_MC_OK;
     }
     for (const Cell& cell : cells_) {
-      if (root_edge(cell) >= 0 &&
-          phx::mc::orient3d(carrier(cell[0]), carrier(cell[1]), carrier(cell[2]),
-                            carrier(cell[3])) <= 0) {
+      if (root_edge(cell) >= 0 && phx::mc::orient3d(carrier(cell[0]), carrier(cell[1]),
+                                                    carrier(cell[2]), carrier(cell[3])) <= 0) {
         *request_.failed_edge = root_edge(cell);
         return PHX_MC_DEGENERATE_INPUT;
       }
     }
     const auto count = static_cast<int64_t>(roots_.sources.size());
     std::vector<int32_t> order(static_cast<std::size_t>(count));
-    for (int32_t v = 0; v < count; ++v) order[static_cast<std::size_t>(v)] = v;
+    for (int32_t v = 0; v < count; ++v)
+      order[static_cast<std::size_t>(v)] = v;
     std::sort(order.begin(), order.end(), [&](int32_t x, int32_t y) {
       return std::lexicographical_compare(carrier(x), carrier(x) + 3, carrier(y), carrier(y) + 3);
     });
@@ -401,8 +399,10 @@ class LevelSetSplit {
       std::copy_n(roots_.weights[row].data(), 2, request_.out_weights + 2 * i);
     }
     std::vector<int64_t> offsets(static_cast<std::size_t>(request_.cell_count) + 1, 0);
-    for (int32_t parent : parents_) ++offsets[static_cast<std::size_t>(parent) + 1];
-    for (std::size_t p = 1; p < offsets.size(); ++p) offsets[p] += offsets[p - 1];
+    for (int32_t parent : parents_)
+      ++offsets[static_cast<std::size_t>(parent) + 1];
+    for (std::size_t p = 1; p < offsets.size(); ++p)
+      offsets[p] += offsets[p - 1];
     for (std::size_t c = 0; c < cells_.size(); ++c) {
       const int64_t row = offsets[static_cast<std::size_t>(parents_[c])]++;
       std::copy_n(cells_[c].data(), 4, request_.out_cells + 4 * row);
@@ -452,8 +452,8 @@ phx_mc_level_set_split_3d(const phx_mc_level_set_split_3d_request* request) {
       const auto edge_span = std::span<const int32_t>(
           request->edges, static_cast<std::size_t>(2 * request->edge_count));
       const auto edge_source_span = std::span<const int32_t>(edge_sources);
-      status = source.build(point_span, cell_span, region_span, face_span,
-                           face_source_span, edge_span, edge_source_span);
+      status = source.build(point_span, cell_span, region_span, face_span, face_source_span,
+                            edge_span, edge_source_span);
       if (status != PHX_MC_OK) return status;
     }
     return LevelSetSplit(*request).run();

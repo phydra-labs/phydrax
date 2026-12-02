@@ -82,8 +82,8 @@ RelocationSearch::RelocationSearch(const CarrierSource& source, const double* so
       spoke_flags_[spoke] |= kNeighborFirst;
     }
   }
-  if (!band_violations(static_cast<std::int64_t>(selected_.size()), selected_.data(),
-                       before_long_, before_short_)) {
+  if (!band_violations(static_cast<std::int64_t>(selected_.size()), selected_.data(), before_long_,
+                       before_short_)) {
     throw std::invalid_argument("A measured spoke of a relocation star has no finite length.");
   }
 }
@@ -124,7 +124,8 @@ bool RelocationSearch::floor_oriented(const double* position, double* determinan
     for (std::size_t slot = 0; slot < 4; ++slot) {
       const std::int64_t row = cells_[4 * static_cast<std::size_t>(cell) + slot];
       const double* values = row == 0 ? position : point(row);
-      for (std::size_t axis = 0; axis < 3; ++axis) corners[3 * slot + axis] = values[axis];
+      for (std::size_t axis = 0; axis < 3; ++axis)
+        corners[3 * slot + axis] = values[axis];
     }
     double determinant = 0.0;
     double relative = 0.0;
@@ -156,8 +157,8 @@ void RelocationSearch::prepare_quality() {
         const auto b = rows[second];
         auto& term = edges[edge++];
         if (a != 0 && b != 0) {
-          const double fixed = length(point(a), point(b), metrics_.data() + 9 * a,
-                                      metrics_.data() + 9 * b);
+          const double fixed =
+              length(point(a), point(b), metrics_.data() + 9 * a, metrics_.data() + 9 * b);
           term = quality_squares_.size();
           quality_squares_.push_back(fixed * fixed);
         } else if (a == b) {
@@ -175,9 +176,8 @@ void RelocationSearch::prepare_quality() {
   }
 }
 
-RelocationSearch::Verdict RelocationSearch::evaluate(const double* position,
-                                                     const double* metric, double* lengths,
-                                                     double& quality) {
+RelocationSearch::Verdict RelocationSearch::evaluate(const double* position, const double* metric,
+                                                     double* lengths, double& quality) {
   for (std::int64_t row = 1; row < point_count_; ++row) {
     if (same_point(position, point(row))) return Verdict::kRejected;
   }
@@ -196,16 +196,15 @@ RelocationSearch::Verdict RelocationSearch::evaluate(const double* position,
     return Verdict::kUnmeasured;
   }
   const bool shape = mode_.shape_lower > 0.0;
-  if (shape && (!long_.empty() || !short_.empty() ||
-                (mode_.shape_lower > kLowerLength &&
-                 std::ranges::any_of(selected_, [&](double value) {
-                   return value < mode_.shape_lower;
-                 })))) {
+  if (shape &&
+      (!long_.empty() || !short_.empty() ||
+       (mode_.shape_lower > kLowerLength &&
+        std::ranges::any_of(selected_, [&](double value) { return value < mode_.shape_lower; })))) {
     return Verdict::kRejected;
   }
   const bool equal = long_ == before_long_ && short_ == before_short_;
-  const bool decreased = smaller(long_, before_long_) ||
-                         (long_ == before_long_ && smaller(short_, before_short_));
+  const bool decreased =
+      smaller(long_, before_long_) || (long_ == before_long_ && smaller(short_, before_short_));
   if (equal ? mode_.band_only : !decreased) return Verdict::kRejected;
   if (!equal && !mode_.report_quality && !shape) {
     return floor_oriented(position) ? Verdict::kAdmitted : Verdict::kRejected;
@@ -247,7 +246,8 @@ RelocationSearch::Verdict RelocationSearch::evaluate(const double* position,
     for (std::size_t edge = 1; edge < terms.size(); ++edge) {
       squares += quality_squares_[terms[edge]];
     }
-    const double value = tetra_quality_from_measurements(quality_determinants_[cell], squares, logs);
+    const double value =
+        tetra_quality_from_measurements(quality_determinants_[cell], squares, logs);
     if (shape && !std::isfinite(value)) return Verdict::kRejected;
     if (mean_shape) {
       measure += value;
@@ -327,8 +327,7 @@ RelocationEnd RelocationSearch::next(std::vector<RelocationCandidate>& group,
       order = CarrierOrder::kCoarseThenFine;
       limit = 2;
     }
-    const std::vector<Carrier> carriers =
-        source_.carriers(goal, vertex, chart_, -1, order, limit);
+    const std::vector<Carrier> carriers = source_.carriers(goal, vertex, chart_, -1, order, limit);
     for (std::size_t index = first; index < carriers.size(); ++index) {
       const Carrier& carrier = carriers[index];
       const double* position = carrier.point.data();

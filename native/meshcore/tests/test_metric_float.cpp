@@ -83,34 +83,32 @@ double power_of_two(int exponent) {
 // matrix A with entries in [-4, 4], evaluated in integers.
 std::vector<double> metric_bank() {
   std::vector<double> bank = {
-      1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-      4.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.25,
-      0x1p+20, 0.0, 0.0, 0.0, 0x1p+20, 0.0, 0.0, 0.0, 0x1p+20,
-      0x1p-20, 0.0, 0.0, 0.0, 0x1p-20, 0.0, 0.0, 0.0, 0x1p-20,
-      4.0, 1.0, 0.5, 1.0, 3.0, 0.25, 0.5, 0.25, 2.0,
+      1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 4.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.25,
+      0x1p+20, 0.0, 0.0, 0.0, 0x1p+20, 0.0, 0.0, 0.0, 0x1p+20, 0x1p-20, 0.0, 0.0, 0.0, 0x1p-20, 0.0,
+      0.0, 0.0, 0x1p-20, 4.0, 1.0, 0.5, 1.0, 3.0, 0.25, 0.5, 0.25, 2.0,
       // Indefinite, with a NaN entry, and zero.
-      1.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-      1.0, 0.0, 0.0, 0.0, value_of(kNaN), 0.0, 0.0, 0.0, 1.0,
-      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+      1.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, value_of(kNaN), 0.0, 0.0,
+      0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   Generator generator{0x452821e638d01377ULL};
   for (int row = 0; row < 32; ++row) {
     std::int64_t a[9];
-    for (std::int64_t& entry : a) entry = generator.integer(-4, 4);
+    for (std::int64_t& entry : a)
+      entry = generator.integer(-4, 4);
     const double scale = power_of_two(static_cast<int>(generator.integer(-6, 6)));
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 3; ++j) {
         std::int64_t sum = i == j ? 1 : 0;
-        for (int k = 0; k < 3; ++k) sum += a[3 * k + i] * a[3 * k + j];
+        for (int k = 0; k < 3; ++k)
+          sum += a[3 * k + i] * a[3 * k + j];
         bank.push_back(static_cast<double>(sum) * scale);
       }
     }
   }
   // Rows 40-42: a form whose two terms overflow with opposite signs, and
   // metrics at the ends of the range the measurements are used on.
-  const double extreme[27] = {
-      0x1p+1000, 0.0, 0.0, 0.0, -0x1p+1000, 0.0, 0.0, 0.0, 1.0,
-      0x1p+1000, 0.0, 0.0, 0.0, 0x1p+1000,  0.0, 0.0, 0.0, 0x1p+1000,
-      0x1p-1000, 0.0, 0.0, 0.0, 0x1p-1000,  0.0, 0.0, 0.0, 0x1p-1000};
+  const double extreme[27] = {0x1p+1000, 0.0, 0.0, 0.0, -0x1p+1000, 0.0, 0.0, 0.0, 1.0,
+                              0x1p+1000, 0.0, 0.0, 0.0, 0x1p+1000,  0.0, 0.0, 0.0, 0x1p+1000,
+                              0x1p-1000, 0.0, 0.0, 0.0, 0x1p-1000,  0.0, 0.0, 0.0, 0x1p-1000};
   bank.insert(bank.end(), extreme, extreme + 27);
   return bank;
 }
@@ -144,9 +142,9 @@ Points point_bank() {
     points.bank.push_back(0);
   }
   // Points 28-33: coordinates whose squares and triple products overflow.
-  const double far[6][3] = {{0x1p+600, 0.0, 0.0},      {0x1p+100, 0x1p+100, 0.0},
-                            {0.0, 0.0, 0.0},           {0.0, 0x1p+600, 0.0},
-                            {0.0, 0.0, 0x1p+600},      {0x1p+600, 0x1p+600, 0x1p+600}};
+  const double far[6][3] = {{0x1p+600, 0.0, 0.0}, {0x1p+100, 0x1p+100, 0.0},
+                            {0.0, 0.0, 0.0},      {0.0, 0x1p+600, 0.0},
+                            {0.0, 0.0, 0x1p+600}, {0x1p+600, 0x1p+600, 0x1p+600}};
   const std::int64_t far_bank[6] = {0, 40, 40, 0, 0, 0};
   for (int point = 0; point < 6; ++point) {
     points.coordinates.insert(points.coordinates.end(), far[point], far[point] + 3);
@@ -201,14 +199,15 @@ std::vector<Support> supports() {
 }
 
 std::vector<std::array<std::int64_t, 2>> edges() {
-  std::vector<std::array<std::int64_t, 2>> result = {
-      {0, 1}, {1, 0}, {0, 0}, {2, 3}, {3, 2}, {0, 3}, {24, 25}, {25, 27}};
+  std::vector<std::array<std::int64_t, 2>> result = {{0, 1}, {1, 0}, {0, 0},   {2, 3},
+                                                     {3, 2}, {0, 3}, {24, 25}, {25, 27}};
   for (std::int64_t first = 4; first < 16; ++first) {
     for (std::int64_t second = first + 1; second < 16; ++second) {
       result.push_back({first, second});
     }
   }
-  for (std::int64_t point = 4; point < 10; ++point) result.push_back({0, point});
+  for (std::int64_t point = 4; point < 10; ++point)
+    result.push_back({0, point});
   // An infinite form at both ends, and a form whose terms cancel at infinity.
   result.push_back({0, 28});
   result.push_back({28, 0});
@@ -234,19 +233,19 @@ std::vector<std::array<std::int64_t, 4>> cells() {
 
 std::vector<double> band_lengths(const std::vector<double>& measured) {
   std::vector<double> lengths = {
-      1.0, 0x1.6a09e667f3bccp+0, 0x1.6a09e667f3bcdp+0, 0x1.6a09e667f3bcep+0,
-      0x1.6a09e667f3bcbp-1, 0x1.6a09e667f3bccp-1, 0x1.6a09e667f3bcdp-1,
+      1.0, 0x1.6a09e667f3bccp+0, 0x1.6a09e667f3bcdp+0, 0x1.6a09e667f3bcep+0, 0x1.6a09e667f3bcbp-1,
+      0x1.6a09e667f3bccp-1, 0x1.6a09e667f3bcdp-1,
       // The binary64 neighbors of one quantum above and one quantum below the band.
-      0x1.6a647432ce57fp+0, 0x1.6a647432ce581p+0, 0x1.69af6f3db7a62p-1,
-      0x1.69af6f3db7a64p-1, 1.5, 0.7, 2.0, 0.5,
-      0x1p-40, 0x1p+40, 0x1p-1074, 0x1.fffffffffffffp+1023, 0.0,
-      value_of(kInfinity), value_of(kNaN)};
+      0x1.6a647432ce57fp+0, 0x1.6a647432ce581p+0, 0x1.69af6f3db7a62p-1, 0x1.69af6f3db7a64p-1, 1.5,
+      0.7, 2.0, 0.5, 0x1p-40, 0x1p+40, 0x1p-1074, 0x1.fffffffffffffp+1023, 0.0, value_of(kInfinity),
+      value_of(kNaN)};
   lengths.insert(lengths.end(), measured.begin(), measured.end());
   return lengths;
 }
 
 void append_bits(Row& row, const double* values, std::size_t count) {
-  for (std::size_t index = 0; index < count; ++index) row.push_back(bits_of(values[index]));
+  for (std::size_t index = 0; index < count; ++index)
+    row.push_back(bits_of(values[index]));
 }
 
 std::array<Rows, k_kinds> evaluate() {
@@ -267,8 +266,7 @@ std::array<Rows, k_kinds> evaluate() {
     // A row does not depend on the rows evaluated with it.
     double alone[9];
     int8_t alone_valid = -1;
-    PHX_CHECK(phx_mc_metric_logarithms(1, bank.data() + 9 * row, alone, &alone_valid) ==
-              PHX_MC_OK);
+    PHX_CHECK(phx_mc_metric_logarithms(1, bank.data() + 9 * row, alone, &alone_valid) == PHX_MC_OK);
     PHX_CHECK(alone_valid == log_valid[static_cast<std::size_t>(row)]);
     for (int index = 0; index < 9; ++index) {
       PHX_CHECK(bits_of(alone[index]) == bits_of(logarithms[9 * row + index]));
@@ -295,9 +293,8 @@ std::array<Rows, k_kinds> evaluate() {
     Row record = {support.rows.size()};
     bool metrics_only = true;
     for (std::size_t slot = 0; slot < kSupportSlots; ++slot) {
-      record.push_back(slot < support.rows.size()
-                           ? static_cast<std::uint64_t>(support.rows[slot])
-                           : 0);
+      record.push_back(slot < support.rows.size() ? static_cast<std::uint64_t>(support.rows[slot])
+                                                  : 0);
     }
     for (std::size_t slot = 0; slot < kSupportSlots; ++slot) {
       record.push_back(slot < support.weights.size() ? bits_of(support.weights[slot]) : 0);
@@ -311,14 +308,14 @@ std::array<Rows, k_kinds> evaluate() {
     // The same row alone, and with the bank's stored logarithms.
     const int64_t width = static_cast<int64_t>(support.rows.size());
     const int64_t alone_offsets[2] = {0, width};
-    for (const double* stored : {static_cast<const double*>(nullptr),
-                                 static_cast<const double*>(logarithms.data())}) {
+    for (const double* stored :
+         {static_cast<const double*>(nullptr), static_cast<const double*>(logarithms.data())}) {
       if (stored != nullptr && !metrics_only) continue;
       double alone[9];
       int8_t alone_valid = -1;
       PHX_CHECK(phx_mc_metric_interpolate(1, alone_offsets, support.rows.data(),
-                                          support.weights.data(), bank_count, bank.data(),
-                                          stored, alone, &alone_valid) == PHX_MC_OK);
+                                          support.weights.data(), bank_count, bank.data(), stored,
+                                          alone, &alone_valid) == PHX_MC_OK);
       PHX_CHECK(alone_valid == mean_valid[row]);
       for (std::size_t index = 0; index < 9; ++index) {
         PHX_CHECK(bits_of(alone[index]) == bits_of(means[9 * row + index]));
@@ -340,8 +337,8 @@ std::array<Rows, k_kinds> evaluate() {
   }
   std::vector<double> lengths(segments.size());
   PHX_CHECK(phx_mc_metric_lengths(static_cast<int64_t>(segments.size()), flat_edges.data(),
-                                  point_count, points.coordinates.data(),
-                                  point_metrics.data(), lengths.data()) == PHX_MC_OK);
+                                  point_count, points.coordinates.data(), point_metrics.data(),
+                                  lengths.data()) == PHX_MC_OK);
   for (std::size_t row = 0; row < segments.size(); ++row) {
     const std::size_t first = static_cast<std::size_t>(segments[row][0]);
     const std::size_t second = static_cast<std::size_t>(segments[row][1]);
@@ -361,8 +358,8 @@ std::array<Rows, k_kinds> evaluate() {
 
   const std::vector<double> band = band_lengths(lengths);
   std::vector<double> above(band.size()), below(band.size());
-  PHX_CHECK(phx_mc_metric_band_quanta(static_cast<int64_t>(band.size()), band.data(),
-                                      above.data(), below.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_metric_band_quanta(static_cast<int64_t>(band.size()), band.data(), above.data(),
+                                      below.data()) == PHX_MC_OK);
   for (std::size_t row = 0; row < band.size(); ++row) {
     rows[k_band].push_back({bits_of(band[row]), bits_of(above[row]), bits_of(below[row])});
     double alone_above = -1.0;
@@ -390,8 +387,7 @@ std::array<Rows, k_kinds> evaluate() {
   const std::size_t raw_count = raw.size() / 12;
   std::vector<double> determinants(raw_count), relative(raw_count);
   PHX_CHECK(phx_mc_metric_relative_determinants(static_cast<int64_t>(raw_count), raw.data(),
-                                                determinants.data(),
-                                                relative.data()) == PHX_MC_OK);
+                                                determinants.data(), relative.data()) == PHX_MC_OK);
   for (std::size_t row = 0; row < raw_count; ++row) {
     Row record;
     append_bits(record, raw.data() + 12 * row, 12);
@@ -400,18 +396,16 @@ std::array<Rows, k_kinds> evaluate() {
     rows[k_relative].push_back(record);
     double alone_determinant = 0.0;
     double alone_relative = -1.0;
-    PHX_CHECK(phx_mc_metric_relative_determinants(1, raw.data() + 12 * row,
-                                                  &alone_determinant,
+    PHX_CHECK(phx_mc_metric_relative_determinants(1, raw.data() + 12 * row, &alone_determinant,
                                                   &alone_relative) == PHX_MC_OK);
     PHX_CHECK(bits_of(alone_relative) == bits_of(relative[row]));
     PHX_CHECK(bits_of(alone_determinant) == bits_of(determinants[row]));
   }
 
   std::vector<double> quality(tetrahedra.size());
-  PHX_CHECK(phx_mc_metric_tetra_quality(static_cast<int64_t>(tetrahedra.size()),
-                                        flat_cells.data(), point_count,
-                                        points.coordinates.data(), point_metrics.data(),
-                                        quality.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_metric_tetra_quality(static_cast<int64_t>(tetrahedra.size()), flat_cells.data(),
+                                        point_count, points.coordinates.data(),
+                                        point_metrics.data(), quality.data()) == PHX_MC_OK);
   for (std::size_t row = 0; row < tetrahedra.size(); ++row) {
     Row record;
     append_bits(record, corners.data() + 12 * row, 12);
@@ -447,7 +441,8 @@ std::array<Rows, k_kinds> evaluate() {
       {0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023,
        0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023,
        0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023}};
-  for (const auto& tensor : gate_cases) tensors.insert(tensors.end(), tensor, tensor + 9);
+  for (const auto& tensor : gate_cases)
+    tensors.insert(tensors.end(), tensor, tensor + 9);
   const std::size_t tensor_count = tensors.size() / 9;
   std::vector<int8_t> symmetric(tensor_count), definite(tensor_count);
   PHX_CHECK(phx_mc_metric_tensor_properties(static_cast<int64_t>(tensor_count), tensors.data(),
@@ -479,10 +474,12 @@ std::array<Rows, k_kinds> evaluate() {
       order[other] = swap;
     }
     double sign[3];
-    for (double& value : sign) value = congruences.integer(0, 1) == 0 ? 1.0 : -1.0;
+    for (double& value : sign)
+      value = congruences.integer(0, 1) == 0 ? 1.0 : -1.0;
     // A e_i = sign_i e_{order_i}.
     double linear[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    for (int column = 0; column < 3; ++column) linear[3 * order[column] + column] = sign[column];
+    for (int column = 0; column < 3; ++column)
+      linear[3 * order[column] + column] = sign[column];
     const double* metric = bank.data() + 9 * (8 + row % 32);
     double source[9];
     for (int i = 0; i < 3; ++i) {
@@ -538,7 +535,8 @@ std::array<Rows, k_kinds> evaluate() {
 std::vector<phx::mc::test::BitRow> in_file_order(const std::array<Rows, k_kinds>& rows) {
   std::vector<phx::mc::test::BitRow> ordered;
   for (std::size_t kind = 0; kind < k_kinds; ++kind) {
-    for (const Row& row : rows[kind]) ordered.push_back({kKindNames[kind], row});
+    for (const Row& row : rows[kind])
+      ordered.push_back({kKindNames[kind], row});
   }
   return ordered;
 }
@@ -583,23 +581,21 @@ void guards_arguments() {
   const int64_t support = 0;
   const int64_t outside = 1;
   const double weight = 1.0;
-  PHX_CHECK(phx_mc_metric_interpolate(1, nullptr, &support, &weight, 1, identity, nullptr,
-                                      out, &valid) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_metric_interpolate(1, offsets, nullptr, &weight, 1, identity, nullptr,
-                                      out, &valid) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_metric_interpolate(1, empty_offsets, &support, &weight, 1, identity,
-                                      nullptr, out, &valid) == PHX_MC_INVALID_INPUT);
-  PHX_CHECK(phx_mc_metric_interpolate(1, offsets, &outside, &weight, 1, identity, nullptr,
+  PHX_CHECK(phx_mc_metric_interpolate(1, nullptr, &support, &weight, 1, identity, nullptr, out,
+                                      &valid) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_metric_interpolate(1, offsets, nullptr, &weight, 1, identity, nullptr, out,
+                                      &valid) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_metric_interpolate(1, empty_offsets, &support, &weight, 1, identity, nullptr,
                                       out, &valid) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_metric_interpolate(1, offsets, &outside, &weight, 1, identity, nullptr, out,
+                                      &valid) == PHX_MC_INVALID_INPUT);
 
   const int64_t edge[2] = {0, 1};
   const int64_t bad_edge[2] = {0, 2};
   const int64_t negative_edge[2] = {-1, 1};
   PHX_CHECK(phx_mc_metric_lengths(0, nullptr, 0, nullptr, nullptr, nullptr) == PHX_MC_OK);
-  PHX_CHECK(phx_mc_metric_lengths(1, edge, 2, points, metrics, nullptr) ==
-            PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_metric_lengths(1, bad_edge, 2, points, metrics, out) ==
-            PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_metric_lengths(1, edge, 2, points, metrics, nullptr) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_metric_lengths(1, bad_edge, 2, points, metrics, out) == PHX_MC_INVALID_INPUT);
   PHX_CHECK(phx_mc_metric_lengths(1, negative_edge, 2, points, metrics, out) ==
             PHX_MC_INVALID_INPUT);
 
@@ -619,7 +615,8 @@ void guards_arguments() {
   PHX_CHECK(phx_mc_metric_tetra_quality_min(1, bad_cell, 2, points, metrics, 0, out) ==
             PHX_MC_INVALID_ARGUMENT);
   // A refused call writes nothing.
-  for (const double value : out) PHX_CHECK(value == 7.0);
+  for (const double value : out)
+    PHX_CHECK(value == 7.0);
   PHX_CHECK(second == 7.0 && valid == 7);
 }
 
@@ -628,7 +625,8 @@ void exact_cases() {
   const double points[12] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   double metrics[36];
   for (int corner = 0; corner < 4; ++corner) {
-    for (int index = 0; index < 9; ++index) metrics[9 * corner + index] = index % 4 == 0 ? 1.0 : 0.0;
+    for (int index = 0; index < 9; ++index)
+      metrics[9 * corner + index] = index % 4 == 0 ? 1.0 : 0.0;
   }
   const int64_t edge[2] = {0, 1};
   double length = 0.0;
@@ -636,25 +634,26 @@ void exact_cases() {
   PHX_CHECK(length == 1.0);
   double determinant = 0.0;
   double relative = 0.0;
-  PHX_CHECK(phx_mc_metric_relative_determinants(1, points, &determinant, &relative) ==
-            PHX_MC_OK);
+  PHX_CHECK(phx_mc_metric_relative_determinants(1, points, &determinant, &relative) == PHX_MC_OK);
   PHX_CHECK(determinant == 1.0);
   double logarithm[9];
   int8_t valid = 0;
   PHX_CHECK(phx_mc_metric_logarithms(1, metrics, logarithm, &valid) == PHX_MC_OK);
   PHX_CHECK(valid == 1);
-  for (const double value : logarithm) PHX_CHECK(value == 0.0);
+  for (const double value : logarithm)
+    PHX_CHECK(value == 0.0);
   const double band[3] = {1.0, 0x1.6a09e667f3bcdp+0, 0x1.6a09e667f3bccp-1};
   double above[3];
   double below[3];
   PHX_CHECK(phx_mc_metric_band_quanta(3, band, above, below) == PHX_MC_OK);
-  for (int row = 0; row < 3; ++row) PHX_CHECK(above[row] == 0.0 && below[row] == 0.0);
+  for (int row = 0; row < 3; ++row)
+    PHX_CHECK(above[row] == 0.0 && below[row] == 0.0);
 }
 
 void minimum_quality_across_worker_blocks() {
   constexpr int64_t cell_count = 4109;
-  const double points[15] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
-                             0.0, 0.0, 1.0, 0.0, 0.0, 0x1p-10};
+  const double points[15] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,    1.0,
+                             0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0x1p-10};
   double metrics[45]{};
   for (int vertex = 0; vertex < 5; ++vertex) {
     for (int axis = 0; axis < 3; ++axis) {
@@ -669,12 +668,12 @@ void minimum_quality_across_worker_blocks() {
   cells.back() = 4;  // Lowest quality in the final partial block.
   std::vector<double> qualities(cell_count);
   PHX_CHECK(phx_mc_metric_tetra_quality(cell_count, cells.data(), 5, points, metrics,
-                                      qualities.data()) == PHX_MC_OK);
+                                        qualities.data()) == PHX_MC_OK);
   PHX_CHECK(qualities.back() > 0.0 && qualities.back() < qualities.front());
   for (const int32_t workers : {1, 2, 3, 4, 8}) {
     double minimum = -1.0;
-    PHX_CHECK(phx_mc_metric_tetra_quality_min(cell_count, cells.data(), 5, points, metrics,
-                                            workers, &minimum) == PHX_MC_OK);
+    PHX_CHECK(phx_mc_metric_tetra_quality_min(cell_count, cells.data(), 5, points, metrics, workers,
+                                              &minimum) == PHX_MC_OK);
     PHX_CHECK(bits_of(minimum) == bits_of(qualities.back()));
   }
 }
@@ -684,7 +683,8 @@ void minimum_quality_retains_nonfinite_evidence() {
   const double points[12] = {0.0, 0.0, 0.0, far, 0.0, 0.0, 0.0, far, 0.0, 0.0, 0.0, far};
   double metrics[36]{};
   for (int vertex = 0; vertex < 4; ++vertex) {
-    for (int axis = 0; axis < 3; ++axis) metrics[9 * vertex + 4 * axis] = 1.0;
+    for (int axis = 0; axis < 3; ++axis)
+      metrics[9 * vertex + 4 * axis] = 1.0;
   }
   const int64_t cells[4]{0, 1, 2, 3};
   double quality = 0.0;

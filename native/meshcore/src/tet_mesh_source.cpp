@@ -58,8 +58,7 @@ int exact_orientation(const Expansion* const points[4][3]) {
   const Expansion x2 = *points[3][0] - *points[0][0];
   const Expansion y2 = *points[3][1] - *points[0][1];
   const Expansion z2 = *points[3][2] - *points[0][2];
-  return (x0 * (y1 * z2 - z1 * y2) - y0 * (x1 * z2 - z1 * x2) +
-          z0 * (x1 * y2 - y1 * x2)).sign();
+  return (x0 * (y1 * z2 - z1 * y2) - y0 * (x1 * z2 - z1 * x2) + z0 * (x1 * y2 - y1 * x2)).sign();
 }
 
 // These scratch records validate source witnesses only; edit ancestry is
@@ -128,11 +127,10 @@ int triple_sign(const Dyadic* n, const Expansion* a, const Expansion* b) {
     x[axis] = exact::to_dyadic(a[axis]);
     y[axis] = exact::to_dyadic(b[axis]);
   }
-  return (n[0] * (x[1] * y[2] - x[2] * y[1]) +
-          n[1] * (x[2] * y[0] - x[0] * y[2]) +
-          n[2] * (x[0] * y[1] - x[1] * y[0])).sign();
+  return (n[0] * (x[1] * y[2] - x[2] * y[1]) + n[1] * (x[2] * y[0] - x[0] * y[2]) +
+          n[2] * (x[0] * y[1] - x[1] * y[0]))
+      .sign();
 }
-
 
 // Orientation of the orthogonal projections of a, b, c onto a plane of
 // normal n, seen from n: projection changes b - a and c - a only by multiples
@@ -162,8 +160,7 @@ bool meets_open_triangle(const Point& p, const Point& q, const Point* t,
       return false;
     }
   }
-  const int sides[3] = {orientation(p, q, t[0]), orientation(p, q, t[1]),
-                        orientation(p, q, t[2])};
+  const int sides[3] = {orientation(p, q, t[0]), orientation(p, q, t[1]), orientation(p, q, t[2])};
   const bool nonnegative = sides[0] >= 0 && sides[1] >= 0 && sides[2] >= 0;
   const bool nonpositive = sides[0] <= 0 && sides[1] <= 0 && sides[2] <= 0;
   return !nonnegative && !nonpositive;
@@ -172,10 +169,10 @@ bool meets_open_triangle(const Point& p, const Point& q, const Point* t,
 template <typename Normal>
 bool segment_meets_open_triangle(const Normal* n, const Expansion* p, const Expansion* q,
                                  const Expansion* const* t) {
-  return meets_open_triangle(p, q, t, [n](const Expansion* a, const Expansion* b,
-                                        const Expansion* c) {
-    return projected_orientation(n, a, b, c);
-  });
+  return meets_open_triangle(p, q, t,
+                             [n](const Expansion* a, const Expansion* b, const Expansion* c) {
+                               return projected_orientation(n, a, b, c);
+                             });
 }
 
 bool declared_plane_point(const double* plane, const double* parameters, Expansion* point) {
@@ -191,8 +188,7 @@ bool declared_plane_point(const double* plane, const double* parameters, Expansi
 
 void affine_vector(const double* matrix, const Dyadic* input, Dyadic* output) {
   for (int row = 0; row < 3; ++row) {
-    output[row] = Dyadic(matrix[3 * row]) * input[0] +
-                  Dyadic(matrix[3 * row + 1]) * input[1] +
+    output[row] = Dyadic(matrix[3 * row]) * input[0] + Dyadic(matrix[3 * row + 1]) * input[1] +
                   Dyadic(matrix[3 * row + 2]) * input[2];
   }
 }
@@ -209,8 +205,8 @@ double upward_sqrt_quotient(const Dyadic& numerator, const Dyadic& denominator) 
   const std::int64_t half = exponent >= 0 ? exponent / 2 : -((-exponent + 1) / 2);
   if (half > 1024) return std::numeric_limits<double>::infinity();
   if (half < -1075) return std::numeric_limits<double>::denorm_min();
-  double result = std::ldexp(std::sqrt((nf / df) * (exponent - 2 * half ? 2.0 : 1.0)),
-                             static_cast<int>(half));
+  double result =
+      std::ldexp(std::sqrt((nf / df) * (exponent - 2 * half ? 2.0 : 1.0)), static_cast<int>(half));
   if (!std::isfinite(result)) return std::numeric_limits<double>::infinity();
   while ((Dyadic(result) * Dyadic(result) * denominator - numerator).sign() < 0) {
     result = std::nextafter(result, std::numeric_limits<double>::infinity());
@@ -247,15 +243,15 @@ void affine_projection_normal(const double* plane, const std::array<double, 9>& 
     for (int row = 0; row < 3; ++row) {
       const int s = (row + 1) % 3, t = (row + 2) % 3;
       normal[axis] = normal[axis] +
-          world_normal[row] * (Dyadic(matrix[3 * s + j]) * Dyadic(matrix[3 * t + k]) -
-                               Dyadic(matrix[3 * t + j]) * Dyadic(matrix[3 * s + k]));
+                     world_normal[row] * (Dyadic(matrix[3 * s + j]) * Dyadic(matrix[3 * t + k]) -
+                                          Dyadic(matrix[3 * t + j]) * Dyadic(matrix[3 * s + k]));
     }
   }
 }
 // These two linear coordinates are constant along the projection normal.
 // Their 2D orientation equals n[axis] * n dot ((b-a) x (c-a)).
-FacetCoverageBounds projected_bounds(const Dyadic* normal, const Dyadic* point,
-                                     int axis, const Dyadic& denominator) {
+FacetCoverageBounds projected_bounds(const Dyadic* normal, const Dyadic* point, int axis,
+                                     const Dyadic& denominator) {
   FacetCoverageBounds result{};
   for (int coordinate = 0; coordinate < 2; ++coordinate) {
     const int other = (axis + 1 + coordinate) % 3;
@@ -268,10 +264,9 @@ FacetCoverageBounds projected_bounds(const Dyadic* normal, const Dyadic* point,
   return result;
 }
 
-
 void affine_plane_vectors(const double* plane, const double* carrier,
-                          const std::array<double, 9>& matrix,
-                          Dyadic* first, Dyadic* second, Dyadic* offset) {
+                          const std::array<double, 9>& matrix, Dyadic* first, Dyadic* second,
+                          Dyadic* offset) {
   Dyadic u[3], v[3], r[3];
   for (int axis = 0; axis < 3; ++axis) {
     u[axis] = Dyadic(plane[3 + axis]);
@@ -290,7 +285,6 @@ void dyadic_cross(const Dyadic* a, const Dyadic* b, Dyadic* result) {
   }
 }
 
-
 double plane_deviation(const double* plane, const Expansion* point, const double* position) {
   Expansion normal[3];
   plane_normal(plane, normal);
@@ -307,15 +301,16 @@ double declared_plane_deviation(const double* plane, const double* parameters,
                                 const double* position) {
   Expansion point[3];
   return declared_plane_point(plane, parameters, point) ? plane_deviation(plane, point, position)
-                                                         : -1.0;
+                                                        : -1.0;
 }
 double TetMesh::metric_source_deviation(const double* const* corners, SourceStratum stratum,
                                         const double* parameters, const double* position) const {
   if (!metric_active_) return source_deviation(corners, stratum, parameters, position);
   Expansion point[3];
   if (!source_point(corners, stratum, parameters, point)) return -1.0;
-  return on_source_entity(corners, stratum, position) ? 0.0
-                                                     : affine_distance(metric_.data(), position, point);
+  return on_source_entity(corners, stratum, position)
+             ? 0.0
+             : affine_distance(metric_.data(), position, point);
 }
 
 double TetMesh::metric_declared_plane_deviation(const double* plane, const double* parameters,
@@ -324,8 +319,9 @@ double TetMesh::metric_declared_plane_deviation(const double* plane, const doubl
   Expansion point[3], normal[3];
   if (!declared_plane_point(plane, parameters, point)) return -1.0;
   plane_normal(plane, normal);
-  return plane_offset(plane, normal, position).is_zero() ? 0.0
-                                                        : affine_distance(metric_.data(), position, point);
+  return plane_offset(plane, normal, position).is_zero()
+             ? 0.0
+             : affine_distance(metric_.data(), position, point);
 }
 
 bool TetMesh::source_carrier_metric(const double* const* corners, SourceStratum stratum,
@@ -334,17 +330,19 @@ bool TetMesh::source_carrier_metric(const double* const* corners, SourceStratum 
   if (!metric_active_) return source_carrier(corners, stratum, parameters, position, deviation);
   Expansion point[3];
   if (!source_point(corners, stratum, parameters, point)) return false;
-  for (int axis = 0; axis < 3; ++axis) position[axis] = nearest_double(point[axis]);
+  for (int axis = 0; axis < 3; ++axis)
+    position[axis] = nearest_double(point[axis]);
   if (!geometry::point_in_domain(position)) return false;
-  deviation = on_source_entity(corners, stratum, position) ? 0.0
-                                                          : affine_distance(metric_.data(), position, point);
+  deviation = on_source_entity(corners, stratum, position)
+                  ? 0.0
+                  : affine_distance(metric_.data(), position, point);
   return true;
 }
 
 int32_t TetMesh::prepare_implicit_source(std::shared_ptr<TetImplicitSource> source) {
   clear_implicit_facet_refusal();
-  if (!source || !points_.empty() || metric_active_ || implicit_source_ ||
-      pending_implicit_source_) return PHX_MC_INVALID_ARGUMENT;
+  if (!source || !points_.empty() || metric_active_ || implicit_source_ || pending_implicit_source_)
+    return PHX_MC_INVALID_ARGUMENT;
   pending_implicit_source_ = std::move(source);
   return PHX_MC_OK;
 }
@@ -353,13 +351,12 @@ int32_t TetMesh::bind_implicit_source(std::shared_ptr<TetImplicitSource> source)
   clear_implicit_facet_refusal();
   if (!source || implicit_source_ || metric_active_ || periodic_identity_.bound ||
       !periodic_orbits_.empty() || !quotient_cells_.empty() || !periodic_entity_maps_.empty() ||
-      source->groups.empty() || !std::isfinite(source->tolerance) ||
-      !(source->tolerance > 0.0) || source->source_id.empty() ||
-      source->source_revision.empty() || source->binding_id.empty() ||
+      source->groups.empty() || !std::isfinite(source->tolerance) || !(source->tolerance > 0.0) ||
+      source->source_id.empty() || source->source_revision.empty() || source->binding_id.empty() ||
       !identity_bound_ || source->frame_id.empty() || source->frame_id != frame_id_ ||
       source->source_id != source_id_ || source->source_revision != source_revision_ ||
-      source->binding_id != source_map_id_ ||
-      source->value.output_count() != 1 || source->gradient.output_count() != 3 ||
+      source->binding_id != source_map_id_ || source->value.output_count() != 1 ||
+      source->gradient.output_count() != 3 ||
       (source->orientation != 0 && source->orientation != 1 && source->orientation != -1)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -378,7 +375,8 @@ int32_t TetMesh::bind_implicit_source(std::shared_ptr<TetImplicitSource> source)
   std::set<std::int32_t> seen_groups;
   for (const auto& facet : facets_) {
     if (!std::binary_search(source->groups.begin(), source->groups.end(), facet.source)) continue;
-    const auto [orientation, inserted] = group_orientations.emplace(facet.source, facet.orientation);
+    const auto [orientation, inserted] =
+        group_orientations.emplace(facet.source, facet.orientation);
     if (!inserted && orientation->second != facet.orientation) return PHX_MC_INVALID_INPUT;
     FaceKey key = facet.vertices;
     std::sort(key.begin(), key.end());
@@ -387,7 +385,8 @@ int32_t TetMesh::bind_implicit_source(std::shared_ptr<TetImplicitSource> source)
   }
   source->group_orientations.clear();
   if (seen_groups.size() != source->groups.size()) return PHX_MC_INVALID_INPUT;
-  for (const auto group : source->groups) source->group_orientations.push_back(group_orientations.at(group));
+  for (const auto group : source->groups)
+    source->group_orientations.push_back(group_orientations.at(group));
   for (std::size_t slot = 0; slot < complex_.tets.size(); ++slot) {
     const auto cell_slot = static_cast<std::int32_t>(slot);
     if (!complex_.live(cell_slot) || is_ghost(tet(cell_slot))) continue;
@@ -426,9 +425,9 @@ int32_t TetMesh::bind_implicit_source(std::shared_ptr<TetImplicitSource> source)
     if (sign != orientation) return PHX_MC_INVALID_INPUT;
     remesh::ZeroSetBandAdmission admission(source->value, source->gradient, source->tolerance,
                                            orientation);
-    const std::array<remesh::VertexEvidence, 3> evidence{
-        admission.evaluate(vertices[0]), admission.evaluate(vertices[1]),
-        admission.evaluate(vertices[2])};
+    const std::array<remesh::VertexEvidence, 3> evidence{admission.evaluate(vertices[0]),
+                                                         admission.evaluate(vertices[1]),
+                                                         admission.evaluate(vertices[2])};
     if (!admission.admits(vertices[0], vertices[1], vertices[2], evidence)) {
       return PHX_MC_UNRESOLVED;
     }
@@ -441,11 +440,11 @@ int32_t TetMesh::bind_implicit_source(std::shared_ptr<TetImplicitSource> source)
   return PHX_MC_OK;
 }
 
-bool TetMesh::implicit_facets_embedded(
-    std::span<const TetSnapshotFacet> facets, std::span<const std::int32_t> groups,
-    const std::unordered_set<std::uint64_t>* changed_facets,
-    const std::unordered_set<std::uint64_t>* changed_vertices,
-    const RelocationOverlay* overlay) const {
+bool TetMesh::implicit_facets_embedded(std::span<const TetSnapshotFacet> facets,
+                                       std::span<const std::int32_t> groups,
+                                       const std::unordered_set<std::uint64_t>* changed_facets,
+                                       const std::unordered_set<std::uint64_t>* changed_vertices,
+                                       const RelocationOverlay* overlay) const {
   struct Entry {
     std::array<std::int32_t, 3> slots;
     std::array<double, 3> lower, upper;
@@ -481,16 +480,16 @@ bool TetMesh::implicit_facets_embedded(
     }
     entries.push_back(entry);
   }
-  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
-    return a.lower[0] < b.lower[0];
-  });
+  std::sort(entries.begin(), entries.end(),
+            [](const Entry& a, const Entry& b) { return a.lower[0] < b.lower[0]; });
   for (std::size_t i = 0; i < entries.size(); ++i) {
     const auto& first = entries[i];
     for (std::size_t j = i + 1; j < entries.size() && entries[j].lower[0] <= first.upper[0]; ++j) {
       const auto& second = entries[j];
       if ((!first.implicit && !second.implicit) || (!first.changed && !second.changed) ||
           first.upper[1] < second.lower[1] || second.upper[1] < first.lower[1] ||
-          first.upper[2] < second.lower[2] || second.upper[2] < first.lower[2]) continue;
+          first.upper[2] < second.lower[2] || second.upper[2] < first.lower[2])
+        continue;
       std::array<remesh::Point, 3> a{}, b{};
       remesh::Triangle a_ids{}, b_ids{};
       for (int corner = 0; corner < 3; ++corner) {
@@ -506,7 +505,6 @@ bool TetMesh::implicit_facets_embedded(
   return true;
 }
 
-
 bool TetMesh::source_carrier_valid(const TetEditVertex& vertex) const {
   for (double coordinate : vertex.carrier) {
     if (!std::isfinite(coordinate) || !coordinate_in_domain(coordinate)) return false;
@@ -514,7 +512,8 @@ bool TetMesh::source_carrier_valid(const TetEditVertex& vertex) const {
   if (vertex.has_edge_parameter) {
     if (!std::isfinite(vertex.edge_parameter) ||
         !(vertex.edge_parameter > 0.0 && vertex.edge_parameter < 1.0) ||
-        vertex.edge_endpoints[0] == vertex.edge_endpoints[1]) return false;
+        vertex.edge_endpoints[0] == vertex.edge_endpoints[1])
+      return false;
     const std::int32_t first = vertex_slot(vertex.edge_endpoints[0]);
     const std::int32_t second = vertex_slot(vertex.edge_endpoints[1]);
     if (!live_vertex(first) || !live_vertex(second)) return false;
@@ -523,8 +522,7 @@ bool TetMesh::source_carrier_valid(const TetEditVertex& vertex) const {
     for (int axis = 0; axis < 3; ++axis) {
       const Dyadic origin(point(first)[axis]);
       const Dyadic destination(point(second)[axis]);
-      const Dyadic exact_coordinate =
-          origin + (destination - origin) * parameter;
+      const Dyadic exact_coordinate = origin + (destination - origin) * parameter;
       const double rounded = exact::rounded_quotient(exact_coordinate, one);
       if (!same_bits(rounded, vertex.carrier[static_cast<std::size_t>(axis)])) return false;
     }
@@ -540,11 +538,11 @@ bool TetMesh::source_carrier_valid(const TetEditVertex& vertex) const {
     static_assert(kCoordinateMaxExponent + 4 < 1024);
     std::array<const double*, 4> source_points;
     bool inline_exact = vertex.ancestry.size() <= source_points.size() &&
-        (floating_point_mode() & kFloatingPointModeFields) == kGradualNearestMode;
+                        (floating_point_mode() & kFloatingPointModeFields) == kGradualNearestMode;
     for (std::size_t row = 0; row < vertex.ancestry.size(); ++row) {
       const TetVertexAncestry& ancestor = vertex.ancestry[row];
-      if (!std::isfinite(ancestor.weight) || ancestor.weight < 0.0 ||
-          ancestor.weight > 1.0) return false;
+      if (!std::isfinite(ancestor.weight) || ancestor.weight < 0.0 || ancestor.weight > 1.0)
+        return false;
       for (std::size_t prior = 0; prior < row; ++prior) {
         if (vertex.ancestry[prior].source_vertex_id == ancestor.source_vertex_id) return false;
       }
@@ -563,7 +561,8 @@ bool TetMesh::source_carrier_valid(const TetEditVertex& vertex) const {
         if (weight == 0.0) continue;
         weight_sum = weight_sum + Expansion(weight);
         for (std::size_t axis = 0; axis < 3; ++axis) {
-          coordinates[axis] = coordinates[axis] + Expansion::product(source_points[row][axis], weight);
+          coordinates[axis] =
+              coordinates[axis] + Expansion::product(source_points[row][axis], weight);
         }
       }
       if (!(weight_sum - Expansion(1.0)).is_zero()) return false;
@@ -635,7 +634,8 @@ bool TetMesh::source_corners(SourceStratum stratum, std::int32_t row,
   if (stratum == SourceStratum::kSegment) {
     if (entity >= source_segments_.size() / 2) return false;
     for (std::size_t k = 0; k < 2; ++k) {
-      corners[k] = source_points_.data() + 3 * static_cast<std::size_t>(source_segments_[2 * entity + k]);
+      corners[k] =
+          source_points_.data() + 3 * static_cast<std::size_t>(source_segments_[2 * entity + k]);
     }
     corners[2] = nullptr;
     return true;
@@ -643,7 +643,8 @@ bool TetMesh::source_corners(SourceStratum stratum, std::int32_t row,
   if (stratum == SourceStratum::kFacet) {
     if (entity >= source_faces_.size() / 3) return false;
     for (std::size_t k = 0; k < 3; ++k) {
-      corners[k] = source_points_.data() + 3 * static_cast<std::size_t>(source_faces_[3 * entity + k]);
+      corners[k] =
+          source_points_.data() + 3 * static_cast<std::size_t>(source_faces_[3 * entity + k]);
     }
     return true;
   }
@@ -653,7 +654,8 @@ bool TetMesh::source_corners(SourceStratum stratum, std::int32_t row,
 bool TetMesh::witness_position(const SourceWitness& witness, const double* carrier,
                                Expansion* position) const {
   if (witness.stratum == SourceStratum::kNone) {
-    for (int axis = 0; axis < 3; ++axis) position[axis] = Expansion(carrier[axis]);
+    for (int axis = 0; axis < 3; ++axis)
+      position[axis] = Expansion(carrier[axis]);
     return true;
   }
   if (witness.stratum == SourceStratum::kPlane) {
@@ -686,11 +688,11 @@ bool TetMesh::plane_carrier(std::int32_t row, const double* parameters, double* 
                             double& deviation) const {
   Expansion point[3];
   if (!plane_point(row, parameters, point)) return false;
-  for (int axis = 0; axis < 3; ++axis) carrier[axis] = nearest_double(point[axis]);
+  for (int axis = 0; axis < 3; ++axis)
+    carrier[axis] = nearest_double(point[axis]);
   if (!geometry::point_in_domain(carrier)) return false;
-  deviation = metric_active_
-                  ? metric_declared_plane_deviation(face_plane(row), parameters, carrier)
-                  : plane_deviation(face_plane(row), point, carrier);
+  deviation = metric_active_ ? metric_declared_plane_deviation(face_plane(row), parameters, carrier)
+                             : plane_deviation(face_plane(row), point, carrier);
   return true;
 }
 
@@ -735,8 +737,7 @@ bool TetMesh::plane_admits(std::int32_t row, const double* carrier) const {
   return (offset * offset - squared_norm * Expansion::product(tolerance, tolerance)).sign() <= 0;
 }
 
-bool TetMesh::plane_record(std::int32_t row, const double* carrier,
-                           TetPlaneRecord& record) const {
+bool TetMesh::plane_record(std::int32_t row, const double* carrier, TetPlaneRecord& record) const {
   const double* plane = face_plane(row);
   if (plane == nullptr) return false;
   Dyadic first[3];
@@ -794,7 +795,8 @@ void TetMesh::plane_records(std::vector<std::uint64_t>& vertex_ids,
   for (const TetSnapshotFacet& facet : facets_) {
     const auto group = declared_groups_.find(facet.source);
     if (group == declared_groups_.end()) continue;
-    for (std::uint64_t vertex : facet.vertices) incidences.emplace(vertex, group->second.rows.front());
+    for (std::uint64_t vertex : facet.vertices)
+      incidences.emplace(vertex, group->second.rows.front());
   }
   for (const auto& [vertex, row] : incidences) {
     const std::int32_t slot = vertex_slot(vertex);
@@ -825,13 +827,11 @@ int32_t TetMesh::install_declared_planes(std::span<const double> planes,
   for (std::size_t row = 0; row < face_count; ++row) {
     const double* plane = source_face_planes_.data() + 9 * row;
     const double tolerance = source_face_plane_tolerances_[row];
-    const auto undeclared = std::count_if(plane, plane + 9, [](double value) {
-      return std::isnan(value);
-    });
+    const auto undeclared =
+        std::count_if(plane, plane + 9, [](double value) { return std::isnan(value); });
     if (!std::isfinite(tolerance) || tolerance < 0.0 || (undeclared != 0 && undeclared != 9) ||
-        (undeclared == 0 && !std::all_of(plane, plane + 9, [](double value) {
-          return std::isfinite(value);
-        }))) {
+        (undeclared == 0 &&
+         !std::all_of(plane, plane + 9, [](double value) { return std::isfinite(value); }))) {
       return PHX_MC_INVALID_INPUT;
     }
     if (undeclared == 0) {
@@ -845,14 +845,16 @@ int32_t TetMesh::install_declared_planes(std::span<const double> planes,
         first_rows.emplace(source_face_groups_[row], static_cast<std::int32_t>(row));
     if (inserted) continue;
     // Every row of a group declares the same plane, or none does.
-    const double* group_plane = source_face_planes_.data() + 9 * static_cast<std::size_t>(first->second);
+    const double* group_plane =
+        source_face_planes_.data() + 9 * static_cast<std::size_t>(first->second);
     for (int value = 0; value < 9; ++value) {
       if (std::isnan(plane[value]) != std::isnan(group_plane[value]) ||
           (!std::isnan(plane[value]) && !same_bits(plane[value], group_plane[value]))) {
         return PHX_MC_INVALID_INPUT;
       }
     }
-    if (!same_bits(tolerance, source_face_plane_tolerances_[static_cast<std::size_t>(first->second)])) {
+    if (!same_bits(tolerance,
+                   source_face_plane_tolerances_[static_cast<std::size_t>(first->second)])) {
       return PHX_MC_INVALID_INPUT;
     }
   }
@@ -865,16 +867,21 @@ int32_t TetMesh::install_declared_planes(std::span<const double> planes,
     DeclaredGroup& group = declared_groups_[source_face_groups_[row]];
     Expansion normal[3];
     Dyadic physical_normal[3];
-    if (metric_active_) affine_projection_normal(plane, metric_, physical_normal);
-    else plane_normal(plane, normal);
+    if (metric_active_)
+      affine_projection_normal(plane, metric_, physical_normal);
+    else
+      plane_normal(plane, normal);
     Expansion corners[3][3];
     for (int corner = 0; corner < 3; ++corner) {
-      const double* source = source_points_.data() + 3 * static_cast<std::size_t>(source_faces_[3 * row + static_cast<std::size_t>(corner)]);
-      for (int axis = 0; axis < 3; ++axis) corners[corner][axis] = Expansion(source[axis]);
+      const double* source =
+          source_points_.data() +
+          3 * static_cast<std::size_t>(source_faces_[3 * row + static_cast<std::size_t>(corner)]);
+      for (int axis = 0; axis < 3; ++axis)
+        corners[corner][axis] = Expansion(source[axis]);
     }
-    const int orientation = metric_active_
-        ? projected_orientation(physical_normal, corners[0], corners[1], corners[2])
-        : projected_orientation(normal, corners[0], corners[1], corners[2]);
+    const int orientation =
+        metric_active_ ? projected_orientation(physical_normal, corners[0], corners[1], corners[2])
+                       : projected_orientation(normal, corners[0], corners[1], corners[2]);
     if (orientation == 0 || (group.orientation != 0 && orientation != group.orientation)) {
       return PHX_MC_INVALID_INPUT;
     }
@@ -903,12 +910,13 @@ int32_t TetMesh::install_declared_planes(std::span<const double> planes,
   return PHX_MC_OK;
 }
 
-TetMesh::PreparedFacetGroup::PreparedFacetGroup(const TetMesh& mesh, const DeclaredGroup& declared) {
+TetMesh::PreparedFacetGroup::PreparedFacetGroup(const TetMesh& mesh,
+                                                const DeclaredGroup& declared) {
   mesh.prepare_declared_group(declared, *this);
 }
 
 void TetMesh::prepare_declared_group(const DeclaredGroup& declared,
-                                    PreparedFacetGroup& group) const {
+                                     PreparedFacetGroup& group) const {
   if (declared.rows.empty()) return;
   const double* plane = face_plane(declared.rows.front());
   if (plane == nullptr) return;
@@ -919,12 +927,14 @@ void TetMesh::prepare_declared_group(const DeclaredGroup& declared,
   } else if (cartesian < 0) {
     Expansion expansion[3];
     plane_normal(plane, expansion);
-    for (int axis = 0; axis < 3; ++axis) normal[axis] = exact::to_dyadic(expansion[axis]);
+    for (int axis = 0; axis < 3; ++axis)
+      normal[axis] = exact::to_dyadic(expansion[axis]);
   }
   int projection_axis = cartesian;
   if (projection_axis < 0) {
     projection_axis = 0;
-    while (projection_axis < 3 && normal[projection_axis].sign() == 0) ++projection_axis;
+    while (projection_axis < 3 && normal[projection_axis].sign() == 0)
+      ++projection_axis;
   }
   if (projection_axis == 3) return;
 
@@ -1006,20 +1016,23 @@ bool TetMesh::declared_face_valid(const DeclaredGroup& group, const double* cons
   for (int corner = 0; binary && corner < 3; ++corner) {
     const SourceWitness& witness = *witness_records[corner];
     binary = witness.stratum == SourceStratum::kNone ||
-        (witness.stratum == SourceStratum::kSegment &&
-         (witness.parameters[0] == 0.0 || witness.parameters[0] == 1.0));
+             (witness.stratum == SourceStratum::kSegment &&
+              (witness.parameters[0] == 0.0 || witness.parameters[0] == 1.0));
   }
   Expansion corners[3][3];
   for (int corner = 0; corner < 3; ++corner) {
     if (!plane_admits(plane_row, carriers[corner]) ||
-        (!binary && !witness_position(*witness_records[corner], carriers[corner], corners[corner]))) {
+        (!binary &&
+         !witness_position(*witness_records[corner], carriers[corner], corners[corner]))) {
       return false;
     }
   }
   Expansion normal[3];
   Dyadic physical_normal[3];
-  if (metric_active_) affine_projection_normal(plane, metric_, physical_normal);
-  else plane_normal(plane, normal);
+  if (metric_active_)
+    affine_projection_normal(plane, metric_, physical_normal);
+  else
+    plane_normal(plane, normal);
   ProjectedPoint projected[3];
   int side;
   if (binary) {
@@ -1031,8 +1044,8 @@ bool TetMesh::declared_face_valid(const DeclaredGroup& group, const double* cons
     if (orientation2d < 0) std::swap(projected[1], projected[2]);
   } else {
     side = metric_active_
-        ? projected_orientation(physical_normal, corners[0], corners[1], corners[2])
-        : projected_orientation(normal, corners[0], corners[1], corners[2]);
+               ? projected_orientation(physical_normal, corners[0], corners[1], corners[2])
+               : projected_orientation(normal, corners[0], corners[1], corners[2]);
   }
   if (side == 0 || side != orientation * group.orientation) return false;
   const Expansion* triangle[3] = {corners[0], side > 0 ? corners[1] : corners[2],
@@ -1045,7 +1058,8 @@ bool TetMesh::declared_face_valid(const DeclaredGroup& group, const double* cons
       exact_normal[cartesian] = Dyadic(1.0);
     } else {
       for (int axis = 0; axis < 3; ++axis) {
-        exact_normal[axis] = metric_active_ ? physical_normal[axis] : exact::to_dyadic(normal[axis]);
+        exact_normal[axis] =
+            metric_active_ ? physical_normal[axis] : exact::to_dyadic(normal[axis]);
       }
     }
   }
@@ -1059,9 +1073,10 @@ bool TetMesh::declared_face_valid(const DeclaredGroup& group, const double* cons
       return meets_open_triangle(p, q, projected, cartesian_orientation);
     }
     for (int end = 0; end < 2; ++end) {
-      const double* source = source_points_.data() +
-          3 * static_cast<std::size_t>(edge[static_cast<std::size_t>(end)]);
-      for (int axis = 0; axis < 3; ++axis) ends[end][axis] = Expansion(source[axis]);
+      const double* source =
+          source_points_.data() + 3 * static_cast<std::size_t>(edge[static_cast<std::size_t>(end)]);
+      for (int axis = 0; axis < 3; ++axis)
+        ends[end][axis] = Expansion(source[axis]);
     }
     return metric_active_ ? segment_meets_open_triangle(physical_normal, ends[0], ends[1], triangle)
                           : segment_meets_open_triangle(normal, ends[0], ends[1], triangle);
@@ -1081,22 +1096,22 @@ bool TetMesh::declared_face_valid(const DeclaredGroup& group, const double* cons
         for (int axis = 0; axis < 3; ++axis) {
           exact_point[axis] = exact::to_dyadic(corners[corner][axis]);
         }
-        point_bounds = projected_bounds(exact_normal, exact_point,
-                                        prepared->declared_projection_axis, unit);
+        point_bounds =
+            projected_bounds(exact_normal, exact_point, prepared->declared_projection_axis, unit);
       }
       if (corner == 0) {
         triangle_bounds = point_bounds;
       } else {
         for (int coordinate = 0; coordinate < 2; ++coordinate) {
-          triangle_bounds.lower[coordinate] = std::min(triangle_bounds.lower[coordinate],
-                                                        point_bounds.lower[coordinate]);
-          triangle_bounds.upper[coordinate] = std::max(triangle_bounds.upper[coordinate],
-                                                        point_bounds.upper[coordinate]);
+          triangle_bounds.lower[coordinate] =
+              std::min(triangle_bounds.lower[coordinate], point_bounds.lower[coordinate]);
+          triangle_bounds.upper[coordinate] =
+              std::max(triangle_bounds.upper[coordinate], point_bounds.upper[coordinate]);
         }
       }
     }
     prepared->boundary_index.candidates(triangle_bounds.lower, triangle_bounds.upper,
-                                         prepared->coverage_scratch);
+                                        prepared->coverage_scratch);
     for (std::size_t candidate : prepared->coverage_scratch) {
       if (crosses_boundary(group.boundary_edges[candidate])) return false;
     }
@@ -1117,40 +1132,41 @@ bool TetMesh::declared_face_valid(const DeclaredGroup& group, const double* cons
   const auto ensure_binary_sum = [&]() {
     if (sum_ready) return;
     for (int axis = 0; axis < 3; ++axis) {
-      sum[axis] =
-          Expansion(carriers[0][axis]) + Expansion(carriers[1][axis]) + Expansion(carriers[2][axis]);
+      sum[axis] = Expansion(carriers[0][axis]) + Expansion(carriers[1][axis]) +
+                  Expansion(carriers[2][axis]);
     }
     sum_ready = true;
   };
-  const double bin_sum_x = binary
-      ? (carriers[0][(cartesian + 1) % 3] + carriers[1][(cartesian + 1) % 3]) +
-            carriers[2][(cartesian + 1) % 3]
-      : 0.0;
-  const double bin_sum_y = binary
-      ? (carriers[0][(cartesian + 2) % 3] + carriers[1][(cartesian + 2) % 3]) +
-            carriers[2][(cartesian + 2) % 3]
-      : 0.0;
-  const double bin_err_x = binary
-      ? (std::abs(carriers[0][(cartesian + 1) % 3]) + std::abs(carriers[1][(cartesian + 1) % 3]) +
-         std::abs(carriers[2][(cartesian + 1) % 3])) *
-            0x1p-50
-      : 0.0;
-  const double bin_err_y = binary
-      ? (std::abs(carriers[0][(cartesian + 2) % 3]) + std::abs(carriers[1][(cartesian + 2) % 3]) +
-         std::abs(carriers[2][(cartesian + 2) % 3])) *
-            0x1p-50
-      : 0.0;
+  const double bin_sum_x =
+      binary ? (carriers[0][(cartesian + 1) % 3] + carriers[1][(cartesian + 1) % 3]) +
+                   carriers[2][(cartesian + 1) % 3]
+             : 0.0;
+  const double bin_sum_y =
+      binary ? (carriers[0][(cartesian + 2) % 3] + carriers[1][(cartesian + 2) % 3]) +
+                   carriers[2][(cartesian + 2) % 3]
+             : 0.0;
+  const double bin_err_x = binary ? (std::abs(carriers[0][(cartesian + 1) % 3]) +
+                                     std::abs(carriers[1][(cartesian + 1) % 3]) +
+                                     std::abs(carriers[2][(cartesian + 1) % 3])) *
+                                        0x1p-50
+                                  : 0.0;
+  const double bin_err_y = binary ? (std::abs(carriers[0][(cartesian + 2) % 3]) +
+                                     std::abs(carriers[1][(cartesian + 2) % 3]) +
+                                     std::abs(carriers[2][(cartesian + 2) % 3])) *
+                                        0x1p-50
+                                  : 0.0;
   const auto contains_centroid = [&](std::int32_t row) {
     const double* points[3];
     for (int corner = 0; corner < 3; ++corner) {
-      points[corner] = source_points_.data() +
-                       3 * static_cast<std::size_t>(source_faces_[3 * static_cast<std::size_t>(row) +
-                                                                  static_cast<std::size_t>(corner)]);
+      points[corner] =
+          source_points_.data() +
+          3 * static_cast<std::size_t>(source_faces_[3 * static_cast<std::size_t>(row) +
+                                                     static_cast<std::size_t>(corner)]);
     }
     if (binary) {
-      const ProjectedPoint p[3]{
-          cartesian_projection(points[0], cartesian), cartesian_projection(points[1], cartesian),
-          cartesian_projection(points[2], cartesian)};
+      const ProjectedPoint p[3]{cartesian_projection(points[0], cartesian),
+                                cartesian_projection(points[1], cartesian),
+                                cartesian_projection(points[2], cartesian)};
       // A matching primitive contains the exact centroid regardless of its
       // cyclic corner order (the source projection is nondegenerate).
       const auto matches = [&](const ProjectedPoint& q) {
@@ -1171,10 +1187,9 @@ bool TetMesh::declared_face_valid(const DeclaredGroup& group, const double* cons
         const double e_dy = (std::abs(v[1]) + std::abs(u[1])) * 0x1p-52;
         const double e_cx = bin_err_x + (4.0 * std::abs(u[0]) + std::abs(cx_f)) * 0x1p-52;
         const double e_cy = bin_err_y + (4.0 * std::abs(u[1]) + std::abs(cy_f)) * 0x1p-52;
-        const double bound =
-            4.0 * (std::abs(dx_f) * e_cy + std::abs(cy_f) * e_dx + std::abs(dy_f) * e_cx +
-                   std::abs(cx_f) * e_dy +
-                   (std::abs(dx_f * cy_f) + std::abs(dy_f * cx_f)) * 0x1p-51);
+        const double bound = 4.0 * (std::abs(dx_f) * e_cy + std::abs(cy_f) * e_dx +
+                                    std::abs(dy_f) * e_cx + std::abs(cx_f) * e_dy +
+                                    (std::abs(dx_f * cy_f) + std::abs(dy_f * cx_f)) * 0x1p-51);
         int sign = 0;
         if (std::isfinite(bound) && std::abs(det_f) > bound) {
           sign = det_f > 0.0 ? 1 : -1;
@@ -1211,8 +1226,10 @@ bool TetMesh::declared_face_valid(const DeclaredGroup& group, const double* cons
     if (binary) {
       const double cx = bin_sum_x / 3.0;
       const double cy = bin_sum_y / 3.0;
-      const double px = bin_err_x * 4.0 + std::abs(cx) * 0x1p-49 + std::numeric_limits<double>::min();
-      const double py = bin_err_y * 4.0 + std::abs(cy) * 0x1p-49 + std::numeric_limits<double>::min();
+      const double px =
+          bin_err_x * 4.0 + std::abs(cx) * 0x1p-49 + std::numeric_limits<double>::min();
+      const double py =
+          bin_err_y * 4.0 + std::abs(cy) * 0x1p-49 + std::numeric_limits<double>::min();
       centroid.lower[0] = cx - px;
       centroid.upper[0] = cx + px;
       centroid.lower[1] = cy - py;
@@ -1223,11 +1240,10 @@ bool TetMesh::declared_face_valid(const DeclaredGroup& group, const double* cons
       for (int axis = 0; axis < 3; ++axis) {
         exact_sum[axis] = exact::to_dyadic(sum[axis]);
       }
-      centroid = projected_bounds(exact_normal, exact_sum,
-                                  prepared->declared_projection_axis, Dyadic(3.0));
+      centroid = projected_bounds(exact_normal, exact_sum, prepared->declared_projection_axis,
+                                  Dyadic(3.0));
     }
-    prepared->coverage_index.candidates(centroid.lower, centroid.upper,
-                                        prepared->coverage_scratch);
+    prepared->coverage_index.candidates(centroid.lower, centroid.upper, prepared->coverage_scratch);
     for (std::size_t candidate : prepared->coverage_scratch) {
       if (contains_centroid(group.rows[candidate])) return true;
     }
@@ -1278,8 +1294,7 @@ bool TetMesh::declared_split_children(std::int32_t source, const std::int32_t* p
   return side != 0 && orientation(s, m, t) == side && orientation(m, e, t) == side;
 }
 
-bool TetMesh::source_face_valid(const TetEditFacet& facet,
-                                const RelocationOverlay* overlay,
+bool TetMesh::source_face_valid(const TetEditFacet& facet, const RelocationOverlay* overlay,
                                 const PreparedFacetGroup* group) const {
   if (implicit_source_) implicit_source_->last_inconclusive = false;
   if (facet.source < 0 || (facet.orientation != 1 && facet.orientation != -1)) return false;
@@ -1287,7 +1302,8 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
   for (int k = 0; k < 3; ++k) {
     slots[k] = vertex_slot(facet.vertices[k]);
     if (!live_vertex(slots[k])) return false;
-    for (int j = 0; j < k; ++j) if (slots[k] == slots[j]) return false;
+    for (int j = 0; j < k; ++j)
+      if (slots[k] == slots[j]) return false;
   }
   const auto overlay_vertex = [&](std::int32_t slot) {
     return overlay == nullptr ? nullptr : overlay->find(vertex_id(slot));
@@ -1298,33 +1314,30 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
   };
   const auto witness_at = [&](std::int32_t slot) -> const SourceWitness& {
     const TetEditVertex* changed = overlay_vertex(slot);
-    return changed == nullptr
-               ? witnesses_[static_cast<std::size_t>(slot)]
-               : changed->witness;
+    return changed == nullptr ? witnesses_[static_cast<std::size_t>(slot)] : changed->witness;
   };
-  if (implicit_source_ &&
-      std::binary_search(implicit_source_->groups.begin(), implicit_source_->groups.end(),
-                         facet.source)) {
-    const auto group = std::lower_bound(implicit_source_->groups.begin(), implicit_source_->groups.end(),
-                                        facet.source);
+  if (implicit_source_ && std::binary_search(implicit_source_->groups.begin(),
+                                             implicit_source_->groups.end(), facet.source)) {
+    const auto group = std::lower_bound(implicit_source_->groups.begin(),
+                                        implicit_source_->groups.end(), facet.source);
     const auto group_row = static_cast<std::size_t>(group - implicit_source_->groups.begin());
     if (facet.orientation != implicit_source_->group_orientations[group_row]) return false;
     std::array<remesh::Point, 3> vertices{};
     for (int corner = 0; corner < 3; ++corner) {
       const auto slot = slots[static_cast<std::size_t>(corner)];
       const double* carrier = carrier_at(slot);
-      if (!source_carrier_valid(source_witness_record(vertex_id(slot), carrier, witness_at(slot)))) {
+      if (!source_carrier_valid(
+              source_witness_record(vertex_id(slot), carrier, witness_at(slot)))) {
         return false;
       }
       std::copy_n(carrier, 3, vertices[static_cast<std::size_t>(corner)].begin());
     }
-    remesh::ZeroSetBandAdmission admission(implicit_source_->value, implicit_source_->gradient,
-                                          implicit_source_->tolerance,
-                                          implicit_source_->orientation,
-                                          &implicit_source_->admissions);
-    const std::array<remesh::VertexEvidence, 3> evidence{
-        admission.evaluate(vertices[0]), admission.evaluate(vertices[1]),
-        admission.evaluate(vertices[2])};
+    remesh::ZeroSetBandAdmission admission(
+        implicit_source_->value, implicit_source_->gradient, implicit_source_->tolerance,
+        implicit_source_->orientation, &implicit_source_->admissions);
+    const std::array<remesh::VertexEvidence, 3> evidence{admission.evaluate(vertices[0]),
+                                                         admission.evaluate(vertices[1]),
+                                                         admission.evaluate(vertices[2])};
     const bool valid = admission.admits(vertices[0], vertices[1], vertices[2], evidence);
     implicit_source_->transversality_refusals += admission.refusals().transversality;
     implicit_source_->distance_refusals += admission.refusals().distance;
@@ -1358,7 +1371,8 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
         return false;
       }
     }
-    return declared_face_valid(declared->second, carriers, witness_records, facet.orientation, group);
+    return declared_face_valid(declared->second, carriers, witness_records, facet.orientation,
+                               group);
   }
 
   PreparedFacetGroup local;
@@ -1385,7 +1399,8 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
     const double* carrier = carrier_at(slot);
     std::copy_n(carrier, 3, subject + 3 * vertex);
     const SourceWitness& witness = witness_at(slot);
-    if (!source_carrier_valid(source_witness_record(vertex_id(slot), carrier, witness))) return false;
+    if (!source_carrier_valid(source_witness_record(vertex_id(slot), carrier, witness)))
+      return false;
     exact_carriers = exact_carriers && witness.deviation == 0.0;
   }
   // A subject whose corners are those of the group's only primitive is
@@ -1395,8 +1410,8 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
     for (int vertex = 0; vertex < 3; ++vertex) {
       bool matched = false;
       for (int corner = 0; corner < 3 && !matched; ++corner) {
-        const double* point = source_points_.data() +
-                              3 * static_cast<std::size_t>(primitives.front()[corner]);
+        const double* point =
+            source_points_.data() + 3 * static_cast<std::size_t>(primitives.front()[corner]);
         matched = same_bits(point[0], subject[3 * vertex]) &&
                   same_bits(point[1], subject[3 * vertex + 1]) &&
                   same_bits(point[2], subject[3 * vertex + 2]);
@@ -1412,12 +1427,12 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
     contributors.push_back(0);
   } else {
     covered = exact_carriers &&
-        (group->coverage_index.valid()
-             ? exact_facet_coverage_prepared(subject, source_points_.data(), primitives,
-                                             group->coverage_index, group->coverage_scratch,
-                                             contributors)
-             : exact_facet_coverage(subject, source_points_.data(), primitives, rows,
-                                    contributors, group->bounds));
+              (group->coverage_index.valid()
+                   ? exact_facet_coverage_prepared(subject, source_points_.data(), primitives,
+                                                   group->coverage_index, group->coverage_scratch,
+                                                   contributors)
+                   : exact_facet_coverage(subject, source_points_.data(), primitives, rows,
+                                          contributors, group->bounds));
   }
   if (covered && !contributors.empty()) {
     // Coverage returns local primitive rows; slot four maps each to the source bank.
@@ -1477,8 +1492,9 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
     }
     if (!witness_position(witness, carrier, exact_points[vertex])) return false;
     if (witness.deviation != 0.0 &&
-        witness.deviation != (metric_active_ ? affine_distance(metric_.data(), carrier, exact_points[vertex])
-                                             : outward_distance(carrier, exact_points[vertex]))) {
+        witness.deviation != (metric_active_
+                                  ? affine_distance(metric_.data(), carrier, exact_points[vertex])
+                                  : outward_distance(carrier, exact_points[vertex]))) {
       point_deviations[vertex] = witness.deviation;
     }
   }
@@ -1487,7 +1503,8 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
     const auto row = static_cast<std::size_t>(face[3]);
     if (point_deviations[0] > source_face_tolerances_[row] ||
         point_deviations[1] > source_face_tolerances_[row] ||
-        point_deviations[2] > source_face_tolerances_[row]) continue;
+        point_deviations[2] > source_face_tolerances_[row])
+      continue;
     const double* primitive[3] = {
         source_points_.data() + 3 * static_cast<std::size_t>(source_faces_[3 * row]),
         source_points_.data() + 3 * static_cast<std::size_t>(source_faces_[3 * row + 1]),
@@ -1502,12 +1519,9 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
       second_edge[static_cast<std::size_t>(axis)] =
           Expansion::difference(primitive[2][axis], primitive[0][axis]);
     }
-    normal[0] = first_edge[1] * second_edge[2] -
-                first_edge[2] * second_edge[1];
-    normal[1] = first_edge[2] * second_edge[0] -
-                first_edge[0] * second_edge[2];
-    normal[2] = first_edge[0] * second_edge[1] -
-                first_edge[1] * second_edge[0];
+    normal[0] = first_edge[1] * second_edge[2] - first_edge[2] * second_edge[1];
+    normal[1] = first_edge[2] * second_edge[0] - first_edge[0] * second_edge[2];
+    normal[2] = first_edge[0] * second_edge[1] - first_edge[1] * second_edge[0];
     bool exact_coplanar = true;
     for (int vertex = 0; vertex < 3 && exact_coplanar; ++vertex) {
       std::array<Expansion, 3> offset{};
@@ -1516,8 +1530,7 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
             exact_points[vertex][axis] - Expansion(primitive[0][axis]);
       }
       const Expansion distance =
-          normal[0] * offset[0] + normal[1] * offset[1] +
-          normal[2] * offset[2];
+          normal[0] * offset[0] + normal[1] * offset[1] + normal[2] * offset[2];
       exact_coplanar = distance.is_zero();
     }
     if (!exact_coplanar) continue;
@@ -1539,19 +1552,14 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
         projected[vertex][0] = exact_points[vertex][first];
         projected[vertex][1] = exact_points[vertex][second];
       }
-      const auto orientation = [](const Expansion* a, const Expansion* b,
-                                  const Expansion* c) {
-        return ((b[0] - a[0]) * (c[1] - a[1]) -
-                (b[1] - a[1]) * (c[0] - a[0])).sign();
+      const auto orientation = [](const Expansion* a, const Expansion* b, const Expansion* c) {
+        return ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).sign();
       };
       bool inside = true;
       for (int vertex = 0; vertex < 3; ++vertex) {
-        const int s0 = orientation(source_projection[0], source_projection[1],
-                                   projected[vertex]);
-        const int s1 = orientation(source_projection[1], source_projection[2],
-                                   projected[vertex]);
-        const int s2 = orientation(source_projection[2], source_projection[0],
-                                   projected[vertex]);
+        const int s0 = orientation(source_projection[0], source_projection[1], projected[vertex]);
+        const int s1 = orientation(source_projection[1], source_projection[2], projected[vertex]);
+        const int s2 = orientation(source_projection[2], source_projection[0], projected[vertex]);
         inside = inside && (source_orientation > 0 ? s0 >= 0 && s1 >= 0 && s2 >= 0
                                                    : s0 <= 0 && s1 <= 0 && s2 <= 0);
       }
@@ -1567,8 +1575,7 @@ bool TetMesh::source_face_valid(const TetEditFacet& facet,
   return false;
 }
 
-bool TetMesh::source_segment_valid(const TetEditSegment& segment,
-                                   const RelocationOverlay* overlay,
+bool TetMesh::source_segment_valid(const TetEditSegment& segment, const RelocationOverlay* overlay,
                                    const std::vector<std::size_t>* group_rows) const {
   if (segment.source < 0 || segment.vertices[0] == segment.vertices[1]) return false;
   const std::int32_t first = vertex_slot(segment.vertices[0]);
@@ -1583,13 +1590,12 @@ bool TetMesh::source_segment_valid(const TetEditSegment& segment,
   };
   const auto witness_at = [&](std::int32_t slot) -> const SourceWitness& {
     const TetEditVertex* changed = overlay_vertex(slot);
-    return changed == nullptr
-               ? witnesses_[static_cast<std::size_t>(slot)]
-               : changed->witness;
+    return changed == nullptr ? witnesses_[static_cast<std::size_t>(slot)] : changed->witness;
   };
   const SourceWitness& first_witness = witness_at(first);
   const SourceWitness& second_witness = witness_at(second);
-  const std::size_t count = group_rows == nullptr ? source_segment_groups_.size() : group_rows->size();
+  const std::size_t count =
+      group_rows == nullptr ? source_segment_groups_.size() : group_rows->size();
   for (std::size_t index = 0; index < count; ++index) {
     const std::size_t row = group_rows == nullptr ? index : (*group_rows)[index];
     if (source_segment_groups_[row] != segment.source) continue;
@@ -1602,16 +1608,17 @@ bool TetMesh::source_segment_valid(const TetEditSegment& segment,
       if (witness.stratum == SourceStratum::kSegment &&
           witness.entity == static_cast<std::int32_t>(row)) {
         if (!source_carrier_valid(
-                source_witness_record(vertex_id(slot), carrier_at(slot), witness))) return false;
+                source_witness_record(vertex_id(slot), carrier_at(slot), witness)))
+          return false;
         parameter = witness.parameters[0];
         return true;
       }
       if (witness.stratum != SourceStratum::kNone || witness.entity != -1 ||
-          witness.deviation != 0.0) return false;
+          witness.deviation != 0.0)
+        return false;
       double parameters[2]{};
       const double* current_carrier = carrier_at(slot);
-      source_locator(corners, SourceStratum::kSegment, current_carrier,
-                     parameters, false);
+      source_locator(corners, SourceStratum::kSegment, current_carrier, parameters, false);
       // At parameter 0 or 1 the exact source point is that endpoint, so a
       // carrier equal to it is its own exact, on-segment rounding.
       const double* endpoint = parameters[0] == 0.0   ? corners[0]
@@ -1647,8 +1654,7 @@ bool TetMesh::source_segment_valid(const TetEditSegment& segment,
 }
 
 template <bool WithRelocation>
-bool TetMesh::positive_impl(
-    const std::int32_t* vertices, const RelocationOverlay* overlay) const {
+bool TetMesh::positive_impl(const std::int32_t* vertices, const RelocationOverlay* overlay) const {
   if (vertices == nullptr) return false;
   const double* carriers[4];
   const SourceWitness* witness_records[4];
@@ -1663,8 +1669,7 @@ bool TetMesh::positive_impl(
     } else {
       carriers[vertex] = point(slot);
     }
-    witness_records[vertex] =
-        &witnesses_[static_cast<std::size_t>(slot)];
+    witness_records[vertex] = &witnesses_[static_cast<std::size_t>(slot)];
     if constexpr (WithRelocation) {
       if (changed != nullptr) witness_records[vertex] = &changed->witness;
     }
@@ -1690,7 +1695,8 @@ bool TetMesh::carriers_positive(const double* const* carriers,
     if (!witness_position(*witness_records[vertex], carriers[vertex], exact_storage[vertex])) {
       return false;
     }
-    for (int axis = 0; axis < 3; ++axis) exact_points[vertex][axis] = &exact_storage[vertex][axis];
+    for (int axis = 0; axis < 3; ++axis)
+      exact_points[vertex][axis] = &exact_storage[vertex][axis];
   }
   return exact_orientation(exact_points) > 0;
 }
@@ -1717,8 +1723,8 @@ bool TetMesh::positive(const std::int32_t* vertices) const {
   return positive_impl<false>(vertices, nullptr);
 }
 
-bool TetMesh::positive_with_relocation(
-    const std::int32_t* vertices, const RelocationOverlay& overlay) const {
+bool TetMesh::positive_with_relocation(const std::int32_t* vertices,
+                                       const RelocationOverlay& overlay) const {
   return positive_impl<true>(vertices, &overlay);
 }
 

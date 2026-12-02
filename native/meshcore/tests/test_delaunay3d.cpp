@@ -22,7 +22,6 @@ namespace {
 
 using namespace phx::mc;
 
-
 double uniform(std::uint64_t& state) {
   state = splitmix64(state);
   return static_cast<double>(state >> 11) * 0x1p-53;
@@ -62,10 +61,9 @@ Result run(const std::vector<double>& points, const std::vector<double>* weights
   phx_mc_mesh* mesh = nullptr;
   const int64_t count = static_cast<int64_t>(points.size() / 3);
   Result result;
-  result.status = weights == nullptr
-                      ? phx_mc_delaunay_3d(count, points.data(), &mesh, parallelism)
-                      : phx_mc_regular_3d(count, points.data(), weights->data(), &mesh,
-                                          parallelism);
+  result.status = weights == nullptr ? phx_mc_delaunay_3d(count, points.data(), &mesh, parallelism)
+                                     : phx_mc_regular_3d(count, points.data(), weights->data(),
+                                                         &mesh, parallelism);
   if (result.status != PHX_MC_OK) {
     PHX_CHECK(mesh == nullptr);
     return result;
@@ -140,9 +138,8 @@ std::vector<Facet> sorted_facets(const Result& result) {
       facets.push_back({key, static_cast<int32_t>(c), s});
     }
   }
-  std::sort(facets.begin(), facets.end(), [](const Facet& left, const Facet& right) {
-    return left.key < right.key;
-  });
+  std::sort(facets.begin(), facets.end(),
+            [](const Facet& left, const Facet& right) { return left.key < right.key; });
   return facets;
 }
 
@@ -156,8 +153,8 @@ bool in_conflict(const std::vector<double>& points, const std::vector<double>* w
   const std::vector<double>& w = *weights;
   return power3d_sos(p[0], p[1], p[2], p[3], p[4], w[static_cast<std::size_t>(v[0])],
                      w[static_cast<std::size_t>(v[1])], w[static_cast<std::size_t>(v[2])],
-                     w[static_cast<std::size_t>(v[3])], w[static_cast<std::size_t>(q)], v[0],
-                     v[1], v[2], v[3], q) > 0;
+                     w[static_cast<std::size_t>(v[3])], w[static_cast<std::size_t>(q)], v[0], v[1],
+                     v[2], v[3], q) > 0;
 }
 
 // Structural validity of a triangulation of the convex hull of `points`:
@@ -170,8 +167,7 @@ std::size_t check_triangulation(const std::vector<double>& points,
                                 bool check_hull = true) {
   for (std::size_t c = 0; c < cell_count(result); ++c) {
     const int32_t* v = cell(result, c);
-    PHX_CHECK(orient3d(at(points, v[0]), at(points, v[1]), at(points, v[2]), at(points, v[3])) >
-              0);
+    PHX_CHECK(orient3d(at(points, v[0]), at(points, v[1]), at(points, v[2]), at(points, v[3])) > 0);
   }
   const std::vector<Facet> facets = sorted_facets(result);
   std::size_t boundary = 0;
@@ -232,8 +228,7 @@ std::size_t check_triangulation(const std::vector<double>& points,
   }
   std::sort(edges.begin(), edges.end());
   edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
-  const int64_t euler = static_cast<int64_t>(vertices.size()) -
-                        static_cast<int64_t>(edges.size()) +
+  const int64_t euler = static_cast<int64_t>(vertices.size()) - static_cast<int64_t>(edges.size()) +
                         static_cast<int64_t>(distinct_facets) -
                         static_cast<int64_t>(cell_count(result));
   PHX_CHECK(euler == 1);
@@ -253,15 +248,13 @@ void check_empty_spheres(const std::vector<double>& points, const std::vector<do
     const int32_t* v = cell(result, c);
     const double* p[4] = {at(points, v[0]), at(points, v[1]), at(points, v[2]), at(points, v[3])};
     for (int32_t q = 0; q < count; ++q) {
-      const int sign =
-          weights == nullptr
-              ? insphere(p[0], p[1], p[2], p[3], at(points, q))
-              : power3d(p[0], p[1], p[2], p[3], at(points, q),
-                        (*weights)[static_cast<std::size_t>(v[0])],
-                        (*weights)[static_cast<std::size_t>(v[1])],
-                        (*weights)[static_cast<std::size_t>(v[2])],
-                        (*weights)[static_cast<std::size_t>(v[3])],
-                        (*weights)[static_cast<std::size_t>(q)]);
+      const int sign = weights == nullptr ? insphere(p[0], p[1], p[2], p[3], at(points, q))
+                                          : power3d(p[0], p[1], p[2], p[3], at(points, q),
+                                                    (*weights)[static_cast<std::size_t>(v[0])],
+                                                    (*weights)[static_cast<std::size_t>(v[1])],
+                                                    (*weights)[static_cast<std::size_t>(v[2])],
+                                                    (*weights)[static_cast<std::size_t>(v[3])],
+                                                    (*weights)[static_cast<std::size_t>(q)]);
       if (sign > 0) {
         ++strictly_inside;
       }
@@ -402,8 +395,7 @@ void test_sphere_points() {
   points.insert(points.end(), {0.0, 0.0, 0.0});
   const Result coned = run(points, nullptr);
   PHX_CHECK(coned.status == PHX_MC_OK);
-  PHX_CHECK(check_triangulation(points, nullptr, coned) ==
-            static_cast<std::size_t>(2 * count - 4));
+  PHX_CHECK(check_triangulation(points, nullptr, coned) == static_cast<std::size_t>(2 * count - 4));
   PHX_CHECK(cell_count(coned) == static_cast<std::size_t>(2 * count - 4));
   for (std::size_t c = 0; c < cell_count(coned); ++c) {
     PHX_CHECK(cell(coned, c)[0] == count || cell(coned, c)[1] == count ||
@@ -492,8 +484,7 @@ void test_determinism() {
   }
   std::vector<double> shuffled(points.size());
   for (int32_t i = 0; i < count; ++i) {
-    std::copy_n(at(points, permutation[static_cast<std::size_t>(i)]), 3,
-                shuffled.begin() + 3 * i);
+    std::copy_n(at(points, permutation[static_cast<std::size_t>(i)]), 3, shuffled.begin() + 3 * i);
   }
   const Result permuted = run(shuffled, nullptr);
   PHX_CHECK(permuted.status == PHX_MC_OK);
@@ -508,8 +499,8 @@ void test_determinism() {
 void test_cube_volume() {
   std::vector<double> points;
   for (int corner = 0; corner < 8; ++corner) {
-    points.insert(points.end(), {double(corner & 1), double((corner >> 1) & 1),
-                                 double((corner >> 2) & 1)});
+    points.insert(points.end(),
+                  {double(corner & 1), double((corner >> 1) & 1), double((corner >> 2) & 1)});
   }
   std::uint64_t state = 77;
   for (int i = 0; i < 300; ++i) {
@@ -532,9 +523,9 @@ void test_cube_volume() {
     bool on_face = false;
     for (int axis = 0; axis < 3; ++axis) {
       const double value = at(points, facets[i].key[0])[axis];
-      on_face = on_face || ((value == 0.0 || value == 1.0) &&
-                            at(points, facets[i].key[1])[axis] == value &&
-                            at(points, facets[i].key[2])[axis] == value);
+      on_face = on_face ||
+                ((value == 0.0 || value == 1.0) && at(points, facets[i].key[1])[axis] == value &&
+                 at(points, facets[i].key[2])[axis] == value);
     }
     PHX_CHECK(on_face);
   }
@@ -557,8 +548,8 @@ void test_regular_zero_weights_match_delaunay() {
 void test_regular_center_point() {
   std::vector<double> points;
   for (int corner = 0; corner < 8; ++corner) {
-    points.insert(points.end(), {double(corner & 1), double((corner >> 1) & 1),
-                                 double((corner >> 2) & 1)});
+    points.insert(points.end(),
+                  {double(corner & 1), double((corner >> 1) & 1), double((corner >> 2) & 1)});
   }
   points.insert(points.end(), {0.5, 0.5, 0.5});
   std::vector<double> weights(9, 0.0);
@@ -616,7 +607,6 @@ void test_regular_redundant_points() {
   PHX_CHECK(again.cells == result.cells && again.vertex_map == result.vertex_map);
 }
 
-
 void test_status_codes() {
   const std::vector<double> points = random_points(10, 1);
   const std::vector<double> weights(10, 0.0);
@@ -665,7 +655,8 @@ std::vector<double> permutation_orbits(int orbits, std::uint64_t seed) {
     const double z = 2.0 * uniform(seed) - 1.0;
     const double images[6][3] = {{x, y, z},    {y, z, x},    {z, x, y},
                                  {-x, -y, -z}, {-y, -z, -x}, {-z, -x, -y}};
-    for (const auto& image : images) points.insert(points.end(), image, image + 3);
+    for (const auto& image : images)
+      points.insert(points.end(), image, image + 3);
   }
   return points;
 }
@@ -778,11 +769,11 @@ void test_performance() {
   const Result regular = run(points, &weights);
   const double regular_seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - regular_start).count();
-  std::printf("regular_3d: %lld points -> %zu tetrahedra, %lld redundant in %.3f s\n",
-              static_cast<long long>(count), cell_count(regular),
-              static_cast<long long>(
-                  std::count(regular.vertex_map.begin(), regular.vertex_map.end(), -1)),
-              regular_seconds);
+  std::printf(
+      "regular_3d: %lld points -> %zu tetrahedra, %lld redundant in %.3f s\n",
+      static_cast<long long>(count), cell_count(regular),
+      static_cast<long long>(std::count(regular.vertex_map.begin(), regular.vertex_map.end(), -1)),
+      regular_seconds);
   PHX_CHECK(regular.status == PHX_MC_OK);
   check_triangulation(points, &weights, regular, false);
   check_vertex_map(regular);
@@ -794,9 +785,9 @@ Result triangulate(int dimension, const std::vector<double>& points,
   phx_mc_mesh* mesh = nullptr;
   const int64_t count = static_cast<int64_t>(points.size()) / dimension;
   Result result;
-  result.status = phx_mc_triangulate(dimension, count, points.data(),
-                                     weights == nullptr ? nullptr : weights->data(), options,
-                                     &mesh);
+  result.status =
+      phx_mc_triangulate(dimension, count, points.data(),
+                         weights == nullptr ? nullptr : weights->data(), options, &mesh);
   if (result.status != PHX_MC_OK) {
     PHX_CHECK(mesh == nullptr);
     return result;
@@ -821,7 +812,8 @@ std::vector<std::vector<int32_t>> canonical_set(const std::vector<int32_t>& cell
   do {
     int inversions = 0;
     for (int i = 0; i < width; ++i) {
-      for (int j = i + 1; j < width; ++j) inversions += order[i] > order[j] ? 1 : 0;
+      for (int j = i + 1; j < width; ++j)
+        inversions += order[i] > order[j] ? 1 : 0;
     }
     if (inversions % 2 == 0) orders.push_back(order);
   } while (std::next_permutation(order.begin(), order.begin() + width));
@@ -829,7 +821,9 @@ std::vector<std::vector<int32_t>> canonical_set(const std::vector<int32_t>& cell
     std::vector<int32_t> best;
     for (const auto& permutation : orders) {
       std::vector<int32_t> candidate;
-      for (int k = 0; k < width; ++k) candidate.push_back(cells[cell + permutation[k]]);
+      candidate.reserve(static_cast<std::size_t>(width));
+      for (int k = 0; k < width; ++k)
+        candidate.push_back(cells[cell + permutation[k]]);
       if (best.empty() || candidate < best) best = candidate;
     }
     result.push_back(best);
@@ -856,9 +850,11 @@ void test_triangulate_options() {
     }
     std::uint64_t seed = 5;
     std::vector<double> weights(random.size() / static_cast<std::size_t>(dimension));
-    for (double& weight : weights) weight = 0.01 * uniform(seed);
-    for (const std::vector<double>* weighting : {static_cast<const std::vector<double>*>(nullptr),
-                                                 static_cast<const std::vector<double>*>(&weights)}) {
+    for (double& weight : weights)
+      weight = 0.01 * uniform(seed);
+    for (const std::vector<double>* weighting :
+         {static_cast<const std::vector<double>*>(nullptr),
+          static_cast<const std::vector<double>*>(&weights)}) {
       phx_mc_mesh* reference_mesh = nullptr;
       const int64_t count = static_cast<int64_t>(random.size()) / dimension;
       const double* weight_data = weighting == nullptr ? nullptr : weighting->data();
@@ -870,8 +866,7 @@ void test_triangulate_options() {
       } else {
         status = weighting == nullptr
                      ? phx_mc_delaunay_3d(count, random.data(), &reference_mesh, 1)
-                     : phx_mc_regular_3d(count, random.data(), weight_data, &reference_mesh,
-                                         1);
+                     : phx_mc_regular_3d(count, random.data(), weight_data, &reference_mesh, 1);
       }
       PHX_CHECK(status == PHX_MC_OK);
       const int64_t reference_count = phx_mc_mesh_cell_count(reference_mesh);
@@ -932,11 +927,13 @@ void test_parallelism() {
   // Exercise parallel key preparation as well as the region insertion pass.
   constexpr int kRandomPoints = 70000;
   random.reserve(3 * kRandomPoints);
-  for (int i = 0; i < 3 * kRandomPoints; ++i) random.push_back(uniform(state));
+  for (int i = 0; i < 3 * kRandomPoints; ++i)
+    random.push_back(uniform(state));
   std::vector<double> lattice;
   for (int i = 0; i < 30; ++i)
     for (int j = 0; j < 30; ++j)
-      for (int k = 0; k < 30; ++k) lattice.insert(lattice.end(), {1.0 * i, 1.0 * j, 1.0 * k});
+      for (int k = 0; k < 30; ++k)
+        lattice.insert(lattice.end(), {1.0 * i, 1.0 * j, 1.0 * k});
   lattice.insert(lattice.end(), {3.0, 4.0, 5.0});
   std::vector<double> sphere{0.0, 0.0, 0.0};
   for (int i = -46; i <= 46; ++i)
@@ -957,7 +954,8 @@ void test_parallelism() {
         if (plane == 2) planes.insert(planes.end(), {u, 12.5, 0.05 * j});
       }
   std::vector<double> weights(random.size() / 3);
-  for (double& weight : weights) weight = 1e-4 * uniform(state);
+  for (double& weight : weights)
+    weight = 1e-4 * uniform(state);
   // Check worker invariance at a size where columns meet across mixed cells.
   constexpr int kMediumPoints = 10000;
   std::vector<double> medium(random.begin(), random.begin() + 3 * kMediumPoints);
@@ -988,7 +986,8 @@ void test_parallelism() {
 void test_finite_cell_budget() {
   const double points[] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0.125, 0.125, 0.125};
   phx_mc_mesh* output = nullptr;
-  PHX_CHECK(triangulate_3d(5, points, nullptr, false, true, &output, 1, 3) == PHX_MC_CAPACITY_EXCEEDED);
+  PHX_CHECK(triangulate_3d(5, points, nullptr, false, true, &output, 1, 3) ==
+            PHX_MC_CAPACITY_EXCEEDED);
   PHX_CHECK(output == nullptr);
   PHX_CHECK(triangulate_3d(5, points, nullptr, false, true, &output, 1, 4) == PHX_MC_OK);
   if (output != nullptr) {

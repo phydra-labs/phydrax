@@ -118,12 +118,12 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
 // Fits a C2 cubic B-spline (3D + paired UV1 & UV2 p-curves on one shared clamped knot vector)
 // through a certified SSI branch and certifies whole-domain position and tangent-angle bounds
 // across every span via outward-rounded interval jets.
-bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
-                           const double* coeff_lo, const double* coeff_hi, int64_t coeff_count,
-                           const SsiBranch& branch, bool is_parabolic,
-                           const SsiSingularity* start_sing, const SsiSingularity* end_sing,
-                           const double p1[2], const double p2[2], double position_tolerance,
-                           double angular_tolerance, SsiFittedSpline& out);
+bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2, const double* coeff_lo,
+                           const double* coeff_hi, int64_t coeff_count, const SsiBranch& branch,
+                           bool is_parabolic, const SsiSingularity* start_sing,
+                           const SsiSingularity* end_sing, const double p1[2], const double p2[2],
+                           double position_tolerance, double angular_tolerance,
+                           SsiFittedSpline& out);
 
 // Unified certified surface-surface intersection entry point.
 // Outputs are canonically ordered and bit-identical across opts.parallelism = 1, 2, 4, 8, ...

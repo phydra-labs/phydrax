@@ -59,17 +59,17 @@ Outcome run_with_edge_count(const Csr& g, int32_t k, const std::vector<int64_t>&
                             int32_t require_nonempty = 1, int32_t refinement_passes = 8) {
   const int64_t n = static_cast<int64_t>(g.vertex_weights.size());
   Outcome out{PHX_MC_INTERNAL_ERROR, std::vector<int32_t>(static_cast<std::size_t>(n), -1)};
-  out.status = phx_mc_graph_partition(
-      n, edge_count, g.offsets.data(), g.neighbors.data(), g.edge_weights.data(),
-      g.vertex_weights.data(), k, targets.data(), capacities.data(), require_nonempty,
-      refinement_passes, out.parts.data());
+  out.status = phx_mc_graph_partition(n, edge_count, g.offsets.data(), g.neighbors.data(),
+                                      g.edge_weights.data(), g.vertex_weights.data(), k,
+                                      targets.data(), capacities.data(), require_nonempty,
+                                      refinement_passes, out.parts.data());
   return out;
 }
 
 Outcome run(const Csr& g, int32_t k, const std::vector<int64_t>& targets,
             const std::vector<int64_t>& capacities, int32_t require_nonempty = 1) {
-  return run_with_edge_count(g, k, targets, capacities,
-                             static_cast<int64_t>(g.neighbors.size()), require_nonempty);
+  return run_with_edge_count(g, k, targets, capacities, static_cast<int64_t>(g.neighbors.size()),
+                             require_nonempty);
 }
 
 int64_t cut(const Csr& g, const std::vector<int32_t>& parts) {
@@ -153,7 +153,8 @@ void test_weighted_edges_steer_the_cut() {
 
 void test_heavy_vertex_remains_whole_when_capacity_is_infeasible() {
   std::vector<std::vector<int64_t>> edges;
-  for (int64_t v = 0; v + 1 < 12; ++v) edges.push_back({v, v + 1, 1});
+  for (int64_t v = 0; v + 1 < 12; ++v)
+    edges.push_back({v, v + 1, 1});
   Csr g = from_edges(12, edges);
   g.vertex_weights[5] = 40;
   const Outcome out = run(g, 2, {26, 25}, {27, 27});
@@ -165,7 +166,8 @@ void test_heavy_vertex_remains_whole_when_capacity_is_infeasible() {
 
 void test_every_required_part_is_nonempty() {
   std::vector<std::vector<int64_t>> edges;
-  for (int64_t v = 0; v + 1 < 5; ++v) edges.push_back({v, v + 1, 1});
+  for (int64_t v = 0; v + 1 < 5; ++v)
+    edges.push_back({v, v + 1, 1});
   Csr g = from_edges(5, edges);
   g.vertex_weights = {1, 0, 0, 0, 0};
   const Outcome out = run(g, 5, {1, 0, 0, 0, 0}, {1, 1, 1, 1, 1});
@@ -187,11 +189,10 @@ void test_weighted_disconnected_packing_respects_capacity() {
 void test_large_capacities_saturate_without_overflow() {
   Csr g = from_edges(6, {{0, 1, 1}, {1, 2, 1}, {2, 3, 1}, {3, 4, 1}, {4, 5, 1}});
   const int64_t large_capacity = int64_t{1} << 53;
-  const Outcome out = run(g, 3, {2, 2, 2},
-                          {large_capacity, large_capacity, large_capacity});
+  const Outcome out = run(g, 3, {2, 2, 2}, {large_capacity, large_capacity, large_capacity});
   PHX_CHECK(out.status == PHX_MC_OK);
-  PHX_CHECK(within(part_weights(g, out.parts, 3),
-                   {large_capacity, large_capacity, large_capacity}));
+  PHX_CHECK(
+      within(part_weights(g, out.parts, 3), {large_capacity, large_capacity, large_capacity}));
 }
 
 void test_fine_graph_respects_exact_capacity() {
@@ -208,8 +209,8 @@ void test_impossible_packing_is_not_misreported_as_feasible() {
   const Outcome out = run(g, 2, {3, 3}, {3, 3});
   PHX_CHECK(out.status == PHX_MC_OK);
   PHX_CHECK(!within(part_weights(g, out.parts, 2), {3, 3}));
-  PHX_CHECK(std::all_of(out.parts.begin(), out.parts.end(),
-                        [](int32_t q) { return q == 0 || q == 1; }));
+  PHX_CHECK(
+      std::all_of(out.parts.begin(), out.parts.end(), [](int32_t q) { return q == 0 || q == 1; }));
   PHX_CHECK(*std::min_element(out.parts.begin(), out.parts.end()) == 0);
   PHX_CHECK(*std::max_element(out.parts.begin(), out.parts.end()) == 1);
 }
@@ -289,8 +290,7 @@ void test_malformed_inputs_are_refused() {
 
   PHX_CHECK(run(good, 2, {2, 1}, capacities).status == PHX_MC_INVALID_INPUT);
   PHX_CHECK(run(good, 2, targets, {1, 2}).status == PHX_MC_INVALID_INPUT);
-  PHX_CHECK(run(good, 5, {1, 1, 1, 1, 0}, {1, 1, 1, 1, 1}).status ==
-            PHX_MC_INVALID_INPUT);
+  PHX_CHECK(run(good, 5, {1, 1, 1, 1, 0}, {1, 1, 1, 1, 1}).status == PHX_MC_INVALID_INPUT);
   PHX_CHECK(run(good, 5, {1, 1, 1, 1, 0}, {1, 1, 1, 1, 1}, 0).status == PHX_MC_OK);
   PHX_CHECK(run(good, 0, targets, capacities).status == PHX_MC_INVALID_ARGUMENT);
 }

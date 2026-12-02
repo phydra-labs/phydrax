@@ -51,13 +51,13 @@ struct DoubleWord {
 
 // Double-word building blocks (Joldes, Muller, Popescu, ACM TOMS 44(2), 2017,
 // "JMP"), exposed for the constant-consistency tests. u = 2^-53.
-DoubleWord two_sum(double a, double b) noexcept;            // exact (Knuth)
-DoubleWord two_product(double a, double b) noexcept;        // exact (fma), no underflow
-DoubleWord add(DoubleWord x, double y) noexcept;            // JMP Alg. 4, <= 2u^2
-DoubleWord add(DoubleWord x, DoubleWord y) noexcept;        // JMP Alg. 6, <= 3u^2 + 13u^3
-DoubleWord multiply(DoubleWord x, double y) noexcept;       // JMP Alg. 9, <= 2u^2
-DoubleWord multiply(DoubleWord x, DoubleWord y) noexcept;   // DWTimesDW (fma), < 5u^2
-DoubleWord divide(DoubleWord n, DoubleWord d) noexcept;     // one correction, <= 11.01u^2
+DoubleWord two_sum(double a, double b) noexcept;           // exact (Knuth)
+DoubleWord two_product(double a, double b) noexcept;       // exact (fma), no underflow
+DoubleWord add(DoubleWord x, double y) noexcept;           // JMP Alg. 4, <= 2u^2
+DoubleWord add(DoubleWord x, DoubleWord y) noexcept;       // JMP Alg. 6, <= 3u^2 + 13u^3
+DoubleWord multiply(DoubleWord x, double y) noexcept;      // JMP Alg. 9, <= 2u^2
+DoubleWord multiply(DoubleWord x, DoubleWord y) noexcept;  // DWTimesDW (fma), < 5u^2
+DoubleWord divide(DoubleWord n, DoubleWord d) noexcept;    // one correction, <= 11.01u^2
 
 // Constants generated with mpmath at 1600 bits (generator recorded in
 // elementary.cpp). Each DW pair is (RN(c), RN(c - RN(c))), so its relative

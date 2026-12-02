@@ -72,9 +72,8 @@ inline double nearest_quotient(const Dyadic& numerator, const Dyadic& denominato
   Dyadic residual = numerator - Dyadic(x) * denominator;
   while (residual.sign() != 0) {
     const int direction = residual.sign() * denominator.sign();
-    const double next = std::nextafter(
-        x, direction > 0 ? std::numeric_limits<double>::infinity()
-                         : -std::numeric_limits<double>::infinity());
+    const double next = std::nextafter(x, direction > 0 ? std::numeric_limits<double>::infinity()
+                                                        : -std::numeric_limits<double>::infinity());
     if (!std::isfinite(next)) break;
     Dyadic next_residual = numerator - Dyadic(next) * denominator;
     if (next_residual.sign() == 0) return next;
@@ -103,9 +102,9 @@ inline double rounded_quotient(const Dyadic& numerator, const Dyadic& denominato
   std::int64_t denominator_exponent = 0;
   const double fraction = numerator.fraction(exponent);
   const double denominator_fraction = denominator.fraction(denominator_exponent);
-  const auto shift = std::clamp<std::int64_t>(
-      exponent - denominator_exponent, std::numeric_limits<int>::min(),
-      std::numeric_limits<int>::max());
+  const auto shift =
+      std::clamp<std::int64_t>(exponent - denominator_exponent, std::numeric_limits<int>::min(),
+                               std::numeric_limits<int>::max());
   const double candidate = std::ldexp(fraction / denominator_fraction, static_cast<int>(shift));
   const double initial = std::isfinite(candidate)
                              ? candidate

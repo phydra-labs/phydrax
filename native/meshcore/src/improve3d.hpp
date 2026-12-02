@@ -72,26 +72,23 @@ std::int32_t evaluate_mesh_quality(const TetMesh& mesh, const TetQualityRequest&
                                    std::vector<TetUnmetRecord>& records,
                                    std::span<const double> snapshot_points = {});
 
-
 // `vertex_sizes` (one per current vertex, snapshot order) replaces the mesh's
 // retained size field when nonempty; otherwise the retained field applies.
 std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& request,
-                          std::span<const double> vertex_sizes,
-                          std::int64_t& inserted_vertices,
-                          std::int64_t& collapsed_vertices,
-                          std::int64_t& relocated_vertices,
+                          std::span<const double> vertex_sizes, std::int64_t& inserted_vertices,
+                          std::int64_t& collapsed_vertices, std::int64_t& relocated_vertices,
                           std::int64_t& unmet_cells);
 
 // Transactionally try generated, unprotected facet-vertex collapses followed
 // by ordinary quality improvement. Original PLC vertices are explicit and
 // must bind the mesh's complete source-point bank in source order.
-std::int32_t repair_boundary_quality(
-    TetMesh& mesh, const TetQualityRequest& request,
-    std::span<const double> vertex_sizes,
-    std::span<const std::uint64_t> original_vertex_ids,
-    std::int64_t& inserted_vertices, std::int64_t& collapsed_vertices,
-    std::int64_t& relocated_vertices, std::int64_t& unmet_cells,
-    bool& applied);
+std::int32_t repair_boundary_quality(TetMesh& mesh, const TetQualityRequest& request,
+                                     std::span<const double> vertex_sizes,
+                                     std::span<const std::uint64_t> original_vertex_ids,
+                                     std::int64_t& inserted_vertices,
+                                     std::int64_t& collapsed_vertices,
+                                     std::int64_t& relocated_vertices, std::int64_t& unmet_cells,
+                                     bool& applied);
 
 // Lawson flips from the faces of the cells `seeds` (2-3 across a face whose
 // neighbor's apex lies strictly inside the cell's circumsphere when the union
@@ -121,17 +118,15 @@ struct RelocationMetricCache {
   bool prepared = false;
 };
 
-bool prepare_relocation_metric_cache(const double* const points[4],
-                                     std::int32_t moved_corner,
+bool prepare_relocation_metric_cache(const double* const points[4], std::int32_t moved_corner,
                                      RelocationMetricCache& cache) noexcept;
-bool relocation_tetrahedron_shape(const double* const points[4],
-                                  const RelocationMetricCache& cache,
+bool relocation_tetrahedron_shape(const double* const points[4], const RelocationMetricCache& cache,
                                   TetrahedronShape& shape) noexcept;
-double relocation_minimum_dihedral_degrees(
-    const double* const points[4], const RelocationMetricCache& cache,
-    double* minimum_cosine = nullptr) noexcept;
-double relocation_relative_determinant(
-    const double* const points[4], const RelocationMetricCache& cache) noexcept;
+double relocation_minimum_dihedral_degrees(const double* const points[4],
+                                           const RelocationMetricCache& cache,
+                                           double* minimum_cosine = nullptr) noexcept;
+double relocation_relative_determinant(const double* const points[4],
+                                       const RelocationMetricCache& cache) noexcept;
 double minimum_dihedral_degrees(const double* const points[4],
                                 double* minimum_cosine = nullptr) noexcept;
 double relative_determinant(const double* const points[4]) noexcept;

@@ -97,11 +97,11 @@ struct SurvivorMove {
 };
 
 enum class SearchEnd : int {
-  kExhausted = 0,       // every carrier of every goal was evaluated
-  kInBand = 1,          // the last move leaves no spoke above the band
-  kGoalNotFinite = 2,   // a goal is not a finite point; earlier moves stand
-  kUnmeasured = 3,      // the last entry is a carrier with verdict kUnmeasured
-  kOutsideDomain = 4,   // the last entry is a carrier with verdict kOutsideDomain
+  kExhausted = 0,      // every carrier of every goal was evaluated
+  kInBand = 1,         // the last move leaves no spoke above the band
+  kGoalNotFinite = 2,  // a goal is not a finite point; earlier moves stand
+  kUnmeasured = 3,     // the last entry is a carrier with verdict kUnmeasured
+  kOutsideDomain = 4,  // the last entry is a carrier with verdict kOutsideDomain
 };
 
 // Moves of the survivor of `star` (at least the survivor and the removed

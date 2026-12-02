@@ -78,8 +78,7 @@ inline void emit_rows(const std::vector<BitRow>& rows) {
 
 // Requires the produced rows to be the recorded ones, in order, and prints
 // the differing fields of the first rows that are not.
-inline void compare_rows(const std::vector<BitRow>& produced,
-                         const std::vector<BitRow>& recorded) {
+inline void compare_rows(const std::vector<BitRow>& produced, const std::vector<BitRow>& recorded) {
   PHX_CHECK(produced.size() == recorded.size());
   int reported = 0;
   for (std::size_t row = 0; row < produced.size() && row < recorded.size(); ++row) {

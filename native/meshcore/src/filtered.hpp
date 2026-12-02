@@ -69,9 +69,8 @@ inline Approx operator-(Approx a) { return {-a.value, a.bound}; }
 inline Approx operator*(Approx a, Approx b) {
   const double value = a.value * b.value;
   if (a.bound == 0.0 && b.bound == 0.0) {
-    return {value,
-            (detail::kUnitRoundoff * std::fabs(value) + detail::kUnderflowEta) *
-                detail::kBoundInflation};
+    return {value, (detail::kUnitRoundoff * std::fabs(value) + detail::kUnderflowEta) *
+                       detail::kBoundInflation};
   }
   const double propagated =
       std::fabs(a.value) * b.bound + std::fabs(b.value) * a.bound + a.bound * b.bound;

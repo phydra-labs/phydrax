@@ -71,10 +71,9 @@ void split_shared_edge() {
     }
   }
   for (const auto& [edge, count] : edge_counts) {
-    const bool boundary = edge.first == 0 && edge.second == 1 ||
-                          edge.first == 1 && edge.second == 2 ||
-                          edge.first == 2 && edge.second == 3 ||
-                          edge.first == 0 && edge.second == 3;
+    const bool boundary =
+        (edge.first == 0 && edge.second == 1) || (edge.first == 1 && edge.second == 2) ||
+        (edge.first == 2 && edge.second == 3) || (edge.first == 0 && edge.second == 3);
     PHX_CHECK(count == (boundary ? 1 : 2));
   }
 }

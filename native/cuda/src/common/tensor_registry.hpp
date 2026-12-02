@@ -6,6 +6,7 @@ namespace phx::cuda {
 class TensorRegistry final : public RegistryBase {
   RegistryBase& registry_;
   void (*check_)(bool, int64_t);
+
  public:
   TensorRegistry(RegistryBase& registry, void (*check)(bool, int64_t))
       : registry_(registry), check_(check) {}

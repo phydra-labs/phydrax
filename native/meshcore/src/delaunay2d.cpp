@@ -130,9 +130,8 @@ int32_t validate_and_bounds_2d(const double* points, std::size_t count, double& 
   for (std::size_t i = 1; i < count; ++i) {
     const float64x2_t p = vld1q_f64(points + 2 * i);
     const float64x2_t mag = vabsq_f64(p);
-    const uint64x2_t valid =
-        vorrq_u64(vceqq_f64(mag, vzero),
-                  vandq_u64(vcgeq_f64(mag, vmin_mag), vcleq_f64(mag, vmax_mag)));
+    const uint64x2_t valid = vorrq_u64(
+        vceqq_f64(mag, vzero), vandq_u64(vcgeq_f64(mag, vmin_mag), vcleq_f64(mag, vmax_mag)));
     ok = vandq_u64(ok, valid);
     vlo = vbslq_f64(vcltq_f64(p, vlo), p, vlo);
     vhi = vbslq_f64(vcgtq_f64(p, vhi), p, vhi);
@@ -217,8 +216,9 @@ void bucket_sort_keys(std::vector<SpatialKey>& keys, std::vector<SpatialKey>& sc
         if (len <= 32) {
           insertion_sort_keys(dst, begin, end);
         } else {
-          std::sort(dst + begin, dst + end,
-                    [](const SpatialKey& a, const SpatialKey& b_item) { return a.key < b_item.key; });
+          std::sort(dst + begin, dst + end, [](const SpatialKey& a, const SpatialKey& b_item) {
+            return a.key < b_item.key;
+          });
         }
       }
       begin = end;
@@ -271,14 +271,16 @@ void radix_sort_keys_large(std::vector<SpatialKey>& keys, std::vector<SpatialKey
     while (begin < count) {
       std::size_t end = begin + 1;
       const std::uint64_t prefix = data[begin].key >> base;
-      while (end < count && (data[end].key >> base) == prefix) ++end;
+      while (end < count && (data[end].key >> base) == prefix)
+        ++end;
       const std::size_t len = end - begin;
       if (len > 1) {
         if (len <= 32) {
           insertion_sort_keys(data, begin, end);
         } else {
-          std::sort(data + begin, data + end,
-                    [](const SpatialKey& a, const SpatialKey& b_item) { return a.key < b_item.key; });
+          std::sort(data + begin, data + end, [](const SpatialKey& a, const SpatialKey& b_item) {
+            return a.key < b_item.key;
+          });
         }
       }
       begin = end;
@@ -324,9 +326,8 @@ void compute_hilbert_keys_2d(const double* points, std::size_t count, double min
     const float64x2_t scaled = vmulq_f64(vdivq_f64(vsubq_f64(p, vmin), vext), vcells);
     const float64x2_t clamped = vminq_f64(vmaxq_f64(scaled, vzero), vcells);
     const uint64x2_t q = vcvtq_u64_f64(clamped);
-    const std::uint64_t key =
-        planar_hilbert_key(static_cast<std::uint32_t>(vgetq_lane_u64(q, 0)),
-                           static_cast<std::uint32_t>(vgetq_lane_u64(q, 1)));
+    const std::uint64_t key = planar_hilbert_key(static_cast<std::uint32_t>(vgetq_lane_u64(q, 0)),
+                                                 static_cast<std::uint32_t>(vgetq_lane_u64(q, 1)));
     keys_ptr[i] = {key, static_cast<int32_t>(i), 0U};
     if (key < min_key) min_key = key;
     if (key > max_key) max_key = key;
@@ -354,7 +355,8 @@ std::size_t deduplicate_sorted_keys_2d(const double* points, std::size_t count,
   while (start < count) {
     std::size_t stop = start + 1;
     const std::uint64_t run_key = keys_ptr[start].key;
-    while (stop < count && keys_ptr[stop].key == run_key) ++stop;
+    while (stop < count && keys_ptr[stop].key == run_key)
+      ++stop;
     if (stop == start + 1) [[likely]] {
       if (written != start) {
         keys_ptr[written] = keys_ptr[start];
@@ -402,10 +404,9 @@ std::size_t deduplicate_sorted_keys_2d(const double* points, std::size_t count,
       first = last;
     }
     if (written - run_written > 1) {
-      std::sort(keys_ptr + run_written, keys_ptr + written,
-                [](const SpatialKey& left, const SpatialKey& right) {
-                  return left.index < right.index;
-                });
+      std::sort(
+          keys_ptr + run_written, keys_ptr + written,
+          [](const SpatialKey& left, const SpatialKey& right) { return left.index < right.index; });
     }
     start = stop;
   }
@@ -463,7 +464,7 @@ int32_t prepare_unweighted_points(const double* points, std::size_t count, doubl
 // Cold helpers kept out-of-line so hot walk and cavity loops avoid function
 // calls and register spilling on their common paths.
 PHX_MC_NOINLINE unsigned exit_edge_exact(const FastTriangle2D& tri, const double* coords,
-                                           const double* q, unsigned uncertain) {
+                                         const double* q, unsigned uncertain) {
   unsigned extra = 0;
   for (int k = 0; k < 3; ++k) {
     if (((uncertain >> k) & 1U) != 0 &&
@@ -476,7 +477,7 @@ PHX_MC_NOINLINE unsigned exit_edge_exact(const FastTriangle2D& tri, const double
 }
 
 PHX_MC_NOINLINE bool conflict_sos_cold(const FastTriangle2D& tri, const double* coords,
-                                         const double* q, const int32_t* identities, int32_t p) {
+                                       const double* q, const int32_t* identities, int32_t p) {
   return incircle_sos(coords + 2 * static_cast<std::size_t>(tri.v[0]),
                       coords + 2 * static_cast<std::size_t>(tri.v[1]),
                       coords + 2 * static_cast<std::size_t>(tri.v[2]), q,
@@ -487,8 +488,8 @@ PHX_MC_NOINLINE bool conflict_sos_cold(const FastTriangle2D& tri, const double* 
 }
 
 PHX_MC_NOINLINE bool conflict_ghost_cold(const FastTriangle2D* slots, const FastTriangle2D& tri,
-                                           const double* coords, const double* q,
-                                           const int32_t* identities, int32_t p) {
+                                         const double* coords, const double* q,
+                                         const int32_t* identities, int32_t p) {
   const int side = orient2d_filtered(coords + 2 * static_cast<std::size_t>(tri.v[0]),
                                      coords + 2 * static_cast<std::size_t>(tri.v[1]), q);
   if (side != 0) {
@@ -504,7 +505,7 @@ PHX_MC_NOINLINE bool conflict_ghost_cold(const FastTriangle2D* slots, const Fast
 }
 
 PHX_MC_NOINLINE int32_t allocate_slot_slow(UnweightedScratch& scratch, int32_t& tri_count,
-                                             FastTriangle2D*& slots, std::size_t& tri_cap) {
+                                           FastTriangle2D*& slots, std::size_t& tri_cap) {
   if (!scratch.free_slots.empty()) {
     const int32_t slot = scratch.free_slots.back();
     scratch.free_slots.pop_back();
@@ -513,8 +514,8 @@ PHX_MC_NOINLINE int32_t allocate_slot_slow(UnweightedScratch& scratch, int32_t& 
   if (static_cast<int64_t>(tri_count) >= kMaxMeshPoints) {
     throw std::length_error("triangulation2d slot index exceeds int32 range");
   }
-  const std::size_t next_size = std::min<std::size_t>(
-      static_cast<std::size_t>(kMaxMeshPoints), scratch.triangles.size() * 2 + 8);
+  const std::size_t next_size = std::min<std::size_t>(static_cast<std::size_t>(kMaxMeshPoints),
+                                                      scratch.triangles.size() * 2 + 8);
   scratch.triangles.resize(next_size);
   slots = scratch.triangles.data();
   tri_cap = next_size;
@@ -522,8 +523,8 @@ PHX_MC_NOINLINE int32_t allocate_slot_slow(UnweightedScratch& scratch, int32_t& 
 }
 
 PHX_MC_NOINLINE void grow_cavity_buffers(UnweightedScratch& scratch, std::size_t& cavity_cap,
-                                           int32_t*& stack, int32_t*& cavity,
-                                           FastBoundaryEdge*& boundary, int32_t*& created) {
+                                         int32_t*& stack, int32_t*& cavity,
+                                         FastBoundaryEdge*& boundary, int32_t*& created) {
   scratch.ensure_cavity_capacity(scratch.cavity_cap * 2);
   cavity_cap = scratch.cavity_cap;
   stack = scratch.stack.data();
@@ -540,7 +541,7 @@ PHX_MC_NOINLINE void reset_marks_epoch(UnweightedScratch& scratch) {
 }
 
 PHX_MC_NOINLINE void release_excess_cavity(UnweightedScratch& scratch, FastTriangle2D* slots,
-                                             const int32_t* cavity, std::size_t excess) {
+                                           const int32_t* cavity, std::size_t excess) {
   for (std::size_t c = 0; c < excess; ++c) {
     const int32_t dead = cavity[c];
     slots[dead].v[2] = kInfiniteVertex;
@@ -552,9 +553,9 @@ PHX_MC_NOINLINE void release_excess_cavity(UnweightedScratch& scratch, FastTrian
 // Evaluates exact IEEE-754 binary64 Shewchuk stage-A incircle filter using
 // 128-bit NEON lanes with -ffp-contract=off.
 PHX_MC_ALWAYS_INLINE bool finite_conflict_fast(const FastTriangle2D& tri,
-                                                        const double* __restrict coords,
-                                                        float64x2_t vq, const double* q,
-                                                        const int32_t* identities, int32_t p) {
+                                               const double* __restrict coords, float64x2_t vq,
+                                               const double* q, const int32_t* identities,
+                                               int32_t p) {
   const float64x2_t va = vsubq_f64(vld1q_f64(coords + 2 * static_cast<std::size_t>(tri.v[0])), vq);
   const float64x2_t vb = vsubq_f64(vld1q_f64(coords + 2 * static_cast<std::size_t>(tri.v[1])), vq);
   const float64x2_t vc = vsubq_f64(vld1q_f64(coords + 2 * static_cast<std::size_t>(tri.v[2])), vq);
@@ -572,8 +573,7 @@ PHX_MC_ALWAYS_INLINE bool finite_conflict_fast(const FastTriangle2D& tri,
   const float64x2_t left01 = vuzp1q_f64(bc, ca);
   const float64x2_t right01 = vuzp2q_f64(bc, ca);
   const float64x2_t det01 = vmulq_f64(lift01, vsubq_f64(left01, right01));
-  const float64x2_t perm01 =
-      vmulq_f64(vaddq_f64(vabsq_f64(left01), vabsq_f64(right01)), lift01);
+  const float64x2_t perm01 = vmulq_f64(vaddq_f64(vabsq_f64(left01), vabsq_f64(right01)), lift01);
 
   const double ab_diff = vgetq_lane_f64(ab, 0) - vgetq_lane_f64(ab, 1);
   const double ab_abs = vaddvq_f64(vabsq_f64(ab));
@@ -594,9 +594,8 @@ PHX_MC_ALWAYS_INLINE bool finite_conflict_fast(const FastTriangle2D& tri,
 // negative, the exit edge does not depend on `first` while `step` still
 // advances identically).
 PHX_MC_ALWAYS_INLINE int32_t walk_2d(const FastTriangle2D* __restrict slots,
-                                              const double* __restrict coords, int32_t start,
-                                              const double* __restrict q,
-                                              std::uint64_t& walk_step) {
+                                     const double* __restrict coords, int32_t start,
+                                     const double* __restrict q, std::uint64_t& walk_step) {
   int32_t t = start;
   if (slots[t].v[2] == kInfiniteVertex) [[unlikely]] {
     t = slots[t].n[2];
@@ -786,12 +785,10 @@ PHX_MC_ALWAYS_INLINE void expand_cavity_2d(
 #if PHX_MC_DELAUNAY2D_NEON
           in_conflict = finite_conflict_fast(nbtri, coords, vq, q, identities, p);
 #else
-          const int sign = incircle_stage(
-              coords + 2 * static_cast<std::size_t>(nbtri.v[0]),
-              coords + 2 * static_cast<std::size_t>(nbtri.v[1]),
-              coords + 2 * static_cast<std::size_t>(nbtri.v[2]), q);
-          in_conflict =
-              sign != 0 ? (sign > 0) : conflict_sos_cold(nbtri, coords, q, identities, p);
+          const int sign = incircle_stage(coords + 2 * static_cast<std::size_t>(nbtri.v[0]),
+                                          coords + 2 * static_cast<std::size_t>(nbtri.v[1]),
+                                          coords + 2 * static_cast<std::size_t>(nbtri.v[2]), q);
+          in_conflict = sign != 0 ? (sign > 0) : conflict_sos_cold(nbtri, coords, q, identities, p);
 #endif
         }
         if (in_conflict) {
@@ -855,8 +852,8 @@ PHX_MC_ALWAYS_INLINE void link_cavity_cone_2d(
   finite_count += static_cast<int64_t>(edges) - ghost_count - finite_removed;
   for (std::size_t e = 0; e < edges; ++e) {
     const int32_t t = created[e];
-    const auto other = static_cast<int32_t>(
-        vertex_slots[static_cast<std::size_t>(boundary[e].w + 1)]);
+    const auto other =
+        static_cast<int32_t>(vertex_slots[static_cast<std::size_t>(boundary[e].w + 1)]);
     slots[t].n[0] = other;
     slots[other].n[1] = t;
   }
@@ -894,10 +891,8 @@ int32_t build_fast_delaunay_2d(UnweightedScratch& scratch, std::size_t count,
   if (scratch.triangles.size() < initial_slots) {
     scratch.triangles.resize(initial_slots);
   }
-  const std::uint64_t epoch_budget =
-      2 * std::min<std::size_t>(count, std::size_t{1000000000}) + 8;
-  if (scratch.marks_epoch > std::numeric_limits<std::uint32_t>::max() - epoch_budget)
-      [[unlikely]] {
+  const std::uint64_t epoch_budget = 2 * std::min<std::size_t>(count, std::size_t{1000000000}) + 8;
+  if (scratch.marks_epoch > std::numeric_limits<std::uint32_t>::max() - epoch_budget) [[unlikely]] {
     reset_marks_epoch(scratch);
   }
   if (scratch.vertex_aux.size() < count + 1) {
@@ -922,7 +917,8 @@ int32_t build_fast_delaunay_2d(UnweightedScratch& scratch, std::size_t count,
   std::uint64_t walk_step = 0;
 
   for (std::size_t idx = 2; idx < count; ++idx) {
-    if (idx == third) [[unlikely]] continue;
+    if (idx == third) [[unlikely]]
+      continue;
     const auto p = static_cast<int32_t>(idx);
     const double* const q = coords + 2 * idx;
     const int32_t start = walk_2d(slots, coords, hint, q, walk_step);
@@ -1201,8 +1197,7 @@ int32_t triangulate_2d(int64_t point_count, const double* points, const double* 
   *mesh = nullptr;
   if (point_count < 0 || !addressable(point_count, 2, sizeof(double)) ||
       !addressable(point_count, 1, sizeof(int32_t)) ||
-      !addressable(point_count, 1, sizeof(double)) ||
-      (point_count > 0 && points == nullptr) ||
+      !addressable(point_count, 1, sizeof(double)) || (point_count > 0 && points == nullptr) ||
       (weighted && point_count > 0 && weights == nullptr)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -1247,9 +1242,9 @@ int32_t phx_mc_delaunay_2d_into(int64_t point_count, const double* points, int64
     }
     const auto count = static_cast<std::size_t>(point_count);
     phx::mc::UnweightedScratch local_scratch;
-    phx::mc::UnweightedScratch& scratch =
-        count <= phx::mc::kSmallScratchMaxPoints ? phx::mc::small_unweighted_scratch()
-                                                 : local_scratch;
+    phx::mc::UnweightedScratch& scratch = count <= phx::mc::kSmallScratchMaxPoints
+                                              ? phx::mc::small_unweighted_scratch()
+                                              : local_scratch;
     int32_t tri_count = 0;
     int64_t finite_count = 0;
     bool has_duplicates = false;

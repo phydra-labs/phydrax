@@ -42,14 +42,17 @@ class Small {
  public:
   static constexpr std::size_t kLimbs = 16;
 
-  Small() noexcept {}
+  Small() noexcept = default;
   Small(const Small& other) noexcept : size_(other.size_), negative_(other.negative_) {
-    for (std::size_t index = 0; index < size_; ++index) limb_[index] = other.limb_[index];
+    for (std::size_t index = 0; index < size_; ++index)
+      limb_[index] = other.limb_[index];
   }
   Small& operator=(const Small& other) noexcept {
+    if (this == &other) return *this;
     size_ = other.size_;
     negative_ = other.negative_;
-    for (std::size_t index = 0; index < size_; ++index) limb_[index] = other.limb_[index];
+    for (std::size_t index = 0; index < size_; ++index)
+      limb_[index] = other.limb_[index];
     return *this;
   }
 
@@ -63,10 +66,12 @@ class Small {
   }
   // The magnitude `limbs` (little-endian, `count` of them) with the sign.
   static Small from_limbs(const std::uint64_t* limbs, std::size_t count, bool negative) {
-    while (count > 0 && limbs[count - 1] == 0) --count;
+    while (count > 0 && limbs[count - 1] == 0)
+      --count;
     if (count > kLimbs) throw CapacityExceeded{};
     Small out;
-    for (std::size_t index = 0; index < count; ++index) out.limb_[index] = limbs[index];
+    for (std::size_t index = 0; index < count; ++index)
+      out.limb_[index] = limbs[index];
     out.size_ = count;
     out.negative_ = negative && count != 0;
     return out;
@@ -141,7 +146,8 @@ class Small {
     const int rest = static_cast<int>(count % 64);
     if (words + size_ > kLimbs) throw CapacityExceeded{};
     Small out;
-    for (std::size_t index = 0; index < words; ++index) out.limb_[index] = 0;
+    for (std::size_t index = 0; index < words; ++index)
+      out.limb_[index] = 0;
     std::uint64_t carry = 0;
     for (std::size_t index = 0; index < size_; ++index) {
       out.limb_[index + words] = rest == 0 ? limb_[index] : (limb_[index] << rest) | carry;
@@ -170,7 +176,8 @@ class Small {
     }
     if (a.size_ + b.size_ > kLimbs) throw CapacityExceeded{};
     const std::size_t size = a.size_ + b.size_;
-    for (std::size_t index = 0; index < size; ++index) out.limb_[index] = 0;
+    for (std::size_t index = 0; index < size; ++index)
+      out.limb_[index] = 0;
     for (std::size_t row = 0; row < a.size_; ++row) {
       std::uint64_t carry = 0;
       for (std::size_t column = 0; column < b.size_; ++column) {
@@ -211,8 +218,8 @@ class Small {
       const Small& shorter = a.size_ >= b.size_ ? b : a;
       std::uint64_t carry = 0;
       for (std::size_t index = 0; index < longer.size_; ++index) {
-        out.limb_[index] = add_with_carry(
-            longer.limb_[index], index < shorter.size_ ? shorter.limb_[index] : 0, carry);
+        out.limb_[index] = add_with_carry(longer.limb_[index],
+                                          index < shorter.size_ ? shorter.limb_[index] : 0, carry);
       }
       out.size_ = longer.size_;
       if (carry != 0) {
@@ -231,14 +238,15 @@ class Small {
     for (std::size_t index = 0; index < larger.size_; ++index) {
       const std::uint64_t subtrahend = index < smaller.size_ ? smaller.limb_[index] : 0;
       const std::uint64_t difference = larger.limb_[index] - subtrahend - borrow;
-      borrow = larger.limb_[index] < subtrahend ||
-                       (larger.limb_[index] == subtrahend && borrow != 0)
-                   ? 1
-                   : 0;
+      borrow =
+          larger.limb_[index] < subtrahend || (larger.limb_[index] == subtrahend && borrow != 0)
+              ? 1
+              : 0;
       out.limb_[index] = difference;
     }
     out.size_ = larger.size_;
-    while (out.size_ > 0 && out.limb_[out.size_ - 1] == 0) --out.size_;
+    while (out.size_ > 0 && out.limb_[out.size_ - 1] == 0)
+      --out.size_;
     out.negative_ = order > 0 ? a.negative_ : b_negative;
     return out;
   }
@@ -346,7 +354,8 @@ std::uint64_t floor_quotient(const Z& numerator, std::int64_t shift, const Z& de
       remainder = remainder + Integer<Z>::of(step) * divisor;
     } else {
       const double ahead = ratio(remainder);
-      const std::uint64_t step = ahead >= 1.0 && ahead < 0x1p62 ? static_cast<std::uint64_t>(ahead) : 1;
+      const std::uint64_t step =
+          ahead >= 1.0 && ahead < 0x1p62 ? static_cast<std::uint64_t>(ahead) : 1;
       quotient += step;
       remainder = remainder - Integer<Z>::of(step) * divisor;
     }
@@ -474,8 +483,7 @@ struct Geometry {
 // box [lower, upper] meets every bucket between those of its corners.
 std::int64_t bucket_coordinate(const std::array<double, 3>& origin,
                                const std::array<double, 3>& scale,
-                               const std::array<std::int64_t, 3>& size, int axis,
-                               double value) {
+                               const std::array<std::int64_t, 3>& size, int axis, double value) {
   const auto at = static_cast<std::size_t>(axis);
   const double position = std::floor((value - origin[at]) * scale[at]);
   if (!(position > 0.0)) return 0;
@@ -539,11 +547,12 @@ bool locate_cell(const View& view, const Geometry& geometry, const double* targe
     Vector<Z> offset;
     for (int axis = 0; axis < 3; ++axis) {
       const std::size_t slot = static_cast<std::size_t>(axis);
-      const Z origin = view.numerator(rows[0], axis);
+      const auto& origin = view.numerator(rows[0], axis);
       for (int corner = 0; corner < 3; ++corner) {
         edges[corner][slot] = view.numerator(rows[corner + 1], axis) - origin;
       }
-      offset[slot] = exact_target.numerators[slot] - Integer<Z>::shifted(origin, exact_target.shift);
+      offset[slot] =
+          exact_target.numerators[slot] - Integer<Z>::shifted(origin, exact_target.shift);
     }
     const Vector<Z> normal = cross(edges[1], edges[2]);
     Z volume = dot(edges[0], normal);
@@ -554,12 +563,14 @@ bool locate_cell(const View& view, const Geometry& geometry, const double* targe
     weights[3] = dot(offset, cross(edges[0], edges[1]));
     if (volume.sign() < 0) {
       volume = Integer<Z>::negated(volume);
-      for (int corner = 1; corner < 4; ++corner) weights[corner] = Integer<Z>::negated(weights[corner]);
+      for (int corner = 1; corner < 4; ++corner)
+        weights[corner] = Integer<Z>::negated(weights[corner]);
     }
-    weights[0] = ((Integer<Z>::shifted(volume, exact_target.shift) - weights[1]) - weights[2]) -
-                 weights[3];
+    weights[0] =
+        ((Integer<Z>::shifted(volume, exact_target.shift) - weights[1]) - weights[2]) - weights[3];
     bool holds = true;
-    for (const Z& weight : weights) holds = holds && weight.sign() >= 0;
+    for (const Z& weight : weights)
+      holds = holds && weight.sign() >= 0;
     if (!holds) continue;
     located.size = 4;
     located.declared = false;
@@ -577,27 +588,26 @@ bool locate_cell(const View& view, const Geometry& geometry, const double* targe
 // On a coordinate subspace projection leaves the participating coordinates
 // unchanged. Solve only those exact equations, without squaring a Gram matrix.
 template <class View>
-bool projected_weights(const View& view, const Target<View>& target,
-                       const CarrierSimplex& simplex, typename View::Value* weights,
-                       typename View::Value& total) {
+bool projected_weights(const View& view, const Target<View>& target, const CarrierSimplex& simplex,
+                       typename View::Value* weights, typename View::Value& total) {
   using Z = typename View::Value;
   const unsigned axes = simplex.projected_axes;
   const int x = std::countr_zero(axes);
-  const Z px = view.numerator(simplex.rows[0], x);
+  const auto& px = view.numerator(simplex.rows[0], x);
   const Z ax = view.numerator(simplex.rows[1], x) - px;
-  const Z rx = target.numerators[static_cast<std::size_t>(x)] -
-               Integer<Z>::shifted(px, target.shift);
+  const Z rx =
+      target.numerators[static_cast<std::size_t>(x)] - Integer<Z>::shifted(px, target.shift);
   if (simplex.size == 2) {
     total = ax;
     weights[1] = rx;
   } else {
     const int y = std::countr_zero(axes & (axes - 1));
-    const Z py = view.numerator(simplex.rows[0], y);
+    const auto& py = view.numerator(simplex.rows[0], y);
     const Z ay = view.numerator(simplex.rows[1], y) - py;
     const Z bx = view.numerator(simplex.rows[2], x) - px;
     const Z by = view.numerator(simplex.rows[2], y) - py;
-    const Z ry = target.numerators[static_cast<std::size_t>(y)] -
-                 Integer<Z>::shifted(py, target.shift);
+    const Z ry =
+        target.numerators[static_cast<std::size_t>(y)] - Integer<Z>::shifted(py, target.shift);
     total = ax * by - ay * bx;
     weights[1] = rx * by - ry * bx;
     weights[2] = ax * ry - ay * rx;
@@ -617,15 +627,14 @@ bool projected_weights(const View& view, const Target<View>& target,
 }
 
 template <class View>
-bool gram_weights(const View& view, const Target<View>& exact_target,
-                  const CarrierSimplex& simplex, typename View::Value* weights,
-                  typename View::Value& total) {
+bool gram_weights(const View& view, const Target<View>& exact_target, const CarrierSimplex& simplex,
+                  typename View::Value* weights, typename View::Value& total) {
   using Z = typename View::Value;
   Vector<Z> edges[2];
   Vector<Z> offset;
   for (int axis = 0; axis < 3; ++axis) {
     const std::size_t slot = static_cast<std::size_t>(axis);
-    const Z origin = view.numerator(simplex.rows[0], axis);
+    const auto& origin = view.numerator(simplex.rows[0], axis);
     for (int corner = 1; corner < simplex.size; ++corner) {
       edges[corner - 1][slot] =
           view.numerator(simplex.rows[static_cast<std::size_t>(corner)], axis) - origin;
@@ -688,7 +697,8 @@ bool within_projection_box(const Geometry& geometry, const CarrierSimplex& simpl
     // The projected coordinate is unchanged. Monotone rounding implies
     // that a binary64 target in the exact box is also in the rounded box.
     if (target[axis] < std::min({first, second, third}) ||
-        target[axis] > std::max({first, second, third})) return false;
+        target[axis] > std::max({first, second, third}))
+      return false;
   }
   return true;
 }
@@ -703,8 +713,7 @@ struct FixedProjection {
 // numerator on an omitted projection axis therefore needs rounding only once.
 template <class View>
 FixedProjection fixed_projection(const View& view, unsigned projected_axes,
-                                 const typename View::Value (&numerators)[4][3],
-                                 int support_size) {
+                                 const typename View::Value (&numerators)[4][3], int support_size) {
   using Z = typename View::Value;
   FixedProjection result;
   if (projected_axes == 0) return result;
@@ -727,8 +736,8 @@ FixedProjection fixed_projection(const View& view, unsigned projected_axes,
 
 template <class View>
 std::vector<Carrier> search(const View& view, const Geometry& geometry, const double* target,
-                            const double* current, CarrierChartView chart,
-                            std::int64_t only, CarrierOrder order, std::int64_t limit) {
+                            const double* current, CarrierChartView chart, std::int64_t only,
+                            CarrierOrder order, std::int64_t limit) {
   using Z = typename View::Value;
   std::vector<Carrier> found;
   if (limit <= 0) return found;
@@ -740,7 +749,8 @@ std::vector<Carrier> search(const View& view, const Geometry& geometry, const do
     const auto holds = [&](const CarrierSimplex& simplex) {
       if ((simplex.size != 2 && simplex.size != 3) ||
           (simplex.projected_axes != 0 && !within_projection_box(geometry, simplex, target)) ||
-          !locate_simplex(view, exact_target, simplex, located)) return false;
+          !locate_simplex(view, exact_target, simplex, located))
+        return false;
       located.declared = located.declared || chart.allow_rounded_images;
       return true;
     };
@@ -771,7 +781,8 @@ std::vector<Carrier> search(const View& view, const Geometry& geometry, const do
       ++slot;
     }
     if (slot == support_size) {
-      support[static_cast<std::size_t>(support_size)] = located.rows[static_cast<std::size_t>(vertex)];
+      support[static_cast<std::size_t>(support_size)] =
+          located.rows[static_cast<std::size_t>(vertex)];
       ++support_size;
     }
     column[static_cast<std::size_t>(vertex)] = slot;
@@ -812,9 +823,9 @@ std::vector<Carrier> search(const View& view, const Geometry& geometry, const do
     double low = 0.0;
     double high = 0.0;
     for (int slot = 0; slot < support_size; ++slot) {
-      const double value = geometry.points[3 * static_cast<std::size_t>(
-                                                   support[static_cast<std::size_t>(slot)]) +
-                                           axis];
+      const double value =
+          geometry
+              .points[3 * static_cast<std::size_t>(support[static_cast<std::size_t>(slot)]) + axis];
       if (slot == 0 || value < low) low = value;
       if (slot == 0 || value > high) high = value;
     }
@@ -832,8 +843,8 @@ std::vector<Carrier> search(const View& view, const Geometry& geometry, const do
   const int first = exponent - 1 < 1 ? 1 : (exponent - 1 > 53 ? 53 : exponent - 1);
 
   const bool require_exact = on_simplex && !located.declared;
-  const FixedProjection fixed = fixed_projection(view, located.projected_axes,
-                                                  numerators, support_size);
+  const FixedProjection fixed =
+      fixed_projection(view, located.projected_axes, numerators, support_size);
   if (require_exact && !fixed.exact) return found;
 
   // The partial sums of the weights in located order, all but the last, as
@@ -883,8 +894,8 @@ std::vector<Carrier> search(const View& view, const Geometry& geometry, const do
       for (int slot = 0; slot < support_size; ++slot) {
         const std::size_t index = static_cast<std::size_t>(slot);
         if (merged[index] == 0) continue;
-        value = value + Integer<Z>::of(static_cast<std::uint64_t>(merged[index])) *
-                            numerators[slot][axis];
+        value = value +
+                Integer<Z>::of(static_cast<std::uint64_t>(merged[index])) * numerators[slot][axis];
       }
       bool whole = false;
       carrier.point[static_cast<std::size_t>(axis)] = view.round_coordinate(value, bits, whole);
@@ -917,12 +928,14 @@ std::vector<Carrier> search(const View& view, const Geometry& geometry, const do
 
   const auto full = [&]() { return static_cast<std::int64_t>(found.size()) >= limit; };
   if (order == CarrierOrder::kFineFirst) {
-    for (int bits = 53; bits >= first && !full(); --bits) try_resolution(bits);
+    for (int bits = 53; bits >= first && !full(); --bits)
+      try_resolution(bits);
     return found;
   }
   for (int bits = first; bits <= 53 && !full(); ++bits) {
     if (try_resolution(bits) && order == CarrierOrder::kCoarseThenFine) {
-      for (int fine = 53; fine >= first && !full(); --fine) try_resolution(fine);
+      for (int fine = 53; fine >= first && !full(); --fine)
+        try_resolution(fine);
       return found;
     }
   }
@@ -939,8 +952,9 @@ void CarrierBoxGrid::prepare(std::span<const double> lower, std::span<const doub
   const std::size_t count = lower.size() / 3;
   const double rows = static_cast<double>(std::max<std::size_t>(count, 1));
   const int dimension = std::popcount(axes);
-  const auto side = static_cast<std::int64_t>(
-      std::ceil(dimension == 3 ? std::cbrt(rows) : dimension == 2 ? std::sqrt(rows) : rows));
+  const auto side = static_cast<std::int64_t>(std::ceil(dimension == 3   ? std::cbrt(rows)
+                                                        : dimension == 2 ? std::sqrt(rows)
+                                                                         : rows));
   std::size_t buckets = 1;
   for (std::size_t axis = 0; axis < 3; ++axis) {
     if (count == 0 || (axes & (1U << axis)) == 0) {
@@ -1022,8 +1036,8 @@ CarrierSource::CarrierSource(std::vector<double> points, std::vector<Dyadic> num
       numerators_(std::move(numerators)),
       denominator_(std::move(denominator)),
       cells_(std::move(cells)) {
-  if (points_.size() % 3 != 0 || numerators_.size() != points_.size() ||
-      cells_.size() % 4 != 0 || denominator_.sign() <= 0) {
+  if (points_.size() % 3 != 0 || numerators_.size() != points_.size() || cells_.size() % 4 != 0 ||
+      denominator_.sign() <= 0) {
     throw std::invalid_argument("An exact carrier source needs aligned points and cells.");
   }
   const std::int64_t count = point_count();
@@ -1054,8 +1068,7 @@ CarrierSource::CarrierSource(std::vector<double> points, std::vector<Dyadic> num
   const auto append = [&](const Dyadic& value) {
     // An integer is magnitude 2^exponent with exponent >= 0.
     const Limbs& words = value.magnitude();
-    const std::int64_t length =
-        value.is_zero() ? 0 : bit_length(words) + value.exponent();
+    const std::int64_t length = value.is_zero() ? 0 : bit_length(words) + value.exponent();
     const std::size_t limbs = static_cast<std::size_t>((length + 63) / 64);
     if (limbs > Small::kLimbs || value.exponent() < 0) {
       inline_ = false;
@@ -1178,7 +1191,8 @@ const CarrierBoxGrid& CarrierSource::cell_grid() const {
   std::call_once(cell_grid_once_, [&]() {
     cell_grid_.prepare(lower_, upper_, 7, std::numeric_limits<std::int64_t>::max());
   });
-  if (!cell_grid_.indexed()) throw std::length_error("Carrier cell buckets exceed the index range.");
+  if (!cell_grid_.indexed())
+    throw std::length_error("Carrier cell buckets exceed the index range.");
   return cell_grid_;
 }
 
@@ -1191,8 +1205,8 @@ std::vector<Carrier> CarrierSource::carriers(const double* target, const double*
       InlineView view{&inline_limbs_, &inline_offsets_, &inline_negative_, Small(), binary_shift_};
       view.common = view.at(numerators_.size());
       return search(view, geometry, target, current, chart, cell, order, limit);
-    } catch (const CapacityExceeded&) {
-      // The unbounded integers below repeat the query.
+    } catch (const CapacityExceeded&) {  // NOLINT(bugprone-empty-catch)
+      // Intentional fallback: unbounded integers below repeat the query.
     }
   }
   const ExactView view{&numerators_, &denominator_};

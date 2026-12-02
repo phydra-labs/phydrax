@@ -61,7 +61,8 @@ void capacity_rollback() {
   storage.fill(42);
   PHX_CHECK(phx_mc_mixed_template(PHX_MC_MIXED_TETRAHEDRON, 0, 1, 12, storage.data()) ==
             PHX_MC_CAPACITY_EXCEEDED);
-  for (double value : storage) PHX_CHECK(value == 42);
+  for (double value : storage)
+    PHX_CHECK(value == 42);
   int32_t counts[PHX_MC_MIXED_TEMPLATE_COUNTS];
   PHX_CHECK(phx_mc_mixed_template_counts(5, 0, 0, counts) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_mixed_template_counts(PHX_MC_MIXED_HEXAHEDRON, 2, 0, counts) ==
@@ -91,8 +92,7 @@ void quad_partitions() {
 
 void triangle_dual_quads_buffer_contract() {
   constexpr std::array<std::int64_t, 7> nodes{0, 1, 2, 3, 4, 5, 6};
-  constexpr std::array<std::int64_t, 12> expected{
-      0, 3, 6, 5, 1, 4, 6, 3, 2, 5, 6, 4};
+  constexpr std::array<std::int64_t, 12> expected{0, 3, 6, 5, 1, 4, 6, 3, 2, 5, 6, 4};
   std::array<std::int64_t, 12> quads{};
   PHX_CHECK(phx_mc_triangle_dual_quads(1, 7, nodes.data(), 3, quads.data()) == PHX_MC_OK);
   PHX_CHECK(quads == expected);
@@ -160,7 +160,8 @@ void tetra_red_partition() {
     children.fill(42);
     PHX_CHECK(phx_mc_mixed_template(PHX_MC_MIXED_TETRAHEDRON, 0, index, children.size() - 1,
                                     children.data()) == PHX_MC_CAPACITY_EXCEEDED);
-    for (double value : children) PHX_CHECK(value == 42);
+    for (double value : children)
+      PHX_CHECK(value == 42);
     PHX_CHECK(phx_mc_mixed_template(PHX_MC_MIXED_TETRAHEDRON, 0, index, children.size(),
                                     children.data()) == PHX_MC_OK);
     for (int child = 0; child < 8; ++child)

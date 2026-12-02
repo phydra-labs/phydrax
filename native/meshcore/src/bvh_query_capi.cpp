@@ -28,8 +28,8 @@ bool indices_valid(const int32_t* indices, int64_t rows, int64_t width, int64_t 
   const int64_t entries = rows * width;
   // As unsigned values, negative indices lie above the highest possible
   // nonnegative int32 index. Check one unsigned maximum per bounded block.
-  const auto limit = static_cast<uint32_t>(std::min<int64_t>(
-      bound, static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1));
+  const auto limit = static_cast<uint32_t>(
+      std::min<int64_t>(bound, static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1));
   constexpr int64_t kBlock = 1024;
   for (int64_t first = 0; first < entries;) {
     const int64_t last = first + std::min(kBlock, entries - first);
@@ -43,8 +43,7 @@ bool indices_valid(const int32_t* indices, int64_t rows, int64_t width, int64_t 
 }
 
 bool query_points_valid(int64_t vertex_count, int64_t count, const double* points) {
-  return vertex_count >= 0 && count >= 0 &&
-         phx::mc::addressable(vertex_count, 3, sizeof(double)) &&
+  return vertex_count >= 0 && count >= 0 && phx::mc::addressable(vertex_count, 3, sizeof(double)) &&
          phx::mc::addressable(count, 3, sizeof(double)) && (count == 0 || points != nullptr);
 }
 
@@ -67,32 +66,32 @@ bool simplex_queries_valid(const phx_mc_bvh_tree_view* tree, int64_t vertex_coun
 
 extern "C" {
 
-int32_t phx_mc_bvh_query_nearest_triangles(
-    const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
-    const int32_t* faces, int64_t count, const double* points, int32_t k,
-    int32_t* faces_out, double* distance_squared, double* closest, int8_t* features,
-    int32_t parallelism) {
+int32_t phx_mc_bvh_query_nearest_triangles(const phx_mc_bvh_tree_view* tree, int64_t vertex_count,
+                                           const double* vertices, const int32_t* faces,
+                                           int64_t count, const double* points, int32_t k,
+                                           int32_t* faces_out, double* distance_squared,
+                                           double* closest, int8_t* features, int32_t parallelism) {
   if (parallelism < 1) return PHX_MC_INVALID_ARGUMENT;
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     if (k < 1 || !simplex_queries_valid(tree, vertex_count, vertices, faces, 3, count, points) ||
         !phx::mc::addressable(count, int64_t{k} * 3, sizeof(double)) ||
-        (count > 0 && (faces_out == nullptr || distance_squared == nullptr ||
-                       closest == nullptr || features == nullptr))) {
+        (count > 0 && (faces_out == nullptr || distance_squared == nullptr || closest == nullptr ||
+                       features == nullptr))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    return phx::mc::bvh::triangle_nearest(
-        *tree, {vertices, faces}, count, points, k, {faces_out, distance_squared, closest, features},
-        parallelism);
+    return phx::mc::bvh::triangle_nearest(*tree, {vertices, faces}, count, points, k,
+                                          {faces_out, distance_squared, closest, features},
+                                          parallelism);
   });
 }
 
-int32_t phx_mc_bvh_query_signed_distance(
-    const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
-    const int32_t* faces, const double* feature_normals, int64_t count,
-    const double* points, double* distance, int32_t* faces_out, double* closest,
-    int32_t parallelism) {
+int32_t phx_mc_bvh_query_signed_distance(const phx_mc_bvh_tree_view* tree, int64_t vertex_count,
+                                         const double* vertices, const int32_t* faces,
+                                         const double* feature_normals, int64_t count,
+                                         const double* points, double* distance, int32_t* faces_out,
+                                         double* closest, int32_t parallelism) {
   if (parallelism < 1) return PHX_MC_INVALID_ARGUMENT;
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
@@ -104,18 +103,18 @@ int32_t phx_mc_bvh_query_signed_distance(
         (count > 0 && (distance == nullptr || faces_out == nullptr || closest == nullptr))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    return phx::mc::bvh::triangle_signed_distance(
-        *tree, {vertices, faces}, feature_normals, count, points, distance, faces_out, closest,
-        parallelism);
+    return phx::mc::bvh::triangle_signed_distance(*tree, {vertices, faces}, feature_normals, count,
+                                                  points, distance, faces_out, closest,
+                                                  parallelism);
   });
 }
 
-int32_t phx_mc_bvh_query_winding(
-    const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
-    const int32_t* faces, int32_t route, const int64_t* boundary_offsets,
-    int64_t boundary_edge_count, const int32_t* boundary_edges, const double* dipoles,
-    double opening_angle, int64_t count, const double* points, double* values,
-    int32_t parallelism) {
+int32_t phx_mc_bvh_query_winding(const phx_mc_bvh_tree_view* tree, int64_t vertex_count,
+                                 const double* vertices, const int32_t* faces, int32_t route,
+                                 const int64_t* boundary_offsets, int64_t boundary_edge_count,
+                                 const int32_t* boundary_edges, const double* dipoles,
+                                 double opening_angle, int64_t count, const double* points,
+                                 double* values, int32_t parallelism) {
   if (parallelism < 1) return PHX_MC_INVALID_ARGUMENT;
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
@@ -137,25 +136,25 @@ int32_t phx_mc_bvh_query_winding(
         for (int64_t node = 0; node < tree->node_count; ++node) {
           if (boundary_offsets[node + 1] < boundary_offsets[node]) return PHX_MC_INVALID_ARGUMENT;
         }
-        return phx::mc::bvh::triangle_winding_exact(
-            *tree, soup, {boundary_offsets, boundary_edges}, count, points, values, parallelism);
+        return phx::mc::bvh::triangle_winding_exact(*tree, soup, {boundary_offsets, boundary_edges},
+                                                    count, points, values, parallelism);
       }
       case PHX_MC_WINDING_FAST_DIPOLE:
         if (dipoles == nullptr || !std::isfinite(opening_angle) || !(opening_angle > 0.0) ||
             !phx::mc::addressable(tree->node_count, 7, sizeof(double))) {
           return PHX_MC_INVALID_ARGUMENT;
         }
-        return phx::mc::bvh::triangle_winding_dipole(
-            *tree, soup, dipoles, opening_angle, count, points, values, parallelism);
+        return phx::mc::bvh::triangle_winding_dipole(*tree, soup, dipoles, opening_angle, count,
+                                                     points, values, parallelism);
       default:
         return PHX_MC_INVALID_ARGUMENT;
     }
   });
 }
 
-int32_t phx_mc_affine_tet_locator_prepare(
-    const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
-    const int32_t* cells, double tolerance, phx_mc_affine_tet_locator** locator) {
+int32_t phx_mc_affine_tet_locator_prepare(const phx_mc_bvh_tree_view* tree, int64_t vertex_count,
+                                          const double* vertices, const int32_t* cells,
+                                          double tolerance, phx_mc_affine_tet_locator** locator) {
   if (locator == nullptr) return PHX_MC_INVALID_ARGUMENT;
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
@@ -165,53 +164,56 @@ int32_t phx_mc_affine_tet_locator_prepare(
       return PHX_MC_INVALID_ARGUMENT;
     }
     auto nodes = phx::mc::bvh::prepare_locate_tree(tree, tolerance);
-    if (!nodes.nodes || !simplex_indices_valid(tree->item_count, vertex_count, vertices, cells, 4)) {
+    if (!nodes.nodes ||
+        !simplex_indices_valid(tree->item_count, vertex_count, vertices, cells, 4)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     *locator = new phx_mc_affine_tet_locator{
         std::move(nodes),
         {tree->item_count, tree->leaf_width, tree->leaf_items, tree->item_min, tree->item_max},
-        vertices, cells, tolerance};
+        vertices,
+        cells,
+        tolerance};
     return PHX_MC_OK;
   });
 }
 
 void phx_mc_affine_tet_locator_free(phx_mc_affine_tet_locator* locator) { delete locator; }
 
-int32_t phx_mc_affine_tet_locator_query(
-    const phx_mc_affine_tet_locator* locator, const uint8_t* cell_mask, int64_t count,
-    const double* points, int32_t capacity, int32_t* cells_out, double* reference,
-    double* residual, double* condition, int32_t* status, int32_t* containing,
-    int32_t* candidates, double* candidate_reference, int32_t parallelism) {
+int32_t phx_mc_affine_tet_locator_query(const phx_mc_affine_tet_locator* locator,
+                                        const uint8_t* cell_mask, int64_t count,
+                                        const double* points, int32_t capacity, int32_t* cells_out,
+                                        double* reference, double* residual, double* condition,
+                                        int32_t* status, int32_t* containing, int32_t* candidates,
+                                        double* candidate_reference, int32_t parallelism) {
   if (locator == nullptr || parallelism < 1) return PHX_MC_INVALID_ARGUMENT;
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     if (capacity < 1 || !phx::mc::addressable(count, 3, sizeof(double)) ||
         !phx::mc::addressable(count, int64_t{capacity} * 3, sizeof(double)) ||
-        (count > 0 && (points == nullptr || cells_out == nullptr || reference == nullptr ||
-                       residual == nullptr || condition == nullptr || status == nullptr ||
-                       containing == nullptr ||
-                       candidates == nullptr || candidate_reference == nullptr))) {
+        (count > 0 &&
+         (points == nullptr || cells_out == nullptr || reference == nullptr ||
+          residual == nullptr || condition == nullptr || status == nullptr ||
+          containing == nullptr || candidates == nullptr || candidate_reference == nullptr))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    return phx::mc::bvh::tetrahedron_locate(
-        locator->items, locator->nodes, locator->vertices, locator->cells, cell_mask,
-        locator->tolerance, count, points, capacity,
-        {cells_out, reference, residual, condition, status, containing, candidates,
-         candidate_reference},
-        parallelism);
+    return phx::mc::bvh::tetrahedron_locate(locator->items, locator->nodes, locator->vertices,
+                                            locator->cells, cell_mask, locator->tolerance, count,
+                                            points, capacity,
+                                            {cells_out, reference, residual, condition, status,
+                                             containing, candidates, candidate_reference},
+                                            parallelism);
   });
 }
 
 int32_t phx_mc_bvh_query_rays(
     const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
     const int32_t* faces, const int32_t* entity_ids, int64_t count, const double* origins,
-    const double* directions, const double* max_distances, int32_t any_hit,
-    int32_t stack_capacity, int32_t max_traversal_steps, double determinant_tolerance,
-    double barycentric_tolerance, double forward_tolerance, double tie_tolerance,
-    int32_t* triangles_out, int32_t* entity_ids_out, double* distances_out,
-    double* points_out, double* barycentric_out, double* normals_out,
+    const double* directions, const double* max_distances, int32_t any_hit, int32_t stack_capacity,
+    int32_t max_traversal_steps, double determinant_tolerance, double barycentric_tolerance,
+    double forward_tolerance, double tie_tolerance, int32_t* triangles_out, int32_t* entity_ids_out,
+    double* distances_out, double* points_out, double* barycentric_out, double* normals_out,
     uint8_t* front_facing_out, int32_t* tie_count_out, double* uniqueness_margin_out,
     int32_t* traversal_steps_out, int32_t* triangle_tests_out, int32_t* status_out,
     int32_t parallelism) {
@@ -239,31 +241,17 @@ int32_t phx_mc_bvh_query_rays(
       }
     }
     const phx::mc::bvh::RayQueryConfig config{
-        any_hit != 0,
-        stack_capacity,
-        max_traversal_steps,
-        determinant_tolerance,
-        barycentric_tolerance,
-        forward_tolerance,
-        tie_tolerance,
+        any_hit != 0,          stack_capacity,    max_traversal_steps, determinant_tolerance,
+        barycentric_tolerance, forward_tolerance, tie_tolerance,
     };
     const phx::mc::bvh::RayOutput output{
-        triangles_out,
-        entity_ids_out,
-        distances_out,
-        points_out,
-        barycentric_out,
-        normals_out,
-        front_facing_out,
-        tie_count_out,
-        uniqueness_margin_out,
-        traversal_steps_out,
-        triangle_tests_out,
-        status_out,
+        triangles_out,         entity_ids_out,      distances_out,      points_out,
+        barycentric_out,       normals_out,         front_facing_out,   tie_count_out,
+        uniqueness_margin_out, traversal_steps_out, triangle_tests_out, status_out,
     };
-    return phx::mc::bvh::triangle_ray_intersect(
-        *tree, {vertices, faces}, entity_ids, count, origins, directions, max_distances, config,
-        output, parallelism);
+    return phx::mc::bvh::triangle_ray_intersect(*tree, {vertices, faces}, entity_ids, count,
+                                                origins, directions, max_distances, config, output,
+                                                parallelism);
   });
 }
 

@@ -69,7 +69,10 @@ class SpatialRefinementQueue {
  public:
   SpatialRefinementQueue(double xmin, double ymin, double xmax, double ymax,
                          double estimated_elements, int64_t input_points)
-      : xmin_(xmin), ymin_(ymin), dx_(xmax - xmin), dy_(ymax - ymin),
+      : xmin_(xmin),
+        ymin_(ymin),
+        dx_(xmax - xmin),
+        dy_(ymax - ymin),
         buckets_(dx_ > 0.0 && dy_ > 0.0 &&
                          estimated_elements > 100.0 * static_cast<double>(input_points)
                      ? 16
@@ -98,7 +101,8 @@ class SpatialRefinementQueue {
     if constexpr (fifo_ranks()) {
       if (!spatial()) {
         if (++bucket.head == bucket.size) bucket.head = bucket.size = 0;
-        while (current_ < end_ && entries_[current_].size == 0) ++current_;
+        while (current_ < end_ && entries_[current_].size == 0)
+          ++current_;
         return;
       }
     }
@@ -109,7 +113,8 @@ class SpatialRefinementQueue {
       --bucket.size;
       if (bucket.size != 0) sift_down(bucket.data, bucket.size, bucket.data[bucket.size]);
     }
-    while (current_ < end_ && entries_[current_].size == 0) ++current_;
+    while (current_ < end_ && entries_[current_].size == 0)
+      ++current_;
   }
 
   template <class IsCurrent>
@@ -230,7 +235,8 @@ class SpatialRefinementQueue {
     if (static_cast<std::size_t>(size_class) < free_.size() &&
         free_[static_cast<std::size_t>(size_class)] != nullptr) {
       void* block = free_[static_cast<std::size_t>(size_class)];
-      std::memcpy(&free_[static_cast<std::size_t>(size_class)], block, sizeof(void*));
+      std::memcpy(static_cast<void*>(&free_[static_cast<std::size_t>(size_class)]), block,
+                  sizeof(void*));
       return static_cast<Entry*>(block);
     }
     const std::size_t bytes = capacity * sizeof(Entry);
@@ -252,7 +258,7 @@ class SpatialRefinementQueue {
       free_.resize(static_cast<std::size_t>(size_class) + 1, nullptr);
     }
     void* head = free_[static_cast<std::size_t>(size_class)];
-    std::memcpy(static_cast<void*>(data), &head, sizeof(void*));
+    std::memcpy(static_cast<void*>(data), static_cast<const void*>(&head), sizeof(void*));
     free_[static_cast<std::size_t>(size_class)] = data;
   }
 

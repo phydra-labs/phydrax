@@ -90,9 +90,9 @@ typedef struct phx_mc_cad_model {
   int64_t corner_count;
   const double* corner_points; /* (C, 3) */
   int64_t surface_count;
-  const int32_t* surface_nodes;           /* (F,) */
-  const int8_t* surface_orientations;     /* (F,) +1 or -1 */
-  const double* surface_periods;          /* (F, 2) */
+  const int32_t* surface_nodes;            /* (F,) */
+  const int8_t* surface_orientations;      /* (F,) +1 or -1 */
+  const double* surface_periods;           /* (F, 2) */
   const double* surface_parameter_domains; /* (F, 2, 2): (u lower, u upper), (v ...) */
   int64_t curve_count;
   const int32_t* curve_nodes;   /* (E,) */
@@ -102,10 +102,10 @@ typedef struct phx_mc_cad_model {
   const int64_t* loop_use_offsets; /* (L + 1,) */
   const int32_t* loop_surfaces;    /* (L,) */
   int64_t use_count;
-  const int8_t* use_kinds;        /* (U,) 0 curve, 1 pole */
-  const int32_t* use_entities;    /* (U,) curve or corner */
-  const int8_t* use_senses;       /* (U,) +1 or -1 */
-  const double* use_ranges;       /* (U, 2) first, last */
+  const int8_t* use_kinds;         /* (U,) 0 curve, 1 pole */
+  const int32_t* use_entities;     /* (U,) curve or corner */
+  const int8_t* use_senses;        /* (U,) +1 or -1 */
+  const double* use_ranges;        /* (U, 2) first, last */
   const int32_t* use_pcurve_nodes; /* (U,) */
   int64_t region_count;
   const int64_t* region_surface_offsets; /* (R + 1,) */
@@ -136,10 +136,10 @@ enum {
  * T-spline pieces, intersection charts) or a degenerate differential is
  * PHX_MC_INVALID_INPUT with `result` unspecified. Floating-point proposals:
  * nothing here bounds an error. */
-PHX_MC_API int32_t phx_mc_cad_geometry_evaluate(const phx_mc_cad_model* model,
-                                                int32_t entity_kind, int64_t entity,
-                                                int64_t count, const double* parameters,
-                                                int32_t quantity, double* result);
+PHX_MC_API int32_t phx_mc_cad_geometry_evaluate(const phx_mc_cad_model* model, int32_t entity_kind,
+                                                int64_t entity, int64_t count,
+                                                const double* parameters, int32_t quantity,
+                                                double* result);
 
 /* Proximity size control (ProximitySizeControl) of the CAD solid: two
  * disjoint face-row sets. At a point of a scoped face the size is the local
@@ -166,8 +166,8 @@ typedef struct phx_mc_cad_proximity_control {
 
 typedef struct phx_mc_step_doc phx_mc_step_doc;
 typedef struct phx_mc_step_summary {
-  int32_t schema;          /* 0=unknown, 1=AP203, 2=AP214, 3=AP242 */
-  int32_t error_kind;      /* 0=none */
+  int32_t schema;     /* 0=unknown, 1=AP203, 2=AP214, 3=AP242 */
+  int32_t error_kind; /* 0=none */
   int64_t error_entity_id;
   uint32_t error_byte_offset;
   uint32_t max_ref_depth;
@@ -225,11 +225,11 @@ PHX_MC_API int32_t phx_mc_step_export_type_names(const phx_mc_step_doc* doc,
                                                  int64_t offset_capacity, int64_t* offsets,
                                                  int64_t byte_capacity, char* bytes,
                                                  int64_t* total_bytes);
-PHX_MC_API int32_t phx_mc_step_export_ast(const phx_mc_step_doc* doc,
-                                          int64_t entity_capacity, phx_mc_step_entity_row* entities,
-                                          int64_t part_capacity, phx_mc_step_part_row* parts,
-                                          int64_t header_capacity, phx_mc_step_part_row* header,
-                                          int64_t value_capacity, phx_mc_step_value_row* values);
+PHX_MC_API int32_t phx_mc_step_export_ast(const phx_mc_step_doc* doc, int64_t entity_capacity,
+                                          phx_mc_step_entity_row* entities, int64_t part_capacity,
+                                          phx_mc_step_part_row* parts, int64_t header_capacity,
+                                          phx_mc_step_part_row* header, int64_t value_capacity,
+                                          phx_mc_step_value_row* values);
 /* Packed topology counts: [points, directions, vectors, vertices, edges,
  * faces, face_bounds, shells, shell_faces, solids]. */
 PHX_MC_API int32_t phx_mc_step_packed_counts(const phx_mc_step_doc* doc, int64_t counts[10]);
@@ -287,10 +287,10 @@ PHX_MC_API int32_t phx_mc_iges_parse(const char* data, int64_t length, int32_t v
 PHX_MC_API int32_t phx_mc_iges_error_detail(const phx_mc_iges_doc* doc, int64_t chain_capacity,
                                             int32_t* chain, int64_t message_capacity,
                                             char* message);
-PHX_MC_API int32_t phx_mc_iges_export_ast(const phx_mc_iges_doc* doc,
-                                          int64_t entry_capacity, phx_mc_iges_entry_row* entries,
-                                          int64_t param_capacity, phx_mc_iges_param_row* params,
-                                          int64_t arena_capacity, char* arena);
+PHX_MC_API int32_t phx_mc_iges_export_ast(const phx_mc_iges_doc* doc, int64_t entry_capacity,
+                                          phx_mc_iges_entry_row* entries, int64_t param_capacity,
+                                          phx_mc_iges_param_row* params, int64_t arena_capacity,
+                                          char* arena);
 PHX_MC_API void phx_mc_iges_free(phx_mc_iges_doc* doc);
 
 /* ------------------------------------------------ B-Rep Session & Solver */
@@ -299,13 +299,13 @@ typedef struct phx_mc_brep_session phx_mc_brep_session;
 
 typedef struct phx_mc_brep_session_create_request {
   int64_t vertex_count;
-  const double* vertex_points;      /* (V, 3) */
-  const double* vertex_tolerances;  /* (V,) optional */
+  const double* vertex_points;     /* (V, 3) */
+  const double* vertex_tolerances; /* (V,) optional */
   int64_t edge_count;
-  const int32_t* edge_vertices;     /* (E, 2) */
-  const int32_t* edge_curve_nodes;  /* (E,) optional */
-  const double* edge_ranges;        /* (E, 2) optional */
-  const uint8_t* edge_degenerate;   /* (E,) optional */
+  const int32_t* edge_vertices;    /* (E, 2) */
+  const int32_t* edge_curve_nodes; /* (E,) optional */
+  const double* edge_ranges;       /* (E, 2) optional */
+  const uint8_t* edge_degenerate;  /* (E,) optional */
   int64_t coedge_count;
   const int32_t* coedge_edges;      /* (CE,) */
   const int8_t* coedge_senses;      /* (CE,) */
@@ -313,9 +313,9 @@ typedef struct phx_mc_brep_session_create_request {
   const double* coedge_uv_points;   /* (U_pts, 2) optional */
   int64_t coedge_uv_point_count;    /* U_pts; bounds-checked against coedge_uv_offsets */
   int64_t loop_count;
-  const int32_t* loop_faces;        /* (L,) */
+  const int32_t* loop_faces;          /* (L,) */
   const int64_t* loop_coedge_offsets; /* (L + 1,) */
-  const uint8_t* loop_is_outer;     /* (L,) */
+  const uint8_t* loop_is_outer;       /* (L,) */
   int64_t face_count;
   const int32_t* face_surface_nodes; /* (F,) optional */
   const int8_t* face_orientations;   /* (F,) */
@@ -341,19 +341,24 @@ PHX_MC_API int32_t phx_mc_brep_session_counts(const phx_mc_brep_session* session
                                               int64_t counts[7]);
 /* Broad-phase overlapping face pairs (b == NULL computes self-pairs a < b).
  * Two-call protocol: pair_capacity == 0 && pairs == NULL writes required count. */
-PHX_MC_API int32_t phx_mc_brep_session_broad_phase_pairs(
-    const phx_mc_brep_session* a, const phx_mc_brep_session* b, double tolerance,
-    int32_t parallelism, int64_t pair_capacity, int32_t* pairs, int64_t* pair_count);
-PHX_MC_API int32_t phx_mc_brep_session_locate_points(
-    const phx_mc_brep_session* session, int64_t point_count, const double* points,
-    double boundary_tolerance, int32_t parallelism, int32_t* solid_ids,
-    int32_t* face_ids, int8_t* statuses);
+PHX_MC_API int32_t phx_mc_brep_session_broad_phase_pairs(const phx_mc_brep_session* a,
+                                                         const phx_mc_brep_session* b,
+                                                         double tolerance, int32_t parallelism,
+                                                         int64_t pair_capacity, int32_t* pairs,
+                                                         int64_t* pair_count);
+PHX_MC_API int32_t phx_mc_brep_session_locate_points(const phx_mc_brep_session* session,
+                                                     int64_t point_count, const double* points,
+                                                     double boundary_tolerance, int32_t parallelism,
+                                                     int32_t* solid_ids, int32_t* face_ids,
+                                                     int8_t* statuses);
 /* Boolean op: 0=union, 1=intersection, 2=difference, 3=partition.
  * stats[4] = {broad_phase_pairs, intersected_pairs, touched_faces_a, touched_faces_b}. */
-PHX_MC_API int32_t phx_mc_brep_session_boolean(
-    const phx_mc_brep_session* a, const phx_mc_brep_session* b, int32_t op, double tolerance,
-    int32_t parallelism, phx_mc_brep_session** out_session, int32_t* out_boolean_status,
-    int64_t stats[4], int64_t* face_lineage_count);
+PHX_MC_API int32_t phx_mc_brep_session_boolean(const phx_mc_brep_session* a,
+                                               const phx_mc_brep_session* b, int32_t op,
+                                               double tolerance, int32_t parallelism,
+                                               phx_mc_brep_session** out_session,
+                                               int32_t* out_boolean_status, int64_t stats[4],
+                                               int64_t* face_lineage_count);
 PHX_MC_API int32_t phx_mc_brep_session_total_volume(const phx_mc_brep_session* session,
                                                     double* total_volume);
 
@@ -379,20 +384,18 @@ typedef struct phx_mc_ssi_chart_row {
 } phx_mc_ssi_chart_row;
 
 PHX_MC_API int32_t phx_mc_cad_isolate_curve_surface(
-    const phx_mc_cad_model* model, int32_t curve_node, double t_lo, double t_hi,
-    int32_t surf_node, const double uv_lo[2], const double uv_hi[2],
-    const double* coeff_lo, const double* coeff_hi, int64_t coeff_count,
-    int32_t max_depth, int32_t max_boxes, double min_width, int32_t parallelism,
-    int64_t root_capacity, phx_mc_krawczyk_root_row* roots, int64_t* root_count,
-    int64_t* unresolved_count);
+    const phx_mc_cad_model* model, int32_t curve_node, double t_lo, double t_hi, int32_t surf_node,
+    const double uv_lo[2], const double uv_hi[2], const double* coeff_lo, const double* coeff_hi,
+    int64_t coeff_count, int32_t max_depth, int32_t max_boxes, double min_width,
+    int32_t parallelism, int64_t root_capacity, phx_mc_krawczyk_root_row* roots,
+    int64_t* root_count, int64_t* unresolved_count);
 
 PHX_MC_API int32_t phx_mc_cad_march_ssi_branch(
     const phx_mc_cad_model* model, int32_t surf1, const double b1_lo[2], const double b1_hi[2],
-    int32_t surf2, const double b2_lo[2], const double b2_hi[2],
-    const double* coeff_lo, const double* coeff_hi, int64_t coeff_count,
-    const double q_start[4], int32_t tangent_sign, double step_size, int32_t max_steps,
-    int64_t chart_capacity, phx_mc_ssi_chart_row* charts, int64_t* chart_count,
-    int32_t* closed, int32_t* complete);
+    int32_t surf2, const double b2_lo[2], const double b2_hi[2], const double* coeff_lo,
+    const double* coeff_hi, int64_t coeff_count, const double q_start[4], int32_t tangent_sign,
+    double step_size, int32_t max_steps, int64_t chart_capacity, phx_mc_ssi_chart_row* charts,
+    int64_t* chart_count, int32_t* closed, int32_t* complete);
 
 /* ------------------------------------------------ Native Surface-Surface Intersection */
 
@@ -422,7 +425,7 @@ typedef struct phx_mc_cad_ssi_request {
 } phx_mc_cad_ssi_request;
 
 typedef struct phx_mc_cad_ssi_summary {
-  int32_t status;                  /* 0=complete, 1=empty, 2=coincident, 3=unresolved */
+  int32_t status; /* 0=complete, 1=empty, 2=coincident, 3=unresolved */
   int32_t overlap_coincident;
   int8_t overlap_normal_sign;
   int8_t reserved[7];
@@ -455,7 +458,7 @@ typedef struct phx_mc_cad_ssi_branch_row {
 } phx_mc_cad_ssi_branch_row;
 
 typedef struct phx_mc_cad_ssi_singularity_row {
-  int32_t kind;          /* 0=none, 1=elliptic, 2=hyperbolic, 3=parabolic, 4=unresolved */
+  int32_t kind; /* 0=none, 1=elliptic, 2=hyperbolic, 3=parabolic, 4=unresolved */
   int32_t certified;
   double q[4];
   double point[3];
@@ -476,10 +479,9 @@ PHX_MC_API int32_t phx_mc_cad_intersect_surfaces(const phx_mc_cad_ssi_request* r
 PHX_MC_API int32_t phx_mc_cad_ssi_export(
     const phx_mc_cad_ssi_result* result, int64_t branch_capacity,
     phx_mc_cad_ssi_branch_row* branches, int64_t chart_capacity, phx_mc_ssi_chart_row* charts,
-    int64_t knot_capacity, double* knots, int64_t ctrl_capacity, double* ctrl_3d,
-    double* ctrl_uv1, double* ctrl_uv2, int64_t singularity_capacity,
-    phx_mc_cad_ssi_singularity_row* singularities, int64_t unresolved_capacity,
-    phx_mc_cad_ssi_unresolved_row* unresolved);
+    int64_t knot_capacity, double* knots, int64_t ctrl_capacity, double* ctrl_3d, double* ctrl_uv1,
+    double* ctrl_uv2, int64_t singularity_capacity, phx_mc_cad_ssi_singularity_row* singularities,
+    int64_t unresolved_capacity, phx_mc_cad_ssi_unresolved_row* unresolved);
 PHX_MC_API void phx_mc_cad_ssi_free(phx_mc_cad_ssi_result* result);
 
 /* ------------------------------------------------ Rolling-Ball Blends */
@@ -503,8 +505,8 @@ typedef struct phx_mc_cad_blend_request {
   double seed_uv2_start[2];
   double seed_uv1_end[2];
   double seed_uv2_end[2];
-  int32_t profile_kind;      /* 0=CircularG1, 1=QuinticG2, 2=Chamfer2D, 3=ChamferDA */
-  int32_t radius_law_kind;   /* 0=Constant, 1=Linear, 2=CubicHermite, 3=BSpline */
+  int32_t profile_kind;    /* 0=CircularG1, 1=QuinticG2, 2=Chamfer2D, 3=ChamferDA */
+  int32_t radius_law_kind; /* 0=Constant, 1=Linear, 2=CubicHermite, 3=BSpline */
   double r0;
   double r1;
   double dr0;
@@ -581,9 +583,9 @@ typedef struct phx_mc_cad_blend_export_arrays {
   double* u_knots;
   int64_t v_knot_capacity;
   double* v_knots;
-  int64_t ctrl_capacity;        /* >= num_u * num_v */
-  double* control_points;       /* (num_u * num_v, 3) */
-  double* weights;              /* (num_u * num_v,) */
+  int64_t ctrl_capacity;  /* >= num_u * num_v */
+  double* control_points; /* (num_u * num_v, 3) */
+  double* weights;        /* (num_u * num_v,) */
   int64_t rail1_knot_capacity;
   double* rail1_knots;
   int64_t rail1_ctrl_capacity;
@@ -636,7 +638,7 @@ typedef struct phx_mc_cad_pcurve_request {
 } phx_mc_cad_pcurve_request;
 
 typedef struct phx_mc_cad_pcurve_summary {
-  int32_t status;   /* 0=certified, 1=tolerance_exceeded, 2=unresolved, 3=invalid_input */
+  int32_t status; /* 0=certified, 1=tolerance_exceeded, 2=unresolved, 3=invalid_input */
   int32_t degree;
   int64_t knot_count;
   int64_t ctrl_count;
@@ -687,13 +689,10 @@ PHX_MC_API int32_t phx_mc_brep_session_heal(const phx_mc_brep_session* input,
                                             phx_mc_brep_session** out_session,
                                             phx_mc_brep_heal_report** out_report,
                                             phx_mc_brep_heal_summary* summary);
-PHX_MC_API int32_t phx_mc_brep_heal_report_export(const phx_mc_brep_heal_report* report,
-                                                  int64_t displacement_capacity,
-                                                  int32_t* displacement_entity_ids,
-                                                  double* displacement_values,
-                                                  int64_t open_edge_capacity,
-                                                  int32_t* unhealed_open_edges,
-                                                  int64_t reason_capacity, char* reason);
+PHX_MC_API int32_t phx_mc_brep_heal_report_export(
+    const phx_mc_brep_heal_report* report, int64_t displacement_capacity,
+    int32_t* displacement_entity_ids, double* displacement_values, int64_t open_edge_capacity,
+    int32_t* unhealed_open_edges, int64_t reason_capacity, char* reason);
 PHX_MC_API void phx_mc_brep_heal_report_free(phx_mc_brep_heal_report* report);
 
 /* Export committed BrepSession topology banks.
@@ -703,37 +702,37 @@ PHX_MC_API int32_t phx_mc_brep_session_export_sizes(const phx_mc_brep_session* s
 
 typedef struct phx_mc_brep_session_export_arrays {
   int64_t vertex_capacity;
-  double* vertex_points;            /* (V, 3) */
+  double* vertex_points; /* (V, 3) */
   int64_t edge_capacity;
-  int32_t* edge_vertices;           /* (E, 2) */
-  int32_t* edge_curve_nodes;        /* (E,) */
-  double* edge_ranges;              /* (E, 2) */
-  uint8_t* edge_degenerate;         /* (E,) */
+  int32_t* edge_vertices;    /* (E, 2) */
+  int32_t* edge_curve_nodes; /* (E,) */
+  double* edge_ranges;       /* (E, 2) */
+  uint8_t* edge_degenerate;  /* (E,) */
   int64_t coedge_capacity;
-  int32_t* coedge_edges;            /* (CE,) */
-  int8_t* coedge_senses;            /* (CE,) */
-  int64_t* coedge_uv_offsets;       /* (CE + 1,) */
+  int32_t* coedge_edges;      /* (CE,) */
+  int8_t* coedge_senses;      /* (CE,) */
+  int64_t* coedge_uv_offsets; /* (CE + 1,) */
   int64_t uv_point_capacity;
-  double* coedge_uv_points;         /* (U, 2) */
+  double* coedge_uv_points; /* (U, 2) */
   int64_t loop_capacity;
-  int32_t* loop_faces;              /* (L,) */
-  int64_t* loop_coedge_offsets;     /* (L + 1,) */
-  uint8_t* loop_is_outer;           /* (L,) */
+  int32_t* loop_faces;          /* (L,) */
+  int64_t* loop_coedge_offsets; /* (L + 1,) */
+  uint8_t* loop_is_outer;       /* (L,) */
   int64_t face_capacity;
-  int32_t* face_surface_nodes;      /* (F,) */
-  int8_t* face_orientations;        /* (F,) */
-  int64_t* face_loop_offsets;       /* (F + 1,) */
+  int32_t* face_surface_nodes; /* (F,) */
+  int8_t* face_orientations;   /* (F,) */
+  int64_t* face_loop_offsets;  /* (F + 1,) */
   int64_t shell_capacity;
-  int64_t* shell_face_offsets;      /* (SH + 1,) */
-  uint8_t* shell_is_closed;         /* (SH,) */
-  int8_t* shell_volume_signs;       /* (SH,) */
+  int64_t* shell_face_offsets; /* (SH + 1,) */
+  uint8_t* shell_is_closed;    /* (SH,) */
+  int8_t* shell_volume_signs;  /* (SH,) */
   int64_t shell_face_capacity;
-  int32_t* shell_faces;             /* (SF,) */
-  int8_t* shell_face_orientations;  /* (SF,) */
+  int32_t* shell_faces;            /* (SF,) */
+  int8_t* shell_face_orientations; /* (SF,) */
   int64_t solid_capacity;
-  int64_t* solid_shell_offsets;     /* (SO + 1,) */
+  int64_t* solid_shell_offsets; /* (SO + 1,) */
   int64_t solid_shell_capacity;
-  int32_t* solid_shells;            /* (SS,) */
+  int32_t* solid_shells; /* (SS,) */
 } phx_mc_brep_session_export_arrays;
 
 PHX_MC_API int32_t phx_mc_brep_session_export_topology(
@@ -752,23 +751,23 @@ PHX_MC_API int32_t phx_mc_brep_session_export_topology(
  * Outputs are bit-identical across parallelism = 1, 2, 4, 8, ... */
 typedef struct phx_mc_cad_coedge_gap_batch_request {
   const phx_mc_cad_model* model;
-  const double* coeff_lo;        /* optional: NULL -> exact model->node_reals */
-  const double* coeff_hi;        /* optional: NULL -> exact model->node_reals */
-  int64_t coeff_count;           /* 0 when coeff_lo/coeff_hi are NULL */
-  int64_t count;                 /* number of coedges */
-  const int32_t* curve3d_nodes;  /* (count,) 1->3 curve node indices */
-  const int32_t* pcurve_nodes;   /* (count,) 1->2 p-curve node indices */
-  const int32_t* surface_nodes;  /* (count,) 2->3 surface node indices */
-  const double* t_lo;            /* (count,) parameter lower endpoints */
-  const double* t_hi;            /* (count,) parameter upper endpoints (>= t_lo) */
-  const double* tolerances;      /* (count,) non-negative target tolerances */
-  int32_t max_depth;             /* 0 -> default (10) */
-  int32_t parallelism;           /* 0 or 1 -> serial; >1 -> parallel */
+  const double* coeff_lo;       /* optional: NULL -> exact model->node_reals */
+  const double* coeff_hi;       /* optional: NULL -> exact model->node_reals */
+  int64_t coeff_count;          /* 0 when coeff_lo/coeff_hi are NULL */
+  int64_t count;                /* number of coedges */
+  const int32_t* curve3d_nodes; /* (count,) 1->3 curve node indices */
+  const int32_t* pcurve_nodes;  /* (count,) 1->2 p-curve node indices */
+  const int32_t* surface_nodes; /* (count,) 2->3 surface node indices */
+  const double* t_lo;           /* (count,) parameter lower endpoints */
+  const double* t_hi;           /* (count,) parameter upper endpoints (>= t_lo) */
+  const double* tolerances;     /* (count,) non-negative target tolerances */
+  int32_t max_depth;            /* 0 -> default (10) */
+  int32_t parallelism;          /* 0 or 1 -> serial; >1 -> parallel */
 } phx_mc_cad_coedge_gap_batch_request;
 
-PHX_MC_API int32_t phx_mc_cad_certify_coedge_gaps_batch(
-    const phx_mc_cad_coedge_gap_batch_request* request, int32_t* status_flags, double* gap_lo,
-    double* gap_hi);
+PHX_MC_API int32_t
+phx_mc_cad_certify_coedge_gaps_batch(const phx_mc_cad_coedge_gap_batch_request* request,
+                                     int32_t* status_flags, double* gap_lo, double* gap_hi);
 
 /* Batch evaluation of a single polynomial (weights == NULL) or rational NURBS
  * B-spline curve (parametric_dim == 1) or surface (parametric_dim == 2) of
@@ -800,9 +799,9 @@ typedef struct phx_mc_cad_bspline_eval_request {
   int32_t parallelism;          /* 0 or 1 -> serial; >1 -> parallel */
 } phx_mc_cad_bspline_eval_request;
 
-PHX_MC_API int32_t phx_mc_cad_eval_bspline_batch(
-    const phx_mc_cad_bspline_eval_request* request, double* positions, double* d1_u, double* d1_v,
-    double* d2_uu, double* d2_uv, double* d2_vv);
+PHX_MC_API int32_t phx_mc_cad_eval_bspline_batch(const phx_mc_cad_bspline_eval_request* request,
+                                                 double* positions, double* d1_u, double* d1_v,
+                                                 double* d2_uu, double* d2_uv, double* d2_vv);
 
 /* Batch closest-point parameter inversion for a polynomial or rational B-spline curve
  * over [t_lo, t_hi] using pre-evaluated multi-start sampling, damped analytic Newton
@@ -831,10 +830,11 @@ PHX_MC_API int32_t phx_mc_cad_invert_bspline_curve_batch(
  * Inputs have shapes (pu1+1, pv1+1, a_channels) and (pu2+1, pv2+1, b_channels), with
  * channel broadcasting supported when a_channels == 1 or b_channels == 1.
  * Outputs have shape (pu1+pu2+1, pv1+pv2+1, max(a_channels, b_channels)). */
-PHX_MC_API int32_t phx_mc_cad_iv_bernstein_mul_2d(
-    int32_t pu1, int32_t pv1, int32_t a_channels, const double* a_lo, const double* a_hi,
-    int32_t pu2, int32_t pv2, int32_t b_channels, const double* b_lo, const double* b_hi,
-    double* out_lo, double* out_hi);
+PHX_MC_API int32_t phx_mc_cad_iv_bernstein_mul_2d(int32_t pu1, int32_t pv1, int32_t a_channels,
+                                                  const double* a_lo, const double* a_hi,
+                                                  int32_t pu2, int32_t pv2, int32_t b_channels,
+                                                  const double* b_lo, const double* b_hi,
+                                                  double* out_lo, double* out_hi);
 
 /* Whole-domain (or restricted subpatch) outward-rounded Bernstein lower bound on
  * inf_{(u,v)} ||S_u x S_v||_2 for a 3D polynomial or rational B-spline surface patch,
@@ -853,8 +853,8 @@ typedef struct phx_mc_cad_bernstein_jacobian_request {
   double u_hi;
   double v_lo;
   double v_hi;
-  int32_t max_splits_per_span;  /* 0 -> default 16 */
-  int32_t parallelism;          /* 0 or 1 -> serial; >1 -> parallel */
+  int32_t max_splits_per_span; /* 0 -> default 16 */
+  int32_t parallelism;         /* 0 or 1 -> serial; >1 -> parallel */
 } phx_mc_cad_bernstein_jacobian_request;
 
 PHX_MC_API int32_t phx_mc_cad_certify_bernstein_jacobian_lb(

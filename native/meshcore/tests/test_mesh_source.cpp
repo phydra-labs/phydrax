@@ -51,8 +51,8 @@ double triangle_distance(const Point& p, const Point& a, const Point& b, const P
                       dot(cross(sub(c, b), sub(foot, b)), normal) >= 0 &&
                       dot(cross(sub(a, c), sub(foot, c)), normal) >= 0;
   if (inside) return std::abs(height);
-  return std::min({segment_distance(p, a, b), segment_distance(p, b, c),
-                   segment_distance(p, c, a)});
+  return std::min(
+      {segment_distance(p, a, b), segment_distance(p, b, c), segment_distance(p, c, a)});
 }
 
 double mesh_distance(const Point& p, const std::vector<Point>& points,
@@ -69,24 +69,25 @@ double mesh_distance(const Point& p, const std::vector<Point>& points,
 void icosphere(int level, double radius, std::vector<Point>& points,
                std::vector<Triangle>& triangles) {
   const double t = (1.0 + std::sqrt(5.0)) / 2.0;
-  points = {{-1, t, 0}, {1, t, 0}, {-1, -t, 0}, {1, -t, 0}, {0, -1, t}, {0, 1, t},
-            {0, -1, -t}, {0, 1, -t}, {t, 0, -1}, {t, 0, 1}, {-t, 0, -1}, {-t, 0, 1}};
-  triangles = {{0, 11, 5}, {0, 5, 1},  {0, 1, 7},  {0, 7, 10}, {0, 10, 11},
-               {1, 5, 9},  {5, 11, 4}, {11, 10, 2}, {10, 7, 6}, {7, 1, 8},
-               {3, 9, 4},  {3, 4, 2},  {3, 2, 6},  {3, 6, 8},  {3, 8, 9},
-               {4, 9, 5},  {2, 4, 11}, {6, 2, 10}, {8, 6, 7},  {9, 8, 1}};
+  points = {{-1, t, 0},  {1, t, 0},  {-1, -t, 0}, {1, -t, 0}, {0, -1, t},  {0, 1, t},
+            {0, -1, -t}, {0, 1, -t}, {t, 0, -1},  {t, 0, 1},  {-t, 0, -1}, {-t, 0, 1}};
+  triangles = {{0, 11, 5},  {0, 5, 1},  {0, 1, 7},  {0, 7, 10}, {0, 10, 11}, {1, 5, 9}, {5, 11, 4},
+               {11, 10, 2}, {10, 7, 6}, {7, 1, 8},  {3, 9, 4},  {3, 4, 2},   {3, 2, 6}, {3, 6, 8},
+               {3, 8, 9},   {4, 9, 5},  {2, 4, 11}, {6, 2, 10}, {8, 6, 7},   {9, 8, 1}};
   const auto unit = [&](Point p) {
     const double length = std::sqrt(dot(p, p));
     return Point{radius * p[0] / length, radius * p[1] / length, radius * p[2] / length};
   };
-  for (Point& p : points) p = unit(p);
+  for (Point& p : points)
+    p = unit(p);
   for (int round = 0; round < level; ++round) {
     std::map<std::pair<int64_t, int64_t>, int64_t> midpoints;
     const auto midpoint = [&](int64_t a, int64_t b) {
       const auto key = std::minmax(a, b);
       const auto found = midpoints.find(key);
       if (found != midpoints.end()) return found->second;
-      points.push_back(unit(lerp(points[static_cast<size_t>(a)], points[static_cast<size_t>(b)], 0.5)));
+      points.push_back(
+          unit(lerp(points[static_cast<size_t>(a)], points[static_cast<size_t>(b)], 0.5)));
       const auto id = static_cast<int64_t>(points.size()) - 1;
       midpoints.emplace(key, id);
       return id;
@@ -134,8 +135,8 @@ void nearest_matches_brute_force() {
 void spread_source_binds_a_bounded_grid() {
   std::vector<Point> points;
   std::vector<Triangle> triangles;
-  for (const Point& center : {Point{0, 0, 0}, Point{1000, 0, 0}, Point{0, 1000, 0},
-                              Point{0, 0, 1000}}) {
+  for (const Point& center :
+       {Point{0, 0, 0}, Point{1000, 0, 0}, Point{0, 1000, 0}, Point{0, 0, 1000}}) {
     std::vector<Point> sphere_points;
     std::vector<Triangle> sphere_triangles;
     icosphere(2, 1.0, sphere_points, sphere_triangles);
@@ -152,8 +153,7 @@ void spread_source_binds_a_bounded_grid() {
   for (int sample = 0; sample < 100; ++sample) {
     const Point p{1000 * (sample % 2) + coordinate(generator), coordinate(generator),
                   1000 * (sample % 3 == 0) + coordinate(generator)};
-    PHX_CHECK(std::abs(source.nearest(p).distance - mesh_distance(p, points, triangles)) <=
-              1e-9);
+    PHX_CHECK(std::abs(source.nearest(p).distance - mesh_distance(p, points, triangles)) <= 1e-9);
   }
 }
 
@@ -163,9 +163,8 @@ struct BoundSample {
 };
 
 // Bound of triangle (a, b, c) and its largest sampled distance to the mesh.
-BoundSample bound_and_sample(const MeshSource& source, const Point& a,
-                             const Point& b, const Point& c,
-                             const std::vector<Point>& points,
+BoundSample bound_and_sample(const MeshSource& source, const Point& a, const Point& b,
+                             const Point& c, const std::vector<Point>& points,
                              const std::vector<Triangle>& triangles,
                              phx::mc::remesh::Projection projection) {
   const double bound = source.triangle_bound(a, b, c, projection);
@@ -214,8 +213,8 @@ void triangle_bound_is_sound_and_tight() {
     }
     for (const auto projection :
          {phx::mc::remesh::Projection::kOwnNormal, phx::mc::remesh::Projection::kSourceNormal}) {
-      const auto [bound, sampled] = bound_and_sample(source, corner[0], corner[1], corner[2],
-                                                     points, triangles, projection);
+      const auto [bound, sampled] =
+          bound_and_sample(source, corner[0], corner[1], corner[2], points, triangles, projection);
       PHX_CHECK(std::isfinite(bound));
       PHX_CHECK(bound >= sampled);
       PHX_CHECK(bound <= 1.5 * sampled + 1e-9);
@@ -330,8 +329,7 @@ void overlap_bound_covers_a_case_floating_clipping_missed() {
 void overlap_bound_refuses_an_uncertified_determinant() {
   using phx::mc::remesh::Planar;
   constexpr double e = 0x1p-52;
-  const std::array<Planar, 3> thin{Planar{0.0, 0.0}, Planar{1.0, 1.0 - e},
-                                   Planar{1.0 + e, 1.0}};
+  const std::array<Planar, 3> thin{Planar{0.0, 0.0}, Planar{1.0, 1.0 - e}, Planar{1.0 + e, 1.0}};
   const std::array<Point, 3> thin_space{Point{0.0, 0.0, 1.0}, Point{1.0, 1.0 - e, 1.0},
                                         Point{1.0 + e, 1.0, 2.0}};
   const std::array<Planar, 3> wide{Planar{-1.0, -1.0}, Planar{3.0, -1.0}, Planar{-1.0, 3.0}};
@@ -357,7 +355,8 @@ void overlap_bound_refuses_an_ill_conditioned_map() {
   PHX_CHECK(phx::mc::remesh::overlap_gap_bound(wide, wide_space, sliver, sliver_space) ==
             std::numeric_limits<double>::infinity());
   std::array<Planar, 3> clear = sliver;
-  for (Planar& p : clear) p[0] += 10.0;
+  for (Planar& p : clear)
+    p[0] += 10.0;
   PHX_CHECK(phx::mc::remesh::overlap_gap_bound(wide, wide_space, clear, sliver_space) == 0.0);
 }
 
@@ -370,17 +369,17 @@ void overlap_bound_refuses_an_ill_conditioned_map() {
 void triangle_bound_falls_back_to_the_height_gap() {
   using phx::mc::remesh::Projection;
   constexpr double t = 0.01, delta = 0x1p-44;
-  const std::vector<Point> points{
-      {-1, -1, t},  {1, -1, t},  {1, 1, t},    {-1, 1, t},   {-1, 0, t - 0.005}, {1, 0, t},
-      {0, delta, t}, {-1, -1, -t}, {1, -1, -t}, {1, 1, -t}, {-1, 1, -t},       {-1, 0, -t},
-      {1, 0, -t}};
+  const std::vector<Point> points{{-1, -1, t},        {1, -1, t}, {1, 1, t},     {-1, 1, t},
+                                  {-1, 0, t - 0.005}, {1, 0, t},  {0, delta, t}, {-1, -1, -t},
+                                  {1, -1, -t},        {1, 1, -t}, {-1, 1, -t},   {-1, 0, -t},
+                                  {1, 0, -t}};
   const std::vector<Triangle> triangles{
-      {0, 1, 5},  {0, 5, 4},   {4, 5, 6},  {6, 5, 2},  {6, 2, 3},   {4, 6, 3},     // top
-      {7, 12, 8}, {7, 11, 12}, {11, 9, 12}, {11, 10, 9},                          // bottom
-      {0, 7, 8},  {0, 8, 1},                                                      // y = -1
-      {1, 8, 12}, {1, 12, 5},  {5, 12, 9}, {5, 9, 2},                             // x = 1
-      {2, 9, 10}, {2, 10, 3},                                                     // y = 1
-      {3, 10, 11}, {3, 11, 4}, {4, 11, 7}, {4, 7, 0}};                            // x = -1
+      {0, 1, 5},   {0, 5, 4},   {4, 5, 6},   {6, 5, 2},   {6, 2, 3}, {4, 6, 3},  // top
+      {7, 12, 8},  {7, 11, 12}, {11, 9, 12}, {11, 10, 9},                        // bottom
+      {0, 7, 8},   {0, 8, 1},                                                    // y = -1
+      {1, 8, 12},  {1, 12, 5},  {5, 12, 9},  {5, 9, 2},                          // x = 1
+      {2, 9, 10},  {2, 10, 3},                                                   // y = 1
+      {3, 10, 11}, {3, 11, 4},  {4, 11, 7},  {4, 7, 0}};                         // x = -1
   MeshSource source;
   PHX_CHECK(source.bind(points, triangles) == PHX_MC_OK);
   const double bound = source.triangle_bound({-0.5, -0.3, 2 * t}, {0.5, -0.3, 2 * t},
@@ -409,8 +408,10 @@ struct Flat {
 
 Flat flatten(const std::vector<Point>& points, const std::vector<Triangle>& triangles) {
   Flat flat;
-  for (const Point& p : points) flat.vertices.insert(flat.vertices.end(), p.begin(), p.end());
-  for (const Triangle& f : triangles) flat.triangles.insert(flat.triangles.end(), f.begin(), f.end());
+  for (const Point& p : points)
+    flat.vertices.insert(flat.vertices.end(), p.begin(), p.end());
+  for (const Triangle& f : triangles)
+    flat.triangles.insert(flat.triangles.end(), f.begin(), f.end());
   return flat;
 }
 
@@ -418,14 +419,20 @@ int32_t certify(const Flat& source, const Flat& surface, double tolerance, doubl
                 std::array<double, 2>& distances, std::array<int64_t, 6>& counters,
                 Flat* certified) {
   void* handle = nullptr;
-  const phx_mc_mesh_certify_request request{
-      source.vertices.data(),  static_cast<int64_t>(source.vertices.size() / 3),
-      source.triangles.data(), static_cast<int64_t>(source.triangles.size() / 3),
-      surface.vertices.data(), static_cast<int64_t>(surface.vertices.size() / 3),
-      surface.triangles.data(), static_cast<int64_t>(surface.triangles.size() / 3),
-      tolerance,               edge,
-      30.0,                    &handle,
-      distances.data(),        counters.data()};
+  const phx_mc_mesh_certify_request request{source.vertices.data(),
+                                            static_cast<int64_t>(source.vertices.size() / 3),
+                                            source.triangles.data(),
+                                            static_cast<int64_t>(source.triangles.size() / 3),
+                                            surface.vertices.data(),
+                                            static_cast<int64_t>(surface.vertices.size() / 3),
+                                            surface.triangles.data(),
+                                            static_cast<int64_t>(surface.triangles.size() / 3),
+                                            tolerance,
+                                            edge,
+                                            30.0,
+                                            &handle,
+                                            distances.data(),
+                                            counters.data()};
   const int32_t status = phx_mc_mesh_certify(&request);
   if (handle == nullptr) return status;
   std::array<int64_t, 2> sizes{};
@@ -450,10 +457,15 @@ void remesh_then_certify_round_trip() {
   constexpr double kTolerance = 0.01, kEdge = 0.2;
   void* handle = nullptr;
   std::array<int64_t, 6> remesh_counters{};
-  const phx_mc_mesh_remesh_request remesh{
-      source.vertices.data(), static_cast<int64_t>(points.size()),
-      source.triangles.data(), static_cast<int64_t>(triangles.size()),
-      kTolerance, kEdge, 30.0, &handle, remesh_counters.data()};
+  const phx_mc_mesh_remesh_request remesh{source.vertices.data(),
+                                          static_cast<int64_t>(points.size()),
+                                          source.triangles.data(),
+                                          static_cast<int64_t>(triangles.size()),
+                                          kTolerance,
+                                          kEdge,
+                                          30.0,
+                                          &handle,
+                                          remesh_counters.data()};
   PHX_CHECK(phx_mc_mesh_remesh(&remesh) == PHX_MC_OK);
   std::array<int64_t, 2> sizes{};
   PHX_CHECK(phx_mc_surface_result_sizes(handle, sizes.data()) == PHX_MC_OK);
@@ -483,9 +495,9 @@ void remesh_then_certify_round_trip() {
                         certified.triangles[3 * t + 2]};
   for (const Triangle& f : out_triangles)
     for (const double w : {0.0, 1.0 / 3.0, 0.5}) {
-      const Point p = lerp(lerp(out_points[static_cast<size_t>(f[0])],
-                                out_points[static_cast<size_t>(f[1])], w),
-                           out_points[static_cast<size_t>(f[2])], w);
+      const Point p = lerp(
+          lerp(out_points[static_cast<size_t>(f[0])], out_points[static_cast<size_t>(f[1])], w),
+          out_points[static_cast<size_t>(f[2])], w);
       PHX_CHECK(mesh_distance(p, points, triangles) <= distances[0]);
     }
   for (size_t v = 0; v < points.size(); v += 7)
@@ -493,7 +505,8 @@ void remesh_then_certify_round_trip() {
 
   std::vector<Point> larger = points;
   for (Point& p : larger)
-    for (double& x : p) x *= 1.02;
+    for (double& x : p)
+      x *= 1.02;
   Flat unused;
   PHX_CHECK(certify(flatten(larger, triangles), surface, kTolerance, kEdge, distances, counters,
                     &unused) == PHX_MC_UNRESOLVED);

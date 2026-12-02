@@ -65,7 +65,8 @@ KrawczykStatus iterate_krawczyk(int32_t dim, const double* lo, const double* hi,
                                 StepFn&& step_fn, IntervalEvaluationWorkspace& ws,
                                 KrawczykBox& out) {
   double init_lo[kMaxKrawczykDim]{}, init_hi[kMaxKrawczykDim]{};
-  for (int32_t d = 0; d < dim; ++d) init_lo[d] = lo[d], init_hi[d] = hi[d];
+  for (int32_t d = 0; d < dim; ++d)
+    init_lo[d] = lo[d], init_hi[d] = hi[d];
   const bool was_unique = (out.status == KrawczykStatus::kUnique && out.dim == dim);
   const double prev_rho = was_unique ? out.contraction : std::numeric_limits<double>::infinity();
   KrawczykBox cur;
@@ -84,7 +85,8 @@ KrawczykStatus iterate_krawczyk(int32_t dim, const double* lo, const double* hi,
   double best_rho = std::min(prev_rho, out.contraction);
   for (int32_t iter = 1; iter < max_iters; ++iter) {
     double prev_sum = 0.0;
-    for (int32_t d = 0; d < dim; ++d) prev_sum += (out.upper[d] - out.lower[d]);
+    for (int32_t d = 0; d < dim; ++d)
+      prev_sum += (out.upper[d] - out.lower[d]);
     KrawczykBox next;
     const KrawczykStatus ns = step_fn(out.lower, out.upper, ws, next);
     if (ns == KrawczykStatus::kEmpty) {
@@ -162,8 +164,7 @@ int32_t isolate_roots_nd(int32_t dim, const double* domain_lo, const double* dom
         const ActiveBox& box = active[idx];
         EvalSlot& slot = slots[idx];
         // Up to 4 contraction steps capture rapid basin shrinkage without splitting.
-        const KrawczykStatus ks =
-            iterate_krawczyk(dim, box.lo, box.hi, 4, step_fn, ws, slot.kbox);
+        const KrawczykStatus ks = iterate_krawczyk(dim, box.lo, box.hi, 4, step_fn, ws, slot.kbox);
         if (ks == KrawczykStatus::kEmpty) continue;
         if (ks == KrawczykStatus::kUnique) {
           iterate_krawczyk(dim, slot.kbox.lower, slot.kbox.upper, 8, step_fn, ws, slot.kbox);
@@ -246,11 +247,10 @@ int32_t isolate_roots_nd(int32_t dim, const double* domain_lo, const double* dom
       status = eval_range(0, active.size());
     } else {
       const std::size_t chunk_size = std::max<std::size_t>(1, active.size() / (workers * 4u + 1u));
-      status = parallel_for(
-          active.size(), ParallelRequest{chunk_size, workers},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-            return eval_range(begin, end);
-          });
+      status = parallel_for(active.size(), ParallelRequest{chunk_size, workers},
+                            [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                              return eval_range(begin, end);
+                            });
     }
     if (status != PHX_MC_OK) return status;
 
@@ -261,7 +261,8 @@ int32_t isolate_roots_nd(int32_t dim, const double* domain_lo, const double* dom
       } else if (slot.unresolved) {
         raw_unresolved.push_back(slot.kbox);
       } else {
-        for (int32_t c = 0; c < slot.emit_count; ++c) next_active.push_back(slot.children[c]);
+        for (int32_t c = 0; c < slot.emit_count; ++c)
+          next_active.push_back(slot.children[c]);
       }
     }
     std::sort(next_active.begin(), next_active.end(), [&](const ActiveBox& a, const ActiveBox& b) {
@@ -295,7 +296,8 @@ int32_t isolate_roots_nd(int32_t dim, const double* domain_lo, const double* dom
       double ilo[kMaxKrawczykDim], ihi[kMaxKrawczykDim];
       for (int32_t d = 0; d < dim; ++d) {
         const double m = interval_midpoint({ubox.lower[d], ubox.upper[d]});
-        const double w = std::max(ubox.upper[d] - ubox.lower[d], infl * std::max(1.0, std::fabs(m)));
+        const double w =
+            std::max(ubox.upper[d] - ubox.lower[d], infl * std::max(1.0, std::fabs(m)));
         ilo[d] = m - w;
         ihi[d] = m + w;
       }
@@ -319,7 +321,8 @@ int32_t isolate_roots_nd(int32_t dim, const double* domain_lo, const double* dom
     return box_less(dim, a.lower, a.upper, b.lower, b.upper);
   };
   std::sort(raw_roots.begin(), raw_roots.end(), kb_less);
-  // Sweep-line active-set dedup along sorted lower[0]: prune inactive roots whose upper[0] < cand.lower[0].
+  // Sweep-line active-set dedup along sorted lower[0]: prune inactive roots whose upper[0] <
+  // cand.lower[0].
   std::vector<std::size_t> active_kept;
   for (const KrawczykBox& cand : raw_roots) {
     active_kept.erase(
@@ -374,9 +377,11 @@ bool certify_ssi_chart_tube(const CadGeometry& geom, int32_t s1, int32_t s2, int
     if (k != axis) free_axes[f++] = k;
   }
   double q_mid[4];
-  for (int k = 0; k < 4; ++k) q_mid[k] = 0.5 * (q_a[k] + q_b[k]);
+  for (int k = 0; k < 4; ++k)
+    q_mid[k] = 0.5 * (q_a[k] + q_b[k]);
   if (!newton_polish_ssi_slice(geom, s1, s2, axis, 0.5 * (ax_lo + ax_hi), q_mid, pt_ws)) {
-    for (int k = 0; k < 4; ++k) q_mid[k] = 0.5 * (q_a[k] + q_b[k]);
+    for (int k = 0; k < 4; ++k)
+      q_mid[k] = 0.5 * (q_a[k] + q_b[k]);
   }
   double lo_f[3], hi_f[3], base_pad[3];
   for (int f = 0; f < 3; ++f) {
@@ -399,13 +404,15 @@ bool certify_ssi_chart_tube(const CadGeometry& geom, int32_t s1, int32_t s2, int
         kbox.contraction < 1.0) {
       chart = SsiChart{};
       chart.axis = axis;
-      for (int k = 0; k < 4; ++k) chart.start[k] = q_a[k], chart.end[k] = q_b[k];
+      for (int k = 0; k < 4; ++k)
+        chart.start[k] = q_a[k], chart.end[k] = q_b[k];
       chart.lower[axis] = ax_lo, chart.upper[axis] = ax_hi;
       for (int f = 0; f < 3; ++f) {
         chart.lower[free_axes[f]] = trial_lo[f];
         chart.upper[free_axes[f]] = trial_hi[f];
       }
-      for (int i = 0; i < 9; ++i) chart.preconditioner[i] = kbox.preconditioner[i];
+      for (int i = 0; i < 9; ++i)
+        chart.preconditioner[i] = kbox.preconditioner[i];
       chart.contraction = kbox.contraction;
       return true;
     }
@@ -430,8 +437,10 @@ NormalCone surface_normal_cone(const CadGeometry& geom, int32_t surf_node, const
   if (!mode.established() || uv_lo == nullptr || uv_hi == nullptr) return cone;
   double lo[9], hi[9];
   if (!eval_interval_jets_tight(geom, surf_node, uv_lo, uv_hi, 1, lo, hi, ws)) return cone;
-  const IntervalVector su = {Interval{lo[3], hi[3]}, Interval{lo[4], hi[4]}, Interval{lo[5], hi[5]}};
-  const IntervalVector sv = {Interval{lo[6], hi[6]}, Interval{lo[7], hi[7]}, Interval{lo[8], hi[8]}};
+  const IntervalVector su = {Interval{lo[3], hi[3]}, Interval{lo[4], hi[4]},
+                             Interval{lo[5], hi[5]}};
+  const IntervalVector sv = {Interval{lo[6], hi[6]}, Interval{lo[7], hi[7]},
+                             Interval{lo[8], hi[8]}};
   const IntervalVector n = cross(su, sv);
   for (std::size_t c = 0; c < 3; ++c) {
     if (!finite(n[c])) return cone;
@@ -669,11 +678,10 @@ int32_t subdivide_ssi_boxes(const CadGeometry& geom, int32_t s1, const double b1
       status = eval_range(0, active.size());
     } else {
       const std::size_t chunk_size = std::max<std::size_t>(1, active.size() / (workers * 4u + 1u));
-      status = parallel_for(
-          active.size(), ParallelRequest{chunk_size, workers},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-            return eval_range(begin, end);
-          });
+      status = parallel_for(active.size(), ParallelRequest{chunk_size, workers},
+                            [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                              return eval_range(begin, end);
+                            });
     }
     if (status != PHX_MC_OK) return status;
 
@@ -690,19 +698,22 @@ int32_t subdivide_ssi_boxes(const CadGeometry& geom, int32_t s1, const double b1
       } else if (slot.leaf_candidate) {
         candidate_boxes.push_back(active[idx]);
       } else {
-        for (int32_t c = 0; c < slot.child_count; ++c) next_active.push_back(slot.children[c]);
+        for (int32_t c = 0; c < slot.child_count; ++c)
+          next_active.push_back(slot.children[c]);
       }
     }
     std::sort(next_active.begin(), next_active.end(), pair_less);
     if (static_cast<int64_t>(next_active.size()) > static_cast<int64_t>(opts.max_boxes)) {
-      for (const SsiBoxPair& pair : next_active) candidate_boxes.push_back(pair);
+      for (const SsiBoxPair& pair : next_active)
+        candidate_boxes.push_back(pair);
       next_active.clear();
     }
     active.swap(next_active);
   }
 
   std::sort(candidate_boxes.begin(), candidate_boxes.end(), pair_less);
-  if (loop_free_boxes != nullptr) std::sort(loop_free_boxes->begin(), loop_free_boxes->end(), pair_less);
+  if (loop_free_boxes != nullptr)
+    std::sort(loop_free_boxes->begin(), loop_free_boxes->end(), pair_less);
   return PHX_MC_OK;
 }
 
@@ -734,7 +745,8 @@ int32_t march_ssi_branch(const CadGeometry& geom, int32_t s1, const double b1_lo
   bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
 
   double q_curr[4];
-  for (int k = 0; k < 4; ++k) q_curr[k] = std::clamp(q_start[k], blo[k], bhi[k]);
+  for (int k = 0; k < 4; ++k)
+    q_curr[k] = std::clamp(q_start[k], blo[k], bhi[k]);
 
   double p_start[3], t3_start[3], dq_init[4];
   if (!compute_ssi_tangent(geom, s1, s2, q_curr, tangent_sign, pt_ws, p_start, t3_start, dq_init)) {
@@ -767,7 +779,8 @@ int32_t march_ssi_branch(const CadGeometry& geom, int32_t s1, const double b1_lo
         !inside_box_tol(q_close, blo, bhi, 1e-7)) {
       return false;
     }
-    for (int k = 0; k < 4; ++k) q_close[k] = std::clamp(q_close[k], blo[k], bhi[k]);
+    for (int k = 0; k < 4; ++k)
+      q_close[k] = std::clamp(q_close[k], blo[k], bhi[k]);
     int32_t close_axis = 0;
     double max_delta = -1.0;
     for (int32_t k = 0; k < 4; ++k) {
@@ -811,7 +824,8 @@ int32_t march_ssi_branch(const CadGeometry& geom, int32_t s1, const double b1_lo
       const double proj = dot3(diff, t3_start);
       if (dist3(p_curr, p_start) <= 1.25 * h && proj < 0.0 && dot3(t3, t3_start) > 0.5) {
         double hint[4];
-        for (int k = 0; k < 4; ++k) hint[k] = q_curr[k] + (-proj) * dq[k];
+        for (int k = 0; k < 4; ++k)
+          hint[k] = q_curr[k] + (-proj) * dq[k];
         if (try_close_loop(q_curr, hint, t3)) return PHX_MC_OK;
       }
     }
@@ -820,7 +834,8 @@ int32_t march_ssi_branch(const CadGeometry& geom, int32_t s1, const double b1_lo
     double trial_h = h;
     for (int sub = 0; sub < 16; ++sub) {
       double q_pred[4];
-      for (int k = 0; k < 4; ++k) q_pred[k] = q_curr[k] + trial_h * dq[k];
+      for (int k = 0; k < 4; ++k)
+        q_pred[k] = q_curr[k] + trial_h * dq[k];
 
       double hit_alpha = 2.0, hit_bound = 0.0;
       int32_t hit_axis = -1;
@@ -828,20 +843,24 @@ int32_t march_ssi_branch(const CadGeometry& geom, int32_t s1, const double b1_lo
         const double delta = q_pred[k] - q_curr[k];
         if (delta < 0.0 && q_pred[k] < blo[k]) {
           const double alpha = (blo[k] - q_curr[k]) / delta;
-          if (alpha > 1e-12 && alpha < hit_alpha) hit_alpha = alpha, hit_axis = k, hit_bound = blo[k];
+          if (alpha > 1e-12 && alpha < hit_alpha)
+            hit_alpha = alpha, hit_axis = k, hit_bound = blo[k];
         } else if (delta > 0.0 && q_pred[k] > bhi[k]) {
           const double alpha = (bhi[k] - q_curr[k]) / delta;
-          if (alpha > 1e-12 && alpha < hit_alpha) hit_alpha = alpha, hit_axis = k, hit_bound = bhi[k];
+          if (alpha > 1e-12 && alpha < hit_alpha)
+            hit_alpha = alpha, hit_axis = k, hit_bound = bhi[k];
         }
       }
 
       if (hit_axis >= 0 && hit_alpha <= 1.0) {
         double q_bdry[4];
-        for (int k = 0; k < 4; ++k) q_bdry[k] = q_curr[k] + hit_alpha * (q_pred[k] - q_curr[k]);
+        for (int k = 0; k < 4; ++k)
+          q_bdry[k] = q_curr[k] + hit_alpha * (q_pred[k] - q_curr[k]);
         q_bdry[hit_axis] = hit_bound;
         if (newton_polish_ssi_slice(geom, s1, s2, hit_axis, hit_bound, q_bdry, pt_ws) &&
             inside_box_tol(q_bdry, blo, bhi, 1e-8)) {
-          for (int k = 0; k < 4; ++k) q_bdry[k] = std::clamp(q_bdry[k], blo[k], bhi[k]);
+          for (int k = 0; k < 4; ++k)
+            q_bdry[k] = std::clamp(q_bdry[k], blo[k], bhi[k]);
           double p_b[3], t3_b[3], dq_b[4];
           SsiChart term_chart;
           if (compute_ssi_tangent(geom, s1, s2, q_bdry, tangent_sign, pt_ws, p_b, t3_b, dq_b) &&
@@ -862,7 +881,8 @@ int32_t march_ssi_branch(const CadGeometry& geom, int32_t s1, const double b1_lo
       }
 
       double q_next[4];
-      for (int k = 0; k < 4; ++k) q_next[k] = q_pred[k];
+      for (int k = 0; k < 4; ++k)
+        q_next[k] = q_pred[k];
       double p_next[3], t3_next[3], dq_next[4];
       if (!newton_polish_ssi_slice(geom, s1, s2, axis, q_pred[axis], q_next, pt_ws) ||
           !inside_box_tol(q_next, blo, bhi, 0.0) ||
@@ -890,7 +910,8 @@ int32_t march_ssi_branch(const CadGeometry& geom, int32_t s1, const double b1_lo
       if (certify_ssi_chart_tube(geom, s1, s2, axis, q_curr, q_next, pt_ws, iv_ws, chart)) {
         out.charts.push_back(chart);
         arc_traveled += dist3(p_curr, p_next);
-        for (int k = 0; k < 4; ++k) q_curr[k] = q_next[k];
+        for (int k = 0; k < 4; ++k)
+          q_curr[k] = q_next[k];
         h = std::min(step_size, trial_h * 1.5);
         stepped = true;
         break;

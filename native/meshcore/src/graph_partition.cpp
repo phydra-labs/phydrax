@@ -29,7 +29,6 @@ constexpr int32_t kVCycles = 2;
 constexpr int32_t kBisectionSeeds = 8;
 constexpr int64_t kBisectionCoarsenTo = 64;
 
-
 struct GraphView {
   int32_t n;
   const int64_t* xadj;
@@ -376,8 +375,7 @@ struct Move {
 // Best adjacent move by gain, remaining room, then part index. Optimistic
 // heap keys omit capacity/nonempty restrictions; committed moves enforce both.
 Move best_adjacent_move(const GraphView& g, const Partition& p, const Balance& b,
-                        Connectivity& conn, int32_t v,
-                        bool enforce_capacity = true) {
+                        Connectivity& conn, int32_t v, bool enforce_capacity = true) {
   Move best;
   const int32_t from = p.part[v];
   if (enforce_capacity && !may_leave(p, b, from)) {
@@ -392,8 +390,8 @@ Move best_adjacent_move(const GraphView& g, const Partition& p, const Balance& b
     }
     const int64_t gain = conn.to_part[q] - internal;
     const int64_t space = room(p, b, q);
-    if (gain > best.gain || (gain == best.gain && (space > best_room ||
-                                                   (space == best_room && q < best.to)))) {
+    if (gain > best.gain ||
+        (gain == best.gain && (space > best_room || (space == best_room && q < best.to)))) {
       best = {q, gain};
       best_room = space;
     }
@@ -444,8 +442,7 @@ void shed_overload(const GraphView& g, Partition& p, const Balance& b) {
       const int64_t internal = conn.to_part[from];
       conn.clear();
       candidates.push_back(
-          {external == std::numeric_limits<int64_t>::min() ? -internal : external - internal,
-           v});
+          {external == std::numeric_limits<int64_t>::min() ? -internal : external - internal, v});
     }
     std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& c) {
       return a.gain > c.gain || (a.gain == c.gain && a.v < c.v);
@@ -487,9 +484,8 @@ void repair_packing(const GraphView& g, Partition& p, const Balance& b) {
   for (int32_t v = 0; v < g.n; ++v) {
     order[v] = v;
   }
-  std::sort(order.begin(), order.end(), [&](int32_t a, int32_t c) {
-    return g.vw[a] != g.vw[c] ? g.vw[a] < g.vw[c] : a < c;
-  });
+  std::sort(order.begin(), order.end(),
+            [&](int32_t a, int32_t c) { return g.vw[a] != g.vw[c] ? g.vw[a] < g.vw[c] : a < c; });
   for (int32_t round = 0; round < 16; ++round) {
     std::vector<std::vector<int32_t>> representatives(b.k);
     for (const int32_t v : order) {
@@ -750,8 +746,7 @@ int64_t exchange_pass(const GraphView& g, Partition& p, const Balance& b,
     const int32_t from = p.part[v];
     candidates.clear();
     const auto add = [&](int32_t u) {
-      if (u != v && !locked[u] && p.part[u] != from && seen[u] != v &&
-          candidates.size() < 64) {
+      if (u != v && !locked[u] && p.part[u] != from && seen[u] != v && candidates.size() < 64) {
         seen[u] = v;
         candidates.push_back(u);
       }
@@ -797,8 +792,8 @@ int64_t exchange_pass(const GraphView& g, Partition& p, const Balance& b,
           break;
         }
       }
-      const int64_t gain = left.to_part[to] - left.to_part[from] +
-                           right.to_part[from] - right.to_part[to] - 2 * mutual;
+      const int64_t gain = left.to_part[to] - left.to_part[from] + right.to_part[from] -
+                           right.to_part[to] - 2 * mutual;
       right.clear();
       if (gain > best_gain || (gain == best_gain && gain > 0 && u < best)) {
         best = u;
@@ -865,8 +860,7 @@ bool better(const GraphView& g, const Partition& candidate, const Partition& inc
             const Balance& b) {
   const int64_t a = overload(candidate, b);
   const int64_t c = overload(incumbent, b);
-  return a < c || (a == c && cut_weight(g, candidate.part) <
-                                cut_weight(g, incumbent.part));
+  return a < c || (a == c && cut_weight(g, candidate.part) < cut_weight(g, incumbent.part));
 }
 
 // Projects `p` from the coarsest level of `h` to its input, refining each level.
@@ -1001,8 +995,7 @@ std::vector<int32_t> bisect(const GraphView& g, const int64_t goal[2], const int
   const Hierarchy h = coarsen(g, kBisectionCoarsenTo, max_weight, seed, nullptr);
   CapacityTable caps{2, capacity, require_nonempty && g.n >= 2, max_weight, {}};
   const GraphView coarsest = h.level(g, h.depth());
-  Partition p =
-      grow_bisection(coarsest, goal, caps.at(coarsest, h.depth() > 0), passes, seed);
+  Partition p = grow_bisection(coarsest, goal, caps.at(coarsest, h.depth() > 0), passes, seed);
   uncoarsen(g, h, p, caps, passes, seed);
   return std::move(p.part);
 }
@@ -1046,11 +1039,9 @@ int64_t sum(const int64_t* values, int32_t first, int32_t count) {
 // Scales `amount * numerator / denominator` down, saturating above any graph
 // weight that this implementation admits.
 int64_t scaled(int64_t amount, int64_t numerator, int64_t denominator) {
-  const double value = std::floor(static_cast<double>(amount) *
-                                  static_cast<double>(numerator) /
+  const double value = std::floor(static_cast<double>(amount) * static_cast<double>(numerator) /
                                   static_cast<double>(denominator));
-  return value >= static_cast<double>(kWeightLimit) ? kWeightLimit
-                                                     : static_cast<int64_t>(value);
+  return value >= static_cast<double>(kWeightLimit) ? kWeightLimit : static_cast<int64_t>(value);
 }
 
 struct PartTable {
@@ -1073,8 +1064,8 @@ void recursive_bisection(const GraphView& g, const std::vector<int32_t>& ids, in
   const int64_t total = total_vertex_weight(g);
   const int64_t target_left = sum(table.target, first, left);
   const int64_t target_both = sum(table.target, first, count);
-  const int64_t goal_left = target_both > 0 ? scaled(total, target_left, target_both)
-                                            : scaled(total, left, count);
+  const int64_t goal_left =
+      target_both > 0 ? scaled(total, target_left, target_both) : scaled(total, left, count);
   const int64_t goal[2] = {goal_left, total - goal_left};
   // Side capacities keep the tolerance ratio of their parts' capacities.
   int64_t capacity[2];
@@ -1085,8 +1076,8 @@ void recursive_bisection(const GraphView& g, const std::vector<int32_t>& ids, in
     const int64_t space = sum(table.capacity, start, size);
     capacity[side] = std::max(goal[side], target > 0 ? scaled(goal[side], space, target) : space);
   }
-  const std::vector<int32_t> side = bisect(g, goal, capacity, table.require_nonempty,
-                                           table.passes, mix(seed ^ static_cast<uint32_t>(first)));
+  const std::vector<int32_t> side = bisect(g, goal, capacity, table.require_nonempty, table.passes,
+                                           mix(seed ^ static_cast<uint32_t>(first)));
   std::vector<int32_t> local(g.n, -1);
   std::vector<int32_t> members;
   for (int which = 0; which < 2; ++which) {
@@ -1122,8 +1113,7 @@ void fill_empty_parts(const GraphView& g, Partition& p, const Balance& b) {
       const bool fit = g.vw[v] <= b.capacity[q];
       if (pick < 0 || (fit && !pick_fits) ||
           (fit == pick_fits &&
-           (internal < pick_internal ||
-            (internal == pick_internal && g.vw[v] < g.vw[pick])))) {
+           (internal < pick_internal || (internal == pick_internal && g.vw[v] < g.vw[pick])))) {
         pick = v;
         pick_fits = fit;
         pick_internal = internal;
@@ -1181,7 +1171,7 @@ struct PartitionRegion {
 };
 
 PartitionRegion pair_graph(const GraphView& g, const Partition& p, int32_t a, int32_t b,
-                     std::vector<int32_t>& local) {
+                           std::vector<int32_t>& local) {
   PartitionRegion out;
   out.members.reserve(static_cast<std::size_t>(p.count[a] + p.count[b]));
   int64_t entries = 0;
@@ -1215,7 +1205,7 @@ PartitionRegion pair_graph(const GraphView& g, const Partition& p, int32_t a, in
 // is fixed, so every external edge stays crossing. A bijective relabeling of
 // local parts also leaves the cut unchanged.
 int64_t region_delta(const Partition& p, const PartitionRegion& pair,
-                   const std::vector<int32_t>& side) {
+                     const std::vector<int32_t>& side) {
   const GraphView sub = pair.graph.view();
   int64_t delta = 0;
   for (int32_t v = 0; v < sub.n; ++v) {
@@ -1234,8 +1224,7 @@ int64_t region_delta(const Partition& p, const PartitionRegion& pair,
 // Multi-vertex exchanges escape exact-capacity single/swap-move barriers.
 // Three rounds, two seeded bisections per adjacent part pair; every proposal
 // passes full-graph cut and exact-capacity/nonempty checks before publication.
-void refine_pairs(const GraphView& g, Partition& p, const Balance& balance,
-                  int32_t passes) {
+void refine_pairs(const GraphView& g, Partition& p, const Balance& balance, int32_t passes) {
   if (passes == 0 || balance.k < 2) {
     return;
   }
@@ -1258,11 +1247,10 @@ void refine_pairs(const GraphView& g, Partition& p, const Balance& balance,
       const int64_t goal[2] = {p.weight[a], p.weight[b]};
       const int64_t capacity[2] = {balance.capacity[a], balance.capacity[b]};
       for (int32_t trial = 0; trial < 2; ++trial) {
-        const uint64_t seed = mix((static_cast<uint64_t>(a) << 32) ^
-                                  static_cast<uint32_t>(b) ^
+        const uint64_t seed = mix((static_cast<uint64_t>(a) << 32) ^ static_cast<uint32_t>(b) ^
                                   mix(static_cast<uint64_t>(2 * round + trial)));
-        const auto side = bisect(pair.graph.view(), goal, capacity,
-                                 balance.require_nonempty, passes, seed);
+        const auto side =
+            bisect(pair.graph.view(), goal, capacity, balance.require_nonempty, passes, seed);
         int64_t weight[2] = {0, 0}, count[2] = {0, 0};
         for (std::size_t v = 0; v < side.size(); ++v) {
           weight[side[v]] += pair.graph.vw[v];
@@ -1302,9 +1290,8 @@ void refine_pairs(const GraphView& g, Partition& p, const Balance& balance,
 }
 
 void partition_multilevel(const GraphView& input, int32_t k, const int64_t* targets,
-                          const int64_t* capacities, bool nonempty, int32_t passes,
-                          int32_t starts, int32_t cycles, uint64_t seed_offset,
-                          Partition& p) {
+                          const int64_t* capacities, bool nonempty, int32_t passes, int32_t starts,
+                          int32_t cycles, uint64_t seed_offset, Partition& p) {
   const int64_t total = total_vertex_weight(input);
   int64_t log_parts = 1;
   while ((int64_t{1} << log_parts) < k) {
@@ -1318,8 +1305,8 @@ void partition_multilevel(const GraphView& input, int32_t k, const int64_t* targ
     const uint64_t seed = mix(seed_offset + 0x1000 + static_cast<uint64_t>(trial));
     const Hierarchy h = coarsen(input, coarsen_to, max_weight, seed, nullptr);
     const GraphView coarsest = h.level(input, h.depth());
-    Partition q = initial_partition(coarsest, targets, caps.at(coarsest, h.depth() > 0),
-                                    passes, seed);
+    Partition q =
+        initial_partition(coarsest, targets, caps.at(coarsest, h.depth() > 0), passes, seed);
     uncoarsen(input, h, q, caps, passes, seed);
     if (p.part.empty() || better(input, q, p, caps.at(input, false))) {
       p = std::move(q);
@@ -1405,8 +1392,7 @@ std::vector<int32_t> grow_region(const PartBoundary& boundary, int32_t k, int32_
 // Two bounded multiway rounds, at most k unique regions of eight adjacent
 // parts per round. Repartitioning only the fixed union keeps external cut
 // edges invariant; an exact cut decrease and all fine capacities are required.
-void refine_regions(const GraphView& g, Partition& p, const Balance& balance,
-                    int32_t passes) {
+void refine_regions(const GraphView& g, Partition& p, const Balance& balance, int32_t passes) {
   const int32_t k = balance.k;
   if (passes == 0 || k < 3) {
     return;
@@ -1477,8 +1463,8 @@ void refine_regions(const GraphView& g, Partition& p, const Balance& balance,
 void partition_connected(const GraphView& input, int32_t k, const int64_t* targets,
                          const int64_t* capacities, bool nonempty, int32_t passes, int32_t* out) {
   Partition p;
-  partition_multilevel(input, k, targets, capacities, nonempty, passes,
-                       kInitialPartitions, kVCycles, 0, p);
+  partition_multilevel(input, k, targets, capacities, nonempty, passes, kInitialPartitions,
+                       kVCycles, 0, p);
   refine_pairs(input, p, {k, capacities, nonempty}, passes);
   refine_regions(input, p, {k, capacities, nonempty}, passes);
   std::copy(p.part.begin(), p.part.end(), out);
@@ -1523,9 +1509,8 @@ Components components(const GraphView& g) {
 
 // Stable contiguous part allocation minimizing total target mismatch, subject
 // to each component's exact aggregate capacity and nonempty vertex count.
-std::vector<int32_t> component_parts(const Components& c, int32_t k,
-                                      const int64_t* targets, const int64_t* capacities,
-                                      bool nonempty) {
+std::vector<int32_t> component_parts(const Components& c, int32_t k, const int64_t* targets,
+                                     const int64_t* capacities, bool nonempty) {
   const int32_t count = static_cast<int32_t>(c.size.size());
   if (count <= 1 || count >= k) {
     return {};
@@ -1546,7 +1531,7 @@ std::vector<int32_t> component_parts(const Components& c, int32_t k,
       }
       int64_t capacity = 0;
       const int32_t last = std::min(k - (count - component - 1),
-                                   nonempty ? first + std::min(k - first, c.size[component]) : k);
+                                    nonempty ? first + std::min(k - first, c.size[component]) : k);
       for (int32_t end = first + 1; end <= last; ++end) {
         // Only the threshold matters; saturation avoids capacity-sum overflow.
         capacity += std::min(capacities[end - 1], c.weight[component] - capacity);
@@ -1612,14 +1597,14 @@ void partition_kway(const GraphView& input, int32_t k, const int64_t* targets,
     for (std::size_t component = 0; component < c.size.size(); ++component) {
       const int32_t first = allocation[component];
       const int32_t count = allocation[component + 1] - first;
-      const OwnedGraph sub = induced(input, c.label, static_cast<int32_t>(component),
-                                     local, members);
+      const OwnedGraph sub =
+          induced(input, c.label, static_cast<int32_t>(component), local, members);
       std::vector<int32_t> owners(members.size());
       if (count == 1) {
         std::fill(owners.begin(), owners.end(), 0);
       } else {
-        partition_connected(sub.view(), count, targets + first, capacities + first,
-                            nonempty, passes, owners.data());
+        partition_connected(sub.view(), count, targets + first, capacities + first, nonempty,
+                            passes, owners.data());
       }
       for (std::size_t v = 0; v < members.size(); ++v) {
         separated.part[members[v]] = first + owners[v];
@@ -1640,9 +1625,8 @@ void partition_kway(const GraphView& input, int32_t k, const int64_t* targets,
   whole.part.resize(input.n);
   partition_connected(input, k, targets, capacities, nonempty, passes, whole.part.data());
   whole.assign(input, k);
-  const auto& winner = better(input, separated, whole, {k, capacities, nonempty})
-                           ? separated.part
-                           : whole.part;
+  const auto& winner =
+      better(input, separated, whole, {k, capacities, nonempty}) ? separated.part : whole.part;
   std::copy(winner.begin(), winner.end(), out);
 }
 
@@ -1734,8 +1718,7 @@ int32_t phx_mc_graph_partition(int64_t vertex_count, int64_t edge_count, const i
                                int32_t require_nonempty, int32_t refinement_passes,
                                int32_t* parts) {
   return phx::mc::guarded([&]() -> int32_t {
-    if (vertex_count >= std::numeric_limits<int32_t>::max())
-      return PHX_MC_INDEX_RANGE_ERROR;
+    if (vertex_count >= std::numeric_limits<int32_t>::max()) return PHX_MC_INDEX_RANGE_ERROR;
     if (vertex_count <= 0 || edge_count < 0 || part_count <= 0 || refinement_passes < 0 ||
         offsets == nullptr || vertex_weights == nullptr || part_targets == nullptr ||
         part_capacities == nullptr || parts == nullptr ||

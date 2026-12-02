@@ -18,7 +18,8 @@ namespace phx::mc {
 BccRotation bcc_lattice_rotation() {
   double q[4]{0.9, 0.3, 0.2, 0.25};
   const double norm = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-  for (double& value : q) value /= norm;
+  for (double& value : q)
+    value /= norm;
   const double w = q[0], x = q[1], y = q[2], z = q[3];
   return {{{1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)},
            {2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)},
@@ -58,7 +59,8 @@ struct Frame {
     Point local;
     for (int axis = 0; axis < 3; ++axis) {
       local[axis] = (rotation[0][axis] * delta[0] + rotation[1][axis] * delta[1] +
-                     rotation[2][axis] * delta[2]) / spacing;
+                     rotation[2][axis] * delta[2]) /
+                    spacing;
     }
     return local;
   }
@@ -96,8 +98,8 @@ bool prepare_frame(std::span<const double> points, double circumradius, Frame& f
   // The rotated box is inside the half-diagonal sphere. Allow for the larger
   // phase offset (0.97 at most), and keep one full index halo for its shifted
   // neighbors. World rounding must be well below the 0.03 remaining slack.
-  frame.roundoff = 32.0 * std::numeric_limits<double>::epsilon() *
-                   (world_scale / frame.spacing + extent + 2.0);
+  frame.roundoff =
+      32.0 * std::numeric_limits<double>::epsilon() * (world_scale / frame.spacing + extent + 2.0);
   if (!(frame.roundoff < 0x1p-12)) return false;
   frame.reach = static_cast<int>(extent) + 2;
   frame.side = 2 * frame.reach + 1;
@@ -158,8 +160,8 @@ bool mark_facet_band(const Frame& frame, const Point& u, const Point& v, const P
     const double half = 0.5 * static_cast<double>(shift);
     std::array<IntegerRange, 3> range;
     for (int axis = 0; axis < 3; ++axis) {
-      range[axis] = integer_range(low[axis] - kShift[axis] - half,
-                                  high[axis] - kShift[axis] - half, frame.reach);
+      range[axis] = integer_range(low[axis] - kShift[axis] - half, high[axis] - kShift[axis] - half,
+                                  frame.reach);
     }
     const auto visits = range[0].size() * range[1].size() * range[2].size();
     if (visits == 0) continue;
@@ -169,8 +171,8 @@ bool mark_facet_band(const Frame& frame, const Point& u, const Point& v, const P
         auto slot = frame.slot(shift, range[0].first, j, k);
         for (int i = range[0].first; i <= range[0].last; ++i, ++slot) {
           if (bank[slot] == kSurfaceBand) continue;
-          if (box_only || geometry::point_triangle_distance(frame.site(shift, i, j, k).data(),
-                                                            a, b, c) < band) {
+          if (box_only || geometry::point_triangle_distance(frame.site(shift, i, j, k).data(), a, b,
+                                                            c) < band) {
             bank[slot] = kSurfaceBand;
           }
         }
@@ -245,16 +247,15 @@ bool clip_box_rows(const Frame& frame, std::size_t candidate_limit, std::vector<
   return true;
 }
 
-bool enumerate_sites(const Frame& frame, std::span<const BoxRow> rows,
-                     std::span<std::int32_t> bank, std::vector<Site>& candidates) {
+bool enumerate_sites(const Frame& frame, std::span<const BoxRow> rows, std::span<std::int32_t> bank,
+                     std::vector<Site>& candidates) {
   for (const BoxRow& row : rows) {
     auto slot = frame.slot(row.shift, row.i.first, row.j, row.k);
     for (int i = row.i.first; i <= row.i.last; ++i, ++slot) {
       if (bank[slot] == kSurfaceBand) continue;
       const Point point = frame.site(row.shift, i, row.j, row.k);
-      if (!(point[0] > frame.low[0] && point[0] < frame.high[0] &&
-            point[1] > frame.low[1] && point[1] < frame.high[1] &&
-            point[2] > frame.low[2] && point[2] < frame.high[2])) {
+      if (!(point[0] > frame.low[0] && point[0] < frame.high[0] && point[1] > frame.low[1] &&
+            point[1] < frame.high[1] && point[2] > frame.low[2] && point[2] < frame.high[2])) {
         continue;
       }
       if (!geometry::point_in_domain(point)) return false;
@@ -349,11 +350,11 @@ bool collect_owned_sites(std::span<const double> points, std::span<const std::in
 }  // namespace
 
 bool prepare_owned_volume_lattice(std::span<const double> points,
-                                 std::span<const std::int32_t> triangles,
-                                 double circumradius, std::vector<double>& sites) {
-  if (points.size() < 12 || points.size() % 3 != 0 ||
-      triangles.size() < 12 || triangles.size() % 3 != 0 ||
-      points.size() / 3 > kScratchBytes / sizeof(Point) || triangles.size() / 3 > kFacetVisits) {
+                                  std::span<const std::int32_t> triangles, double circumradius,
+                                  std::vector<double>& sites) {
+  if (points.size() < 12 || points.size() % 3 != 0 || triangles.size() < 12 ||
+      triangles.size() % 3 != 0 || points.size() / 3 > kScratchBytes / sizeof(Point) ||
+      triangles.size() / 3 > kFacetVisits) {
     return false;
   }
   Frame frame;

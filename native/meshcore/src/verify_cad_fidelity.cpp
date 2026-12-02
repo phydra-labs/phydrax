@@ -25,8 +25,13 @@ namespace phx::mc::cad {
 namespace {
 namespace di = phx::mc::remesh;
 
-struct Vertex { double weight[3]; };
-struct Leaf { Vertex vertices[3]; int32_t depth; };
+struct Vertex {
+  double weight[3];
+};
+struct Leaf {
+  Vertex vertices[3];
+  int32_t depth;
+};
 using ChartPoint = std::array<di::Interval, 2>;
 
 struct PairedChart {
@@ -37,8 +42,8 @@ struct PairedChart {
     for (int axis = 0; axis < 2; ++axis) {
       point[axis] = di::point(0.0);
       for (int j = 0; j < 3; ++j)
-        point[axis] = di::add(point[axis], di::multiply(di::point(vertex.weight[j]),
-                                                       corners[j][axis]));
+        point[axis] =
+            di::add(point[axis], di::multiply(di::point(vertex.weight[j]), corners[j][axis]));
     }
   }
 
@@ -55,7 +60,8 @@ struct PairedChart {
 
 Vertex midpoint(const Vertex& a, const Vertex& b) {
   Vertex value{};
-  for (int i = 0; i < 3; ++i) value.weight[i] = (a.weight[i] + b.weight[i]) * 0.5;
+  for (int i = 0; i < 3; ++i)
+    value.weight[i] = (a.weight[i] + b.weight[i]) * 0.5;
   return value;
 }
 
@@ -63,8 +69,8 @@ void chart_point(const Vertex& vertex, const double* uv, di::Interval* point) {
   for (int axis = 0; axis < 2; ++axis) {
     point[axis] = di::point(0.0);
     for (int i = 0; i < 3; ++i)
-      point[axis] = di::add(point[axis], di::multiply(di::point(vertex.weight[i]),
-                                                     di::point(uv[2 * i + axis])));
+      point[axis] = di::add(point[axis],
+                            di::multiply(di::point(vertex.weight[i]), di::point(uv[2 * i + axis])));
   }
 }
 
@@ -107,9 +113,8 @@ di::Interval divide_by(const di::Interval& x, double c) {
 // The root P2 interpolant is L + 4 sum_e lambda_a lambda_b delta_e,
 // where delta_e is the actual edge node minus the exact chord midpoint.
 di::Interval edge_departure(double a, double b, double node) {
-  return di::subtract(di::point(node),
-                      di::add(di::multiply(di::point(0.5), di::point(a)),
-                              di::multiply(di::point(0.5), di::point(b))));
+  return di::subtract(di::point(node), di::add(di::multiply(di::point(0.5), di::point(a)),
+                                               di::multiply(di::point(0.5), di::point(b))));
 }
 
 struct QuadraticTrace {
@@ -122,15 +127,15 @@ struct QuadraticTrace {
       const int next = (edge + 1) % 3;
       auto& delta = departures[edge];
       for (int axis = 0; axis < 3; ++axis)
-        delta[axis] = edge_departure(vertices[3 * edge + axis],
-                                    vertices[3 * next + axis], nodes[3 * edge + axis]);
+        delta[axis] = edge_departure(vertices[3 * edge + axis], vertices[3 * next + axis],
+                                     nodes[3 * edge + axis]);
       longest = std::max(longest, di::norm_upper(delta));
     }
     // Sum lambda_a lambda_b <= 1/3. A sliver has one surviving edge
     // coordinate and its quadratic interpolation constant is 1 instead.
     constexpr double four_thirds_upper = 0x1.5555555555556p+0;
-    remainder = sliver ? longest
-                       : di::multiply(di::point(four_thirds_upper), di::point(longest)).upper;
+    remainder =
+        sliver ? longest : di::multiply(di::point(four_thirds_upper), di::point(longest)).upper;
   }
 
   di::Interval image(const Vertex& vertex, int axis, di::Interval linear) const {
@@ -161,9 +166,8 @@ void add_cubic_edge_image(double a, double b, const di::IntervalVector* departur
                           di::IntervalVector& image) {
   if (a == 0.0 || b == 0.0) return;
   const auto common = di::multiply(di::point(4.5 * a), di::point(b));
-  const di::Interval weights[2] = {
-      di::multiply(common, di::point(3.0 * a - 1.0)),
-      di::multiply(common, di::point(3.0 * b - 1.0))};
+  const di::Interval weights[2] = {di::multiply(common, di::point(3.0 * a - 1.0)),
+                                   di::multiply(common, di::point(3.0 * b - 1.0))};
   // a and b are dyadic weights of depth at most 24; the point operands
   // above are exact. Products of three weights need outward rounding.
   for (int axis = 0; axis < 3; ++axis)
@@ -186,9 +190,8 @@ constexpr auto cubic_hessian() {
         const int next = (edge + 1) % 3;
         for (int end = 0; end < 2; ++end) {
           const int a = end == 0 ? edge : next, b = end == 0 ? next : edge;
-          h[2 * edge + end] = 4.5 * (
-              (p[a] * q[b] + q[a] * p[b]) * (6 * (corner == a) - 1) +
-              6 * p[a] * q[a] * (corner == b));
+          h[2 * edge + end] = 4.5 * ((p[a] * q[b] + q[a] * p[b]) * (6 * (corner == a) - 1) +
+                                     6 * p[a] * q[a] * (corner == b));
         }
       }
       // D_p D_q (27 lambda_0 lambda_1 lambda_2).
@@ -225,8 +228,8 @@ struct CubicTrace {
     for (int edge = 0; edge < 3; ++edge)
       add_cubic_edge_image(w[edge], w[(edge + 1) % 3], departures.data() + 2 * edge, image);
     if (w[0] == 0.0 || w[1] == 0.0 || w[2] == 0.0) return;
-    const auto weight = di::multiply(di::point(27.0 * w[0]),
-                                     di::multiply(di::point(w[1]), di::point(w[2])));
+    const auto weight =
+        di::multiply(di::point(27.0 * w[0]), di::multiply(di::point(w[1]), di::point(w[2])));
     for (int axis = 0; axis < 3; ++axis)
       image[axis] = di::add(image[axis], di::multiply(weight, departures[6][axis]));
   }
@@ -276,13 +279,15 @@ class Trace {
   Trace() = default;
 
   Trace(const double* vertices, TraceNodes nodes, bool sliver) {
-    if (nodes.quadratic != nullptr) trace_.emplace<QuadraticTrace>(vertices, nodes.quadratic, sliver);
+    if (nodes.quadratic != nullptr)
+      trace_.emplace<QuadraticTrace>(vertices, nodes.quadratic, sliver);
     if (nodes.cubic != nullptr) trace_.emplace<CubicTrace>(vertices, nodes.cubic);
   }
 
   void add_image(const Vertex& vertex, di::IntervalVector& image) const {
     if (const auto* quadratic = std::get_if<QuadraticTrace>(&trace_)) {
-      for (int axis = 0; axis < 3; ++axis) image[axis] = quadratic->image(vertex, axis, image[axis]);
+      for (int axis = 0; axis < 3; ++axis)
+        image[axis] = quadratic->image(vertex, axis, image[axis]);
     } else if (const auto* cubic = std::get_if<CubicTrace>(&trace_)) {
       cubic->add_image(vertex, image);
     }
@@ -305,8 +310,7 @@ class Trace {
       return source_bound;
     // Red children halve both reference coordinate spans. The Hessian
     // bounds still hold globally, so the remainder shrinks by four.
-    const auto remainder =
-        di::multiply(di::point(root), di::point(std::ldexp(1.0, -2 * depth)));
+    const auto remainder = di::multiply(di::point(root), di::point(std::ldexp(1.0, -2 * depth)));
     return di::add(di::point(source_bound), remainder).upper;
   }
 
@@ -389,7 +393,8 @@ class AnchoredTrigonometry {
       std::vector<di::Interval> c(static_cast<std::size_t>(high - low)), s(c.size());
       std::vector<uint8_t> ready(c.size(), 0);
       for (int64_t i = 0; i < size; ++i) {
-        const auto from = static_cast<std::size_t>(i), to = static_cast<std::size_t>(first_ + i - low);
+        const auto from = static_cast<std::size_t>(i),
+                   to = static_cast<std::size_t>(first_ + i - low);
         c[to] = cosine_[from];
         s[to] = sine_[from];
         ready[to] = ready_[from];
@@ -434,7 +439,8 @@ bool closed_frame(const CadGeometry& geometry, int32_t index,
   if (node.kind == PHX_MC_CAD_NODE_TEMPLATE) {
     if (node.real_count > 18) return false;
     frame.kind = node.closed;
-    for (int64_t i = 0; i < node.real_count; ++i) frame.data[i] = coefficient(index, i);
+    for (int64_t i = 0; i < node.real_count; ++i)
+      frame.data[i] = coefficient(index, i);
     if (frame.kind == ClosedForm::kCone) {
       const auto slope = phx::mc::elementary::tan(frame.data[13].lower, frame.data[13].upper);
       frame.data[13] = {slope.lower, slope.upper};
@@ -449,8 +455,8 @@ bool closed_frame(const CadGeometry& geometry, int32_t index,
       for (int r = 0; r < 3; ++r) {
         di::Interval value = slot == 0 ? coefficient(index, 9 + r) : di::point(0.0);
         for (int c = 0; c < 3; ++c)
-          value = di::add(value, di::multiply(coefficient(index, 3 * r + c),
-                                              child.data[3 * slot + c]));
+          value =
+              di::add(value, di::multiply(coefficient(index, 3 * r + c), child.data[3 * slot + c]));
         frame.data[3 * slot + r] = value;
       }
   } else if (node.kind == PHX_MC_CAD_NODE_REVOLUTION) {
@@ -586,8 +592,7 @@ void closed_jets(const ClosedFrame& frame, AnchoredTrigonometry& trig, const dou
       return;
     }
     case ClosedForm::kLineRevolution: {
-      const di::Interval *p0 = d, *p1 = d + 3, *r0 = d + 6, *r1 = d + 9, *c0 = d + 12,
-                         *c1 = d + 15;
+      const di::Interval *p0 = d, *p1 = d + 3, *r0 = d + 6, *r1 = d + 9, *c0 = d + 12, *c1 = d + 15;
       for (int i = 0; i < 3; ++i) {
         const di::Interval radius = add(r0[i], multiply(v, r1[i]));
         const di::Interval cross = add(c0[i], multiply(v, c1[i]));
@@ -627,7 +632,8 @@ BernsteinNet make_net(int m, int n) {
 
 double binomial(int n, int k) {
   double value = 1.0;
-  for (int i = 1; i <= k; ++i) value = value * (n - k + i) / i;  // exact: integers < 2^53
+  for (int i = 1; i <= k; ++i)
+    value = value * (n - k + i) / i;  // exact: integers < 2^53
   return value;
 }
 
@@ -643,9 +649,9 @@ BernsteinNet net_derivative(const BernsteinNet& a, int axis) {
   BernsteinNet out = make_net(axis == 0 ? a.m - 1 : a.m, axis == 0 ? a.n : a.n - 1);
   for (int i = 0; i <= out.m; ++i)
     for (int j = 0; j <= out.n; ++j)
-      out.at(i, j) = di::multiply(di::point(degree),
-                                  di::subtract(a.at(axis == 0 ? i + 1 : i, axis == 0 ? j : j + 1),
-                                               a.at(i, j)));
+      out.at(i, j) = di::multiply(
+          di::point(degree),
+          di::subtract(a.at(axis == 0 ? i + 1 : i, axis == 0 ? j : j + 1), a.at(i, j)));
   return out;
 }
 
@@ -676,14 +682,16 @@ BernsteinNet net_elevate(const BernsteinNet& a, int axis) {
       di::Interval value = di::point(0.0);
       if (k > 0)
         value = di::multiply(ratio(k, degree), a.at(axis == 0 ? i - 1 : i, axis == 0 ? j : j - 1));
-      if (k < degree)
-        value = di::add(value, di::multiply(ratio(degree - k, degree), a.at(i, j)));
+      if (k < degree) value = di::add(value, di::multiply(ratio(degree - k, degree), a.at(i, j)));
       out.at(i, j) = value;
     }
   return out;
 }
 
-struct NetTerm { double factor; BernsteinNet net; };
+struct NetTerm {
+  double factor;
+  BernsteinNet net;
+};
 
 BernsteinNet net_combination(const std::vector<NetTerm>& terms) {
   int m = -1, n = -1;
@@ -694,8 +702,10 @@ BernsteinNet net_combination(const std::vector<NetTerm>& terms) {
   for (const NetTerm& term : terms) {
     if (term.net.zero()) continue;
     BernsteinNet net = term.net;
-    while (net.m < m) net = net_elevate(net, 0);
-    while (net.n < n) net = net_elevate(net, 1);
+    while (net.m < m)
+      net = net_elevate(net, 0);
+    while (net.n < n)
+      net = net_elevate(net, 1);
     for (std::size_t k = 0; k < out.c.size(); ++k)
       out.c[k] = di::add(out.c[k], di::multiply(di::point(term.factor), net.c[k]));
   }
@@ -721,12 +731,13 @@ void restrict_axis(di::Interval* b, int degree, int stride, double a, double z) 
 }
 
 // Hull of the net restricted to [s0, s1] x [t0, t1] (convex hull property).
-di::Interval restricted_hull(const BernsteinNet& net, double s0, double s1, double t0,
-                             double t1, std::vector<di::Interval>& scratch) {
+di::Interval restricted_hull(const BernsteinNet& net, double s0, double s1, double t0, double t1,
+                             std::vector<di::Interval>& scratch) {
   scratch.assign(net.c.begin(), net.c.end());
   for (int i = 0; i <= net.m; ++i)
     restrict_axis(scratch.data() + i * (net.n + 1), net.n, 1, t0, t1);
-  for (int j = 0; j <= net.n; ++j) restrict_axis(scratch.data() + j, net.m, net.n + 1, s0, s1);
+  for (int j = 0; j <= net.n; ++j)
+    restrict_axis(scratch.data() + j, net.m, net.n + 1, s0, s1);
   di::Interval hull = scratch[0];
   for (const di::Interval& value : scratch)
     hull = {std::min(hull.lower, value.lower), std::max(hull.upper, value.upper)};
@@ -755,8 +766,8 @@ struct SplineNets {
   int p = 0, q = 0, nu = 0, nv = 0;
   const double *knot_lower = nullptr, *knot_upper = nullptr;
   double domain[4] = {};
-  std::vector<SplineSpan> spans;  // (us - p) * (nv - q) + (vs - q)
-  std::vector<int8_t> valid;      // 0 no nets, 1 nets, 2 empty span
+  std::vector<SplineSpan> spans;         // (us - p) * (nv - q) + (vs - q)
+  std::vector<int8_t> valid;             // 0 no nets, 1 nets, 2 empty span
   std::vector<di::Interval> placements;  // 12 per affine level, outermost first
   std::vector<di::Interval> scratch;
 };
@@ -768,7 +779,8 @@ constexpr int kMaxNetDegree = 5;
 bool spline_blossom(const di::Interval* knot, int span, int degree, const di::Interval* control,
                     const di::Interval* arguments, di::Interval& result) {
   di::Interval d[kMaxNetDegree + 1];
-  for (int k = 0; k <= degree; ++k) d[k] = control[k];
+  for (int k = 0; k <= degree; ++k)
+    d[k] = control[k];
   for (int r = 1; r <= degree; ++r)
     for (int k = degree; k >= r; --k) {
       const int index = span - degree + k;
@@ -791,8 +803,8 @@ bool prepare_spline_nets(const CadGeometry& geometry, int32_t index,
          geometry.node(current).integers[1] == 3 && placements.size() < 48) {
     const int64_t offset = geometry.model().node_real_offsets[current];
     for (int i = 0; i < 12; ++i)
-      placements.push_back({workspace.coefficient_lower[offset + i],
-                            workspace.coefficient_upper[offset + i]});
+      placements.push_back(
+          {workspace.coefficient_lower[offset + i], workspace.coefficient_upper[offset + i]});
     current = static_cast<int32_t>(geometry.node(current).integers[0]);
   }
   const Node& node = geometry.node(current);
@@ -810,7 +822,8 @@ bool prepare_spline_nets(const CadGeometry& geometry, int32_t index,
     if (!di::finite({lower[i], upper[i]})) return false;
   const auto at = [&](int64_t i) { return di::Interval{lower[i], upper[i]}; };
   std::vector<di::Interval> knots(static_cast<std::size_t>(uk + vk));
-  for (int i = 0; i < uk + vk; ++i) knots[static_cast<std::size_t>(i)] = at(i);
+  for (int i = 0; i < uk + vk; ++i)
+    knots[static_cast<std::size_t>(i)] = at(i);
   const di::Interval* u_knots = knots.data();
   const di::Interval* v_knots = knots.data() + uk;
   nets.p = p, nets.q = q, nets.nu = nu, nets.nv = nv;
@@ -842,10 +855,12 @@ bool prepare_spline_nets(const CadGeometry& geometry, int32_t index,
       // Homogeneous Bernstein net by blossoming: coefficient (k, l) is the
       // blossom at (u0^(p-k), u1^k; v0^(q-l), v1^l).
       BernsteinNet homogeneous[4];
-      for (auto& net : homogeneous) net = make_net(p, q);
+      for (auto& net : homogeneous)
+        net = make_net(p, q);
       di::Interval v_arguments[kMaxNetDegree], u_arguments[kMaxNetDegree];
       for (int l = 0; l <= q; ++l) {
-        for (int r = 0; r < q; ++r) v_arguments[r] = r < q - l ? span.v0 : span.v1;
+        for (int r = 0; r < q; ++r)
+          v_arguments[r] = r < q - l ? span.v0 : span.v1;
         di::Interval along_v[kMaxNetDegree + 1][4];
         for (int a = 0; a <= p; ++a) {
           const int row = us - p + a;
@@ -862,10 +877,12 @@ bool prepare_spline_nets(const CadGeometry& geometry, int32_t index,
               return false;
         }
         for (int k = 0; k <= p; ++k) {
-          for (int r = 0; r < p; ++r) u_arguments[r] = r < p - k ? span.u0 : span.u1;
+          for (int r = 0; r < p; ++r)
+            u_arguments[r] = r < p - k ? span.u0 : span.u1;
           for (int c = 0; c < 4; ++c) {
             di::Interval row[kMaxNetDegree + 1];
-            for (int a = 0; a <= p; ++a) row[a] = along_v[a][c];
+            for (int a = 0; a <= p; ++a)
+              row[a] = along_v[a][c];
             if (!spline_blossom(u_knots, us, p, row, u_arguments, homogeneous[c].at(k, l)))
               return false;
           }
@@ -874,7 +891,8 @@ bool prepare_spline_nets(const CadGeometry& geometry, int32_t index,
       const BernsteinNet& w = homogeneous[3];
       span.weight = w;
       span.weight_lower = std::numeric_limits<double>::infinity();
-      for (const di::Interval& value : w.c) span.weight_lower = std::min(span.weight_lower, value.lower);
+      for (const di::Interval& value : w.c)
+        span.weight_lower = std::min(span.weight_lower, value.lower);
       if (!(span.weight_lower > 0.0)) return false;
       const BernsteinNet ws = net_derivative(w, 0), wt = net_derivative(w, 1);
       const BernsteinNet wss = net_derivative(ws, 0), wst = net_derivative(ws, 1),
@@ -885,16 +903,19 @@ bool prepare_spline_nets(const CadGeometry& geometry, int32_t index,
         const BernsteinNet Ps = net_derivative(P, 0), Pt = net_derivative(P, 1);
         const BernsteinNet Pss = net_derivative(Ps, 0), Pst = net_derivative(Ps, 1),
                            Ptt = net_derivative(Pt, 1);
-        span.numerator[0][c] = net_combination(
-            {{1.0, net_product(Pss, ww)}, {-1.0, net_product(net_product(P, wss), w)},
-             {-2.0, net_product(net_product(Ps, w), ws)}, {2.0, net_product(net_product(P, ws), ws)}});
-        span.numerator[1][c] = net_combination(
-            {{1.0, net_product(Pst, ww)}, {-1.0, net_product(net_product(Ps, wt), w)},
-             {-1.0, net_product(net_product(Pt, ws), w)}, {-1.0, net_product(net_product(P, wst), w)},
-             {2.0, net_product(net_product(P, ws), wt)}});
-        span.numerator[2][c] = net_combination(
-            {{1.0, net_product(Ptt, ww)}, {-1.0, net_product(net_product(P, wtt), w)},
-             {-2.0, net_product(net_product(Pt, w), wt)}, {2.0, net_product(net_product(P, wt), wt)}});
+        span.numerator[0][c] = net_combination({{1.0, net_product(Pss, ww)},
+                                                {-1.0, net_product(net_product(P, wss), w)},
+                                                {-2.0, net_product(net_product(Ps, w), ws)},
+                                                {2.0, net_product(net_product(P, ws), ws)}});
+        span.numerator[1][c] = net_combination({{1.0, net_product(Pst, ww)},
+                                                {-1.0, net_product(net_product(Ps, wt), w)},
+                                                {-1.0, net_product(net_product(Pt, ws), w)},
+                                                {-1.0, net_product(net_product(P, wst), w)},
+                                                {2.0, net_product(net_product(P, ws), wt)}});
+        span.numerator[2][c] = net_combination({{1.0, net_product(Ptt, ww)},
+                                                {-1.0, net_product(net_product(P, wtt), w)},
+                                                {-2.0, net_product(net_product(Pt, w), wt)},
+                                                {2.0, net_product(net_product(P, wt), wt)}});
       }
       nets.valid[static_cast<std::size_t>(&span - nets.spans.data())] = 1;
     }
@@ -915,8 +936,7 @@ bool spline_net_hessian(SplineNets& nets, const double* lower, const double* upp
   for (int us = nets.p; us < nets.nu; ++us) {
     if (upper[0] < nets.knot_lower[us] || lower[0] > nets.knot_upper[us + 1]) continue;
     for (int vs = nets.q; vs < nets.nv; ++vs) {
-      if (upper[1] < nets.knot_lower[uk + vs] || lower[1] > nets.knot_upper[uk + vs + 1])
-        continue;
+      if (upper[1] < nets.knot_lower[uk + vs] || lower[1] > nets.knot_upper[uk + vs + 1]) continue;
       const auto slot = static_cast<std::size_t>((us - nets.p) * (nets.nv - nets.q) + vs - nets.q);
       const SplineSpan& span = nets.spans[slot];
       if (nets.valid[slot] == 2) continue;
@@ -924,10 +944,14 @@ bool spline_net_hessian(SplineNets& nets, const double* lower, const double* upp
       di::Interval inverse_u, inverse_v;
       if (!reciprocal(span.du, inverse_u) || !reciprocal(span.dv, inverse_v)) return false;
       // Local box of the leaf on this span, outward over the knot enclosures.
-      const double s0 = std::max(0.0, di::multiply(di::subtract(di::point(lower[0]), span.u0), inverse_u).lower);
-      const double s1 = std::min(1.0, di::multiply(di::subtract(di::point(upper[0]), span.u0), inverse_u).upper);
-      const double t0 = std::max(0.0, di::multiply(di::subtract(di::point(lower[1]), span.v0), inverse_v).lower);
-      const double t1 = std::min(1.0, di::multiply(di::subtract(di::point(upper[1]), span.v0), inverse_v).upper);
+      const double s0 =
+          std::max(0.0, di::multiply(di::subtract(di::point(lower[0]), span.u0), inverse_u).lower);
+      const double s1 =
+          std::min(1.0, di::multiply(di::subtract(di::point(upper[0]), span.u0), inverse_u).upper);
+      const double t0 =
+          std::max(0.0, di::multiply(di::subtract(di::point(lower[1]), span.v0), inverse_v).lower);
+      const double t1 =
+          std::min(1.0, di::multiply(di::subtract(di::point(upper[1]), span.v0), inverse_v).upper);
       if (s0 > s1 || t0 > t1) continue;
       const di::Interval weight = restricted_hull(span.weight, s0, s1, t0, t1, nets.scratch);
       const di::Interval w{std::max(weight.lower, span.weight_lower), weight.upper};
@@ -941,9 +965,10 @@ bool spline_net_hessian(SplineNets& nets, const double* lower, const double* upp
           const BernsteinNet& numerator = span.numerator[term][c];
           di::Interval value = di::point(0.0);
           if (!numerator.zero())
-            value = di::multiply(di::multiply(restricted_hull(numerator, s0, s1, t0, t1, nets.scratch),
-                                              inverse_cube),
-                                 scale[term]);
+            value =
+                di::multiply(di::multiply(restricted_hull(numerator, s0, s1, t0, t1, nets.scratch),
+                                          inverse_cube),
+                             scale[term]);
           out[term][c] = found ? di::Interval{std::min(out[term][c].lower, value.lower),
                                               std::max(out[term][c].upper, value.upper)}
                                : value;
@@ -963,7 +988,8 @@ bool spline_net_hessian(SplineNets& nets, const double* lower, const double* upp
         for (int c = 0; c < 3; ++c)
           mapped[r] = di::add(mapped[r], di::multiply(matrix[3 * r + c], out[term][c]));
       }
-      for (int r = 0; r < 3; ++r) out[term][r] = mapped[r];
+      for (int r = 0; r < 3; ++r)
+        out[term][r] = mapped[r];
     }
   }
   for (int term = 0; term < 3; ++term)
@@ -1004,7 +1030,8 @@ int spline_knot_regularity(const double* lower, const double* upper, int degree,
   for (int k = degree + 1; k < count; ++k) {
     if (box_upper < lower[k] || box_lower > upper[k]) continue;
     int multiplicity = 1;
-    for (int j = k - 1; j >= 0 && upper[j] >= lower[k]; --j) ++multiplicity;
+    for (int j = k - 1; j >= 0 && upper[j] >= lower[k]; --j)
+      ++multiplicity;
     for (int j = k + 1; j < count + degree + 1 && lower[j] <= upper[k]; ++j)
       ++multiplicity;
     if (multiplicity > degree) return 2;
@@ -1038,9 +1065,8 @@ int intersection_breaks(const CadGeometry& geometry, int32_t index, double box_l
     return true;
   };
   // Carrier values the box can reach (outward).
-  const di::Interval reach = reversed
-      ? di::subtract(sum, di::Interval{box_lower, box_upper})
-      : di::Interval{box_lower, box_upper};
+  const di::Interval reach = reversed ? di::subtract(sum, di::Interval{box_lower, box_upper})
+                                      : di::Interval{box_lower, box_upper};
   const double first = std::max(1.0, std::floor(reach.lower));
   const double last = std::min(static_cast<double>(charts - 1), std::ceil(reach.upper));
   for (double k = first; k <= last; k += 1.0)
@@ -1081,12 +1107,12 @@ void intersection_carrier_hull(const CadGeometry& geometry, int32_t index, doubl
   }
   const bool reversed = node.integers[6] != 0;
   const di::Interval sum{lower[0], upper[0]};
-  const di::Interval reach = reversed
-      ? di::subtract(sum, di::Interval{box_lower, box_upper})
-      : di::Interval{box_lower, box_upper};
+  const di::Interval reach = reversed ? di::subtract(sum, di::Interval{box_lower, box_upper})
+                                      : di::Interval{box_lower, box_upper};
   const double first = std::max(0.0, std::floor(reach.lower));
   const double last = std::min(static_cast<double>(charts - 1), std::floor(reach.upper));
-  for (double c = first; c <= last; c += 1.0) include(static_cast<int64_t>(c));
+  for (double c = first; c <= last; c += 1.0)
+    include(static_cast<int64_t>(c));
   if (terminal >= 0) include(terminal);
   if (!(lo[0] <= hi[0]))  // nothing reachable: the evaluation itself refuses
     for (int k = 0; k < 4; ++k) {
@@ -1100,8 +1126,8 @@ int spline_regularity(const CadGeometry& geometry, int32_t index, const double* 
   const Node& node = geometry.node(index);
   const int64_t offset = geometry.model().node_real_offsets[index];
   const auto child = [&](int slot, const double* lo, const double* hi) {
-    return spline_regularity(geometry, static_cast<int32_t>(node.integers[slot]),
-                             lo, hi, workspace);
+    return spline_regularity(geometry, static_cast<int32_t>(node.integers[slot]), lo, hi,
+                             workspace);
   };
   const double all_lower[2] = {-std::numeric_limits<double>::infinity(),
                                -std::numeric_limits<double>::infinity()};
@@ -1119,8 +1145,8 @@ int spline_regularity(const CadGeometry& geometry, int32_t index, const double* 
       if (surface) {
         const int q = static_cast<int>(node.integers[1]), nv = static_cast<int>(node.integers[3]);
         const int uk = nu + p + 1;
-        result = std::max(result, spline_knot_regularity(lo + uk, hi + uk, q, nv,
-                                                         box_lower[1], box_upper[1], true));
+        result = std::max(result, spline_knot_regularity(lo + uk, hi + uk, q, nv, box_lower[1],
+                                                         box_upper[1], true));
       }
       return result;
     }
@@ -1188,7 +1214,9 @@ int spline_regularity(const CadGeometry& geometry, int32_t index, const double* 
       const int result = std::max(child(0, lo, hi), child(1, lo + 2, hi + 2));
       if (result != 0) return result;
       return intersection_breaks(geometry, index, box_lower[0], box_upper[0], workspace, nullptr,
-                                 0) != 0 ? 1 : 0;
+                                 0) != 0
+                 ? 1
+                 : 0;
     }
     default:
       return 0;
@@ -1196,7 +1224,10 @@ int spline_regularity(const CadGeometry& geometry, int32_t index, const double* 
 }
 
 // A C0 (not C1) knot line {uv[axis] = knot} of a spline surface chart.
-struct KnotLine { int axis; double knot; };
+struct KnotLine {
+  int axis;
+  double knot;
+};
 constexpr int kMaxKnotLines = 8;
 constexpr int kMaxPieces = 32;
 constexpr int kMaxPieceVertices = 8;
@@ -1234,7 +1265,8 @@ bool c0_knot_lines(const CadGeometry& geometry, int32_t index, int curve_axis,
       if (lo[k] == lo[k - 1] && hi[k] == hi[k - 1]) continue;
       if (box_upper[axis] < lo[k] || box_lower[axis] > hi[k]) continue;
       int multiplicity = 1;
-      for (int j = k + 1; j < n + degree + 1 && lo[j] <= hi[k]; ++j) ++multiplicity;
+      for (int j = k + 1; j < n + degree + 1 && lo[j] <= hi[k]; ++j)
+        ++multiplicity;
       if (multiplicity < degree) continue;
       if (multiplicity > degree || lo[k] != hi[k]) return false;
       // A line on the box boundary leaves the leaf on one side.
@@ -1250,12 +1282,12 @@ bool c0_knot_lines(const CadGeometry& geometry, int32_t index, int curve_axis,
     case PHX_MC_CAD_NODE_BSPLINE_SURFACE: {
       const int p = static_cast<int>(node.integers[0]), q = static_cast<int>(node.integers[1]);
       const int nu = static_cast<int>(node.integers[2]), nv = static_cast<int>(node.integers[3]);
-      return knots(lo, hi, p, nu, 0, true) && knots(lo + nu + p + 1, hi + nu + p + 1, q, nv, 1, true);
+      return knots(lo, hi, p, nu, 0, true) &&
+             knots(lo + nu + p + 1, hi + nu + p + 1, q, nv, 1, true);
     }
     case PHX_MC_CAD_NODE_BSPLINE_CURVE:
-      return curve_axis >= 0 &&
-             knots(lo, hi, static_cast<int>(node.integers[0]),
-                   static_cast<int>(node.integers[1]), curve_axis, false);
+      return curve_axis >= 0 && knots(lo, hi, static_cast<int>(node.integers[0]),
+                                      static_cast<int>(node.integers[1]), curve_axis, false);
     case PHX_MC_CAD_NODE_AFFINE:
       return child(0, curve_axis);
     case PHX_MC_CAD_NODE_EXTRUSION:
@@ -1281,11 +1313,12 @@ bool c0_knot_lines(const CadGeometry& geometry, int32_t index, int curve_axis,
                               hi + 2 * slot, workspace) != 0)
           return false;
       double breaks[kMaxKnotLines];
-      const int found = intersection_breaks(geometry, index, box_lower[curve_axis],
-                                            box_upper[curve_axis], workspace, breaks,
-                                            kMaxKnotLines - count);
+      const int found =
+          intersection_breaks(geometry, index, box_lower[curve_axis], box_upper[curve_axis],
+                              workspace, breaks, kMaxKnotLines - count);
       if (found < 0) return false;
-      for (int i = 0; i < found; ++i) lines[count++] = {curve_axis, breaks[i]};
+      for (int i = 0; i < found; ++i)
+        lines[count++] = {curve_axis, breaks[i]};
       return true;
     }
     default:
@@ -1295,13 +1328,18 @@ bool c0_knot_lines(const CadGeometry& geometry, int32_t index, int curve_axis,
 
 // A polygon vertex: outward enclosures of its exact barycentric coordinates
 // in the original triangle T and of its exact chart point.
-struct ClipVertex { di::Interval weight[3]; di::Interval uv[2]; };
-struct Piece { ClipVertex vertex[kMaxPieceVertices]; int size; };
+struct ClipVertex {
+  di::Interval weight[3];
+  di::Interval uv[2];
+};
+struct Piece {
+  ClipVertex vertex[kMaxPieceVertices];
+  int size;
+};
 
 // Directed quotient for a denominator of strict sign.
 di::Interval divide(const di::Interval& a, const di::Interval& b) {
-  const double q[4] = {a.lower / b.lower, a.lower / b.upper, a.upper / b.lower,
-                       a.upper / b.upper};
+  const double q[4] = {a.lower / b.lower, a.lower / b.upper, a.upper / b.lower, a.upper / b.upper};
   return {geometry::next_down(di::least(q[0], q[1], q[2], q[3])),
           geometry::next_up(di::greatest(q[0], q[1], q[2], q[3]))};
 }
@@ -1409,7 +1447,8 @@ bool clipped_leaf_bound(const CadGeometry& geometry, int32_t node, const Leaf& l
   pieces[0].size = 3;
   for (int i = 0; i < 3; ++i) {
     ClipVertex& vertex = pieces[0].vertex[i];
-    for (int w = 0; w < 3; ++w) vertex.weight[w] = di::point(leaf.vertices[i].weight[w]);
+    for (int w = 0; w < 3; ++w)
+      vertex.weight[w] = di::point(leaf.vertices[i].weight[w]);
     exact_chart_point(leaf.vertices[i], uv, vertex.uv);
   }
   for (int l = 0; l < line_count; ++l) {
@@ -1441,7 +1480,10 @@ bool clipped_leaf_bound(const CadGeometry& geometry, int32_t node, const Leaf& l
       for (int i = 0; i < 3; ++i)
         linear = di::add(linear, di::multiply(vertex.weight[i], di::point(vertices[3 * i + axis])));
       const auto difference = di::subtract({surface_lower[axis], surface_upper[axis]}, linear);
-      if (!di::finite(difference)) { status = PHX_MC_UNRESOLVED; return false; }
+      if (!di::finite(difference)) {
+        status = PHX_MC_UNRESOLVED;
+        return false;
+      }
       magnitude[axis] = di::magnitude(difference);
     }
     error = phx::mc::geometry::norm_upper(magnitude);
@@ -1458,10 +1500,10 @@ bool clipped_leaf_bound(const CadGeometry& geometry, int32_t node, const Leaf& l
       const ClipVertex* fan[3] = {&piece.vertex[0], &piece.vertex[j], &piece.vertex[j + 1]};
       double lo[2], hi[2];
       for (int axis = 0; axis < 2; ++axis) {
-        lo[axis] = std::min({fan[0]->uv[axis].lower, fan[1]->uv[axis].lower,
-                             fan[2]->uv[axis].lower});
-        hi[axis] = std::max({fan[0]->uv[axis].upper, fan[1]->uv[axis].upper,
-                             fan[2]->uv[axis].upper});
+        lo[axis] =
+            std::min({fan[0]->uv[axis].lower, fan[1]->uv[axis].lower, fan[2]->uv[axis].lower});
+        hi[axis] =
+            std::max({fan[0]->uv[axis].upper, fan[1]->uv[axis].upper, fan[2]->uv[axis].upper});
       }
       double jet_lower[18], jet_upper[18];
       status = geometry.interval_jets(node, lo, hi, 2, jet_lower, jet_upper, workspace);
@@ -1513,13 +1555,15 @@ int32_t vertex_error(const CadGeometry& geometry, FaceKernel& kernel, const Vert
   if (kernel.closed) {
     di::Interval jets[6][3];
     closed_jets(kernel.frame, kernel.trig, lo, hi, 0, 0, jets);
-    for (int axis = 0; axis < 3; ++axis) surface[axis] = jets[0][axis];
+    for (int axis = 0; axis < 3; ++axis)
+      surface[axis] = jets[0][axis];
   } else {
     double surface_lower[3], surface_upper[3];
-    const int32_t status = geometry.interval_jets(kernel.node, lo, hi, 0, surface_lower,
-                                                   surface_upper, workspace);
+    const int32_t status =
+        geometry.interval_jets(kernel.node, lo, hi, 0, surface_lower, surface_upper, workspace);
     if (status != PHX_MC_OK) return status;
-    for (int axis = 0; axis < 3; ++axis) surface[axis] = {surface_lower[axis], surface_upper[axis]};
+    for (int axis = 0; axis < 3; ++axis)
+      surface[axis] = {surface_lower[axis], surface_upper[axis]};
   }
   di::IntervalVector image;
   for (int axis = 0; axis < 3; ++axis) {
@@ -1527,9 +1571,9 @@ int32_t vertex_error(const CadGeometry& geometry, FaceKernel& kernel, const Vert
     for (int i = 0; i < 3; ++i) {
       const double weight = vertex.weight[i];
       if (weight == 0.0) continue;
-      const auto term = weight == 1.0 ? di::point(vertices[3 * i + axis])
-                                      : di::multiply(di::point(weight),
-                                                     di::point(vertices[3 * i + axis]));
+      const auto term = weight == 1.0
+                            ? di::point(vertices[3 * i + axis])
+                            : di::multiply(di::point(weight), di::point(vertices[3 * i + axis]));
       linear = di::add(linear, term);
     }
     image[axis] = linear;
@@ -1550,9 +1594,8 @@ int32_t vertex_error(const CadGeometry& geometry, FaceKernel& kernel, const Vert
 // generic Hessian; otherwise the two enclosures are intersected.
 int32_t leaf_bound(const CadGeometry& geometry, FaceKernel& kernel, const Leaf& leaf,
                    const double* vertices, const double* uv, const double* corner_error,
-                   double tolerance, IntervalEvaluationWorkspace& workspace,
-                   double& vertex_term, double& upper, const Trace& trace,
-                   const PairedChart* pairing) {
+                   double tolerance, IntervalEvaluationWorkspace& workspace, double& vertex_term,
+                   double& upper, const Trace& trace, const PairedChart* pairing) {
   const int32_t node = kernel.node;
   double box_lower[2] = {std::numeric_limits<double>::infinity(),
                          std::numeric_limits<double>::infinity()};
@@ -1561,8 +1604,10 @@ int32_t leaf_bound(const CadGeometry& geometry, FaceKernel& kernel, const Leaf& 
   double mismatch = 0.0;
   for (const Vertex& vertex : leaf.vertices) {
     di::Interval point[2];
-    if (pairing == nullptr) exact_chart_point(vertex, uv, point);
-    else pairing->enclose(vertex, point);
+    if (pairing == nullptr)
+      exact_chart_point(vertex, uv, point);
+    else
+      pairing->enclose(vertex, point);
     for (int axis = 0; axis < 2; ++axis) {
       box_lower[axis] = std::min(box_lower[axis], point[axis].lower);
       box_upper[axis] = std::max(box_upper[axis], point[axis].upper);
@@ -1575,8 +1620,8 @@ int32_t leaf_bound(const CadGeometry& geometry, FaceKernel& kernel, const Leaf& 
       error = corner_error[corner];
     } else {
       const Vertex physical = pairing == nullptr ? vertex : pairing->physical(vertex);
-      const int32_t status = vertex_error(geometry, kernel, physical, point, vertices, workspace,
-                                          error, trace);
+      const int32_t status =
+          vertex_error(geometry, kernel, physical, point, vertices, workspace, error, trace);
       if (status != PHX_MC_OK) return status;
     }
     mismatch = std::max(mismatch, error);
@@ -1600,8 +1645,7 @@ int32_t leaf_bound(const CadGeometry& geometry, FaceKernel& kernel, const Leaf& 
       sum = di::add(sum, di::multiply(hvv, di::multiply(ev, ev)));
       magnitude[axis] = di::multiply(di::point(0.5), sum).upper;
     }
-    return di::add(di::point(mismatch),
-                   di::point(phx::mc::geometry::norm_upper(magnitude))).upper;
+    return di::add(di::point(mismatch), di::point(phx::mc::geometry::norm_upper(magnitude))).upper;
   };
   double hessian[3][3];
   int regularity = 0;
@@ -1620,23 +1664,23 @@ int32_t leaf_bound(const CadGeometry& geometry, FaceKernel& kernel, const Leaf& 
     // traces use the interval Jacobian fallback on the original leaf instead.
     if (regularity == 1 && !trace.curved()) {
       int32_t status = PHX_MC_OK;
-      if (clipped_leaf_bound(geometry, node, leaf, vertices, uv, box_lower, box_upper,
-                             workspace, status, upper))
+      if (clipped_leaf_bound(geometry, node, leaf, vertices, uv, box_lower, box_upper, workspace,
+                             status, upper))
         return status;
     }
     di::Interval nets[3][3];
-    const bool netted = regularity == 0 &&
-                        spline_net_hessian(kernel.nets, box_lower, box_upper, nets);
+    const bool netted =
+        regularity == 0 && spline_net_hessian(kernel.nets, box_lower, box_upper, nets);
     if (netted) {
       for (int term = 0; term < 3; ++term)
-        for (int axis = 0; axis < 3; ++axis) hessian[term][axis] = di::magnitude(nets[term][axis]);
+        for (int axis = 0; axis < 3; ++axis)
+          hessian[term][axis] = di::magnitude(nets[term][axis]);
       upper = second_order(hessian);
       if (upper <= tolerance) return PHX_MC_OK;
     }
     double lower[18], higher[18];
-    const int32_t status = geometry.interval_jets(node, box_lower, box_upper,
-                                                   regularity == 1 ? 1 : 2,
-                                                   lower, higher, workspace);
+    const int32_t status = geometry.interval_jets(
+        node, box_lower, box_upper, regularity == 1 ? 1 : 2, lower, higher, workspace);
     if (status != PHX_MC_OK) return status;
     if (regularity == 1) {
       double magnitude[3];
@@ -1645,8 +1689,8 @@ int32_t leaf_bound(const CadGeometry& geometry, FaceKernel& kernel, const Leaf& 
         const auto sv = di::point(di::magnitude({lower[6 + axis], higher[6 + axis]}));
         magnitude[axis] = di::add(di::multiply(su, du), di::multiply(sv, dv)).upper;
       }
-      upper = di::add(di::point(mismatch),
-                      di::point(phx::mc::geometry::norm_upper(magnitude))).upper;
+      upper =
+          di::add(di::point(mismatch), di::point(phx::mc::geometry::norm_upper(magnitude))).upper;
       return std::isfinite(upper) ? PHX_MC_OK : PHX_MC_UNRESOLVED;
     }
     // Both enclose the same Hessian: their intersection does too.
@@ -1696,13 +1740,12 @@ int32_t trim_lens_bound(const CadGeometry& geometry, int32_t face, int64_t use,
                         double* boxes) {
   const double low = std::min(parameters[0], parameters[1]);
   const double high = std::max(parameters[0], parameters[1]);
-  const int regularity = spline_regularity(geometry, geometry.pcurve_node(use), &low, &high,
-                                            workspace);
+  const int regularity =
+      spline_regularity(geometry, geometry.pcurve_node(use), &low, &high, workspace);
   if (regularity == 2) return PHX_MC_UNRESOLVED;
   double pc_lower[6], pc_upper[6];
   int32_t status = geometry.interval_jets(geometry.pcurve_node(use), &low, &high,
-                                           regularity == 1 ? 1 : 2,
-                                           pc_lower, pc_upper, workspace);
+                                          regularity == 1 ? 1 : 2, pc_lower, pc_upper, workspace);
   if (status != PHX_MC_OK) return PHX_MC_UNRESOLVED;
   const auto dt = di::subtract(di::point(high), di::point(low));
   const int derivative = regularity == 1 ? 2 : 4;
@@ -1713,8 +1756,8 @@ int32_t trim_lens_bound(const CadGeometry& geometry, int32_t face, int64_t use,
                                     parameters + endpoint, 0, lo, hi, workspace);
     if (status != PHX_MC_OK) return PHX_MC_UNRESOLVED;
     for (int axis = 0; axis < 2; ++axis) {
-      const auto difference = di::subtract({lo[axis], hi[axis]},
-                                           di::point(chord_uv[2 * endpoint + axis]));
+      const auto difference =
+          di::subtract({lo[axis], hi[axis]}, di::point(chord_uv[2 * endpoint + axis]));
       if (!di::finite(difference)) return PHX_MC_UNRESOLVED;
       endpoint_error[axis] = std::max(endpoint_error[axis], di::magnitude(difference));
     }
@@ -1722,11 +1765,11 @@ int32_t trim_lens_bound(const CadGeometry& geometry, int32_t face, int64_t use,
   // The whole-chord remainder scale per axis: M dt (C1) or M dt^2 / 2 (C2).
   di::Interval scale[2];
   for (int axis = 0; axis < 2; ++axis) {
-    const auto bound = di::point(
-        di::magnitude({pc_lower[derivative + axis], pc_upper[derivative + axis]}));
+    const auto bound =
+        di::point(di::magnitude({pc_lower[derivative + axis], pc_upper[derivative + axis]}));
     scale[axis] = regularity == 1
-        ? di::multiply(bound, dt)
-        : di::multiply(di::point(0.5), di::multiply(bound, di::multiply(dt, dt)));
+                      ? di::multiply(bound, dt)
+                      : di::multiply(di::point(0.5), di::multiply(bound, di::multiply(dt, dt)));
   }
   // Finer enclosures: |p_a''| (|p_a'|) per sub-interval [s_j, s_j+1] of
   // lambda, weighted below by the remainder kernel's integral over it.
@@ -1762,9 +1805,10 @@ int32_t trim_lens_bound(const CadGeometry& geometry, int32_t face, int64_t use,
     const double first = double(piece) / pieces, last = double(piece + 1) / pieces;
     // The lambda of the piece nearest 1/2: where the remainder weight peaks.
     const double peak = last <= 0.5 ? last : first >= 0.5 ? first : 0.5;
-    const auto weight = regularity == 1
-        ? di::point(std::min(1.0, 2.0 * std::min(peak, 1.0 - peak)))
-        : di::multiply(di::point(peak), di::subtract(di::point(1.0), di::point(peak)));
+    const auto weight =
+        regularity == 1
+            ? di::point(std::min(1.0, 2.0 * std::min(peak, 1.0 - peak)))
+            : di::multiply(di::point(peak), di::subtract(di::point(1.0), di::point(peak)));
     // Kernel weights of the sub-intervals for lambda in [first, last].
     const auto alpha = di::subtract(di::point(1.0), di::point(first));
     const auto beta = di::point(last);
@@ -1798,20 +1842,20 @@ int32_t trim_lens_bound(const CadGeometry& geometry, int32_t face, int64_t use,
         integral = di::add(integral, di::multiply(di::point(sub_bound[sub][axis]), kernel[sub]));
       const auto fine = di::multiply(integral, regularity == 1 ? dt : di::multiply(dt, dt));
       if (!di::finite(coarse) || !di::finite(fine)) return PHX_MC_UNRESOLVED;
-      const auto sum = di::add(di::point(endpoint_error[axis]),
-                               di::point(std::min(coarse.upper, fine.upper)));
+      const auto sum =
+          di::add(di::point(endpoint_error[axis]), di::point(std::min(coarse.upper, fine.upper)));
       if (!di::finite(sum)) return PHX_MC_UNRESOLVED;
       error[axis] = sum.upper;
       const auto a = chord_point(first, axis), b = chord_point(last, axis);
-      box_lower[axis] = di::subtract(di::point(std::min(a.lower, b.lower)),
-                                     di::point(error[axis])).lower;
-      box_upper[axis] = di::add(di::point(std::max(a.upper, b.upper)),
-                                di::point(error[axis])).upper;
+      box_lower[axis] =
+          di::subtract(di::point(std::min(a.lower, b.lower)), di::point(error[axis])).lower;
+      box_upper[axis] =
+          di::add(di::point(std::max(a.upper, b.upper)), di::point(error[axis])).upper;
     }
     // The mean-value bound below needs S Lipschitz on the padded box: a
     // possible discontinuity there is refused, as in leaf_bound.
-    if (spline_regularity(geometry, geometry.surface_node(face), box_lower, box_upper,
-                          workspace) == 2)
+    if (spline_regularity(geometry, geometry.surface_node(face), box_lower, box_upper, workspace) ==
+        2)
       return PHX_MC_UNRESOLVED;
     double surface_lower[9], surface_upper[9];
     status = geometry.interval_jets(geometry.surface_node(face), box_lower, box_upper, 1,
@@ -1821,12 +1865,11 @@ int32_t trim_lens_bound(const CadGeometry& geometry, int32_t face, int64_t use,
     // component k is at most |S_u,k| |w_u| + |S_v,k| |w_v| over the box.
     double magnitude[3];
     for (int axis = 0; axis < 3; ++axis) {
-      const auto su =
-          di::point(di::magnitude({surface_lower[3 + axis], surface_upper[3 + axis]}));
-      const auto sv =
-          di::point(di::magnitude({surface_lower[6 + axis], surface_upper[6 + axis]}));
-      magnitude[axis] = di::add(di::multiply(su, di::point(error[0])),
-                                di::multiply(sv, di::point(error[1]))).upper;
+      const auto su = di::point(di::magnitude({surface_lower[3 + axis], surface_upper[3 + axis]}));
+      const auto sv = di::point(di::magnitude({surface_lower[6 + axis], surface_upper[6 + axis]}));
+      magnitude[axis] =
+          di::add(di::multiply(su, di::point(error[0])), di::multiply(sv, di::point(error[1])))
+              .upper;
     }
     caps[piece] = phx::mc::geometry::norm_upper(magnitude);
     if (!std::isfinite(caps[piece])) return PHX_MC_UNRESOLVED;
@@ -1856,7 +1899,8 @@ EdgeKey edge_key(const double* uv, std::size_t index) {
   const double* a = uv + 6 * triangle + 2 * edge;
   const double* b = uv + 6 * triangle + 2 * ((edge + 1) % 3);
   const std::array<uint64_t, 2> first{std::bit_cast<uint64_t>(a[0]), std::bit_cast<uint64_t>(a[1])};
-  const std::array<uint64_t, 2> second{std::bit_cast<uint64_t>(b[0]), std::bit_cast<uint64_t>(b[1])};
+  const std::array<uint64_t, 2> second{std::bit_cast<uint64_t>(b[0]),
+                                       std::bit_cast<uint64_t>(b[1])};
   const bool direction = first < second;
   const auto& low = direction ? first : second;
   const auto& high = direction ? second : first;
@@ -1864,13 +1908,13 @@ EdgeKey edge_key(const double* uv, std::size_t index) {
 }
 
 std::vector<phx_mc_fidelity_finding> association_findings(
-    int64_t triangle_count, const int32_t* face_rows, const double* uv,
-    int64_t chord_count, const int64_t* chord_use, const int64_t* use_patch,
-    const double* chord_uv, const int64_t* edge_chord,
-    const int64_t* physical_triangles) {
+    int64_t triangle_count, const int32_t* face_rows, const double* uv, int64_t chord_count,
+    const int64_t* chord_use, const int64_t* use_patch, const double* chord_uv,
+    const int64_t* edge_chord, const int64_t* physical_triangles) {
   const auto edge_count = static_cast<std::size_t>(triangle_count) * 3;
   std::size_t table_size = 1;
-  while (table_size < edge_count * 2) table_size *= 2;
+  while (table_size < edge_count * 2)
+    table_size *= 2;
   std::vector<EdgeSlot> table(table_size);
   std::vector<int64_t> owners(static_cast<std::size_t>(chord_count), -1);
   std::vector<phx_mc_fidelity_finding> findings;
@@ -1887,8 +1931,8 @@ std::vector<phx_mc_fidelity_finding> association_findings(
         findings.push_back({PHX_MC_FIDELITY_BAD_CHORD_EDGE, triangle, edge, -1, -1, chord});
       int64_t& owner = owners[static_cast<std::size_t>(chord)];
       if (owner >= 0)
-        findings.push_back({PHX_MC_FIDELITY_DUPLICATE_CHORD, triangle, edge,
-                            owner / 3, owner % 3, chord});
+        findings.push_back(
+            {PHX_MC_FIDELITY_DUPLICATE_CHORD, triangle, edge, owner / 3, owner % 3, chord});
       else
         owner = static_cast<int64_t>(index);
       continue;
@@ -1917,8 +1961,8 @@ std::vector<phx_mc_fidelity_finding> association_findings(
       ++slot.count;
       const bool direction = edge_key(uv, static_cast<std::size_t>(slot.first)).direction;
       if (slot.count > 2 || direction == key.direction || key.degenerate)
-        findings.push_back({PHX_MC_FIDELITY_UNPAIRED_INTERIOR, triangle, edge,
-                            slot.first / 3, slot.first % 3, -1});
+        findings.push_back({PHX_MC_FIDELITY_UNPAIRED_INTERIOR, triangle, edge, slot.first / 3,
+                            slot.first % 3, -1});
       // One paired chart edge must restrict to one physical edge, including
       // across a Cartesian pole-chart seam. Equal UV or XYZ is not identity.
       if (physical_triangles != nullptr && slot.count == 2 && direction != key.direction) {
@@ -1928,15 +1972,15 @@ std::vector<phx_mc_fidelity_finding> association_findings(
         };
         if (physical_triangles[index] != physical_triangles[stop(first)] ||
             physical_triangles[stop(index)] != physical_triangles[first])
-          findings.push_back({PHX_MC_FIDELITY_CHART_MESH_LINK, triangle, edge,
-                              slot.first / 3, slot.first % 3, -1});
+          findings.push_back({PHX_MC_FIDELITY_CHART_MESH_LINK, triangle, edge, slot.first / 3,
+                              slot.first % 3, -1});
       }
     }
   }
   for (const EdgeSlot& slot : table)
     if (slot.count == 1)
-      findings.push_back({PHX_MC_FIDELITY_UNPAIRED_INTERIOR,
-                          slot.first / 3, slot.first % 3, -1, -1, -1});
+      findings.push_back(
+          {PHX_MC_FIDELITY_UNPAIRED_INTERIOR, slot.first / 3, slot.first % 3, -1, -1, -1});
   for (int64_t chord = 0; chord < chord_count; ++chord)
     if (owners[static_cast<std::size_t>(chord)] < 0)
       findings.push_back({PHX_MC_FIDELITY_MISSING_CHORD, -1, -1, -1, -1, chord});
@@ -1945,11 +1989,12 @@ std::vector<phx_mc_fidelity_finding> association_findings(
 
 // A sliver (chart_to_mesh -1) stands for the mesh edge from its pole vertex P
 // to its third vertex Q: that edge {P, Q} must be an edge of a mesh triangle.
-void chart_mesh_findings(
-    const phx_mc_cad_model& model, int64_t chart_count,
-    const int64_t* chart_triangles, int64_t mesh_count, const int64_t* mesh_triangles,
-    const int64_t* chart_to_mesh, const int64_t* edge_chord, const int64_t* chord_use,
-    std::vector<int32_t>& pole_edges, std::vector<phx_mc_fidelity_finding>& findings) {
+void chart_mesh_findings(const phx_mc_cad_model& model, int64_t chart_count,
+                         const int64_t* chart_triangles, int64_t mesh_count,
+                         const int64_t* mesh_triangles, const int64_t* chart_to_mesh,
+                         const int64_t* edge_chord, const int64_t* chord_use,
+                         std::vector<int32_t>& pole_edges,
+                         std::vector<phx_mc_fidelity_finding>& findings) {
   std::vector<int64_t> owners(static_cast<std::size_t>(mesh_count), -1);
   std::vector<std::array<int64_t, 2>> mesh_edges;
   const auto has_mesh_edge = [&](int64_t a, int64_t b) {
@@ -1979,9 +2024,8 @@ void chart_mesh_findings(
     pole_edges[static_cast<std::size_t>(row)] = pole_edge;
     const int64_t mapped = chart_to_mesh[row];
     if (mapped == -1) {
-      if (pole_edge < 0 ||
-          !has_mesh_edge(chart_triangles[3 * row + pole_edge],
-                         chart_triangles[3 * row + (pole_edge + 2) % 3]))
+      if (pole_edge < 0 || !has_mesh_edge(chart_triangles[3 * row + pole_edge],
+                                          chart_triangles[3 * row + (pole_edge + 2) % 3]))
         bad = true;
     } else if (mapped < 0 || mapped >= mesh_count || pole_edge >= 0) {
       bad = true;
@@ -1996,8 +2040,7 @@ void chart_mesh_findings(
       if (!same || owner >= 0) bad = true;
       if (owner < 0) owner = row;
     }
-    if (bad)
-      findings.push_back({PHX_MC_FIDELITY_CHART_MESH_LINK, row, pole_edge, mapped, -1, -1});
+    if (bad) findings.push_back({PHX_MC_FIDELITY_CHART_MESH_LINK, row, pole_edge, mapped, -1, -1});
   }
   for (int64_t row = 0; row < mesh_count; ++row)
     if (owners[static_cast<std::size_t>(row)] < 0)
@@ -2008,9 +2051,8 @@ void chart_mesh_findings(
 // when the chart direction reverses. A collapsed cubic row must be the pullback
 // of the surviving edge by lambda_B: at the centroid lambda_B = 1/3, so
 // the centroid is the surviving edge node nearer the repeated vertex A.
-void trace_findings(
-    int64_t count, const int64_t* triangles, const double* points, TraceNodes nodes,
-    std::vector<phx_mc_fidelity_finding>& findings) {
+void trace_findings(int64_t count, const int64_t* triangles, const double* points, TraceNodes nodes,
+                    std::vector<phx_mc_fidelity_finding>& findings) {
   const int nodes_per_edge = nodes.cubic == nullptr ? 1 : 2;
   const auto node = [&](int64_t slot, int end) {
     return nodes.cubic == nullptr ? nodes.quadratic + 3 * slot
@@ -2030,10 +2072,9 @@ void trace_findings(
         for (int end = 0; end < nodes_per_edge; ++end)
           matches &= std::memcmp(node(slot, end), points + 3 * a, point_bytes) == 0;
         if (nodes_per_edge == 2)
-          matches &= std::memcmp(nodes.cubic + 21 * row + 18,
-                                 node(3 * row + (edge + 2) % 3, 1), point_bytes) == 0;
-        if (!matches)
-          findings.push_back({PHX_MC_FIDELITY_CHART_MESH_LINK, row, edge, -1, -1, -1});
+          matches &= std::memcmp(nodes.cubic + 21 * row + 18, node(3 * row + (edge + 2) % 3, 1),
+                                 point_bytes) == 0;
+        if (!matches) findings.push_back({PHX_MC_FIDELITY_CHART_MESH_LINK, row, edge, -1, -1, -1});
       }
     }
   std::sort(uses.begin(), uses.end());
@@ -2044,12 +2085,11 @@ void trace_findings(
     const bool reversed = nodes_per_edge == 2 && triangles[slot] != triangles[previous];
     bool matches = true;
     for (int end = 0; end < nodes_per_edge; ++end)
-      matches &= std::memcmp(node(slot, end), node(previous, reversed ? 1 - end : end),
-                             point_bytes) == 0;
+      matches &=
+          std::memcmp(node(slot, end), node(previous, reversed ? 1 - end : end), point_bytes) == 0;
     if (!matches)
-      findings.push_back({PHX_MC_FIDELITY_CHART_MESH_LINK, slot / 3,
-                          static_cast<int32_t>(slot % 3), previous / 3,
-                          static_cast<int32_t>(previous % 3), -1});
+      findings.push_back({PHX_MC_FIDELITY_CHART_MESH_LINK, slot / 3, static_cast<int32_t>(slot % 3),
+                          previous / 3, static_cast<int32_t>(previous % 3), -1});
   }
 }
 
@@ -2059,10 +2099,10 @@ void trace_findings(
 // order, not in the face loop direction. The physical edge check already
 // binds the intermediate nodes relative to these endpoints. Other source
 // parameterizations need an exact gauge map before they can use this proof.
-void coedge_gauge_findings(
-    const phx_mc_cad_model& model, int64_t count, const int64_t* triangles,
-    const int64_t* edge_chord, const int64_t* chord_use, const double* chord_range,
-    std::vector<phx_mc_fidelity_finding>& findings) {
+void coedge_gauge_findings(const phx_mc_cad_model& model, int64_t count, const int64_t* triangles,
+                           const int64_t* edge_chord, const int64_t* chord_use,
+                           const double* chord_range,
+                           std::vector<phx_mc_fidelity_finding>& findings) {
   using Gauge = std::tuple<int32_t, uint64_t, uint64_t>;
   struct Segment {
     Gauge gauge;
@@ -2090,10 +2130,11 @@ void coedge_gauge_findings(
       const double* range = chord_range + 2 * chord;
       const bool forward = range[0] < range[1];
       const int64_t a = triangles[slot], b = triangles[3 * row + (edge + 1) % 3];
-      segments.push_back({
-          {curve, std::bit_cast<uint64_t>(range[forward ? 0 : 1]),
-           std::bit_cast<uint64_t>(range[forward ? 1 : 0])},
-          {forward ? a : b, forward ? b : a}, slot, chord});
+      segments.push_back({{curve, std::bit_cast<uint64_t>(range[forward ? 0 : 1]),
+                           std::bit_cast<uint64_t>(range[forward ? 1 : 0])},
+                          {forward ? a : b, forward ? b : a},
+                          slot,
+                          chord});
     }
   if (!findings.empty()) return;
   std::sort(segments.begin(), segments.end(), [](const Segment& a, const Segment& b) {
@@ -2109,8 +2150,8 @@ void coedge_gauge_findings(
                             first.slot / 3, first.slot % 3, other.chord});
     }
     if (end - begin != static_cast<std::size_t>(expected[std::get<0>(first.gauge)]))
-      findings.push_back({PHX_MC_FIDELITY_CHART_MESH_LINK, first.slot / 3, first.slot % 3,
-                          -1, -1, first.chord});
+      findings.push_back(
+          {PHX_MC_FIDELITY_CHART_MESH_LINK, first.slot / 3, first.slot % 3, -1, -1, first.chord});
     begin = end;
   }
 }
@@ -2149,7 +2190,11 @@ struct CornerCache {
 // outward chart box and adds the result to the leaf bound.
 class LensIndex {
  public:
-  struct Chord { int32_t face = -1; double box[4]{}; double cap = 0.0; };
+  struct Chord {
+    int32_t face = -1;
+    double box[4]{};
+    double cap = 0.0;
+  };
   LensIndex(int64_t surface_count, std::vector<Chord> chords)
       : chords_(std::move(chords)), faces_(static_cast<std::size_t>(surface_count)) {
     for (const Chord& chord : chords_) {
@@ -2262,14 +2307,11 @@ constexpr int32_t kTightSplits = 4096;
 // `lens` (or null): each leaf is charged lens->charge over its chart box
 // (LensIndex) and certifies when its bound plus that charge is within
 // `tolerance`; a leaf whose charge alone reaches it is split.
-FidelityTriangleResult subdivided_bound(const CadGeometry& geometry, FaceKernel& kernel,
-                                        const double* vertices, const double* uv,
-                                        const double* corner_error, double tolerance,
-                                        int32_t max_depth, bool tight, const LensIndex* lens,
-                                        int32_t face, IntervalEvaluationWorkspace& workspace,
-                                        const Trace& trace = {},
-                                        const PairedChart* pairing = nullptr,
-                                        int32_t max_splits = 1000000) {
+FidelityTriangleResult subdivided_bound(
+    const CadGeometry& geometry, FaceKernel& kernel, const double* vertices, const double* uv,
+    const double* corner_error, double tolerance, int32_t max_depth, bool tight,
+    const LensIndex* lens, int32_t face, IntervalEvaluationWorkspace& workspace,
+    const Trace& trace = {}, const PairedChart* pairing = nullptr, int32_t max_splits = 1000000) {
   FidelityTriangleResult result{std::numeric_limits<double>::infinity(), PHX_MC_UNRESOLVED,
                                 PHX_MC_FIDELITY_INTERVAL_REFUSAL, 0};
   if (!trace.valid()) return result;
@@ -2281,14 +2323,15 @@ FidelityTriangleResult subdivided_bound(const CadGeometry& geometry, FaceKernel&
     const Leaf leaf = stack[--size];
     double charge = 0.0, budget = tolerance;
     if (lens != nullptr) {
-      double box[4] = {std::numeric_limits<double>::infinity(),
-                       std::numeric_limits<double>::infinity(),
-                       -std::numeric_limits<double>::infinity(),
-                       -std::numeric_limits<double>::infinity()};
+      double box[4] = {
+          std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+          -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
       for (const Vertex& vertex : leaf.vertices) {
         di::Interval point[2];
-        if (pairing == nullptr) exact_chart_point(vertex, uv, point);
-        else pairing->enclose(vertex, point);
+        if (pairing == nullptr)
+          exact_chart_point(vertex, uv, point);
+        else
+          pairing->enclose(vertex, point);
         for (int axis = 0; axis < 2; ++axis) {
           box[axis] = std::min(box[axis], point[axis].lower);
           box[2 + axis] = std::max(box[2 + axis], point[axis].upper);
@@ -2300,9 +2343,9 @@ FidelityTriangleResult subdivided_bound(const CadGeometry& geometry, FaceKernel&
     double bound = 0.0, vertex_term = 0.0;
     bool fits = false;
     if (charge < tolerance) {
-      result.status = leaf_bound(geometry, kernel, leaf, vertices, uv, corner_error,
-                                 tight ? 0.0 : budget, workspace, vertex_term, bound, trace,
-                                 pairing);
+      result.status =
+          leaf_bound(geometry, kernel, leaf, vertices, uv, corner_error, tight ? 0.0 : budget,
+                     workspace, vertex_term, bound, trace, pairing);
       if (result.status != PHX_MC_OK) {
         if (result.status == PHX_MC_INVALID_ARGUMENT || result.status == PHX_MC_INVALID_INPUT)
           result.status = PHX_MC_UNRESOLVED;
@@ -2312,12 +2355,10 @@ FidelityTriangleResult subdivided_bound(const CadGeometry& geometry, FaceKernel&
       observed = std::max(observed, vertex_term);
       fits = bound <= budget;
     }
-    if (fits &&
-        (!tight || bound <= kTightRatio * observed || leaf.depth >= kTightDepth ||
-         result.subdivisions >= kTightSplits)) {
-      maximum = std::max(maximum, charge > 0.0
-                                      ? di::add(di::point(bound), di::point(charge)).upper
-                                      : bound);
+    if (fits && (!tight || bound <= kTightRatio * observed || leaf.depth >= kTightDepth ||
+                 result.subdivisions >= kTightSplits)) {
+      maximum = std::max(maximum,
+                         charge > 0.0 ? di::add(di::point(bound), di::point(charge)).upper : bound);
       continue;
     }
     if (!fits && (leaf.depth >= max_depth || result.subdivisions >= max_splits)) {
@@ -2487,7 +2528,8 @@ bool pole_sphere_frame(const CadGeometry& geometry, const IntervalEvaluationWork
         frame.a[i] = di::point(i == k ? second[i] : 0.0);
       }
       // e2 = a x e1_r: a has the single entry axis[k].
-      for (int i = 0; i < 3; ++i) frame.e2[i] = di::point(0.0);
+      for (int i = 0; i < 3; ++i)
+        frame.e2[i] = di::point(0.0);
       const int p = (k + 1) % 3, q = (k + 2) % 3;
       frame.e2[q] = di::point(axis[k] * first[p]);
       frame.e2[p] = di::point(-axis[k] * first[q]);
@@ -2504,8 +2546,8 @@ bool pole_sphere_frame(const CadGeometry& geometry, const IntervalEvaluationWork
 }
 
 // Enclosure of the pole-chart image rho (cos u, sin u) of a chart point.
-bool pole_chart_image(const pole::SphereFrame& frame, AnchoredTrigonometry& trig,
-                      const double* uv, int sigma, di::Interval* image) {
+bool pole_chart_image(const pole::SphereFrame& frame, AnchoredTrigonometry& trig, const double* uv,
+                      int sigma, di::Interval* image) {
   di::Interval rho, c, s;
   if (!pole::colatitude(frame, uv[1], sigma, rho)) return false;
   trig.evaluate(di::point(uv[0]), c, s);
@@ -2544,8 +2586,8 @@ int32_t pole_vertex_error(const pole::SphereFrame& frame, int sigma, const Verte
     auto linear = di::point(0.0);
     for (int i = 0; i < 3; ++i)
       if (vertex.weight[i] != 0.0)
-        linear = di::add(linear, di::multiply(di::point(vertex.weight[i]),
-                                              di::point(vertices[3 * i + axis])));
+        linear = di::add(
+            linear, di::multiply(di::point(vertex.weight[i]), di::point(vertices[3 * i + axis])));
     image[axis] = linear;
   }
   trace.add_image(vertex, image);
@@ -2678,10 +2720,10 @@ FidelityTriangleResult pole_subdivided_bound(const pole::SphereFrame& frame, int
 constexpr int kSeamPieces = 16;
 
 bool seam_lens_bound(const CadGeometry& geometry, IntervalEvaluationWorkspace& workspace,
-                     int32_t node, const pole::SphereFrame& frame, int sigma,
-                     const double* uv_a, const double* uv_b, const double* c_a,
-                     const double* c_b, const double* x_a, const double* x_b, double& cap,
-                     double* edges = nullptr, TraceNodes edge_nodes = {nullptr, nullptr}) {
+                     int32_t node, const pole::SphereFrame& frame, int sigma, const double* uv_a,
+                     const double* uv_b, const double* c_a, const double* c_b, const double* x_a,
+                     const double* x_b, double& cap, double* edges = nullptr,
+                     TraceNodes edge_nodes = {nullptr, nullptr}) {
   AnchoredTrigonometry trig;
   const di::Interval dt = di::point(1.0 / kSeamPieces);
   const di::Interval eighth = di::point(0.125);
@@ -2716,18 +2758,21 @@ bool seam_lens_bound(const CadGeometry& geometry, IntervalEvaluationWorkspace& w
   const auto mesh_edge = [&](double t) {
     di::IntervalVector image;
     for (int axis = 0; axis < 3; ++axis) {
-      const auto linear = di::add(di::point(x_a[axis]), di::multiply(
-          di::point(t), di::subtract(di::point(x_b[axis]), di::point(x_a[axis]))));
-      image[axis] = edge_nodes.quadratic == nullptr || t == 0.0 || t == 1.0
-          ? linear
-          : di::add(linear, di::multiply(di::point(4.0 * t * (1.0 - t)), departures[axis]));
+      const auto linear = di::add(
+          di::point(x_a[axis]),
+          di::multiply(di::point(t), di::subtract(di::point(x_b[axis]), di::point(x_a[axis]))));
+      image[axis] =
+          edge_nodes.quadratic == nullptr || t == 0.0 || t == 1.0
+              ? linear
+              : di::add(linear, di::multiply(di::point(4.0 * t * (1.0 - t)), departures[axis]));
     }
     if (cubic_edge) add_cubic_edge_image(1.0 - t, t, cubic.data(), image);
     return image;
   };
   const auto along = [&](const double* a, const double* b, double t, int axis) {
-    return di::add(di::point(a[axis]),
-                   di::multiply(di::point(t), di::subtract(di::point(b[axis]), di::point(a[axis]))));
+    return di::add(
+        di::point(a[axis]),
+        di::multiply(di::point(t), di::subtract(di::point(b[axis]), di::point(a[axis]))));
   };
   // Compare each chart's straight edge image to the same physical trace.
   const auto edge_sup = [&](bool uv, double& sup) {
@@ -2739,7 +2784,8 @@ bool seam_lens_bound(const CadGeometry& geometry, IntervalEvaluationWorkspace& w
       delta[axis] = di::subtract(di::point(b[axis]), di::point(a[axis]));
     for (int k = 0; k <= kSeamPieces; ++k) {
       const double t = static_cast<double>(k) / kSeamPieces;
-      for (int axis = 0; axis < 2; ++axis) points[k][axis] = along(a, b, t, axis);
+      for (int axis = 0; axis < 2; ++axis)
+        points[k][axis] = along(a, b, t, axis);
       di::Interval surface[3];
       if (uv) {
         const double lo[2] = {points[k][0].lower, points[k][1].lower};
@@ -2747,11 +2793,13 @@ bool seam_lens_bound(const CadGeometry& geometry, IntervalEvaluationWorkspace& w
         double jet_lower[18], jet_upper[18];
         if (geometry.interval_jets(node, lo, hi, 0, jet_lower, jet_upper, workspace) != PHX_MC_OK)
           return false;
-        for (int axis = 0; axis < 3; ++axis) surface[axis] = {jet_lower[axis], jet_upper[axis]};
+        for (int axis = 0; axis < 3; ++axis)
+          surface[axis] = {jet_lower[axis], jet_upper[axis]};
       } else {
         di::Interval jets[4][3];
         if (!pole::jets(frame, sigma, points[k][0], points[k][1], 0, 0, jets)) return false;
-        for (int axis = 0; axis < 3; ++axis) surface[axis] = jets[0][axis];
+        for (int axis = 0; axis < 3; ++axis)
+          surface[axis] = jets[0][axis];
       }
       const auto image = mesh_edge(t);
       for (int axis = 0; axis < 3; ++axis) {
@@ -2787,7 +2835,8 @@ bool seam_lens_bound(const CadGeometry& geometry, IntervalEvaluationWorkspace& w
         }
         if (!pole::jets(frame, sigma, x, y, 1, 3, jets, radius_squared)) return false;
         for (int term = 0; term < 3; ++term)
-          for (int axis = 0; axis < 3; ++axis) second[term][axis] = jets[1 + term][axis];
+          for (int axis = 0; axis < 3; ++axis)
+            second[term][axis] = jets[1 + term][axis];
       }
       double magnitude[3];
       for (int axis = 0; axis < 3; ++axis) {
@@ -2800,10 +2849,9 @@ bool seam_lens_bound(const CadGeometry& geometry, IntervalEvaluationWorkspace& w
         curvature = di::add(curvature, di::add(mixed, mixed));
         curvature = di::add(curvature, di::multiply(h2, di::multiply(d1, d1)));
         if (edge_nodes.quadratic != nullptr)
-          curvature = di::add(curvature, di::multiply(
-              di::point(8.0), di::point(di::magnitude(departures[axis]))));
-        if (cubic_edge)
-          curvature = di::add(curvature, di::point(cubic_curvature[k][axis]));
+          curvature = di::add(
+              curvature, di::multiply(di::point(8.0), di::point(di::magnitude(departures[axis]))));
+        if (cubic_edge) curvature = di::add(curvature, di::point(cubic_curvature[k][axis]));
         const auto remainder = di::multiply(eighth, di::multiply(curvature, di::multiply(dt, dt)));
         magnitude[axis] =
             di::add(di::point(std::max(error[k][axis], error[k + 1][axis])), remainder).upper;
@@ -2839,8 +2887,9 @@ bool seam_lens_bound(const CadGeometry& geometry, IntervalEvaluationWorkspace& w
       di::add(pole::square(di::multiply(rho_hull, du2)),
               di::multiply(di::point(4.0), di::multiply(pole::square(drho), du2)));
   if (!di::finite(acceleration)) return false;
-  const double sag = di::multiply(eighth, di::point(phx::mc::geometry::next_up(
-                                              std::sqrt(acceleration.upper)))).upper;
+  const double sag =
+      di::multiply(eighth, di::point(phx::mc::geometry::next_up(std::sqrt(acceleration.upper))))
+          .upper;
   const double width = di::add(di::point(mismatch), di::point(sag)).upper;
   const double reach = di::add(di::point(rho_hull.upper), di::point(mismatch)).upper;
   di::Interval jets[4][3];
@@ -2852,14 +2901,14 @@ bool seam_lens_bound(const CadGeometry& geometry, IntervalEvaluationWorkspace& w
   const di::Interval w2 = di::multiply(di::point(width), di::point(width));
   double magnitude[3];
   for (int axis = 0; axis < 3; ++axis) {
-    auto sum = di::add(di::point(di::magnitude(jets[1][axis])),
-                       di::point(di::magnitude(jets[3][axis])));
+    auto sum =
+        di::add(di::point(di::magnitude(jets[1][axis])), di::point(di::magnitude(jets[3][axis])));
     const auto mixed = di::point(di::magnitude(jets[2][axis]));
     sum = di::add(sum, di::add(mixed, mixed));
     magnitude[axis] = di::multiply(eighth, di::multiply(sum, w2)).upper;
   }
-  cap = di::add(di::point(std::max(a, b)),
-                di::point(phx::mc::geometry::norm_upper(magnitude))).upper;
+  cap =
+      di::add(di::point(std::max(a, b)), di::point(phx::mc::geometry::norm_upper(magnitude))).upper;
   if (edges != nullptr) edges[0] = a, edges[1] = b;
   return std::isfinite(cap);
 }
@@ -2937,8 +2986,8 @@ struct PoleRegion {
   int32_t face = -1;
   int sigma = 0;
   int64_t vertex = -1;
-  double strip = 0.0;  // rho_strip
-  double gap = 0.0;    // the angular charge r rho_strip (2 pi - (u_max - u_min))+
+  double strip = 0.0;    // rho_strip
+  double gap = 0.0;      // the angular charge r rho_strip (2 pi - (u_max - u_min))+
   bool trimmed = false;  // a trim chord (a latitude circle) meets the strip
   pole::SphereFrame frame;
   std::vector<int64_t> rows;
@@ -2950,17 +2999,12 @@ using pole::kCapLatitude;
 
 // The regions of every eligible pole; row_region[i] is the index of the
 // region holding row i, or -1.
-std::vector<PoleRegion> pole_regions(const CadGeometry& geometry,
-                                     const phx_mc_cad_model& model,
-                                     std::vector<FaceKernel>& kernels,
-                                     IntervalEvaluationWorkspace& workspace,
-                                     int64_t triangle_count, const int64_t* triangles,
-                                     const int32_t* face_rows, const double* uv,
-                                     int64_t chord_count, const int64_t* chord_use,
-                                     const int64_t* use_patch, const double* chord_uv,
-                                     const int64_t* edge_chord,
-                                     const std::vector<uint8_t>& face_refused,
-                                     std::vector<int32_t>& row_region) {
+std::vector<PoleRegion> pole_regions(
+    const CadGeometry& geometry, const phx_mc_cad_model& model, std::vector<FaceKernel>& kernels,
+    IntervalEvaluationWorkspace& workspace, int64_t triangle_count, const int64_t* triangles,
+    const int32_t* face_rows, const double* uv, int64_t chord_count, const int64_t* chord_use,
+    const int64_t* use_patch, const double* chord_uv, const int64_t* edge_chord,
+    const std::vector<uint8_t>& face_refused, std::vector<int32_t>& row_region) {
   const auto bits = [](double value) { return std::bit_cast<uint64_t>(value); };
   const auto at_pole = [&](const pole::SphereFrame& frame, double v, int sigma) {
     return bits(v) == bits(pole::pole_value(frame, sigma));
@@ -2990,9 +3034,10 @@ std::vector<PoleRegion> pole_regions(const CadGeometry& geometry,
     const auto face = static_cast<int32_t>(face64);
     const double pole_v = std::bit_cast<double>(v_bits);
     // One chart parameter per pole vertex.
-    const bool unique = (c == 0 || candidates[c - 1][0] != face64 || candidates[c - 1][1] != vertex) &&
-                        (c + 1 == candidates.size() || candidates[c + 1][0] != face64 ||
-                         candidates[c + 1][1] != vertex);
+    const bool unique =
+        (c == 0 || candidates[c - 1][0] != face64 || candidates[c - 1][1] != vertex) &&
+        (c + 1 == candidates.size() || candidates[c + 1][0] != face64 ||
+         candidates[c + 1][1] != vertex);
     if (!unique || face_refused[static_cast<std::size_t>(face)]) continue;
     auto& kernel = kernels[static_cast<std::size_t>(face)];
     if (!kernel.prepared) prepare_face_kernel(geometry, face, workspace, kernel);
@@ -3133,13 +3178,13 @@ std::vector<PoleRegion> pole_regions(const CadGeometry& geometry,
     const di::Interval gap = di::subtract(di::point(2.0 * di::kPiUpper), span);
     const auto norm = [](const di::Interval* e) {
       double m[3];
-      for (int i = 0; i < 3; ++i) m[i] = di::magnitude(e[i]);
+      for (int i = 0; i < 3; ++i)
+        m[i] = di::magnitude(e[i]);
       return phx::mc::geometry::norm_upper(m);
     };
-    const double scale =
-        di::multiply(di::point(di::magnitude(frame.r)),
-                     di::add(di::point(norm(frame.e1)), di::point(norm(frame.e2))))
-            .upper;
+    const double scale = di::multiply(di::point(di::magnitude(frame.r)),
+                                      di::add(di::point(norm(frame.e1)), di::point(norm(frame.e2))))
+                             .upper;
     region.gap = gap.upper > 0.0
                      ? di::multiply(di::point(scale),
                                     di::multiply(di::point(region.strip), di::point(gap.upper)))
@@ -3151,10 +3196,12 @@ std::vector<PoleRegion> pole_regions(const CadGeometry& geometry,
   // A row claimed by two regions (two poles' regions meet): both keep uv.
   std::vector<int32_t> claims(row_region.size(), 0);
   for (const PoleRegion& region : regions)
-    for (const int64_t row : region.rows) ++claims[static_cast<std::size_t>(row)];
+    for (const int64_t row : region.rows)
+      ++claims[static_cast<std::size_t>(row)];
   for (std::size_t r = 0; r < regions.size(); ++r) {
     bool shared = false;
-    for (const int64_t row : regions[r].rows) shared |= claims[static_cast<std::size_t>(row)] > 1;
+    for (const int64_t row : regions[r].rows)
+      shared |= claims[static_cast<std::size_t>(row)] > 1;
     if (shared) continue;
     for (const int64_t row : regions[r].rows)
       row_region[static_cast<std::size_t>(row)] = static_cast<int32_t>(r);
@@ -3170,10 +3217,10 @@ std::vector<PoleRegion> pole_regions(const CadGeometry& geometry,
 // lens over the strip's uv box and the angular gap, then each boundary
 // edge's seam lens charged to both adjacent rows (PoleRegion's contract).
 void pole_region_bounds(const CadGeometry& geometry, IntervalEvaluationWorkspace& workspace,
-                        const std::vector<PoleRegion>& regions, const std::vector<FaceKernel>& kernels,
-                        int64_t triangle_count, const int64_t* triangles,
-                        const int32_t* face_rows, const double* uv, const double* points,
-                        TraceNodes trace_nodes,
+                        const std::vector<PoleRegion>& regions,
+                        const std::vector<FaceKernel>& kernels, int64_t triangle_count,
+                        const int64_t* triangles, const int32_t* face_rows, const double* uv,
+                        const double* points, TraceNodes trace_nodes,
                         const std::vector<int32_t>& row_region, const LensIndex& lens,
                         double tolerance, int32_t max_depth, std::vector<double>& row_upper,
                         std::vector<int32_t>& row_status, std::vector<int32_t>& row_reason,
@@ -3210,8 +3257,8 @@ void pole_region_bounds(const CadGeometry& geometry, IntervalEvaluationWorkspace
     // with rho at a disk center on side sigma, falls on a sphere's north).
     const double pole_v = pole::pole_value(frame, region.sigma);
     const int toward = frame.flat ? region.sigma : -region.sigma;
-    const di::Interval far = di::add(di::point(pole_v),
-                                     di::multiply(di::point(toward), di::point(region.strip)));
+    const di::Interval far =
+        di::add(di::point(pole_v), di::multiply(di::point(toward), di::point(region.strip)));
     const double box[4] = {-std::numeric_limits<double>::max(), std::min(pole_v, far.lower),
                            std::numeric_limits<double>::max(), std::max(pole_v, far.upper)};
     const double fixed =
@@ -3259,7 +3306,8 @@ void pole_region_bounds(const CadGeometry& geometry, IntervalEvaluationWorkspace
     for (int64_t row = 0; row < triangle_count; ++row)
       if (face_rows[row] == region.face &&
           row_region[static_cast<std::size_t>(row)] != static_cast<int32_t>(r))
-        for (int j = 0; j < 3; ++j) outside.push_back({edge(row, j), row});
+        for (int j = 0; j < 3; ++j)
+          outside.push_back({edge(row, j), row});
     std::sort(inside.begin(), inside.end());
     std::sort(outside.begin(), outside.end());
     for (std::size_t e = 0; e < inside.size(); ++e) {
@@ -3274,8 +3322,8 @@ void pole_region_bounds(const CadGeometry& geometry, IntervalEvaluationWorkspace
       const auto nodes = trace_nodes.row(row);
       if (!seam_lens_bound(geometry, workspace, node, frame, region.sigma, uv + 6 * row + 2 * a,
                            uv + 6 * row + 2 * b, corners + 2 * a, corners + 2 * b,
-                           points + 3 * triangles[3 * row + a],
-                           points + 3 * triangles[3 * row + b], cap, nullptr,
+                           points + 3 * triangles[3 * row + a], points + 3 * triangles[3 * row + b],
+                           cap, nullptr,
                            {nodes.quadratic == nullptr ? nullptr : nodes.quadratic + 3 * a,
                             nodes.cubic == nullptr ? nullptr : nodes.cubic + 6 * a}))
         cap = std::numeric_limits<double>::infinity();
@@ -3320,12 +3368,11 @@ using ChartMidpoints = std::map<int64_t, std::array<ChartPoint, 6>>;
 
 ChartEdge chart_edge(const QuadraticPairingRequest& request, int64_t row, int slot) {
   const auto* tri = request.triangles + 3 * row;
-  return {std::min(tri[slot], tri[(slot + 1) % 3]),
-          std::max(tri[slot], tri[(slot + 1) % 3])};
+  return {std::min(tri[slot], tri[(slot + 1) % 3]), std::max(tri[slot], tri[(slot + 1) % 3])};
 }
 
-bool matching_interior_chart_edge(const QuadraticPairingRequest& request,
-                                  ChartEdgeUse first, ChartEdgeUse second) {
+bool matching_interior_chart_edge(const QuadraticPairingRequest& request, ChartEdgeUse first,
+                                  ChartEdgeUse second) {
   if (first.row == second.row || request.faces[first.row] != request.faces[second.row] ||
       request.pole_edges[first.row] >= 0 || request.pole_edges[second.row] >= 0 ||
       request.chords[3 * first.row + first.slot] != -1 ||
@@ -3342,9 +3389,8 @@ bool matching_interior_chart_edge(const QuadraticPairingRequest& request,
          std::equal(left + 2 * b, left + 2 * b + 2, right + 2 * c);
 }
 
-bool propose_chart_midpoint(const CadGeometry& geometry, int32_t surface,
-                            const double* node, EvaluationWorkspace& workspace,
-                            std::array<double, 2>& site) {
+bool propose_chart_midpoint(const CadGeometry& geometry, int32_t surface, const double* node,
+                            EvaluationWorkspace& workspace, std::array<double, 2>& site) {
   // The tangent least-squares step only proposes a binary64 chart point.
   // All map and distance decisions below use outward arithmetic instead.
   for (int iteration = 0; iteration < 3; ++iteration) {
@@ -3377,24 +3423,23 @@ std::array<ChartPoint, 6> original_chart_midpoints(const double* uv) {
       chart[corner][axis] = di::point(uv[2 * corner + axis]);
       // Unchanged edges have exact rational midpoints, not rounded
       // replacements. Thus even a trim edge retains its exact image.
-      chart[3 + corner][axis] = di::multiply(
-          di::point(0.5),
-          di::add(chart[corner][axis], di::point(uv[2 * ((corner + 1) % 3) + axis])));
+      chart[3 + corner][axis] =
+          di::multiply(di::point(0.5),
+                       di::add(chart[corner][axis], di::point(uv[2 * ((corner + 1) % 3) + axis])));
     }
   return chart;
 }
 
 ChartMidpoints prepare_chart_midpoints(const CadGeometry& geometry,
-                                      const QuadraticPairingRequest& request,
-                                      const std::vector<int32_t>& reasons) {
+                                       const QuadraticPairingRequest& request,
+                                       const std::vector<int32_t>& reasons) {
   struct EdgeUses {
     std::array<ChartEdgeUse, 2> pair;
     int count = 0;
   };
   std::map<ChartEdge, EdgeUses> uses;
   for (int64_t row = 0; row < request.count; ++row) {
-    if (reasons[row] != PHX_MC_FIDELITY_RESOLUTION || request.pole_edges[row] >= 0)
-      continue;
+    if (reasons[row] != PHX_MC_FIDELITY_RESOLUTION || request.pole_edges[row] >= 0) continue;
     for (int slot = 0; slot < 3; ++slot)
       uses.try_emplace(chart_edge(request, row, slot));
   }
@@ -3417,7 +3462,7 @@ ChartMidpoints prepare_chart_midpoints(const CadGeometry& geometry,
     const double* b = request.uv + 6 * first.row + 2 * ((first.slot + 1) % 3);
     std::array<double, 2> site{std::midpoint(a[0], b[0]), std::midpoint(a[1], b[1])};
     if (!propose_chart_midpoint(geometry, request.faces[first.row],
-                               request.nodes + 9 * first.row + 3 * first.slot, workspace, site))
+                                request.nodes + 9 * first.row + 3 * first.slot, workspace, site))
       continue;
     for (const ChartEdgeUse use : entry.pair) {
       auto it = result.find(use.row);
@@ -3439,34 +3484,34 @@ int certified_chart_orientation(const std::array<ChartPoint, 3>& chart) {
   return determinant.lower > 0.0 ? 1 : determinant.upper < 0.0 ? -1 : 0;
 }
 
-FidelityTriangleResult paired_chart_row(
-    const CadGeometry& geometry, FaceKernel& kernel, const QuadraticPairingRequest& request,
-    int64_t row, const std::array<ChartPoint, 6>& chart, const LensIndex& lens, double tolerance,
-    int32_t max_depth, int32_t split_budget, IntervalEvaluationWorkspace& workspace) {
+FidelityTriangleResult paired_chart_row(const CadGeometry& geometry, FaceKernel& kernel,
+                                        const QuadraticPairingRequest& request, int64_t row,
+                                        const std::array<ChartPoint, 6>& chart,
+                                        const LensIndex& lens, double tolerance, int32_t max_depth,
+                                        int32_t split_budget,
+                                        IntervalEvaluationWorkspace& workspace) {
   // The new shared sites cancel in the oriented chart chain. Unchanged
   // sides are subdivided at their exact midpoints, so the authored
   // boundary chain is unchanged. With all child signs preserved,
   // winding counts the same coverage once, without requiring a new fit.
   constexpr int children[4][3] = {{0, 3, 5}, {3, 1, 4}, {5, 4, 2}, {3, 4, 5}};
-  constexpr Vertex references[6] = {{{1, 0, 0}}, {{0, 1, 0}}, {{0, 0, 1}},
+  constexpr Vertex references[6] = {{{1, 0, 0}},   {{0, 1, 0}},   {{0, 0, 1}},
                                     {{.5, .5, 0}}, {{0, .5, .5}}, {{.5, 0, .5}}};
   FidelityTriangleResult result{0.0, PHX_MC_OK, PHX_MC_FIDELITY_CERTIFIED, 1};
   const int orientation = certified_chart_orientation({chart[0], chart[1], chart[2]});
   double vertices[9];
   for (int local = 0; local < 3; ++local)
-    std::copy_n(request.points + 3 * request.triangles[3 * row + local], 3,
-                vertices + 3 * local);
+    std::copy_n(request.points + 3 * request.triangles[3 * row + local], 3, vertices + 3 * local);
   const Trace trace(vertices, {request.nodes + 9 * row, nullptr}, false);
   for (const auto& child : children) {
     const PairedChart paired{{chart[child[0]], chart[child[1]], chart[child[2]]},
-                            {references[child[0]], references[child[1]], references[child[2]]}};
+                             {references[child[0]], references[child[1]], references[child[2]]}};
     if (orientation == 0 || certified_chart_orientation(paired.corners) != orientation)
       return {std::numeric_limits<double>::infinity(), PHX_MC_UNRESOLVED,
               PHX_MC_FIDELITY_RESOLUTION, 0};
-    const auto bound =
-        subdivided_bound(geometry, kernel, vertices, request.uv + 6 * row, nullptr,
-                         tolerance, max_depth - 1, false, &lens, request.faces[row],
-                         workspace, trace, &paired, split_budget - result.subdivisions);
+    const auto bound = subdivided_bound(
+        geometry, kernel, vertices, request.uv + 6 * row, nullptr, tolerance, max_depth - 1, false,
+        &lens, request.faces[row], workspace, trace, &paired, split_budget - result.subdivisions);
     if (bound.status != PHX_MC_OK) return bound;
     result.upper = std::max(result.upper, bound.upper);
     result.subdivisions += bound.subdivisions;
@@ -3474,12 +3519,13 @@ FidelityTriangleResult paired_chart_row(
   return result;
 }
 
-void refine_quadratic_correspondence(
-    const CadGeometry& geometry, const QuadraticPairingRequest& request,
-    std::vector<FaceKernel>& kernels, const LensIndex& lens, double tolerance,
-    int32_t max_depth, IntervalEvaluationWorkspace& workspace, std::vector<double>& upper,
-    std::vector<int32_t>& statuses, std::vector<int32_t>& reasons,
-    std::vector<int32_t>& splits) {
+void refine_quadratic_correspondence(const CadGeometry& geometry,
+                                     const QuadraticPairingRequest& request,
+                                     std::vector<FaceKernel>& kernels, const LensIndex& lens,
+                                     double tolerance, int32_t max_depth,
+                                     IntervalEvaluationWorkspace& workspace,
+                                     std::vector<double>& upper, std::vector<int32_t>& statuses,
+                                     std::vector<int32_t>& reasons, std::vector<int32_t>& splits) {
   if (max_depth == 0 || request.nodes == nullptr) return;
   const auto candidates = prepare_chart_midpoints(geometry, request, reasons);
   std::vector<std::pair<int64_t, FidelityTriangleResult>> accepted;
@@ -3491,9 +3537,8 @@ void refine_quadratic_correspondence(
     if (remaining <= 0) return;
     FaceKernel& kernel = kernels[request.faces[row]];
     if (!kernel.prepared) return;
-    const auto fitted =
-        paired_chart_row(geometry, kernel, request, row, chart, lens, tolerance,
-                         max_depth, remaining, workspace);
+    const auto fitted = paired_chart_row(geometry, kernel, request, row, chart, lens, tolerance,
+                                         max_depth, remaining, workspace);
     if (fitted.status != PHX_MC_OK) return;
     accepted.emplace_back(row, fitted);
   }
@@ -3506,12 +3551,11 @@ void refine_quadratic_correspondence(
   }
 }
 
-
 }  // namespace
 
 FidelityTriangleResult fidelity_triangle(const CadGeometry& geometry, int32_t face,
-                                         const double* vertices, const double* uv,
-                                         double tolerance, int32_t max_depth,
+                                         const double* vertices, const double* uv, double tolerance,
+                                         int32_t max_depth,
                                          IntervalEvaluationWorkspace& workspace) {
   FidelityTriangleResult result{std::numeric_limits<double>::infinity(), PHX_MC_UNRESOLVED,
                                 PHX_MC_FIDELITY_INTERVAL_REFUSAL, 0};
@@ -3521,7 +3565,10 @@ FidelityTriangleResult fidelity_triangle(const CadGeometry& geometry, int32_t fa
     return result;
   }
   const phx::mc::GradualNearestScope mode;
-  if (!mode.established()) { result.status = PHX_MC_INTERNAL_ERROR; return result; }
+  if (!mode.established()) {
+    result.status = PHX_MC_INTERNAL_ERROR;
+    return result;
+  }
   FaceKernel kernel;
   prepare_face_kernel(geometry, face, workspace, kernel);
   return subdivided_bound(geometry, kernel, vertices, uv, nullptr, tolerance, max_depth, false,
@@ -3542,7 +3589,10 @@ FidelityTriangleResult fidelity_pole_triangle(const CadGeometry& geometry, int32
     return result;
   }
   const phx::mc::GradualNearestScope mode;
-  if (!mode.established()) { result.status = PHX_MC_INTERNAL_ERROR; return result; }
+  if (!mode.established()) {
+    result.status = PHX_MC_INTERNAL_ERROR;
+    return result;
+  }
   AnchoredTrigonometry trig;
   pole::SphereFrame frame;
   double xy[6];
@@ -3574,8 +3624,8 @@ int32_t fidelity_pole_image(const CadGeometry& geometry, int32_t face,
 int32_t fidelity_seam_lens(const CadGeometry& geometry, int32_t face,
                            IntervalEvaluationWorkspace& workspace, int32_t pole_side,
                            const double* uv_a, const double* uv_b, const double* c_a,
-                           const double* c_b, const double* x_a, const double* x_b,
-                           double* out, const double* midpoint_node) {
+                           const double* c_b, const double* x_a, const double* x_b, double* out,
+                           const double* midpoint_node) {
   if (face < 0 || face >= geometry.surface_count() || (pole_side != 1 && pole_side != -1))
     return PHX_MC_INVALID_ARGUMENT;
   const phx::mc::GradualNearestScope mode;
@@ -3644,8 +3694,7 @@ int32_t fidelity_closed_jets(const CadGeometry& geometry, int32_t face,
 int32_t fidelity_trim_lens(const CadGeometry& geometry, int32_t face, int64_t use,
                            const double* chord_uv, const double* parameters,
                            IntervalEvaluationWorkspace& workspace, double* cap, double* padded) {
-  if (face < 0 || face >= geometry.surface_count() || use < 0 ||
-      use >= geometry.model().use_count)
+  if (face < 0 || face >= geometry.surface_count() || use < 0 || use >= geometry.model().use_count)
     return PHX_MC_INVALID_ARGUMENT;
   const phx::mc::GradualNearestScope mode;
   if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -3685,19 +3734,17 @@ int32_t fidelity_net_hessian(const CadGeometry& geometry, int32_t face,
 }  // namespace phx::mc::cad
 
 extern "C" int32_t phx_mc_verify_cad_trace_fidelity(
-    const phx_mc_cad_model* model, int64_t coefficient_count,
-    const double* coefficient_lower, const double* coefficient_upper,
-    int64_t point_count, const double* points, int64_t triangle_count,
-    const int64_t* triangles, const int32_t* face_rows, const double* uv,
+    const phx_mc_cad_model* model, int64_t coefficient_count, const double* coefficient_lower,
+    const double* coefficient_upper, int64_t point_count, const double* points,
+    int64_t triangle_count, const int64_t* triangles, const int32_t* face_rows, const double* uv,
     int64_t mesh_triangle_count, const int64_t* mesh_triangles, const int64_t* chart_to_mesh,
-    int64_t use_count, const int64_t* use_patch, const double* use_range,
-    int64_t loop_count, int64_t chord_count, const int64_t* chord_use,
-    const int64_t* chord_loop, const double* chord_uv, const double* chord_range,
-    const int64_t* edge_chord, double tolerance, int32_t max_depth,
-    int64_t output_capacity, double* upper, int32_t* item_status, int32_t* reasons,
-    int32_t* subdivisions, double* maximum_upper, int64_t evidence_capacity,
-    phx_mc_fidelity_finding* evidence, int64_t* evidence_count,
-    const double* triangle_edge_nodes, const double* triangle_cubic_nodes) {
+    int64_t use_count, const int64_t* use_patch, const double* use_range, int64_t loop_count,
+    int64_t chord_count, const int64_t* chord_use, const int64_t* chord_loop,
+    const double* chord_uv, const double* chord_range, const int64_t* edge_chord, double tolerance,
+    int32_t max_depth, int64_t output_capacity, double* upper, int32_t* item_status,
+    int32_t* reasons, int32_t* subdivisions, double* maximum_upper, int64_t evidence_capacity,
+    phx_mc_fidelity_finding* evidence, int64_t* evidence_count, const double* triangle_edge_nodes,
+    const double* triangle_cubic_nodes) {
   return phx::mc::guarded([&]() -> int32_t {
     if (model == nullptr || !phx::mc::addressable(point_count, 3, sizeof(double)) ||
         !phx::mc::addressable(triangle_count, 6, sizeof(double)) ||
@@ -3709,16 +3756,15 @@ extern "C" int32_t phx_mc_verify_cad_trace_fidelity(
         !phx::mc::addressable(use_count, 2, sizeof(double)) ||
         !phx::mc::addressable(chord_count, 4, sizeof(double)) || loop_count < 0 ||
         coefficient_count < 0 || output_capacity < 0 || evidence_capacity < 0 ||
-        maximum_upper == nullptr || evidence_count == nullptr ||
-        !std::isfinite(tolerance) || tolerance < 0 || max_depth < 0 || max_depth > 24)
+        maximum_upper == nullptr || evidence_count == nullptr || !std::isfinite(tolerance) ||
+        tolerance < 0 || max_depth < 0 || max_depth > 24)
       return PHX_MC_INVALID_ARGUMENT;
     if (output_capacity < triangle_count) return PHX_MC_CAPACITY_EXCEEDED;
     if ((point_count && !points) ||
         (coefficient_count && (!coefficient_lower || !coefficient_upper)) ||
         (use_count && (!use_patch || !use_range)) ||
         (chord_count && (!chord_use || !chord_loop || !chord_uv || !chord_range)) ||
-        (mesh_triangle_count && !mesh_triangles) ||
-        (evidence_capacity && !evidence) ||
+        (mesh_triangle_count && !mesh_triangles) || (evidence_capacity && !evidence) ||
         (triangle_count && (!triangles || !face_rows || !uv || !edge_chord || !chart_to_mesh ||
                             !upper || !item_status || !reasons || !subdivisions)))
       return PHX_MC_INVALID_ARGUMENT;
@@ -3732,10 +3778,9 @@ extern "C" int32_t phx_mc_verify_cad_trace_fidelity(
           use_range[2 * i] == use_range[2 * i + 1])
         return PHX_MC_INVALID_ARGUMENT;
     for (int64_t i = 0; i < chord_count; ++i) {
-      if (chord_use[i] < 0 || chord_use[i] >= use_count ||
-          chord_loop[i] < 0 || chord_loop[i] >= loop_count ||
-          !std::isfinite(chord_range[2 * i]) || !std::isfinite(chord_range[2 * i + 1]) ||
-          chord_range[2 * i] == chord_range[2 * i + 1])
+      if (chord_use[i] < 0 || chord_use[i] >= use_count || chord_loop[i] < 0 ||
+          chord_loop[i] >= loop_count || !std::isfinite(chord_range[2 * i]) ||
+          !std::isfinite(chord_range[2 * i + 1]) || chord_range[2 * i] == chord_range[2 * i + 1])
         return PHX_MC_INVALID_ARGUMENT;
       for (int j = 0; j < 4; ++j)
         if (!std::isfinite(chord_uv[4 * i + j])) return PHX_MC_NONFINITE_INPUT;
@@ -3749,15 +3794,13 @@ extern "C" int32_t phx_mc_verify_cad_trace_fidelity(
     for (int64_t i = 0; i < point_count * 3; ++i)
       if (!std::isfinite(points[i])) return PHX_MC_NONFINITE_INPUT;
     for (int64_t i = 0; i < mesh_triangle_count * 3; ++i)
-      if (mesh_triangles[i] < 0 || mesh_triangles[i] >= point_count)
-        return PHX_MC_INVALID_ARGUMENT;
+      if (mesh_triangles[i] < 0 || mesh_triangles[i] >= point_count) return PHX_MC_INVALID_ARGUMENT;
     for (int64_t i = 0; i < triangle_count; ++i) {
-      if (face_rows[i] < 0 || face_rows[i] >= model->surface_count)
-        return PHX_MC_INVALID_ARGUMENT;
+      if (face_rows[i] < 0 || face_rows[i] >= model->surface_count) return PHX_MC_INVALID_ARGUMENT;
       for (int j = 0; j < 3; ++j) {
         const int64_t chord = edge_chord[3 * i + j];
-        if (triangles[3 * i + j] < 0 || triangles[3 * i + j] >= point_count ||
-            chord < -1 || chord >= chord_count)
+        if (triangles[3 * i + j] < 0 || triangles[3 * i + j] >= point_count || chord < -1 ||
+            chord >= chord_count)
           return PHX_MC_INVALID_ARGUMENT;
       }
       for (int j = 0; j < 6; ++j)
@@ -3819,18 +3862,18 @@ extern "C" int32_t phx_mc_verify_cad_trace_fidelity(
     }
     const phx::mc::cad::TraceNodes trace_nodes{triangle_edge_nodes, triangle_cubic_nodes};
     const bool curved = triangle_edge_nodes != nullptr || triangle_cubic_nodes != nullptr;
-    auto findings = phx::mc::cad::association_findings(
-        triangle_count, face_rows, uv, chord_count, chord_use, use_patch, chord_uv, edge_chord,
-        curved ? triangles : nullptr);
+    auto findings = phx::mc::cad::association_findings(triangle_count, face_rows, uv, chord_count,
+                                                       chord_use, use_patch, chord_uv, edge_chord,
+                                                       curved ? triangles : nullptr);
     std::vector<int32_t> pole_edges(static_cast<std::size_t>(triangle_count), -1);
-    phx::mc::cad::chart_mesh_findings(*model, triangle_count, triangles,
-                                     mesh_triangle_count, mesh_triangles, chart_to_mesh,
-                                     edge_chord, chord_use, pole_edges, findings);
+    phx::mc::cad::chart_mesh_findings(*model, triangle_count, triangles, mesh_triangle_count,
+                                      mesh_triangles, chart_to_mesh, edge_chord, chord_use,
+                                      pole_edges, findings);
     if (curved && findings.empty())
       phx::mc::cad::trace_findings(triangle_count, triangles, points, trace_nodes, findings);
     if (curved && findings.empty())
-      phx::mc::cad::coedge_gauge_findings(
-          *model, triangle_count, triangles, edge_chord, chord_use, chord_range, findings);
+      phx::mc::cad::coedge_gauge_findings(*model, triangle_count, triangles, edge_chord, chord_use,
+                                          chord_range, findings);
     *evidence_count = static_cast<int64_t>(findings.size());
     if (*evidence_count > evidence_capacity) return PHX_MC_CAPACITY_EXCEEDED;
     if (!findings.empty()) {
@@ -3860,8 +3903,8 @@ extern "C" int32_t phx_mc_verify_cad_trace_fidelity(
     // Every chord's lens caps once, kLensPieces pieces along the chord
     // (trim_lens_bound), then the per-leaf charges of phx::mc::cad::LensIndex.
     constexpr int kLensPieces = 8;
-    std::vector<phx::mc::cad::LensIndex::Chord> lens_pieces(
-        static_cast<std::size_t>(chord_count) * kLensPieces);
+    std::vector<phx::mc::cad::LensIndex::Chord> lens_pieces(static_cast<std::size_t>(chord_count) *
+                                                            kLensPieces);
     std::vector<double> chord_cap(static_cast<std::size_t>(chord_count), 0.0);
     std::vector<uint8_t> face_refused(static_cast<std::size_t>(model->surface_count), 0);
     for (int64_t chord = 0; chord < chord_count; ++chord) {
@@ -3887,8 +3930,8 @@ extern "C" int32_t phx_mc_verify_cad_trace_fidelity(
     // rows are bounded after the uv rows, whose seam neighbors they charge.
     std::vector<int32_t> row_region(static_cast<std::size_t>(triangle_count), -1);
     const auto regions = phx::mc::cad::pole_regions(
-        geometry, *model, kernels, workspace, triangle_count, triangles, face_rows, uv,
-        chord_count, chord_use, use_patch, chord_uv, edge_chord, face_refused, row_region);
+        geometry, *model, kernels, workspace, triangle_count, triangles, face_rows, uv, chord_count,
+        chord_use, use_patch, chord_uv, edge_chord, face_refused, row_region);
     for (int64_t i = 0; i < triangle_count; ++i) {
       const auto row = static_cast<std::size_t>(i);
       if (row_region[row] >= 0) continue;
@@ -3918,7 +3961,8 @@ extern "C" int32_t phx_mc_verify_cad_trace_fidelity(
       // toward the sampled maximum.
       const int pole_edge = pole_edges[static_cast<std::size_t>(i)];
       auto& kernel = kernels[static_cast<std::size_t>(face_rows[i])];
-      if (!kernel.prepared) phx::mc::cad::prepare_face_kernel(geometry, face_rows[i], workspace, kernel);
+      if (!kernel.prepared)
+        phx::mc::cad::prepare_face_kernel(geometry, face_rows[i], workspace, kernel);
       double corner_error[3];
       bool corners_known = true;
       for (int j = 0; j < 3 && corners_known; ++j) {
@@ -3939,27 +3983,27 @@ extern "C" int32_t phx_mc_verify_cad_trace_fidelity(
       }
       const phx::mc::cad::Trace trace(vertices, trace_nodes.row(i), pole_edge >= 0);
       const auto result = phx::mc::cad::subdivided_bound(
-          geometry, kernel, vertices, uv + 6 * i, corners_known ? corner_error : nullptr,
-          tolerance, max_depth, pole_edge >= 0, &lens_index, face_rows[i], workspace, trace);
-      if (result.status != PHX_MC_OK && result.status != PHX_MC_UNRESOLVED)
-        return result.status;
+          geometry, kernel, vertices, uv + 6 * i, corners_known ? corner_error : nullptr, tolerance,
+          max_depth, pole_edge >= 0, &lens_index, face_rows[i], workspace, trace);
+      if (result.status != PHX_MC_OK && result.status != PHX_MC_UNRESOLVED) return result.status;
       row_upper[row] = result.upper;
       row_status[row] = result.status;
       row_reason[row] = result.reason;
       row_splits[row] = result.subdivisions;
     }
     phx::mc::cad::pole_region_bounds(geometry, workspace, regions, kernels, triangle_count,
-                                     triangles, face_rows, uv, points, trace_nodes,
-                                     row_region, lens_index, tolerance, max_depth,
-                                     row_upper, row_status, row_reason, row_splits);
+                                     triangles, face_rows, uv, points, trace_nodes, row_region,
+                                     lens_index, tolerance, max_depth, row_upper, row_status,
+                                     row_reason, row_splits);
     // A pole chart can separately charge its neighboring ordinary rows.
     // Its seam proof is not part of this correspondence refinement.
     if (regions.empty())
       phx::mc::cad::refine_quadratic_correspondence(
-          geometry, {triangle_count, triangles, face_rows, uv, edge_chord, points,
-                     triangle_edge_nodes, pole_edges},
-          kernels, lens_index, tolerance, max_depth, workspace, row_upper,
-          row_status, row_reason, row_splits);
+          geometry,
+          {triangle_count, triangles, face_rows, uv, edge_chord, points, triangle_edge_nodes,
+           pole_edges},
+          kernels, lens_index, tolerance, max_depth, workspace, row_upper, row_status, row_reason,
+          row_splits);
     int32_t aggregate = PHX_MC_OK;
     double maximum = 0.0;
     for (int64_t i = 0; i < triangle_count; ++i) {

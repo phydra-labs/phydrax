@@ -45,8 +45,7 @@ struct DerivativeWeights {
       const auto gradient = [c](int i) { return i == 0 ? -1 : (i == c + 1 ? 1 : 0); };
       for (int p = 0; p < 4; ++p) {
         for (int i = 0; i < 4; ++i)
-          values[(c * 4 + p) * 10 + i] =
-              gradient(i) * (4 * linear[i][p] - (p == 0 ? 1 : 0));
+          values[(c * 4 + p) * 10 + i] = gradient(i) * (4 * linear[i][p] - (p == 0 ? 1 : 0));
         for (int e = 0; e < 6; ++e) {
           const int i = kEdgeCorners[e][0], j = kEdgeCorners[e][1];
           values[(c * 4 + p) * 10 + 4 + e] =
@@ -75,13 +74,14 @@ template <std::size_t N>
 std::array<double, N> third_point(const std::array<double, N>& a,
                                   const std::array<double, N>& b) noexcept {
   std::array<double, N> p;
-  for (std::size_t i = 0; i < N; ++i) p[i] = std::lerp(a[i], b[i], 1.0 / 3.0);
+  for (std::size_t i = 0; i < N; ++i)
+    p[i] = std::lerp(a[i], b[i], 1.0 / 3.0);
   return p;
 }
 
 template <std::size_t N>
 std::array<double, N> centroid(const std::array<double, N>& a, const std::array<double, N>& b,
-                              const std::array<double, N>& c) noexcept {
+                               const std::array<double, N>& c) noexcept {
   std::array<double, N> p;
   // A constant chart coordinate stays exact, even on a domain boundary.
   for (std::size_t i = 0; i < N; ++i)
@@ -98,8 +98,8 @@ using ChartPoint = std::array<double, 2>;
 
 template <std::size_t N>
 ChartPoint sphere_site(const std::array<ChartPoint, N>& corners,
-                      const std::array<double, N>& weights, ChartPoint linear,
-                      const double* domain) {
+                       const std::array<double, N>& weights, ChartPoint linear,
+                       const double* domain) {
   constexpr double half_pi = std::numbers::pi / 2.0;
   constexpr double period = 2.0 * std::numbers::pi;
   Point direction{};
@@ -116,8 +116,10 @@ ChartPoint sphere_site(const std::array<ChartPoint, N>& corners,
   // rather than assigning it an arbitrary longitude or latitude.
   if (!(std::hypot(equator, direction[2]) > 32.0 * std::numeric_limits<double>::epsilon()))
     return linear;
-  const double u = equator == 0.0 ? linear[0]
-      : linear[0] + std::remainder(std::atan2(direction[1], direction[0]) - linear[0], period);
+  const double u =
+      equator == 0.0
+          ? linear[0]
+          : linear[0] + std::remainder(std::atan2(direction[1], direction[0]) - linear[0], period);
   const double v = std::atan2(direction[2], equator);
   if (domain && !(u >= domain[0] && u <= domain[1] && v >= domain[2] && v <= domain[3]))
     return linear;
@@ -129,7 +131,8 @@ enum class EdgeClaim { skip, lift, conflict };
 class CurvingSource {
  public:
   CurvingSource(const cad::CadGeometry& geometry, const CadQuadraticInput& input)
-      : geometry_(geometry), input_(input),
+      : geometry_(geometry),
+        input_(input),
         spherical_(static_cast<std::size_t>(geometry.surface_count()), 0) {
     for (int32_t face = 0; face < geometry.surface_count(); ++face) {
       SphereChart chart;
@@ -139,7 +142,7 @@ class CurvingSource {
 
   template <std::size_t N>
   ChartPoint chart_site(int32_t face, const std::array<ChartPoint, N>& corners,
-                       const std::array<double, N>& weights, ChartPoint linear) const {
+                        const std::array<double, N>& weights, ChartPoint linear) const {
     if (face < 0 || !spherical_[static_cast<std::size_t>(face)]) return linear;
     const double* domains = geometry_.model().surface_parameter_domains;
     // The parametric sphere is a linear image of its unit directions even
@@ -209,8 +212,8 @@ class CurvingSource {
       const int32_t* cell = input_.tetrahedra + 4 * t;
       for (int e = 0; e < 6; ++e) {
         const int32_t a = cell[kEdgeCorners[e][0]], b = cell[kEdgeCorners[e][1]];
-        const auto key = (static_cast<uint64_t>(std::min(a, b)) << bits) |
-                         static_cast<uint64_t>(std::max(a, b));
+        const auto key =
+            (static_cast<uint64_t>(std::min(a, b)) << bits) | static_cast<uint64_t>(std::max(a, b));
         const auto slot = static_cast<uint64_t>(6 * t + e);
         slots.push_back({key, std::bit_cast<int32_t>(static_cast<uint32_t>(slot)),
                          static_cast<uint32_t>(slot >> 32)});
@@ -221,8 +224,8 @@ class CurvingSource {
       const Edge edge{static_cast<int32_t>(entry.key >> bits),
                       static_cast<int32_t>(entry.key & mask)};
       if (edges.empty() || edges.back() != edge) edges.push_back(edge);
-      const uint64_t slot = (static_cast<uint64_t>(entry.round) << 32) |
-                            static_cast<uint32_t>(entry.index);
+      const uint64_t slot =
+          (static_cast<uint64_t>(entry.round) << 32) | static_cast<uint32_t>(entry.index);
       route(slot, static_cast<int64_t>(edges.size()) - 1);
     }
   }
@@ -261,20 +264,20 @@ class CurvingSource {
       std::vector<int32_t> statuses(curve_jobs.size(), PHX_MC_OK);
       const std::size_t chunk_sz =
           std::max<std::size_t>(16, curve_jobs.size() / (curve_workers * 4u + 1u));
-      const int32_t pst = parallel_for(
-          curve_jobs.size(), ParallelRequest{chunk_sz, curve_workers},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-            const GradualNearestScope mode;
-            if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-            cad::EvaluationWorkspace workspace;
-            for (std::size_t idx = begin; idx < end; ++idx) {
-              const CurveLiftJob& job = curve_jobs[idx];
-              statuses[idx] = lift_edge<Order>(job.carrier, std::array{job.ta}, std::array{job.tb},
-                                               job.reverse, nodes.data() + stride * job.edge,
-                                               workspace);
-            }
-            return PHX_MC_OK;
-          });
+      const int32_t pst =
+          parallel_for(curve_jobs.size(), ParallelRequest{chunk_sz, curve_workers},
+                       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                         const GradualNearestScope mode;
+                         if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                         cad::EvaluationWorkspace workspace;
+                         for (std::size_t idx = begin; idx < end; ++idx) {
+                           const CurveLiftJob& job = curve_jobs[idx];
+                           statuses[idx] = lift_edge<Order>(
+                               job.carrier, std::array{job.ta}, std::array{job.tb}, job.reverse,
+                               nodes.data() + stride * job.edge, workspace);
+                         }
+                         return PHX_MC_OK;
+                       });
       if (pst != PHX_MC_OK) return pst;
       for (const int32_t st : statuses) {
         if (st != PHX_MC_OK) return st;
@@ -328,20 +331,20 @@ class CurvingSource {
       std::vector<int32_t> statuses(surf_jobs.size(), PHX_MC_OK);
       const std::size_t chunk_sz =
           std::max<std::size_t>(16, surf_jobs.size() / (surf_workers * 4u + 1u));
-      const int32_t pst = parallel_for(
-          surf_jobs.size(), ParallelRequest{chunk_sz, surf_workers},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-            const GradualNearestScope mode;
-            if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-            cad::EvaluationWorkspace workspace;
-            for (std::size_t idx = begin; idx < end; ++idx) {
-              const SurfLiftJob& job = surf_jobs[idx];
-              statuses[idx] =
-                  lift_edge<Order>(job.carrier, job.p, job.q, job.reverse,
-                                   nodes.data() + stride * job.edge, workspace, job.face);
-            }
-            return PHX_MC_OK;
-          });
+      const int32_t pst =
+          parallel_for(surf_jobs.size(), ParallelRequest{chunk_sz, surf_workers},
+                       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                         const GradualNearestScope mode;
+                         if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                         cad::EvaluationWorkspace workspace;
+                         for (std::size_t idx = begin; idx < end; ++idx) {
+                           const SurfLiftJob& job = surf_jobs[idx];
+                           statuses[idx] = lift_edge<Order>(job.carrier, job.p, job.q, job.reverse,
+                                                            nodes.data() + stride * job.edge,
+                                                            workspace, job.face);
+                         }
+                         return PHX_MC_OK;
+                       });
       if (pst != PHX_MC_OK) return pst;
       for (const int32_t st : statuses) {
         if (st != PHX_MC_OK) return st;
@@ -371,8 +374,7 @@ class CurvingSource {
                              const std::array<int32_t, 3>& sorted_verts,
                              std::array<ChartPoint, 3> corners) const {
     constexpr double third = 1.0 / 3.0;
-    int pa[3] = {pole_axis(poles, patch, sorted_verts[0]),
-                 pole_axis(poles, patch, sorted_verts[1]),
+    int pa[3] = {pole_axis(poles, patch, sorted_verts[0]), pole_axis(poles, patch, sorted_verts[1]),
                  pole_axis(poles, patch, sorted_verts[2])};
     int pole_count = 0;
     for (int m = 0; m < 3; ++m)
@@ -381,9 +383,12 @@ class CurvingSource {
     if (pole_count == 1) {
       int p = -1, a = -1, b = -1;
       for (int m = 0; m < 3; ++m) {
-        if (pa[m] >= 0) p = m;
-        else if (a < 0) a = m;
-        else b = m;
+        if (pa[m] >= 0)
+          p = m;
+        else if (a < 0)
+          a = m;
+        else
+          b = m;
       }
       const int axis = pa[p];
       const double mid = std::midpoint(corners[a][axis], corners[b][axis]);
@@ -400,8 +405,10 @@ class CurvingSource {
         for (int m = 0; m < 3; ++m) {
           if (pa[m] >= 0) {
             corners[m][pa[m]] = corners[np][pa[m]];
-            if (shared_axis < 0) shared_axis = pa[m];
-            else if (shared_axis != pa[m]) same_axis = false;
+            if (shared_axis < 0)
+              shared_axis = pa[m];
+            else if (shared_axis != pa[m])
+              same_axis = false;
           }
         }
         linear = centroid(corners[0], corners[1], corners[2]);
@@ -420,7 +427,8 @@ class CurvingSource {
 
   std::array<double, 2> lifted_curve_parameters(int64_t row, int32_t curve) const {
     const phx_mc_cad_model& model = geometry_.model();
-    double ta = input_.curve_edge_parameters[2 * row], tb = input_.curve_edge_parameters[2 * row + 1];
+    double ta = input_.curve_edge_parameters[2 * row],
+           tb = input_.curve_edge_parameters[2 * row + 1];
     const int64_t offset = 2 * static_cast<int64_t>(curve);
     const double first = model.curve_ranges[offset], last = model.curve_ranges[offset + 1];
     const double period = std::abs(last - first);
@@ -437,7 +445,8 @@ class CurvingSource {
                     int32_t face = -1) const {
     if constexpr (Order == 2) {
       std::array<double, N> middle;
-      for (std::size_t i = 0; i < N; ++i) middle[i] = 0.5 * (a[i] + b[i]);
+      for (std::size_t i = 0; i < N; ++i)
+        middle[i] = 0.5 * (a[i] + b[i]);
       if constexpr (N == 2) middle = chart_site(face, std::array{a, b}, {0.5, 0.5}, middle);
       Point xyz;
       if (!geometry_.jets(carrier, middle.data(), 0, xyz.data(), workspace))
@@ -469,7 +478,8 @@ class CurvingSource {
     const phx_mc_cad_model& model = geometry_.model();
     cad::EvaluationWorkspace workspace;
     for (int64_t loop = 0; loop < model.loop_count; ++loop) {
-      for (int64_t use = model.loop_use_offsets[loop]; use < model.loop_use_offsets[loop + 1]; ++use) {
+      for (int64_t use = model.loop_use_offsets[loop]; use < model.loop_use_offsets[loop + 1];
+           ++use) {
         if (model.use_kinds[use] != 1) continue;
         const double t = model.use_ranges[2 * use];
         double jet[4];
@@ -508,7 +518,8 @@ class QuadraticCurving {
     const int32_t prepared = prepare(source);
     if (prepared != PHX_MC_OK) return prepared;
     if (input_.sampled_minimum_scaled_jacobian == 0.0 &&
-        input_.sampled_minimum_determinant_ratio == 0.0) return repair(true);
+        input_.sampled_minimum_determinant_ratio == 0.0)
+      return repair(true);
     const int32_t sampled = polish_shape();
     if (sampled != PHX_MC_OK && sampled != PHX_MC_UNRESOLVED) return sampled;
     const int32_t validity = repair(false);
@@ -538,8 +549,7 @@ class QuadraticCurving {
     std::vector<std::int64_t> touched;
     return polish_cad_quadratic_shape(
         input_, input_.length_scale, input_.sampled_minimum_scaled_jacobian,
-        input_.sampled_minimum_determinant_ratio, result_, touched,
-        result_.unmet_sampled_shape);
+        input_.sampled_minimum_determinant_ratio, result_, touched, result_.unmet_sampled_shape);
   }
 
   void prepare_incidence() {
@@ -547,8 +557,10 @@ class QuadraticCurving {
     const std::size_t edges = result_.edges.size();
     cell_offsets_.assign(edges + 1, 0);
     for (const auto& row : result_.cell_edges)
-      for (int64_t e : row) ++cell_offsets_[static_cast<std::size_t>(e) + 1];
-    for (std::size_t e = 0; e < edges; ++e) cell_offsets_[e + 1] += cell_offsets_[e];
+      for (int64_t e : row)
+        ++cell_offsets_[static_cast<std::size_t>(e) + 1];
+    for (std::size_t e = 0; e < edges; ++e)
+      cell_offsets_[e + 1] += cell_offsets_[e];
     edge_cells_.resize(static_cast<std::size_t>(cell_offsets_[edges]));
     std::vector<int64_t> cursor(cell_offsets_.begin(), cell_offsets_.end() - 1);
     for (std::size_t t = 0; t < result_.cell_edges.size(); ++t)
@@ -575,9 +587,12 @@ class QuadraticCurving {
         });
     if (status != PHX_MC_OK) return status;
     for (std::size_t e = 0; e < edges; ++e) {
-      if (result_.edge_kinds[e] == PHX_MC_CAD_EDGE_CURVE) ++result_.stats.curve_edges;
-      else if (result_.edge_kinds[e] == PHX_MC_CAD_EDGE_SURFACE) ++result_.stats.surface_edges;
-      else ++result_.stats.interior_edges;
+      if (result_.edge_kinds[e] == PHX_MC_CAD_EDGE_CURVE)
+        ++result_.stats.curve_edges;
+      else if (result_.edge_kinds[e] == PHX_MC_CAD_EDGE_SURFACE)
+        ++result_.stats.surface_edges;
+      else
+        ++result_.stats.interior_edges;
     }
     return PHX_MC_OK;
   }
@@ -586,25 +601,28 @@ class QuadraticCurving {
     const int32_t* cell = input_.tetrahedra + 4 * id;
     for (int i = 0; i < 4; ++i) {
       const double* point = input_.points + 3 * static_cast<int64_t>(cell[i]);
-      for (int c = 0; c < 3; ++c) row[3 * i + c] = point[c];
+      for (int c = 0; c < 3; ++c)
+        row[3 * i + c] = point[c];
     }
     const auto& edges = result_.cell_edges[id];
     for (int e = 0; e < 6; ++e)
-      for (int c = 0; c < 3; ++c) row[12 + 3 * e + c] = result_.nodes[edges[e]][c];
+      for (int c = 0; c < 3; ++c)
+        row[12 + 3 * e + c] = result_.nodes[edges[e]][c];
   }
 
   int32_t decide_packed(std::size_t count, int32_t* decisions) const {
     static const DerivativeWeights weights;
-    return phx_mc_quadratic_tetrahedron_validity(
-        static_cast<int64_t>(count), buffer_.data(), weights.values.data(),
-        input_.relative_floor, decisions, nullptr, nullptr);
+    return phx_mc_quadratic_tetrahedron_validity(static_cast<int64_t>(count), buffer_.data(),
+                                                 weights.values.data(), input_.relative_floor,
+                                                 decisions, nullptr, nullptr);
   }
 
   int32_t decide_all() {
     const GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     if (!(input_.relative_floor >= 0.0 && input_.relative_floor < 1.0) ||
-        !addressable(input_.tetrahedron_count, 30, sizeof(double))) return PHX_MC_INVALID_ARGUMENT;
+        !addressable(input_.tetrahedron_count, 30, sizeof(double)))
+      return PHX_MC_INVALID_ARGUMENT;
     // CurvingSource already validated the affine points. Check each shared
     // midpoint once before presenting rows to the rigorous native screen.
     for (const Point& node : result_.nodes)
@@ -664,7 +682,8 @@ class QuadraticCurving {
   }
 
   bool valid(int64_t cell) const {
-    return result_.cell_decisions[static_cast<std::size_t>(cell)] == PHX_MC_QUADRATIC_VALIDITY_VALID;
+    return result_.cell_decisions[static_cast<std::size_t>(cell)] ==
+           PHX_MC_QUADRATIC_VALIDITY_VALID;
   }
 
   // Ascending unique cells incident to `edges`.
@@ -684,7 +703,8 @@ class QuadraticCurving {
   int32_t harmonic_pass(const std::vector<int64_t>& failing) {
     std::vector<int64_t> failing_edges;
     for (int64_t cell : failing)
-      for (int64_t e : result_.cell_edges[static_cast<std::size_t>(cell)]) failing_edges.push_back(e);
+      for (int64_t e : result_.cell_edges[static_cast<std::size_t>(cell)])
+        failing_edges.push_back(e);
     std::vector<int64_t> moved;
     for (int64_t cell : incident_cells(failing_edges))
       for (int64_t e : result_.cell_edges[static_cast<std::size_t>(cell)])
@@ -705,12 +725,14 @@ class QuadraticCurving {
         for (int64_t other : result_.cell_edges[static_cast<std::size_t>(edge_cells_[i])]) {
           if (other == e) continue;
           const Point d = displacement(other);
-          for (int c = 0; c < 3; ++c) sum[c] += d[c];
+          for (int c = 0; c < 3; ++c)
+            sum[c] += d[c];
           ++count;
         }
       }
       const Point middle = chord_midpoint(input_.points, result_.edges[e][0], result_.edges[e][1]);
-      for (int c = 0; c < 3; ++c) updated[k][c] = middle[c] + sum[c] / static_cast<double>(count);
+      for (int c = 0; c < 3; ++c)
+        updated[k][c] = middle[c] + sum[c] / static_cast<double>(count);
     }
     std::vector<int64_t> changed;
     for (std::size_t k = 0; k < moved.size(); ++k) {
@@ -747,7 +769,8 @@ class QuadraticCurving {
       prepare_incidence();
       status = harmonic_pass(failing);
       if (status != PHX_MC_OK) return status;
-      for (int64_t t : failing) result_.stats.harmonic_repaired_cells += valid(t) ? 1 : 0;
+      for (int64_t t : failing)
+        result_.stats.harmonic_repaired_cells += valid(t) ? 1 : 0;
     }
     // Straighten every curved node of each failing cell with a curved node,
     // in cell order, until none remains.
@@ -765,7 +788,8 @@ class QuadraticCurving {
         for (int64_t e : result_.cell_edges[static_cast<std::size_t>(cell)]) {
           if (!curved_[e]) continue;
           curved_[e] = 0;
-          result_.nodes[e] = chord_midpoint(input_.points, result_.edges[e][0], result_.edges[e][1]);
+          result_.nodes[e] =
+              chord_midpoint(input_.points, result_.edges[e][0], result_.edges[e][1]);
           if (result_.edge_kinds[e] != PHX_MC_CAD_EDGE_INTERIOR)
             result_.straightened.push_back({e, cell});
           changed.push_back(e);
@@ -820,9 +844,7 @@ Face sorted_face(Face corners) {
 std::array<ChartPoint, 3> chart_corners(const int32_t* triangle, const double* uv) {
   std::array<int, 3> order{0, 1, 2};
   std::sort(order.begin(), order.end(), [&](int a, int b) { return triangle[a] < triangle[b]; });
-  const auto corner = [&](int i) {
-    return std::array{uv[2 * order[i]], uv[2 * order[i] + 1]};
-  };
+  const auto corner = [&](int i) { return std::array{uv[2 * order[i]], uv[2 * order[i] + 1]}; };
   return {corner(0), corner(1), corner(2)};
 }
 
@@ -844,7 +866,8 @@ void lift_cubic_face(Point& xyz, const CadQuadraticMesh& seed, std::int64_t owne
   for (int edge = 0; edge < 6; ++edge) {
     if (kEdgeCorners[edge][0] == opposite || kEdgeCorners[edge][1] == opposite) continue;
     const Point& shift = displacement(edges[edge]);
-    for (int axis = 0; axis < 3; ++axis) xyz[axis] += (4.0 / 9.0) * shift[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      xyz[axis] += (4.0 / 9.0) * shift[axis];
   }
 }
 
@@ -891,8 +914,7 @@ int32_t place_cubic_faces(const cad::CadGeometry& geometry, const CurvingSource&
   std::size_t face_count = 0;
   for (std::size_t i = 0; i < slots.size(); ++i)
     if (i == 0 || slots[i - 1].first != slots[i].first) ++face_count;
-  if (edge_nodes > result.nodes.max_size() ||
-      face_count > result.nodes.max_size() - edge_nodes)
+  if (edge_nodes > result.nodes.max_size() || face_count > result.nodes.max_size() - edge_nodes)
     return PHX_MC_INDEX_RANGE_ERROR;
   result.nodes.resize(edge_nodes + face_count);
   if (face_owners != nullptr) face_owners->reserve(face_count);
@@ -907,10 +929,10 @@ int32_t place_cubic_faces(const cad::CadGeometry& geometry, const CurvingSource&
     const bool on_cad = owner < 0;
     const std::size_t begin = first + on_cad;
     std::size_t end = first + 1;
-    while (end < slots.size() && slots[end].first == key) ++end;
+    while (end < slots.size() && slots[end].first == key)
+      ++end;
     const std::size_t incidence = end - begin;
-    if (incidence == 0 || incidence > 2 || (!on_cad && incidence == 1) ||
-        slots[begin].second < 0)
+    if (incidence == 0 || incidence > 2 || (!on_cad && incidence == 1) || slots[begin].second < 0)
       return PHX_MC_INVALID_INPUT;
     if (face_owners != nullptr) face_owners->push_back(on_cad ? -1 : slots[begin].second);
 
@@ -946,8 +968,8 @@ int32_t place_cubic_edges(const CurvingSource& source, const CadQuadraticInput& 
   constexpr int32_t interior = -1, unused_curve = -2, used_curve = -3;
   // Nonnegative values are the single owning patch of a non-curve edge.
   std::vector<int32_t> owners(edges.size(), interior);
-  const int32_t status = source.lift_edges<3>(
-      edges, nodes, [&](int64_t edge, int8_t kind, int32_t entity) {
+  const int32_t status =
+      source.lift_edges<3>(edges, nodes, [&](int64_t edge, int8_t kind, int32_t entity) {
         int32_t& owner = owners[edge];
         if (kind == PHX_MC_CAD_EDGE_CURVE) {
           if (owner != interior) return EdgeClaim::conflict;
@@ -966,8 +988,8 @@ int32_t place_cubic_edges(const CurvingSource& source, const CadQuadraticInput& 
   for (std::size_t e = 0; e < edges.size(); ++e) {
     if (owners[e] == unused_curve) return PHX_MC_INVALID_INPUT;
     if (owners[e] != interior) continue;
-    const auto placed = cubic_edge_points(input, edges[e],
-        displacement.empty() ? nullptr : &displacement[e]);
+    const auto placed =
+        cubic_edge_points(input, edges[e], displacement.empty() ? nullptr : &displacement[e]);
     nodes[2 * e] = placed[0];
     nodes[2 * e + 1] = placed[1];
   }
@@ -975,8 +997,8 @@ int32_t place_cubic_edges(const CurvingSource& source, const CadQuadraticInput& 
 }
 
 int32_t place_cubic_nodes(const cad::CadGeometry& geometry, const CurvingSource& source,
-                         const CadQuadraticInput& input, const CadQuadraticMesh* seed,
-                         CadCubicMesh& result, std::vector<std::int64_t>* face_owners = nullptr) {
+                          const CadQuadraticInput& input, const CadQuadraticMesh* seed,
+                          CadCubicMesh& result, std::vector<std::int64_t>* face_owners = nullptr) {
   result.cell_nodes.resize(static_cast<std::size_t>(input.tetrahedron_count));
   const auto set_edge = [&](uint64_t slot, int64_t edge) {
     const auto t = static_cast<std::size_t>(slot / 6);
@@ -993,22 +1015,24 @@ int32_t place_cubic_nodes(const cad::CadGeometry& geometry, const CurvingSource&
     source.enumerate_edges(new_edges, set_edge);
   } else {
     for (std::size_t t = 0; t < seed->cell_edges.size(); ++t) {
-      for (std::size_t e = 0; e < 6; ++e) set_edge(6 * t + e, seed->cell_edges[t][e]);
+      for (std::size_t e = 0; e < 6; ++e)
+        set_edge(6 * t + e, seed->cell_edges[t][e]);
     }
     displacement.reserve(edges.size());
     for (std::size_t e = 0; e < edges.size(); ++e)
       displacement.push_back(quadratic_displacement(input, *seed, e));
   }
   const int32_t faces = place_cubic_faces(geometry, source, input, 2 * edges.size(), seed,
-                                        displacement, result, face_owners);
+                                          displacement, result, face_owners);
   if (faces != PHX_MC_OK) return faces;
   return place_cubic_edges(source, input, edges, displacement, result.nodes);
 }
 
-std::vector<std::int64_t> cubic_faces_changed(
-    const CadQuadraticMesh& seed, const CadCubicMesh& result,
-    std::span<const std::int64_t> face_owners, std::span<const std::int64_t> touched,
-    std::span<const std::int64_t> changed) {
+std::vector<std::int64_t> cubic_faces_changed(const CadQuadraticMesh& seed,
+                                              const CadCubicMesh& result,
+                                              std::span<const std::int64_t> face_owners,
+                                              std::span<const std::int64_t> touched,
+                                              std::span<const std::int64_t> changed) {
   const auto edge_nodes = static_cast<std::int64_t>(2 * seed.edges.size());
   std::vector<std::int64_t> faces;
   for (const std::int64_t cell : touched) {
@@ -1053,10 +1077,9 @@ int32_t apply_cubic_feedback(const CadQuadraticInput& input, const CadQuadraticM
     const int* local = kFaceCorners[owner % 4];
     const auto key = sorted_face({cell[local[0]], cell[local[1]], cell[local[2]]});
     Point xyz = centroid(point_at(input.points, key[0]), point_at(input.points, key[1]),
-                           point_at(input.points, key[2]));
-    lift_cubic_face(xyz, seed, owner, [&](std::int64_t edge) {
-      return quadratic_displacement(input, seed, edge);
-    });
+                         point_at(input.points, key[2]));
+    lift_cubic_face(xyz, seed, owner,
+                    [&](std::int64_t edge) { return quadratic_displacement(input, seed, edge); });
     replace(node, xyz);
   }
   // Both owners of a moved face contain one of its changed P2 edges, so
@@ -1066,7 +1089,8 @@ int32_t apply_cubic_feedback(const CadQuadraticInput& input, const CadQuadraticM
     result.unmet_sampled_shape = {};
     return PHX_MC_OK;
   }
-  for (const auto& [node, value] : rollback) result.nodes[node] = value;
+  for (const auto& [node, value] : rollback)
+    result.nodes[node] = value;
   return PHX_MC_UNRESOLVED;
 }
 
@@ -1110,20 +1134,21 @@ int32_t cad_cubic_nodes(const cad::CadGeometry& geometry, const CadQuadraticInpu
   if (sample.unmet[0] != 0) {
     tightened.sampled_minimum_scaled_jacobian = std::min(
         std::sqrt(2.0), input.sampled_minimum_scaled_jacobian +
-        2 * (input.sampled_minimum_scaled_jacobian - sample.minimum_scaled));
+                            2 * (input.sampled_minimum_scaled_jacobian - sample.minimum_scaled));
   }
   if (sample.unmet[1] != 0) {
-    tightened.sampled_minimum_determinant_ratio = std::min(
-        1.0, input.sampled_minimum_determinant_ratio +
-        2 * (input.sampled_minimum_determinant_ratio - sample.minimum_ratio));
+    tightened.sampled_minimum_determinant_ratio =
+        std::min(1.0, input.sampled_minimum_determinant_ratio +
+                          2 * (input.sampled_minimum_determinant_ratio - sample.minimum_ratio));
   }
   std::vector<std::int64_t> touched, changed;
   const int32_t retried = polish_cad_quadratic_shape(
       input, input.length_scale, tightened.sampled_minimum_scaled_jacobian,
-      tightened.sampled_minimum_determinant_ratio, seed, touched, seed.unmet_sampled_shape, &changed);
+      tightened.sampled_minimum_determinant_ratio, seed, touched, seed.unmet_sampled_shape,
+      &changed);
   if (retried != PHX_MC_OK && retried != PHX_MC_UNRESOLVED) return retried;
   if (changed.empty() || !std::includes(touched.begin(), touched.end(),
-                                      sample.failing_cells.begin(), sample.failing_cells.end()))
+                                        sample.failing_cells.begin(), sample.failing_cells.end()))
     return PHX_MC_UNRESOLVED;
   return apply_cubic_feedback(input, seed, face_owners, touched, changed, result);
 }
@@ -1162,11 +1187,22 @@ extern "C" int32_t phx_mc_cad_quadratic_nodes(const phx_mc_cad_quadratic_request
     phx::mc::cad::CadGeometry geometry;
     const int32_t bound = geometry.bind(*r.model);
     if (bound != PHX_MC_OK) return bound;
-    const phx::mc::CadQuadraticInput input{
-        r.point_count, r.points, r.surface_point_count, r.vertex_dimensions, r.vertex_entities,
-        r.tetrahedron_count, r.tetrahedra, r.triangle_count, r.triangles, r.triangle_patches,
-        r.triangle_uv, r.curve_edge_count, r.curve_edges, r.curve_edge_curves,
-        r.curve_edge_parameters, r.relative_floor};
+    const phx::mc::CadQuadraticInput input{r.point_count,
+                                           r.points,
+                                           r.surface_point_count,
+                                           r.vertex_dimensions,
+                                           r.vertex_entities,
+                                           r.tetrahedron_count,
+                                           r.tetrahedra,
+                                           r.triangle_count,
+                                           r.triangles,
+                                           r.triangle_patches,
+                                           r.triangle_uv,
+                                           r.curve_edge_count,
+                                           r.curve_edges,
+                                           r.curve_edge_curves,
+                                           r.curve_edge_parameters,
+                                           r.relative_floor};
     phx::mc::CadQuadraticMesh mesh;
     const int32_t status = phx::mc::cad_quadratic_nodes(geometry, input, mesh);
     if (status != PHX_MC_OK) return status;
@@ -1179,13 +1215,15 @@ extern "C" int32_t phx_mc_cad_quadratic_nodes(const phx_mc_cad_quadratic_request
       const auto k = static_cast<std::size_t>(e);
       r.edges[2 * e] = mesh.edges[k][0];
       r.edges[2 * e + 1] = mesh.edges[k][1];
-      for (int c = 0; c < 3; ++c) r.nodes[3 * e + c] = mesh.nodes[k][c];
+      for (int c = 0; c < 3; ++c)
+        r.nodes[3 * e + c] = mesh.nodes[k][c];
       r.edge_kinds[e] = mesh.edge_kinds[k];
       r.edge_entities[e] = mesh.edge_entities[k];
     }
     for (int64_t t = 0; t < r.tetrahedron_count; ++t) {
       const auto k = static_cast<std::size_t>(t);
-      for (int e = 0; e < 6; ++e) r.cell_edges[6 * t + e] = mesh.cell_edges[k][e];
+      for (int e = 0; e < 6; ++e)
+        r.cell_edges[6 * t + e] = mesh.cell_edges[k][e];
       r.cell_decisions[t] = mesh.cell_decisions[k];
     }
     for (int64_t i = 0; i < records; ++i) {

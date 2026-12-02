@@ -12,11 +12,9 @@ namespace {
 
 void template_and_validation() {
   constexpr std::array<int64_t, 15> nodes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
-  constexpr std::array<int64_t, 32> expected{
-      0, 4, 10, 5, 6, 11, 14, 12,
-      1, 4, 11, 8, 7, 10, 14, 13,
-      2, 5, 10, 7, 9, 12, 14, 13,
-      3, 6, 12, 9, 8, 11, 14, 13};
+  constexpr std::array<int64_t, 32> expected{0,  4,  10, 5,  6,  11, 14, 12, 1,  4, 11,
+                                             8,  7,  10, 14, 13, 2,  5,  10, 7,  9, 12,
+                                             14, 13, 3,  6,  12, 9,  8,  11, 14, 13};
   std::array<int64_t, 32> hexes{};
   PHX_CHECK(phx_mc_tetrahedron_dual_hexes(1, 15, nodes.data(), 4, hexes.data()) == PHX_MC_OK);
   PHX_CHECK(hexes == expected);

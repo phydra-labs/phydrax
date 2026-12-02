@@ -28,7 +28,8 @@ double determinant(const std::vector<double>& p, const int32_t* v) {
   double m[3][3];
   for (int r = 0; r < 3; ++r) {
     const double* b = p.data() + 3 * v[r + 1];
-    for (int c = 0; c < 3; ++c) m[r][c] = b[c] - a[c];
+    for (int c = 0; c < 3; ++c)
+      m[r][c] = b[c] - a[c];
   }
   return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
          m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
@@ -71,7 +72,8 @@ void add_cube(Mesh& mesh, int32_t base, int n, int x, int y, int z, int32_t regi
 Mesh cube_union(const std::vector<std::array<int, 3>>& cubes, int n) {
   Mesh mesh;
   const int32_t base = add_lattice(mesh, n, 1.0, 0.0);
-  for (const auto& cube : cubes) add_cube(mesh, base, n, cube[0], cube[1], cube[2], 0);
+  for (const auto& cube : cubes)
+    add_cube(mesh, base, n, cube[0], cube[1], cube[2], 0);
   return mesh;
 }
 
@@ -107,20 +109,19 @@ void declared_surface(const Mesh& mesh, std::vector<int32_t>& surface,
 
 phx_mc_tetrahedra_verdict embedding(const Mesh& mesh, int32_t* status) {
   phx_mc_tetrahedra_verdict verdict{};
-  *status = phx_mc_verify_tetrahedra(static_cast<int64_t>(mesh.points.size() / 3),
-                                     mesh.points.data(),
-                                     static_cast<int64_t>(mesh.cells.size() / 4),
-                                     mesh.cells.data(), &verdict);
+  *status = phx_mc_verify_tetrahedra(
+      static_cast<int64_t>(mesh.points.size() / 3), mesh.points.data(),
+      static_cast<int64_t>(mesh.cells.size() / 4), mesh.cells.data(), &verdict);
   return verdict;
 }
 
 phx_mc_volume_verdict coverage(const Mesh& mesh, const std::vector<int32_t>& surface,
                                const std::vector<int32_t>& sides, int32_t* status) {
   phx_mc_volume_verdict verdict{};
-  *status = phx_mc_verify_volume(
-      static_cast<int64_t>(mesh.points.size() / 3), mesh.points.data(),
-      static_cast<int64_t>(mesh.cells.size() / 4), mesh.cells.data(), mesh.regions.data(),
-      static_cast<int64_t>(surface.size() / 3), surface.data(), sides.data(), &verdict);
+  *status = phx_mc_verify_volume(static_cast<int64_t>(mesh.points.size() / 3), mesh.points.data(),
+                                 static_cast<int64_t>(mesh.cells.size() / 4), mesh.cells.data(),
+                                 mesh.regions.data(), static_cast<int64_t>(surface.size() / 3),
+                                 surface.data(), sides.data(), &verdict);
   return verdict;
 }
 
@@ -256,9 +257,9 @@ Mesh unit_cell_with_tiny_cells(bool contact) {
   Mesh mesh;
   const auto add_cell = [&mesh](const std::array<double, 3>& base, double side) {
     const auto first = static_cast<int32_t>(mesh.points.size() / 3);
-    mesh.points.insert(mesh.points.end(), {base[0], base[1], base[2], base[0] + side, base[1],
-                                           base[2], base[0], base[1] + side, base[2], base[0],
-                                           base[1], base[2] + side});
+    mesh.points.insert(mesh.points.end(),
+                       {base[0], base[1], base[2], base[0] + side, base[1], base[2], base[0],
+                        base[1] + side, base[2], base[0], base[1], base[2] + side});
     std::array<int32_t, 4> cell{first, first + 1, first + 2, first + 3};
     if (determinant(mesh.points, cell.data()) < 0.0) std::swap(cell[2], cell[3]);
     mesh.cells.insert(mesh.cells.end(), cell.begin(), cell.end());
@@ -266,7 +267,8 @@ Mesh unit_cell_with_tiny_cells(bool contact) {
   };
   add_cell({0.0, 0.0, 0.0}, 1.0);
   add_cell({0x1p-95, 0x1p-95, contact ? -0x1p-101 : -2.0 * kSide}, kSide);
-  for (int k = 1; k <= 16; ++k) add_cell({-(k + 1) * 0x1p-95, -0x1p-95, -0x1p-95}, kSide);
+  for (int k = 1; k <= 16; ++k)
+    add_cell({-(k + 1) * 0x1p-95, -0x1p-95, -0x1p-95}, kSide);
   return mesh;
 }
 
@@ -310,8 +312,8 @@ void check_validity() {
                                        valid.data(), lower.data(), upper.data()) == PHX_MC_OK);
   PHX_CHECK(valid[6] == 1);
   PHX_CHECK(phx_mc_tetrahedra_validity(9, mesh.points.data(), count, mesh.cells.data(), 1.0,
-                                       valid.data(), lower.data(), upper.data()) ==
-            PHX_MC_INVALID_ARGUMENT);
+                                       valid.data(), lower.data(),
+                                       upper.data()) == PHX_MC_INVALID_ARGUMENT);
 }
 
 }  // namespace

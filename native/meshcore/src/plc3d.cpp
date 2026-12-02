@@ -75,8 +75,7 @@ double power_of_two_ceil(double x) {
 }
 
 bool legal_contact(int8_t kind) {
-  return kind == PHX_MC_DISJOINT || kind == PHX_MC_SHARED_VERTEX ||
-         kind == PHX_MC_SHARED_EDGE;
+  return kind == PHX_MC_DISJOINT || kind == PHX_MC_SHARED_VERTEX || kind == PHX_MC_SHARED_EDGE;
 }
 
 // The exact normal of a declared plane row (origin, first axis, second axis):
@@ -125,8 +124,8 @@ bool declared_plane_admits(const double* plane, const std::array<Expansion, 3>& 
   }
   Expansion offset;
   for (int axis = 0; axis < 3; ++axis) {
-    offset = offset + normal[static_cast<std::size_t>(axis)] *
-                          Expansion::difference(x[axis], origin[axis]);
+    offset = offset +
+             normal[static_cast<std::size_t>(axis)] * Expansion::difference(x[axis], origin[axis]);
   }
   Expansion length = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
   Expansion metric_offset = offset;
@@ -138,10 +137,8 @@ bool declared_plane_admits(const double* plane, const std::array<Expansion, 3>& 
       for (int j = 0; j < 3; ++j) {
         const int r = (i + 1) % 3, s = (i + 2) % 3;
         const int c = (j + 1) % 3, d = (j + 2) % 3;
-        cofactors[i][j] = Expansion::product(affine_metric[3 * r + c],
-                                              affine_metric[3 * s + d]) -
-                          Expansion::product(affine_metric[3 * r + d],
-                                              affine_metric[3 * s + c]);
+        cofactors[i][j] = Expansion::product(affine_metric[3 * r + c], affine_metric[3 * s + d]) -
+                          Expansion::product(affine_metric[3 * r + d], affine_metric[3 * s + c]);
       }
     }
     const Expansion determinant = cofactors[0][0] * Expansion(affine_metric[0]) +
@@ -157,12 +154,12 @@ bool declared_plane_admits(const double* plane, const std::array<Expansion, 3>& 
              world_normal[2] * world_normal[2];
     metric_offset = determinant * offset;
   }
-  distance = std::nextafter(std::fabs(metric_offset.estimate()) / std::sqrt(length.estimate()) *
-                                (1.0 + 0x1p-40),
-                            std::numeric_limits<double>::infinity());
+  distance = std::nextafter(
+      std::fabs(metric_offset.estimate()) / std::sqrt(length.estimate()) * (1.0 + 0x1p-40),
+      std::numeric_limits<double>::infinity());
   if (below && above) return true;
-  return (length * Expansion::product(tolerance, tolerance) -
-          metric_offset * metric_offset).sign() >= 0;
+  return (length * Expansion::product(tolerance, tolerance) - metric_offset * metric_offset)
+             .sign() >= 0;
 }
 
 struct Box {
@@ -257,7 +254,8 @@ bool segments_meet(const ExactPointRef& a, const ExactPointRef& b, const ExactPo
   }
   const ExactPointRef& third = c_on_line ? d : c;
   int axis = 0;
-  while (axis < 3 && orient2d_projected(a, b, third, axis) == 0) ++axis;
+  while (axis < 3 && orient2d_projected(a, b, third, axis) == 0)
+    ++axis;
   if (axis == 3) return false;
   const int o1 = orient2d_projected(a, b, c, axis);
   const int o2 = orient2d_projected(a, b, d, axis);
@@ -268,18 +266,16 @@ bool segments_meet(const ExactPointRef& a, const ExactPointRef& b, const ExactPo
          (o3 == 0 && between_on_line(c, d, a)) || (o4 == 0 && between_on_line(c, d, b));
 }
 
-int32_t triangulate_planar_loop(
-    const double* points, int64_t point_count, const int32_t* loop,
-    int64_t count, const std::vector<std::array<int32_t, 2>>& constraints,
-    std::vector<Triple>& triangles) {
+int32_t triangulate_planar_loop(const double* points, int64_t point_count, const int32_t* loop,
+                                int64_t count,
+                                const std::vector<std::array<int32_t, 2>>& constraints,
+                                std::vector<Triple>& triangles) {
   triangles.clear();
   if (points == nullptr || loop == nullptr || count < 3 ||
       count > std::numeric_limits<int32_t>::max()) {
     return PHX_MC_INVALID_INPUT;
   }
-  const auto point = [&](int32_t vertex) {
-    return points + 3 * static_cast<std::size_t>(vertex);
-  };
+  const auto point = [&](int32_t vertex) { return points + 3 * static_cast<std::size_t>(vertex); };
   if (count == 3 && constraints.empty()) {
     // A triangle is its own triangulation; the checks below reduce to these
     // (every vertex lies on its own plane, and the projected orientation at
@@ -350,20 +346,15 @@ int32_t triangulate_planar_loop(
   }
   int64_t lowest = 0;
   for (int64_t index = 1; index < count; ++index) {
-    const double* candidate =
-        planar.data() + 2 * local_rows.at(loop[index]);
-    const double* current =
-        planar.data() + 2 * local_rows.at(loop[lowest]);
-    if (candidate[0] < current[0] ||
-        (candidate[0] == current[0] && candidate[1] < current[1])) {
+    const double* candidate = planar.data() + 2 * local_rows.at(loop[index]);
+    const double* current = planar.data() + 2 * local_rows.at(loop[lowest]);
+    if (candidate[0] < current[0] || (candidate[0] == current[0] && candidate[1] < current[1])) {
       lowest = index;
     }
   }
-  const double* before =
-      planar.data() + 2 * local_rows.at(loop[(lowest + count - 1) % count]);
+  const double* before = planar.data() + 2 * local_rows.at(loop[(lowest + count - 1) % count]);
   const double* center = planar.data() + 2 * local_rows.at(loop[lowest]);
-  const double* after =
-      planar.data() + 2 * local_rows.at(loop[(lowest + 1) % count]);
+  const double* after = planar.data() + 2 * local_rows.at(loop[(lowest + 1) % count]);
   const int sense = orient2d(before, center, after);
   if (sense == 0) return PHX_MC_DEGENERATE_INPUT;
   std::vector<int32_t> segments;
@@ -380,8 +371,7 @@ int32_t triangulate_planar_loop(
     return true;
   };
   for (int64_t index = 0; index < count; ++index) {
-    if (!add_segment(local_rows.at(loop[index]),
-                     local_rows.at(loop[(index + 1) % count]))) {
+    if (!add_segment(local_rows.at(loop[index]), local_rows.at(loop[(index + 1) % count]))) {
       return PHX_MC_INVALID_INPUT;
     }
   }
@@ -393,17 +383,15 @@ int32_t triangulate_planar_loop(
   phx_mc_mesh* raw = nullptr;
   const int32_t status = phx_mc_constrained_delaunay_2d(
       static_cast<int64_t>(local_vertices.size()), planar.data(),
-      static_cast<int64_t>(segments.size() / 2), segments.data(), 0, nullptr,
-      0, 0.0, std::numeric_limits<double>::infinity(), &raw);
-  const std::unique_ptr<phx_mc_mesh, void (*)(phx_mc_mesh*)> mesh(
-      raw, phx_mc_mesh_free);
+      static_cast<int64_t>(segments.size() / 2), segments.data(), 0, nullptr, 0, 0.0,
+      std::numeric_limits<double>::infinity(), &raw);
+  const std::unique_ptr<phx_mc_mesh, void (*)(phx_mc_mesh*)> mesh(raw, phx_mc_mesh_free);
   if (status != PHX_MC_OK) return status;
   if (mesh == nullptr || mesh->dimension != 2 || mesh->cell_count() < count - 2) {
     return PHX_MC_DEGENERATE_INPUT;
   }
   if (segments.size() == 2 * static_cast<std::size_t>(count) &&
-      local_vertices.size() == static_cast<std::size_t>(count) &&
-      mesh->cell_count() != count - 2) {
+      local_vertices.size() == static_cast<std::size_t>(count) && mesh->cell_count() != count - 2) {
     return PHX_MC_DEGENERATE_INPUT;
   }
   std::vector<int32_t> inverse(static_cast<std::size_t>(mesh->point_count()), -1);
@@ -419,8 +407,7 @@ int32_t triangulate_planar_loop(
   for (int64_t cell = 0; cell < mesh->cell_count(); ++cell) {
     Triple triangle{};
     for (int corner = 0; corner < 3; ++corner) {
-      const int32_t local =
-          mesh->cells[3 * static_cast<std::size_t>(cell) + corner];
+      const int32_t local = mesh->cells[3 * static_cast<std::size_t>(cell) + corner];
       if (local < 0 || static_cast<std::size_t>(local) >= inverse.size() ||
           inverse[static_cast<std::size_t>(local)] < 0) {
         return PHX_MC_INTERNAL_ERROR;
@@ -539,12 +526,11 @@ class SourcePreparer {
         input_.polygon_offsets == nullptr || input_.polygon_facets == nullptr ||
         input_.facet_regions == nullptr ||
         (input_.segment_count > 0 && input_.segments == nullptr) ||
-        (input_.seed_count > 0 &&
-         (input_.seeds == nullptr || input_.seed_regions == nullptr))) {
+        (input_.seed_count > 0 && (input_.seeds == nullptr || input_.seed_regions == nullptr))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    if (input_.policy != BoundaryPolicy::kFixed &&
-        input_.policy != BoundaryPolicy::kConforming) return PHX_MC_INVALID_ARGUMENT;
+    if (input_.policy != BoundaryPolicy::kFixed && input_.policy != BoundaryPolicy::kConforming)
+      return PHX_MC_INVALID_ARGUMENT;
     if (input_.point_count > kMaxMeshPoints ||
         input_.polygon_count > std::numeric_limits<int32_t>::max() ||
         input_.facet_count > std::numeric_limits<int32_t>::max() ||
@@ -566,8 +552,8 @@ class SourcePreparer {
 
   int32_t check_distinct() {
     std::vector<int32_t> vertex_map;
-    const auto representatives = deduplicate_points(input_.points, input_.point_count, 3,
-                                                     nullptr, vertex_map);
+    const auto representatives =
+        deduplicate_points(input_.points, input_.point_count, 3, nullptr, vertex_map);
     if (representatives.size() == static_cast<std::size_t>(input_.point_count)) return PHX_MC_OK;
     for (std::size_t vertex = 0; vertex < vertex_map.size(); ++vertex) {
       if (vertex_map[vertex] >= 0 && vertex_map[vertex] != static_cast<int32_t>(vertex)) {
@@ -585,8 +571,7 @@ class SourcePreparer {
     for (int64_t polygon = 0; polygon < input_.polygon_count; ++polygon) {
       const int32_t facet = input_.polygon_facets[polygon];
       if (facet < 0 || facet >= input_.facet_count) {
-        return fail(PHX_MC_INVALID_INPUT, kPlcInvalidFacet, kPlcPolygon, polygon,
-                    kPlcFacet, facet);
+        return fail(PHX_MC_INVALID_INPUT, kPlcInvalidFacet, kPlcPolygon, polygon, kPlcFacet, facet);
       }
       ++uses[static_cast<std::size_t>(facet)];
     }
@@ -608,7 +593,8 @@ class SourcePreparer {
         return fail(PHX_MC_INVALID_INPUT, kPlcSourceDeviation, kPlcFacet, row);
       }
     }
-    for (int64_t row = 0; input_.segment_tolerances != nullptr && row < input_.segment_count; ++row) {
+    for (int64_t row = 0; input_.segment_tolerances != nullptr && row < input_.segment_count;
+         ++row) {
       if (!valid(input_.segment_tolerances[row])) {
         return fail(PHX_MC_INVALID_INPUT, kPlcSourceDeviation, kPlcEdge, row);
       }
@@ -630,8 +616,7 @@ class SourcePreparer {
     for (int64_t seed = 0; seed < input_.seed_count; ++seed) {
       const int32_t region = input_.seed_regions[seed];
       if (region < -1 || (region >= 0 && regions.find(region) == regions.end())) {
-        return fail(PHX_MC_INVALID_INPUT, kPlcInvalidSeed, kPlcSeed, seed,
-                    kPlcRegion, region);
+        return fail(PHX_MC_INVALID_INPUT, kPlcInvalidSeed, kPlcSeed, seed, kPlcRegion, region);
       }
     }
     return PHX_MC_OK;
@@ -647,8 +632,8 @@ class SourcePreparer {
       const int64_t begin = input_.polygon_offsets[polygon];
       const int64_t count = input_.polygon_offsets[polygon + 1] - begin;
       const int32_t* loop = input_.polygon_vertices + begin;
-      const int32_t status = triangulate_planar_loop(
-          input_.points, input_.point_count, loop, count, no_constraints, triangles);
+      const int32_t status = triangulate_planar_loop(input_.points, input_.point_count, loop, count,
+                                                     no_constraints, triangles);
       if (status == PHX_MC_INVALID_INPUT || status == PHX_MC_DEGENERATE_INPUT ||
           status == PHX_MC_CONSTRAINT_INTERSECTION) {
         return invalid_polygon(polygon);
@@ -710,8 +695,7 @@ class SourcePreparer {
   }
 
   int32_t add_triangle(const Triple& face, int64_t polygon) {
-    if (triangles_.size() >=
-        static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
+    if (triangles_.size() >= static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
       return PHX_MC_INDEX_RANGE_ERROR;
     }
     triangles_.push_back(face);
@@ -727,7 +711,8 @@ class SourcePreparer {
     for (int r = 0; r < 3; ++r) {
       for (int q = 0; q < 3; ++q) {
         if (a[static_cast<std::size_t>(r)] == b[static_cast<std::size_t>((q + 1) % 3)] &&
-            a[static_cast<std::size_t>((r + 1) % 3)] == b[static_cast<std::size_t>(q)]) return true;
+            a[static_cast<std::size_t>((r + 1) % 3)] == b[static_cast<std::size_t>(q)])
+          return true;
       }
     }
     return false;
@@ -765,8 +750,9 @@ class SourcePreparer {
       std::array<Expansion, 3> normal = declared_plane_normal(row);
       if (!std::all_of(row, row + 9, [](double value) { return std::isfinite(value); }) ||
           !std::isfinite(tolerance) || tolerance < 0.0 ||
-          std::all_of(normal.begin(), normal.end(),
-                      [](const Expansion& component) { return component.is_zero(); })) {
+          std::all_of(
+              normal.begin(), normal.end(),
+              [](const Expansion& component) { return component.is_zero(); })) {
         return fail(PHX_MC_INVALID_INPUT, kPlcSourceDeviation, kPlcFacet,
                     static_cast<int64_t>(facet));
       }
@@ -835,7 +821,8 @@ class SourcePreparer {
     triangle_edge_runs_.assign(3 * triangles_.size(), -1);
     for (std::size_t begin = 0; begin < uses.size();) {
       std::size_t end = begin + 1;
-      while (end < uses.size() && uses[end].first == uses[begin].first) ++end;
+      while (end < uses.size() && uses[end].first == uses[begin].first)
+        ++end;
       const auto run = static_cast<int32_t>(edge_runs_.size());
       edge_runs_.push_back(static_cast<uint32_t>(begin));
       for (std::size_t use = begin; use < end; ++use) {
@@ -878,12 +865,13 @@ class SourcePreparer {
 
   // The run of edge_uses_ of key `key`, else -1.
   int32_t edge_run(uint64_t key) const {
-    const auto found = std::lower_bound(edge_uses_.begin(), edge_uses_.end(), key,
-        [](const auto& use, uint64_t wanted) { return use.first < wanted; });
+    const auto found =
+        std::lower_bound(edge_uses_.begin(), edge_uses_.end(), key,
+                         [](const auto& use, uint64_t wanted) { return use.first < wanted; });
     if (found == edge_uses_.end() || found->first != key) return -1;
     const auto row = static_cast<uint32_t>(found - edge_uses_.begin());
-    return static_cast<int32_t>(
-        std::upper_bound(edge_runs_.begin(), edge_runs_.end(), row) - edge_runs_.begin() - 1);
+    return static_cast<int32_t>(std::upper_bound(edge_runs_.begin(), edge_runs_.end(), row) -
+                                edge_runs_.begin() - 1);
   }
 
   // An edge used by exactly two triangles of one group.
@@ -897,8 +885,8 @@ class SourcePreparer {
   // Appends PLC edge row (first, second) of run `run` (-1: no triangle has
   // the edge).
   int32_t add_edge(int32_t first, int32_t second, int32_t run) {
-    if (edges_.size() / 2 >=
-        static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) return -1;
+    if (edges_.size() / 2 >= static_cast<std::size_t>(std::numeric_limits<int32_t>::max()))
+      return -1;
     const int32_t id = static_cast<int32_t>(edges_.size() / 2);
     edges_.push_back(first);
     edges_.push_back(second);
@@ -924,8 +912,8 @@ class SourcePreparer {
       const uint64_t key = topology::undirected_edge(a, b);
       const auto existing = segment_rows.find(key);
       if (existing != segment_rows.end()) {
-        return fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting, kPlcEdge,
-                    existing->second, kPlcEdge, segment);
+        return fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting, kPlcEdge, existing->second,
+                    kPlcEdge, segment);
       }
       const int32_t run = edge_run(key);
       const int32_t row = add_edge(a, b, run);
@@ -985,7 +973,8 @@ class SourcePreparer {
       const int64_t begin = input_.polygon_offsets[polygon];
       const int64_t end = input_.polygon_offsets[polygon + 1];
       const std::size_t first = triangle;
-      while (triangle < triangles_.size() && triangle_polygon_[triangle] == polygon) ++triangle;
+      while (triangle < triangles_.size() && triangle_polygon_[triangle] == polygon)
+        ++triangle;
       const int32_t* loop = input_.polygon_vertices + begin;
       // A triangle loop triangulated as itself: its edges are its runs.
       if (end - begin == 3 && triangle - first == 1 &&
@@ -1011,11 +1000,11 @@ class SourcePreparer {
     loop_rows_.resize(row_runs_.size());
     for (std::size_t row = 0; row < row_runs_.size(); ++row) {
       const int32_t run = row_runs_[row];
-      loop_rows_[row] =
-          run >= 0 ? loop_runs[static_cast<std::size_t>(run)]
-                   : static_cast<char>(std::binary_search(
-                         loose_keys.begin(), loose_keys.end(),
-                         topology::undirected_edge(edges_[2 * row], edges_[2 * row + 1])));
+      loop_rows_[row] = run >= 0
+                            ? loop_runs[static_cast<std::size_t>(run)]
+                            : static_cast<char>(std::binary_search(
+                                  loose_keys.begin(), loose_keys.end(),
+                                  topology::undirected_edge(edges_[2 * row], edges_[2 * row + 1])));
     }
   }
 
@@ -1027,7 +1016,8 @@ class SourcePreparer {
   int32_t check_contacts() {
     std::vector<uint8_t> referenced(static_cast<std::size_t>(input_.point_count), 0);
     for (const Triple& face : triangles_) {
-      for (int32_t vertex : face) referenced[static_cast<std::size_t>(vertex)] = 1;
+      for (int32_t vertex : face)
+        referenced[static_cast<std::size_t>(vertex)] = 1;
     }
     for (int64_t segment = 0; segment < input_.segment_count; ++segment) {
       referenced[static_cast<std::size_t>(input_.segments[2 * segment])] = 1;
@@ -1050,8 +1040,8 @@ class SourcePreparer {
     }
     std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
       return a.box.lower[0] < b.box.lower[0] ||
-          (a.box.lower[0] == b.box.lower[0] &&
-           (a.kind < b.kind || (a.kind == b.kind && a.index < b.index)));
+             (a.box.lower[0] == b.box.lower[0] &&
+              (a.kind < b.kind || (a.kind == b.kind && a.index < b.index)));
     });
     // The first illegal pair (i, j), i < j, in sweep order.
     std::size_t first = items.size();
@@ -1081,8 +1071,8 @@ class SourcePreparer {
     };
     const auto [first_kind, first_entity] = entity(items[first]);
     const auto [second_kind, second_entity] = entity(items[second]);
-    return fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting,
-                first_kind, first_entity, second_kind, second_entity);
+    return fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting, first_kind, first_entity,
+                second_kind, second_entity);
   }
 
  private:
@@ -1118,7 +1108,7 @@ class SourcePreparer {
     const auto cell = [&](double value, int axis) {
       const double quotient = std::floor((value - origin[axis]) / size);
       return quotient < static_cast<double>(kAxisCells) ? static_cast<int64_t>(quotient)
-                                                         : kAxisCells;
+                                                        : kAxisCells;
     };
     // Lower and upper cells of every box (all below kAxisCells).
     std::vector<std::array<int64_t, 6>> spans(items.size());
@@ -1143,7 +1133,8 @@ class SourcePreparer {
     // each bucket.
     constexpr uint64_t kEmpty = ~uint64_t{0};
     std::size_t capacity = 16;
-    while (capacity < 2 * total) capacity <<= 1;
+    while (capacity < 2 * total)
+      capacity <<= 1;
     const std::size_t mask = capacity - 1;
     std::vector<uint64_t> table(capacity, kEmpty);
     std::vector<uint32_t> table_cell(capacity);
@@ -1158,7 +1149,8 @@ class SourcePreparer {
           for (int64_t z = span[2]; z <= span[5]; ++z) {
             const uint64_t key = key_of(x, y, z);
             std::size_t slot = static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
-            while (table[slot] != kEmpty && table[slot] != key) slot = (slot + 1) & mask;
+            while (table[slot] != kEmpty && table[slot] != key)
+              slot = (slot + 1) & mask;
             if (table[slot] == kEmpty) {
               table[slot] = key;
               table_cell[slot] = static_cast<uint32_t>(cell_keys.size());
@@ -1179,9 +1171,8 @@ class SourcePreparer {
     at = 0;
     for (std::size_t row = 0; row < items.size(); ++row) {
       const std::array<int64_t, 6>& span = spans[row];
-      const std::size_t cells = static_cast<std::size_t>((span[3] - span[0] + 1) *
-                                                         (span[4] - span[1] + 1) *
-                                                         (span[5] - span[2] + 1));
+      const std::size_t cells = static_cast<std::size_t>(
+          (span[3] - span[0] + 1) * (span[4] - span[1] + 1) * (span[5] - span[2] + 1));
       for (std::size_t k = 0; k < cells; ++k) {
         rows[cursor[registered[at++]]++] = static_cast<uint32_t>(row);
       }
@@ -1212,7 +1203,8 @@ class SourcePreparer {
   // triangle meets that plane in its shared vertex at most.
   bool separated_triangles(const Triple& a, const Triple& b) const {
     int shared = 0;
-    for (int32_t vertex : a) shared += std::find(b.begin(), b.end(), vertex) != b.end() ? 1 : 0;
+    for (int32_t vertex : a)
+      shared += std::find(b.begin(), b.end(), vertex) != b.end() ? 1 : 0;
     const auto apart = [&](const Triple& plane, const Triple& other) {
       int side = 0;
       for (int32_t vertex : other) {
@@ -1279,10 +1271,10 @@ class SourcePreparer {
       const double* second_triangle[3] = {point(b[0]), point(b[1]), point(b[2])};
       const int64_t first_ids[3] = {a[0], a[1], a[2]};
       const int64_t second_ids[3] = {b[0], b[1], b[2]};
-      const int32_t status = intersect_triangles(first_triangle, second_triangle,
-                                                 first_ids, second_ids, contact);
+      const int32_t status =
+          intersect_triangles(first_triangle, second_triangle, first_ids, second_ids, contact);
       return status == PHX_MC_OK && legal_contact(contact.kind) ? PHX_MC_OK
-                                                                 : PHX_MC_CONSTRAINT_INTERSECTION;
+                                                                : PHX_MC_CONSTRAINT_INTERSECTION;
     }
     if (first.kind == kTriangle && second.kind == kSegment) {
       const Triple& face = triangles_[static_cast<std::size_t>(first.index)];
@@ -1294,14 +1286,15 @@ class SourcePreparer {
       const int32_t status = intersect_segment_triangle(segment_points, triangle_points,
                                                         segment_ids, triangle_ids, contact);
       return status == PHX_MC_OK && legal_contact(contact.kind) ? PHX_MC_OK
-                                                                 : PHX_MC_CONSTRAINT_INTERSECTION;
+                                                                : PHX_MC_CONSTRAINT_INTERSECTION;
     }
     if (first.kind == kTriangle && second.kind == kFree) {
       const Triple& face = triangles_[static_cast<std::size_t>(first.index)];
       const double* triangle_points[3] = {point(face[0]), point(face[1]), point(face[2])};
       int side = 0;
       return locate_on_triangle(point(second.index), triangle_points, side) == kFeatureNone
-          ? PHX_MC_OK : PHX_MC_CONSTRAINT_INTERSECTION;
+                 ? PHX_MC_OK
+                 : PHX_MC_CONSTRAINT_INTERSECTION;
     }
     if (first.kind == kSegment && second.kind == kSegment) {
       const int32_t* a = input_.segments + 2 * first.index;
@@ -1309,7 +1302,8 @@ class SourcePreparer {
       const bool shares = a[0] == b[0] || a[0] == b[1] || a[1] == b[0] || a[1] == b[1];
       if (!shares) {
         return segments_meet(point(a[0]), point(a[1]), point(b[0]), point(b[1]))
-            ? PHX_MC_CONSTRAINT_INTERSECTION : PHX_MC_OK;
+                   ? PHX_MC_CONSTRAINT_INTERSECTION
+                   : PHX_MC_OK;
       }
       const int32_t common = (a[0] == b[0] || a[0] == b[1]) ? a[0] : a[1];
       const int32_t x = a[0] == common ? a[1] : a[0];
@@ -1330,7 +1324,8 @@ class SourcePreparer {
       const double* p = point(second.index);
       return !(geometry::collinear(point(segment[0]), point(segment[1]), p, 1) &&
                segments_meet(point(segment[0]), point(segment[1]), p, p))
-          ? PHX_MC_OK : PHX_MC_CONSTRAINT_INTERSECTION;
+                 ? PHX_MC_OK
+                 : PHX_MC_CONSTRAINT_INTERSECTION;
     }
     return PHX_MC_OK;
   }
@@ -1362,7 +1357,7 @@ class SourcePreparer {
           }
           const int32_t sense =
               face[static_cast<std::size_t>(k)] < face[static_cast<std::size_t>((k + 1) % 3)] ? 1
-                                                                                             : -1;
+                                                                                              : -1;
           if (positive >= 0) sums.push_back({positive, -sense});
           if (negative >= 0) sums.push_back({negative, sense});
         }
@@ -1375,8 +1370,8 @@ class SourcePreparer {
           sum += sums[end].second;
         }
         const int32_t region = sums[begin].first;
-        if (sum != 0 && (!open || region < open_region ||
-                         (region == open_region && key < open_key))) {
+        if (sum != 0 &&
+            (!open || region < open_region || (region == open_region && key < open_key))) {
           open = true;
           open_region = region;
           open_key = key;
@@ -1430,9 +1425,9 @@ class SourcePreparer {
 
 }  // namespace
 
-int32_t collect_edge_cavity(const TetrahedralComplex& complex, const double* points,
-                            int32_t first, int32_t second, int32_t start,
-                            EdgeCavityScratch& scratch, std::vector<int32_t>& cavity) {
+int32_t collect_edge_cavity(const TetrahedralComplex& complex, const double* points, int32_t first,
+                            int32_t second, int32_t start, EdgeCavityScratch& scratch,
+                            std::vector<int32_t>& cavity) {
   cavity.clear();
   if (!edge_cavity_candidates(complex, points, first, second, start, scratch)) {
     return PHX_MC_INTERNAL_ERROR;
@@ -1444,15 +1439,14 @@ int32_t collect_edge_cavity(const TetrahedralComplex& complex, const double* poi
       oriented_facet(tet.v, slot, vertices);
       const double* segment[2] = {points + 3 * static_cast<std::size_t>(first),
                                   points + 3 * static_cast<std::size_t>(second)};
-      const double* triangle[3] = {
-          points + 3 * static_cast<std::size_t>(vertices[0]),
-          points + 3 * static_cast<std::size_t>(vertices[1]),
-          points + 3 * static_cast<std::size_t>(vertices[2])};
+      const double* triangle[3] = {points + 3 * static_cast<std::size_t>(vertices[0]),
+                                   points + 3 * static_cast<std::size_t>(vertices[1]),
+                                   points + 3 * static_cast<std::size_t>(vertices[2])};
       const int64_t segment_ids[2] = {first, second};
       const int64_t triangle_ids[3] = {vertices[0], vertices[1], vertices[2]};
       Contact contact;
-      const int32_t status = intersect_segment_triangle(segment, triangle, segment_ids,
-                                                        triangle_ids, contact);
+      const int32_t status =
+          intersect_segment_triangle(segment, triangle, segment_ids, triangle_ids, contact);
       if (status != PHX_MC_OK) return PHX_MC_INTERNAL_ERROR;
       if (!legal_contact(contact.kind)) {
         cavity.push_back(id);
@@ -1560,7 +1554,8 @@ class SourceFaceTable {
   std::vector<std::pair<Triple, PlcSourceFace>> sorted_entries() const {
     std::vector<std::pair<Triple, PlcSourceFace>> entries;
     entries.reserve(faces_.size());
-    for (const auto& [key, face] : faces_) entries.emplace_back(key, face);
+    for (const auto& [key, face] : faces_)
+      entries.emplace_back(key, face);
     std::sort(entries.begin(), entries.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
     return entries;
@@ -1582,7 +1577,8 @@ class SourceFaceTable {
     if (found == faces_.end()) return false;
     const int32_t source_triangle = found->second.source_triangle;
     if (indexed_) {
-      for (int32_t vertex : key) drop(by_vertex_, vertex, key);
+      for (int32_t vertex : key)
+        drop(by_vertex_, vertex, key);
       drop(by_triangle_, source_triangle, key);
     }
     unverified_.erase(key);
@@ -1622,7 +1618,8 @@ class SourceFaceTable {
   std::vector<Triple> unverified_keys() const {
     std::vector<Triple> keys;
     keys.reserve(unverified_.size());
-    for (const Triple& key : unverified_) keys.push_back(key);
+    for (const Triple& key : unverified_)
+      keys.push_back(key);
     std::sort(keys.begin(), keys.end());
     return keys;
   }
@@ -1648,11 +1645,13 @@ class SourceFaceTable {
   using Index = std::vector<std::vector<Triple>>;
   void build_indices() const {
     if (indexed_) return;
-    for (const auto& [key, face] : faces_) add_to_indices(key, face.source_triangle);
+    for (const auto& [key, face] : faces_)
+      add_to_indices(key, face.source_triangle);
     indexed_ = true;
   }
   void add_to_indices(const Triple& key, int32_t triangle) const {
-    for (int32_t vertex : key) entry(by_vertex_, vertex).push_back(key);
+    for (int32_t vertex : key)
+      entry(by_vertex_, vertex).push_back(key);
     entry(by_triangle_, triangle).push_back(key);
   }
   static std::vector<Triple>& entry(Index& index, int32_t at) {
@@ -1822,9 +1821,11 @@ struct CarrierKeyHash {
 class PlcRecoveryBuilder {
  public:
   // `edges`: the preparer's edge index of `source` (SourcePreparer::edge_uses).
-  PlcRecoveryBuilder(const PlcInput& input, const PlcRecovery& source,
-                     const SourceEdgeUses& edges, bool allow_preseeded = true)
-      : input_(input), candidate_(source), source_edges_(edges),
+  PlcRecoveryBuilder(const PlcInput& input, const PlcRecovery& source, const SourceEdgeUses& edges,
+                     bool allow_preseeded = true)
+      : input_(input),
+        candidate_(source),
+        source_edges_(edges),
         visible_edges_(source.plc_edges.size() / 2 -
                        static_cast<std::size_t>(source.hidden_plc_edges)),
         allow_preseeded_(allow_preseeded) {
@@ -1837,7 +1838,6 @@ class PlcRecoveryBuilder {
       if (!std::isnan(row[0])) plane_normals_[facet] = declared_plane_normal(row);
     }
   }
-
 
   // `check_contacts`: the source contact check the preparation deferred
   // (empty: it ran there). It runs before the first recovery edit unless the
@@ -1961,9 +1961,7 @@ class PlcRecoveryBuilder {
     name(published.second_kind, published.second);
     return published;
   }
-  const PlcSuppressionSearch& suppression_search() const {
-    return candidate_.suppression_search;
-  }
+  const PlcSuppressionSearch& suppression_search() const { return candidate_.suppression_search; }
 
   static int32_t run_cavity_fixture(const detail::SuppressionCavity& input,
                                     detail::SuppressionCavityFill& result) {
@@ -2023,16 +2021,17 @@ class PlcRecoveryBuilder {
       result.exceeded = account.exceeded;
     }
     if (result.filled) {
-      for (const SuppressionCell& cell : filled) result.cells.push_back(cell.v);
+      for (const SuppressionCell& cell : filled)
+        result.cells.push_back(cell.v);
     } else if (!input.relocation.empty() && !result.exceeded) {
       const double* ray = input.relocation.data();
       const std::array<double, 3> direction{ray[3], ray[4], ray[5]};
       const double norm = std::sqrt(geometry::dot(direction.data(), direction.data()));
       const auto apex = static_cast<int32_t>(point_count);
       bool centered = false;
-      result.relocated = builder.relocate_by_peeling(boundary, input.placeholder, apex, ray,
-                                                     direction, norm, ray[6], nullptr, filled,
-                                                     result.center, centered);
+      result.relocated =
+          builder.relocate_by_peeling(boundary, input.placeholder, apex, ray, direction, norm,
+                                      ray[6], nullptr, filled, result.center, centered);
       if (result.relocated) {
         for (const SuppressionCell& cell : filled) {
           if (std::find(cell.v.begin(), cell.v.end(), apex) == cell.v.end()) ++result.peeled;
@@ -2213,16 +2212,15 @@ class PlcRecoveryBuilder {
   bool build_source_triangulation() {
     work_points_ = candidate_.points;
     const auto count = static_cast<std::size_t>(source_point_count_);
-    triangulation_ = std::make_unique<Triangulation3D>(work_points_.data(), nullptr,
-                                                       source_point_count_);
+    triangulation_ =
+        std::make_unique<Triangulation3D>(work_points_.data(), nullptr, source_point_count_);
     triangulation_->set_exact_points(&exact_points_);
     triangulation_->set_affine_metric(input_.affine_metric);
     alive_.assign(count, 1);
     std::vector<int32_t> all(count);
     std::iota(all.begin(), all.end(), 0);
     source_triangulation_ready_ =
-        triangulation_->build(brio_hilbert_order(work_points_.data(), 3, all), alive_) ==
-        PHX_MC_OK;
+        triangulation_->build(brio_hilbert_order(work_points_.data(), 3, all), alive_) == PHX_MC_OK;
     if (!source_triangulation_ready_) triangulation_.reset();
     return source_triangulation_ready_;
   }
@@ -2230,8 +2228,7 @@ class PlcRecoveryBuilder {
   // Make the work slots, oriented corner order, and Triangulation3D walk state
   // independent of the DT3 region allocator. Physical point IDs still name
   // source rows, followed by any scaffold corners and canonical lattice order.
-  int32_t normalize_preseeded_cells(std::size_t vertex_count,
-                                    std::span<const int32_t> vertices) {
+  int32_t normalize_preseeded_cells(std::size_t vertex_count, std::span<const int32_t> vertices) {
     TetrahedralComplex& complex = triangulation_->complex();
     auto& tets = complex.tets;
     const std::size_t tet_slots = tets.size();
@@ -2260,11 +2257,10 @@ class PlcRecoveryBuilder {
       }
     };
     if (workers > 1 && tet_slots >= 8192) {
-      const int32_t status = parallel_for(
-          tet_slots, ParallelRequest{8192, workers},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) {
-            canonicalize_range(begin, end);
-          });
+      const int32_t status = parallel_for(tet_slots, ParallelRequest{8192, workers},
+                                          [&](std::size_t begin, std::size_t end, ChunkContext&) {
+                                            canonicalize_range(begin, end);
+                                          });
       if (status != PHX_MC_OK) return status;
     } else {
       canonicalize_range(0, tet_slots);
@@ -2278,7 +2274,8 @@ class PlcRecoveryBuilder {
       if (tet.v[0] == kDeadVertex) continue;
       ++offsets[static_cast<std::size_t>(tet.v[0] + 1) + 1];
     }
-    for (std::size_t b = 0; b < bucket_count; ++b) offsets[b + 1] += offsets[b];
+    for (std::size_t b = 0; b < bucket_count; ++b)
+      offsets[b + 1] += offsets[b];
     const std::size_t total = offsets[bucket_count];
     struct CanonicalEntry {
       int32_t v1, v2, v3, slot;
@@ -2337,7 +2334,8 @@ class PlcRecoveryBuilder {
       for (std::size_t row = begin; row < end; ++row) {
         Tetrahedron tet = tets[static_cast<std::size_t>(entries[row].slot)];
         tet.stamp = 0;
-        for (int32_t& neighbor : tet.n) neighbor = old_to_new[static_cast<std::size_t>(neighbor)];
+        for (int32_t& neighbor : tet.n)
+          neighbor = old_to_new[static_cast<std::size_t>(neighbor)];
         canonical[row] = tet;
       }
     };
@@ -2353,8 +2351,8 @@ class PlcRecoveryBuilder {
     const int64_t finite_count = complex.finite_count;
     // Replace the Triangulation3D instance so walk_step_ and visit stamps
     // start from zero regardless of how many workers built the complex.
-    auto fresh = std::make_unique<Triangulation3D>(
-        work_points_.data(), nullptr, static_cast<int64_t>(vertex_count));
+    auto fresh = std::make_unique<Triangulation3D>(work_points_.data(), nullptr,
+                                                   static_cast<int64_t>(vertex_count));
     fresh->set_exact_points(&exact_points_);
     fresh->set_affine_metric(input_.affine_metric);
     fresh->complex().tets.swap(canonical);
@@ -2371,8 +2369,7 @@ class PlcRecoveryBuilder {
   int32_t try_preseeded_triangulation(std::vector<ConformingFace>& conforming) {
     if (!allow_preseeded_ || !(input_.uniform_radius > 0.0) ||
         input_.policy != BoundaryPolicy::kFixed || input_.affine_metric != nullptr ||
-        input_.protected_facets != nullptr || input_.seed_count != 0 ||
-        !planar_polygons_.empty()) {
+        input_.protected_facets != nullptr || input_.seed_count != 0 || !planar_polygons_.empty()) {
       return PHX_MC_OK;
     }
     for (std::size_t row = 0; row < edge_chains_.size(); ++row) {
@@ -2413,8 +2410,9 @@ class PlcRecoveryBuilder {
       lattice_triangles = oriented_triangles;
     }
     std::vector<double> sites;
-    if (!prepare_owned_volume_lattice(candidate_.points, lattice_triangles,
-                                      input_.uniform_radius, sites) || sites.empty()) {
+    if (!prepare_owned_volume_lattice(candidate_.points, lattice_triangles, input_.uniform_radius,
+                                      sites) ||
+        sites.empty()) {
       return PHX_MC_OK;
     }
     const auto count = candidate_.points.size() / 3 + sites.size() / 3;
@@ -2430,12 +2428,11 @@ class PlcRecoveryBuilder {
     const auto order = brio_hilbert_order(work_points_.data(), 3, active);
     std::vector<double> ordered_points(3 * count);
     for (std::size_t row = 0; row < count; ++row) {
-      std::copy_n(work_points_.data() + 3 * static_cast<std::size_t>(order[row]),
-                  3, ordered_points.data() + 3 * row);
+      std::copy_n(work_points_.data() + 3 * static_cast<std::size_t>(order[row]), 3,
+                  ordered_points.data() + 3 * row);
     }
     alive_.assign(count, 1);
-    triangulation_ =
-        std::make_unique<Triangulation3D>(ordered_points.data(), nullptr, count);
+    triangulation_ = std::make_unique<Triangulation3D>(ordered_points.data(), nullptr, count);
     triangulation_->set_identities(order.data());
     const auto status = triangulation_->build(active, alive_, input_.parallelism);
     triangulation_->set_identities(nullptr);
@@ -2492,8 +2489,7 @@ class PlcRecoveryBuilder {
     // conforms (e.g., curved surface meshes with a handful of non-Delaunay
     // quads): extend by the corner scaffold, canonicalize once, and let local
     // recovery repair only the missing faces.
-    if (conf != Conformity::kNever ||
-        conforming.size() * 20 < source_faces_.size() * 19 ||
+    if (conf != Conformity::kNever || conforming.size() * 20 < source_faces_.size() * 19 ||
         count > static_cast<std::size_t>(kMaxMeshPoints - kPlcCornerCount)) {
       triangulation_.reset();
       return PHX_MC_OK;
@@ -2563,13 +2559,16 @@ class PlcRecoveryBuilder {
         if (k != slot) h[static_cast<std::size_t>(at++)] = ghost.v[k];
       }
       if (collinear(ref(h[0]), ref(h[1]), ref(h[2]))) continue;
-      for (const int32_t vertex : h) uses.push_back({vertex, h});
+      for (const int32_t vertex : h)
+        uses.push_back({vertex, h});
       const Tetrahedron& below = complex.tets[static_cast<std::size_t>(ghost.n[slot])];
       const int32_t apex = below.v[neighbor_slot(below, static_cast<int32_t>(cell))];
       if (orient(h[0], h[1], h[2], apex) == 0) uses.push_back({apex, h});
     }
-    for (const auto& use : uses) ++offsets[static_cast<std::size_t>(use.first) + 1];
-    for (std::size_t vertex = 0; vertex < count; ++vertex) offsets[vertex + 1] += offsets[vertex];
+    for (const auto& use : uses)
+      ++offsets[static_cast<std::size_t>(use.first) + 1];
+    for (std::size_t vertex = 0; vertex < count; ++vertex)
+      offsets[vertex + 1] += offsets[vertex];
     hull.resize(uses.size());
     std::vector<int64_t> cursor(offsets.begin(), offsets.end() - 1);
     for (const auto& [vertex, h] : uses) {
@@ -2623,8 +2622,7 @@ class PlcRecoveryBuilder {
     const auto coplanar = [&](std::int32_t first, std::int32_t second) {
       const std::int32_t* a = candidate_.input_triangles.data() + 3 * first;
       const std::int32_t* b = candidate_.input_triangles.data() + 3 * second;
-      return orient(a[0], a[1], a[2], b[0]) == 0 &&
-             orient(a[0], a[1], a[2], b[1]) == 0 &&
+      return orient(a[0], a[1], a[2], b[0]) == 0 && orient(a[0], a[1], a[2], b[1]) == 0 &&
              orient(a[0], a[1], a[2], b[2]) == 0;
     };
     for (std::size_t run = 0; run + 1 < index.runs.size(); ++run) {
@@ -2669,10 +2667,9 @@ class PlcRecoveryBuilder {
       if (members.size() < 2) continue;
       const std::int32_t source_triangle = members.front();
       const std::int32_t facet = facets[static_cast<std::size_t>(source_triangle)];
-      const std::int32_t* reference =
-          candidate_.input_triangles.data() + 3 * source_triangle;
-      const int axis = projection_axis(point(reference[0]), point(reference[1]),
-                                       point(reference[2]));
+      const std::int32_t* reference = candidate_.input_triangles.data() + 3 * source_triangle;
+      const int axis =
+          projection_axis(point(reference[0]), point(reference[1]), point(reference[2]));
       if (axis < 0) continue;
       bool planar = true;
       for (std::int32_t triangle : members) {
@@ -2687,8 +2684,7 @@ class PlcRecoveryBuilder {
       using DirectedEdge = std::pair<std::int32_t, std::int32_t>;
       std::map<std::uint64_t, std::vector<DirectedEdge>> component_edges;
       for (std::int32_t triangle_row : members) {
-        const std::int32_t* triangle =
-            candidate_.input_triangles.data() + 3 * triangle_row;
+        const std::int32_t* triangle = candidate_.input_triangles.data() + 3 * triangle_row;
         for (int side = 0; side < 3; ++side) {
           const std::int32_t first = triangle[side];
           const std::int32_t second = triangle[(side + 1) % 3];
@@ -2757,8 +2753,7 @@ class PlcRecoveryBuilder {
       if (orientation == 0) continue;
       std::set<std::int32_t> component_polygons;
       for (std::int32_t triangle : members) {
-        component_polygons.insert(
-            candidate_.input_polygons[static_cast<std::size_t>(triangle)]);
+        component_polygons.insert(candidate_.input_polygons[static_cast<std::size_t>(triangle)]);
       }
       bool polygon_unassigned = true;
       for (std::int32_t polygon : component_polygons) {
@@ -2782,10 +2777,20 @@ class PlcRecoveryBuilder {
           upper[1] = std::max(upper[1], p[y]);
         }
       }
-      PlcPlanarPolygon group{facet, source_triangle, axis,
-                             {reference[0], reference[1], reference[2]}, orientation,
+      PlcPlanarPolygon group{facet,
+                             source_triangle,
+                             axis,
+                             {reference[0], reference[1], reference[2]},
+                             orientation,
                              std::vector<std::int32_t>(members.begin(), members.end()),
-                             std::move(loops), lower, upper, false, {}, {}, {}, false};
+                             std::move(loops),
+                             lower,
+                             upper,
+                             false,
+                             {},
+                             {},
+                             {},
+                             false};
       const std::int32_t group_index = static_cast<std::int32_t>(planar_polygons_.size());
       planar_polygons_.push_back(std::move(group));
       for (std::int32_t polygon : component_polygons) {
@@ -2793,8 +2798,8 @@ class PlcRecoveryBuilder {
       }
     }
     for (std::size_t row = 0; row < triangle_count; ++row) {
-      const std::int32_t group = planar_polygon_index_[static_cast<std::size_t>(
-          candidate_.input_polygons[row])];
+      const std::int32_t group =
+          planar_polygon_index_[static_cast<std::size_t>(candidate_.input_polygons[row])];
       if (group >= 0) {
         planar_polygons_[static_cast<std::size_t>(group)].group_triangles.push_back(
             static_cast<std::int32_t>(row));
@@ -2824,8 +2829,8 @@ class PlcRecoveryBuilder {
       if (vertex.exact != nullptr) return 0;
       const double scaled = scale * vertex.carrier[ray_axis];
       const double gap = scaled - ray;
-      const double pad = 0x1p-50 * (std::fabs(scaled) + std::fabs(ray)) +
-                         std::numeric_limits<double>::min();
+      const double pad =
+          0x1p-50 * (std::fabs(scaled) + std::fabs(ray)) + std::numeric_limits<double>::min();
       return gap > pad ? 1 : (gap < -pad ? -1 : 0);
     };
     for (const auto& loop : polygon.boundary_loops) {
@@ -2867,13 +2872,12 @@ class PlcRecoveryBuilder {
     const ExactPointRef vertex = ref(work_vertex);
     const int x = (polygon.axis + 1) % 3, y = (polygon.axis + 2) % 3;
     const double* p = vertex.carrier;
-    const bool outside = vertex.exact == nullptr &&
-        (p[x] < polygon.lower[0] || p[x] > polygon.upper[0] ||
-         p[y] < polygon.lower[1] || p[y] > polygon.upper[1]);
+    const bool outside =
+        vertex.exact == nullptr && (p[x] < polygon.lower[0] || p[x] > polygon.upper[0] ||
+                                    p[y] < polygon.lower[1] || p[y] > polygon.upper[1]);
     bool contained = false;
-    if (!outside &&
-        orient(polygon.plane_vertices[0], polygon.plane_vertices[1],
-               polygon.plane_vertices[2], work_vertex) == 0) {
+    if (!outside && orient(polygon.plane_vertices[0], polygon.plane_vertices[1],
+                           polygon.plane_vertices[2], work_vertex) == 0) {
       Expansion q[2];
       projected(work_vertex, polygon.axis, 1.0, q);
       contained = point_in_planar_polygon(polygon, q, 1.0);
@@ -2973,129 +2977,57 @@ class PlcRecoveryBuilder {
       const bool retained = reuse && polygon.cover_current;
       if (retained) covered = polygon.verified_cover;
       if (!retained) {
-      std::fill(vertex_membership.begin(), vertex_membership.end(), 0);
-      const int x = (polygon.axis + 1) % 3, y = (polygon.axis + 2) % 3;
-      Expansion polygon_area;
-      for (std::int32_t source_triangle : polygon.source_triangles) {
-        const std::int32_t* triangle =
-            candidate_.input_triangles.data() + 3 * source_triangle;
-        for (int slot = 0; slot < 3; ++slot) {
-          const double* first = point(triangle[slot]);
-          const double* second = point(triangle[(slot + 1) % 3]);
-          polygon_area = polygon_area + Expansion::product(first[x], second[y]) -
-                        Expansion::product(first[y], second[x]);
+        std::fill(vertex_membership.begin(), vertex_membership.end(), 0);
+        const int x = (polygon.axis + 1) % 3, y = (polygon.axis + 2) % 3;
+        Expansion polygon_area;
+        for (std::int32_t source_triangle : polygon.source_triangles) {
+          const std::int32_t* triangle = candidate_.input_triangles.data() + 3 * source_triangle;
+          for (int slot = 0; slot < 3; ++slot) {
+            const double* first = point(triangle[slot]);
+            const double* second = point(triangle[(slot + 1) % 3]);
+            polygon_area = polygon_area + Expansion::product(first[x], second[y]) -
+                           Expansion::product(first[y], second[x]);
+          }
         }
-      }
-      Expansion mesh_area;
-      // A planar source need not already be a surface of the unconstrained
-      // tetrahedralization (in particular an internal material interface).
-      // Stage the alternate triangulation; retain its authored subfaces for
-      // exact facet recovery until complete coverage has been established.
-      if (reuse) {
-        for (const Triple& key : polygon.cover) {
-          int32_t cell = -1;
-          int slot = -1;
-          if (!face_cell(key, cell, slot) ||
-              !face_in_planar_polygon(polygon, key, vertex_membership)) {
-            reuse = false;
-            break;
-          }
-          const int32_t other = complex.tets[static_cast<std::size_t>(cell)].n[slot];
-          const int32_t scan_cell = std::min(cell, other);
-          const int scan_slot = scan_cell == cell
-              ? slot : neighbor_slot(complex.tets[static_cast<std::size_t>(other)], cell);
-          const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(scan_cell)];
-          const int32_t neighbor_cell = tet.n[scan_slot];
-          const Tetrahedron& neighbor = complex.tets[static_cast<std::size_t>(neighbor_cell)];
-          const int back = neighbor_slot(neighbor, scan_cell);
-          if (is_ghost(tet) && is_ghost(neighbor)) {
-            reuse = false;
-            break;
-          }
-          const int32_t owner = is_ghost(tet) ? neighbor_cell : scan_cell;
-          const int owner_slot = is_ghost(tet) ? back : scan_slot;
-          Triple oriented{};
-          oriented_facet(complex.tets[static_cast<std::size_t>(owner)].v, owner_slot,
-                         oriented.data());
-          if (!is_ghost(tet) && !is_ghost(neighbor)) {
-            Triple twin{};
-            oriented_facet(neighbor.v, back, twin.data());
-            if (FacetKey::of(oriented.data()) != FacetKey::of(twin.data()).reversed()) {
+        Expansion mesh_area;
+        // A planar source need not already be a surface of the unconstrained
+        // tetrahedralization (in particular an internal material interface).
+        // Stage the alternate triangulation; retain its authored subfaces for
+        // exact facet recovery until complete coverage has been established.
+        if (reuse) {
+          for (const Triple& key : polygon.cover) {
+            int32_t cell = -1;
+            int slot = -1;
+            if (!face_cell(key, cell, slot) ||
+                !face_in_planar_polygon(polygon, key, vertex_membership)) {
               reuse = false;
               break;
             }
-          }
-          if (orient2d_projected(ref(oriented[0]), ref(oriented[1]), ref(oriented[2]),
-                                 polygon.axis) != polygon.orientation) {
-            std::swap(oriented[1], oriented[2]);
-          }
-          for (int corner = 0; corner < 3; ++corner) {
-            Expansion first[2], second[2];
-            projected(oriented[corner], polygon.axis, 1.0, first);
-            projected(oriented[(corner + 1) % 3], polygon.axis, 1.0, second);
-            mesh_area = mesh_area + first[0] * second[1] - first[1] * second[0];
-          }
-          covered.push_back({oriented, owner, owner_slot, scan_cell, scan_slot});
-        }
-        if (reuse && (mesh_area - polygon_area).sign() != 0) reuse = false;
-        if (reuse) {
-          // The current faces still exactly cover the polygon. In a conforming
-          // tetrahedral complex no additional nondegenerate face can lie in
-          // that cover. Restore the full scan's cell/slot order before staging
-          // constraints, including its intersection-error ordering.
-          std::sort(covered.begin(), covered.end(), [](const PlanarFace& a, const PlanarFace& b) {
-            return std::pair{a.scan_cell, a.scan_slot} < std::pair{b.scan_cell, b.scan_slot};
-          });
-        } else {
-          covered.clear();
-          mesh_area = Expansion{};
-        }
-      }
-      if (!reuse) {
-        // A face inside the polygon has its three vertices in the closed
-        // polygon, so only the faces of the cells around those vertices can
-        // be. In (cell, slot) order, from the lower cell of each face, they
-        // are met exactly as a scan of the whole complex meets them.
-        scan.clear();
-        for (std::size_t vertex = 0; vertex < incidence_.size(); ++vertex) {
-          const std::vector<int32_t>& cells = incidence_[vertex];
-          if (cells.empty()) continue;
-          uint8_t& membership = vertex_membership[vertex];
-          if (membership == 0) {
-            membership = planar_vertex_membership(polygon, static_cast<int32_t>(vertex));
-          }
-          if (membership != 2) continue;
-          for (int32_t cell : cells) {
-            const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
-            for (int slot = 0; slot < 4; ++slot) {
-              if (tet.v[slot] != static_cast<int32_t>(vertex) && tet.n[slot] >= cell) {
-                scan.emplace_back(cell, slot);
-              }
+            const int32_t other = complex.tets[static_cast<std::size_t>(cell)].n[slot];
+            const int32_t scan_cell = std::min(cell, other);
+            const int scan_slot =
+                scan_cell == cell
+                    ? slot
+                    : neighbor_slot(complex.tets[static_cast<std::size_t>(other)], cell);
+            const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(scan_cell)];
+            const int32_t neighbor_cell = tet.n[scan_slot];
+            const Tetrahedron& neighbor = complex.tets[static_cast<std::size_t>(neighbor_cell)];
+            const int back = neighbor_slot(neighbor, scan_cell);
+            if (is_ghost(tet) && is_ghost(neighbor)) {
+              reuse = false;
+              break;
             }
-          }
-        }
-        std::sort(scan.begin(), scan.end());
-        scan.erase(std::unique(scan.begin(), scan.end()), scan.end());
-        for (const auto& [cell, slot] : scan) {
-          {
-            const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
-            const int32_t other = tet.n[slot];
-            const Tetrahedron& neighbor = complex.tets[static_cast<std::size_t>(other)];
-            const int back = neighbor_slot(neighbor, cell);
-            if (is_ghost(tet) && is_ghost(neighbor)) continue;
-            const int32_t owner = is_ghost(tet) ? other : cell;
-            const int owner_slot = is_ghost(tet) ? back : slot;
+            const int32_t owner = is_ghost(tet) ? neighbor_cell : scan_cell;
+            const int owner_slot = is_ghost(tet) ? back : scan_slot;
             Triple oriented{};
             oriented_facet(complex.tets[static_cast<std::size_t>(owner)].v, owner_slot,
                            oriented.data());
-            const Triple key = sorted_triple(oriented.data());
-            if (!face_in_planar_polygon(polygon, key, vertex_membership)) continue;
             if (!is_ghost(tet) && !is_ghost(neighbor)) {
               Triple twin{};
               oriented_facet(neighbor.v, back, twin.data());
               if (FacetKey::of(oriented.data()) != FacetKey::of(twin.data()).reversed()) {
-                return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable,
-                            kPlcFacet, polygon.facet);
+                reuse = false;
+                break;
               }
             }
             if (orient2d_projected(ref(oriented[0]), ref(oriented[1]), ref(oriented[2]),
@@ -3108,15 +3040,87 @@ class PlcRecoveryBuilder {
               projected(oriented[(corner + 1) % 3], polygon.axis, 1.0, second);
               mesh_area = mesh_area + first[0] * second[1] - first[1] * second[0];
             }
-            covered.push_back({oriented, owner, owner_slot, cell, slot});
+            covered.push_back({oriented, owner, owner_slot, scan_cell, scan_slot});
+          }
+          if (reuse && (mesh_area - polygon_area).sign() != 0) reuse = false;
+          if (reuse) {
+            // The current faces still exactly cover the polygon. In a conforming
+            // tetrahedral complex no additional nondegenerate face can lie in
+            // that cover. Restore the full scan's cell/slot order before staging
+            // constraints, including its intersection-error ordering.
+            std::sort(covered.begin(), covered.end(), [](const PlanarFace& a, const PlanarFace& b) {
+              return std::pair{a.scan_cell, a.scan_slot} < std::pair{b.scan_cell, b.scan_slot};
+            });
+          } else {
+            covered.clear();
+            mesh_area = Expansion{};
           }
         }
-      }
-      if (covered.empty() || (mesh_area - polygon_area).sign() != 0) {
-        if (!polygon.recovered) continue;
-        return fail(PHX_MC_UNRESOLVED, kPlcNonrepresentable,
-                    kPlcFacet, polygon.facet);
-      }
+        if (!reuse) {
+          // A face inside the polygon has its three vertices in the closed
+          // polygon, so only the faces of the cells around those vertices can
+          // be. In (cell, slot) order, from the lower cell of each face, they
+          // are met exactly as a scan of the whole complex meets them.
+          scan.clear();
+          for (std::size_t vertex = 0; vertex < incidence_.size(); ++vertex) {
+            const std::vector<int32_t>& cells = incidence_[vertex];
+            if (cells.empty()) continue;
+            uint8_t& membership = vertex_membership[vertex];
+            if (membership == 0) {
+              membership = planar_vertex_membership(polygon, static_cast<int32_t>(vertex));
+            }
+            if (membership != 2) continue;
+            for (int32_t cell : cells) {
+              const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
+              for (int slot = 0; slot < 4; ++slot) {
+                if (tet.v[slot] != static_cast<int32_t>(vertex) && tet.n[slot] >= cell) {
+                  scan.emplace_back(cell, slot);
+                }
+              }
+            }
+          }
+          std::sort(scan.begin(), scan.end());
+          scan.erase(std::unique(scan.begin(), scan.end()), scan.end());
+          for (const auto& [cell, slot] : scan) {
+            {
+              const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
+              const int32_t other = tet.n[slot];
+              const Tetrahedron& neighbor = complex.tets[static_cast<std::size_t>(other)];
+              const int back = neighbor_slot(neighbor, cell);
+              if (is_ghost(tet) && is_ghost(neighbor)) continue;
+              const int32_t owner = is_ghost(tet) ? other : cell;
+              const int owner_slot = is_ghost(tet) ? back : slot;
+              Triple oriented{};
+              oriented_facet(complex.tets[static_cast<std::size_t>(owner)].v, owner_slot,
+                             oriented.data());
+              const Triple key = sorted_triple(oriented.data());
+              if (!face_in_planar_polygon(polygon, key, vertex_membership)) continue;
+              if (!is_ghost(tet) && !is_ghost(neighbor)) {
+                Triple twin{};
+                oriented_facet(neighbor.v, back, twin.data());
+                if (FacetKey::of(oriented.data()) != FacetKey::of(twin.data()).reversed()) {
+                  return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcFacet,
+                              polygon.facet);
+                }
+              }
+              if (orient2d_projected(ref(oriented[0]), ref(oriented[1]), ref(oriented[2]),
+                                     polygon.axis) != polygon.orientation) {
+                std::swap(oriented[1], oriented[2]);
+              }
+              for (int corner = 0; corner < 3; ++corner) {
+                Expansion first[2], second[2];
+                projected(oriented[corner], polygon.axis, 1.0, first);
+                projected(oriented[(corner + 1) % 3], polygon.axis, 1.0, second);
+                mesh_area = mesh_area + first[0] * second[1] - first[1] * second[0];
+              }
+              covered.push_back({oriented, owner, owner_slot, cell, slot});
+            }
+          }
+        }
+        if (covered.empty() || (mesh_area - polygon_area).sign() != 0) {
+          if (!polygon.recovered) continue;
+          return fail(PHX_MC_UNRESOLVED, kPlcNonrepresentable, kPlcFacet, polygon.facet);
+        }
       }
       replaced.clear();
       const int32_t group = planar_polygon_index_[static_cast<std::size_t>(
@@ -3129,13 +3133,13 @@ class PlcRecoveryBuilder {
         }
       }
       std::sort(replaced.begin(), replaced.end());
-      for (const Triple& key : replaced) source_faces_.erase(key);
+      for (const Triple& key : replaced)
+        source_faces_.erase(key);
       for (const PlanarFace& face : covered) {
         if (!planar_source_faces_.emplace(
                 sorted_triple(face.oriented.data()),
                 PlcSourceFace{face.oriented, polygon.facet, polygon.source_triangle})) {
-          return fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting,
-                      kPlcFacet, polygon.facet);
+          return fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting, kPlcFacet, polygon.facet);
         }
         complex.set_facet_constraint(face.owner, face.slot, polygon.facet);
       }
@@ -3182,13 +3186,11 @@ class PlcRecoveryBuilder {
       const int32_t polygon = candidate_.input_polygons[triangle];
       const int32_t facet = input_.polygon_facets[polygon];
       const std::size_t offset = 3 * triangle;
-      const Triple face{candidate_.input_triangles[offset],
-                        candidate_.input_triangles[offset + 1],
+      const Triple face{candidate_.input_triangles[offset], candidate_.input_triangles[offset + 1],
                         candidate_.input_triangles[offset + 2]};
       if (!source_faces_.load(sorted_triple(face.data()),
-                                 PlcSourceFace{face, facet, static_cast<int32_t>(triangle)})) {
-        status_ = fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting,
-                       kPlcPolygon, polygon);
+                              PlcSourceFace{face, facet, static_cast<int32_t>(triangle)})) {
+        status_ = fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting, kPlcPolygon, polygon);
         return false;
       }
     }
@@ -3237,9 +3239,9 @@ class PlcRecoveryBuilder {
     }
     // Acute input vertices (two incident source edges at an angle below 90
     // degrees) are the apices of the concentric split shells.
-    source_protection_ = protection_radii(
-        candidate_.points.data(), source_point_count_, source_edges,
-        candidate_.input_triangles, input_.affine_metric);
+    source_protection_ =
+        protection_radii(candidate_.points.data(), source_point_count_, source_edges,
+                         candidate_.input_triangles, input_.affine_metric);
     source_protection_edges_ = std::move(source_edges);
     shell_apex_.assign(static_cast<std::size_t>(source_point_count_), 0);
     for (std::size_t vertex = 0; vertex < source_protection_.size(); ++vertex) {
@@ -3263,7 +3265,8 @@ class PlcRecoveryBuilder {
       }
     }
     double reach = 0.0;
-    for (int axis = 0; axis < 3; ++axis) reach = std::max(reach, upper[axis] - lower[axis]);
+    for (int axis = 0; axis < 3; ++axis)
+      reach = std::max(reach, upper[axis] - lower[axis]);
     reach = 4.0 * power_of_two_ceil(std::max(reach, 0x1p-60));
     for (int32_t corner = 0; corner < kPlcCornerCount; ++corner) {
       for (int axis = 0; axis < 3; ++axis) {
@@ -3277,8 +3280,8 @@ class PlcRecoveryBuilder {
   bool prepare_corner_scaffold() {
     corner_count_ = convex_boundary() ? 0 : kPlcCornerCount;
     if (source_point_count_ > kMaxMeshPoints - corner_count_) {
-      status_ = fail(PHX_MC_INDEX_RANGE_ERROR, kPlcNonrepresentable, kPlcPoint,
-                     source_point_count_);
+      status_ =
+          fail(PHX_MC_INDEX_RANGE_ERROR, kPlcNonrepresentable, kPlcPoint, source_point_count_);
       return false;
     }
     if (corner_count_ == 0) return true;
@@ -3521,8 +3524,8 @@ class PlcRecoveryBuilder {
     const std::size_t old_source_points = static_cast<std::size_t>(vertex);
     const std::size_t old_work_points = work_points_.size() / 3;
     const std::size_t prefix = old_source_points + static_cast<std::size_t>(corner_count_);
-    if (old_work_points != prefix + volume_count_ ||
-        alive_.size() != old_work_points || vertex_tet_.size() != old_work_points) {
+    if (old_work_points != prefix + volume_count_ || alive_.size() != old_work_points ||
+        vertex_tet_.size() != old_work_points) {
       return PHX_MC_INTERNAL_ERROR;
     }
     const std::size_t new_work_points = old_work_points + 1;
@@ -3549,8 +3552,7 @@ class PlcRecoveryBuilder {
     for (int32_t& touched : touched_) {
       if (touched >= vertex) ++touched;
     }
-    triangulation_->rebind(
-        work_points_.data(), static_cast<int64_t>(new_work_points));
+    triangulation_->rebind(work_points_.data(), static_cast<int64_t>(new_work_points));
     const int32_t insert_status = triangulation_->insert(vertex, alive_);
     if (insert_status != PHX_MC_OK) {
       // Checked insertion refuses, leaving the complex unchanged, when the
@@ -3558,8 +3560,7 @@ class PlcRecoveryBuilder {
       // longer Delaunay after local recovery edits) or crosses a constrained
       // facet. The vertex then goes into a shrunk star-shaped cavity; only
       // when that is refused too does the next restart rebuild.
-      if (insert_status != PHX_MC_UNRESOLVED &&
-          insert_status != PHX_MC_CONSTRAINT_INTERSECTION) {
+      if (insert_status != PHX_MC_UNRESOLVED && insert_status != PHX_MC_CONSTRAINT_INTERSECTION) {
         return fail(insert_status, kPlcNonrepresentable, kPlcPoint, vertex);
       }
       bool applied = false;
@@ -3642,9 +3643,8 @@ class PlcRecoveryBuilder {
           continue;
         }
         const int32_t* v = cell(next).v;
-        if (triangulation_->delaunay_insphere(
-                ref(v[0]), ref(v[1]), ref(v[2]), ref(v[3]), position,
-                v[0], v[1], v[2], v[3], vertex) > 0) {
+        if (triangulation_->delaunay_insphere(ref(v[0]), ref(v[1]), ref(v[2]), ref(v[3]), position,
+                                              v[0], v[1], v[2], v[3], vertex) > 0) {
           candidates.insert(next);
           grown.push_back(next);
         }
@@ -3737,8 +3737,8 @@ class PlcRecoveryBuilder {
       cone[static_cast<std::size_t>(face.slot)] = vertex;
       edit.add(cone.data(), nullptr, kNoRegion);
     }
-    EditStatus status = edit.validate(
-        [&](const int32_t* v) { return orient(v[0], v[1], v[2], v[3]) > 0; });
+    EditStatus status =
+        edit.validate([&](const int32_t* v) { return orient(v[0], v[1], v[2], v[3]) > 0; });
     if (status == EditStatus::kOk) status = edit.commit();
     if (status != EditStatus::kOk) {
       edit.rollback();
@@ -3751,7 +3751,6 @@ class PlcRecoveryBuilder {
     applied = true;
     return PHX_MC_OK;
   }
-
 
   bool artificial_corner_vertex(int32_t vertex) const {
     const int32_t first_corner = static_cast<int32_t>(candidate_.points.size() / 3);
@@ -3773,15 +3772,13 @@ class PlcRecoveryBuilder {
   int32_t has_edge(int32_t first, int32_t second, bool& found) {
     found = false;
     const TetrahedralComplex& complex = triangulation_->complex();
-    if (first < 0 || second < 0 ||
-        static_cast<std::size_t>(first) >= vertex_tet_.size() ||
+    if (first < 0 || second < 0 || static_cast<std::size_t>(first) >= vertex_tet_.size() ||
         static_cast<std::size_t>(second) >= vertex_tet_.size() ||
         star_marks_.size() != complex.tets.size()) {
       return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, first);
     }
     int32_t start = vertex_tet_[static_cast<std::size_t>(first)];
-    if (start >= 0 && complex.live(start) &&
-        !triangulation_->valid_live_cell(start)) {
+    if (start >= 0 && complex.live(start) && !triangulation_->valid_live_cell(start)) {
       return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, first);
     }
     if (start < 0 || !complex.live(start) ||
@@ -3832,8 +3829,7 @@ class PlcRecoveryBuilder {
         return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, first);
       }
       const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(id)];
-      if (!is_ghost(tet) && !artificial_corner_tet(tet) &&
-          vertex_slot(tet, second) >= 0) {
+      if (!is_ghost(tet) && !artificial_corner_tet(tet) && vertex_slot(tet, second) >= 0) {
         found = true;
         return PHX_MC_OK;
       }
@@ -3881,7 +3877,7 @@ class PlcRecoveryBuilder {
         double component = 0.0;
         for (int col = 0; col < 3; ++col) {
           component += input_.affine_metric[3 * row + col] *
-              (point(source_second)[col] - point(source_first)[col]);
+                       (point(source_second)[col] - point(source_first)[col]);
         }
         squared += component * component;
       }
@@ -3890,8 +3886,8 @@ class PlcRecoveryBuilder {
     const double span = second.parameter - first.parameter;
     const bool first_apex =
         first.vertex == source_first && shell_apex_[static_cast<std::size_t>(source_first)] != 0;
-    const bool second_apex = second.vertex == source_second &&
-                             shell_apex_[static_cast<std::size_t>(source_second)] != 0;
+    const bool second_apex =
+        second.vertex == source_second && shell_apex_[static_cast<std::size_t>(source_second)] != 0;
     if (first_apex == second_apex || !(length > 0.0)) return first.parameter + 0.5 * span;
     const double shell = power_of_two_floor(2.0 * span * length / 3.0);
     return first_apex ? first.parameter + shell / length : second.parameter - shell / length;
@@ -3925,8 +3921,7 @@ class PlcRecoveryBuilder {
     for (int axis = 0; axis < 3; ++axis) {
       // Carriers of witnessed vertices are within one rounding of their
       // exact positions; the margin keeps the box conservative.
-      const double margin =
-          radius + 0x1p-40 * (radius + std::fabs(a[axis]) + std::fabs(b[axis]));
+      const double margin = radius + 0x1p-40 * (radius + std::fabs(a[axis]) + std::fabs(b[axis]));
       lower[axis] = std::min(a[axis], b[axis]) - margin;
       upper[axis] = std::max(a[axis], b[axis]) + margin;
     }
@@ -3950,8 +3945,7 @@ class PlcRecoveryBuilder {
   // Visits the candidate points (source and split vertices) whose carriers
   // may lie in the box [lower, upper], until `visit` returns true.
   template <class Visit>
-  void visit_candidate_points(const double* lower, const double* upper,
-                              const Visit& visit) const {
+  void visit_candidate_points(const double* lower, const double* upper, const Visit& visit) const {
     if (point_grid_.query(lower, upper, visit)) return;
     const int32_t count = static_cast<int32_t>(candidate_.points.size() / 3);
     for (int32_t vertex = 0; vertex < count; ++vertex) {
@@ -3998,7 +3992,7 @@ class PlcRecoveryBuilder {
         for (int row = 0; row < 3; ++row) {
           for (int col = 0; col < 3; ++col) {
             out[row] = out[row] + Expansion(input_.affine_metric[3 * row + col]) *
-                (coordinate(ref(vertex), col) - coordinate(ref(a), col));
+                                      (coordinate(ref(vertex), col) - coordinate(ref(a), col));
           }
         }
       };
@@ -4013,12 +4007,14 @@ class PlcRecoveryBuilder {
       if (determinant.sign() <= 0) return true;
       for (int32_t vertex = 0; vertex < static_cast<int32_t>(work_points_.size() / 3); ++vertex) {
         if (vertex == a || vertex == b || vertex == c ||
-            alive_[static_cast<std::size_t>(vertex)] == 0) continue;
+            alive_[static_cast<std::size_t>(vertex)] == 0)
+          continue;
         Expansion x[3];
         transformed_difference(vertex, x);
         const Expansion xu = dot(x, u), xv = dot(x, v);
-        if ((dot(x, x) * determinant - xu * (uu * vv - vv * uv) -
-             xv * (uu * vv - uu * uv)).sign() <= 0) return true;
+        if ((dot(x, x) * determinant - xu * (uu * vv - vv * uv) - xv * (uu * vv - uu * uv))
+                .sign() <= 0)
+          return true;
       }
       return false;
     }
@@ -4041,7 +4037,8 @@ class PlcRecoveryBuilder {
     cross(v, m, vm);
     cross(m, u, mu);
     const Expansion uu = dot(u, u), vv = dot(v, v), mm = dot(m, m);
-    for (int axis = 0; axis < 3; ++axis) center[axis] = uu * vm[axis] + vv * mu[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      center[axis] = uu * vm[axis] + vv * mu[axis];
     // Carrier box of the ball, widened for the roundings of witnessed carriers.
     double carrier_center[3], lower[3], upper[3];
     const double scale = 2.0 * mm.estimate();
@@ -4059,7 +4056,8 @@ class PlcRecoveryBuilder {
     return any_live_vertex_in_box(lower, upper, [&](int32_t vertex) {
       if (vertex == a || vertex == b || vertex == c) return false;
       Expansion x[3];
-      for (int axis = 0; axis < 3; ++axis) x[axis] = coordinate(ref(vertex), axis) - pa[axis];
+      for (int axis = 0; axis < 3; ++axis)
+        x[axis] = coordinate(ref(vertex), axis) - pa[axis];
       return (dot(x, x) * mm - dot(x, center)).sign() <= 0;
     });
   }
@@ -4087,7 +4085,8 @@ class PlcRecoveryBuilder {
     Expansion position[3];
     segment_witness_position(corners[0], corners[1], parameter, position);
     double carrier[3];
-    for (int axis = 0; axis < 3; ++axis) carrier[axis] = nearest_double(position[axis]);
+    for (int axis = 0; axis < 3; ++axis)
+      carrier[axis] = nearest_double(position[axis]);
     if (!geometry::point_in_domain(carrier)) {
       return fail(PHX_MC_UNRESOLVED, kPlcNonrepresentable, kPlcEdge, edge);
     }
@@ -4100,8 +4099,8 @@ class PlcRecoveryBuilder {
     const ExactPointRef split{carrier, index_deviation == 0.0 ? nullptr : position};
     if (const int32_t existing = carrier_vertex(carrier); existing >= 0) {
       if (same_point(split, ref(existing))) {
-        return fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting, kPlcEdge, edge,
-                    kPlcPoint, existing);
+        return fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting, kPlcEdge, edge, kPlcPoint,
+                    existing);
       }
       return fail(PHX_MC_UNRESOLVED, kPlcNonrepresentable, kPlcEdge, edge, kPlcPoint, existing);
     }
@@ -4203,7 +4202,6 @@ class PlcRecoveryBuilder {
     }
   }
 
-
   // Planar recovery of a source edge ab lying on the plane H of an incident
   // authored triangle. It applies when the mesh triangles in H already cover
   // ab, so ab is a missing edge of that planar triangulation. Every step
@@ -4235,8 +4233,7 @@ class PlcRecoveryBuilder {
   }
 
   bool in_plane(const PlanarFrame& frame, int32_t vertex) const {
-    return vertex >= 0 && !artificial_corner_vertex(vertex) &&
-           planar_side(frame, vertex) == 0;
+    return vertex >= 0 && !artificial_corner_vertex(vertex) && planar_side(frame, vertex) == 0;
   }
 
   // A live finite cell incident to `vertex`, refreshing the cached hint.
@@ -4302,8 +4299,8 @@ class PlcRecoveryBuilder {
     if (status != PHX_MC_OK) return status;
     cells.clear();
     for (int32_t cell : around) {
-      if (vertex_slot(triangulation_->complex().tets[static_cast<std::size_t>(cell)],
-                      second) >= 0) {
+      if (vertex_slot(triangulation_->complex().tets[static_cast<std::size_t>(cell)], second) >=
+          0) {
         cells.push_back(cell);
       }
     }
@@ -4366,8 +4363,7 @@ class PlcRecoveryBuilder {
           const int32_t v = tet.v[j];
           if (u == a || v == a || !in_plane(frame, u) || !in_plane(frame, v)) continue;
           for (int32_t candidate : {u, v}) {
-            if (planar_orient(frame, a, b, candidate) == 0 &&
-                within_segment_box(a, b, candidate)) {
+            if (planar_orient(frame, a, b, candidate) == 0 && within_segment_box(a, b, candidate)) {
               walk = PlanarWalk::kVertexOnEdge;
               blocking_vertex = candidate;
               return PHX_MC_OK;
@@ -4428,10 +4424,10 @@ class PlcRecoveryBuilder {
       Triple face{};
       oriented_facet(tet.v, ghost, face.data());
       int start = 0;
-      while (start < 3 && face[static_cast<std::size_t>(start)] != crossing.left) ++start;
+      while (start < 3 && face[static_cast<std::size_t>(start)] != crossing.left)
+        ++start;
       if (start == 3) return false;
-      const bool forward =
-          face[static_cast<std::size_t>((start + 1) % 3)] == crossing.right;
+      const bool forward = face[static_cast<std::size_t>((start + 1) % 3)] == crossing.right;
       const int32_t head = forward ? crossing.left : crossing.right;
       const int32_t tail = forward ? crossing.right : crossing.left;
       tets = {{head, crossing.after, crossing.before, kGhostVertex},
@@ -4449,8 +4445,7 @@ class PlcRecoveryBuilder {
       for (int i = 1; i < 4; ++i) {
         for (int row = 0; row < 3; ++row) {
           for (int col = 0; col < 3; ++col) {
-            transformed[i][row] += input_.affine_metric[3 * row + col] *
-                (corners[i][col] - a[col]);
+            transformed[i][row] += input_.affine_metric[3 * row + col] * (corners[i][col] - a[col]);
           }
         }
       }
@@ -4503,9 +4498,8 @@ class PlcRecoveryBuilder {
   }
 
   // Walks unused link edges from `from` to `to`.
-  static bool link_chain(const std::vector<std::array<int32_t, 2>>& links,
-                         std::vector<char>& used, int32_t from, int32_t to,
-                         std::vector<int32_t>& chain) {
+  static bool link_chain(const std::vector<std::array<int32_t, 2>>& links, std::vector<char>& used,
+                         int32_t from, int32_t to, std::vector<int32_t>& chain) {
     chain.assign(1, from);
     while (chain.size() == 1 || chain.back() != to) {
       bool extended = false;
@@ -4539,7 +4533,8 @@ class PlcRecoveryBuilder {
     for (int sign : {1, -1}) {
       std::vector<double> score(n * n, kInvalid);
       std::vector<std::size_t> split(n * n, 0);
-      for (std::size_t i = 0; i + 1 < n; ++i) score[i * n + i + 1] = kEmpty;
+      for (std::size_t i = 0; i + 1 < n; ++i)
+        score[i * n + i + 1] = kEmpty;
       for (std::size_t length = 2; length < n; ++length) {
         for (std::size_t i = 0; i + length < n; ++i) {
           const std::size_t j = i + length;
@@ -4664,10 +4659,10 @@ class PlcRecoveryBuilder {
         }
         if (oriented || vertex_slot(tet, crossing.before) < 0) continue;
         int start = 0;
-        while (start < 3 && face[static_cast<std::size_t>(start)] != crossing.left) ++start;
+        while (start < 3 && face[static_cast<std::size_t>(start)] != crossing.left)
+          ++start;
         if (start == 3) return false;
-        const bool forward =
-            face[static_cast<std::size_t>((start + 1) % 3)] == crossing.right;
+        const bool forward = face[static_cast<std::size_t>((start + 1) % 3)] == crossing.right;
         const int32_t head = forward ? crossing.left : crossing.right;
         const int32_t tail = forward ? crossing.right : crossing.left;
         faces.push_back({head, crossing.after, crossing.before});
@@ -4691,8 +4686,7 @@ class PlcRecoveryBuilder {
       for (int axis = 0; axis < 3; ++axis) {
         candidate[axis] = midpoint[axis] + fraction * (centroid[axis] - midpoint[axis]);
       }
-      if (geometry::same_point(candidate, previous) ||
-          geometry::same_point(candidate, midpoint)) {
+      if (geometry::same_point(candidate, previous) || geometry::same_point(candidate, midpoint)) {
         return false;
       }
       std::copy_n(candidate, 3, previous);
@@ -4750,8 +4744,7 @@ class PlcRecoveryBuilder {
       bool realized = fan == 2 ? planar_ghost_fan(fans[fan], crossing, cones[fan])
                                : planar_fan_removal(fans[fan], crossing, cones[fan]);
       if (!realized && fan != 2) {
-        realized = planar_fan_steiner(fans[fan], crossing, steiner_faces[fan],
-                                      steiner_points[fan]);
+        realized = planar_fan_steiner(fans[fan], crossing, steiner_faces[fan], steiner_points[fan]);
         steiner[fan] = realized;
       }
       if (!realized) return PHX_MC_OK;
@@ -4767,7 +4760,8 @@ class PlcRecoveryBuilder {
       }
     }
     std::vector<std::array<int32_t, 4>> replacement;
-    for (const auto& cone : cones) replacement.insert(replacement.end(), cone.begin(), cone.end());
+    for (const auto& cone : cones)
+      replacement.insert(replacement.end(), cone.begin(), cone.end());
     return replace_cells(cells, replacement, applied);
   }
 
@@ -4787,7 +4781,8 @@ class PlcRecoveryBuilder {
         return PHX_MC_INTERNAL_ERROR;
       }
     }
-    for (const auto& tet : tets) edit.add(tet.data(), nullptr, kNoRegion);
+    for (const auto& tet : tets)
+      edit.add(tet.data(), nullptr, kNoRegion);
     EditStatus edit_status = edit.validate([&](const int32_t* vertices) {
       return orient(vertices[0], vertices[1], vertices[2], vertices[3]) > 0;
     });
@@ -4807,7 +4802,8 @@ class PlcRecoveryBuilder {
       const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(id)];
       if (is_ghost(tet)) continue;
       if (hint < 0) hint = id;
-      for (int32_t vertex : tet.v) set_vertex_hint(vertex, id);
+      for (int32_t vertex : tet.v)
+        set_vertex_hint(vertex, id);
     }
     if (hint < 0 || !triangulation_->set_hint(hint)) return PHX_MC_INTERNAL_ERROR;
     if (created != nullptr) created->assign(edit.created().begin(), edit.created().end());
@@ -4885,7 +4881,8 @@ class PlcRecoveryBuilder {
     }
     const int32_t replace_status = replace_cells(cells, tets, applied);
     if (!applied) {
-      for (int32_t vertex : added) alive_[static_cast<std::size_t>(vertex)] = 0;
+      for (int32_t vertex : added)
+        alive_[static_cast<std::size_t>(vertex)] = 0;
     }
     return replace_status;
   }
@@ -4936,7 +4933,8 @@ class PlcRecoveryBuilder {
         ExactPointRef corners[4];
         for (int k = 0; k < 4; ++k) {
           corners[k] = tet[static_cast<std::size_t>(k)] == placeholder
-              ? center : ref(tet[static_cast<std::size_t>(k)]);
+                           ? center
+                           : ref(tet[static_cast<std::size_t>(k)]);
         }
         return orient3d(corners[0], corners[1], corners[2], corners[3]);
       };
@@ -4983,8 +4981,8 @@ class PlcRecoveryBuilder {
         std::vector<std::array<int32_t, 4>> tets;
         for (int side = 0; side < 3; ++side) {
           tets.push_back({face[static_cast<std::size_t>(side)],
-                          face[static_cast<std::size_t>((side + 1) % 3)],
-                          first.v[first_apex], other});
+                          face[static_cast<std::size_t>((side + 1) % 3)], first.v[first_apex],
+                          other});
           if (orient(tets.back()[0], tets.back()[1], tets.back()[2], tets.back()[3]) < 0) {
             std::swap(tets.back()[0], tets.back()[1]);
           }
@@ -5018,8 +5016,9 @@ class PlcRecoveryBuilder {
     bool present = false;
     const int32_t status = has_edge(a, b, present);
     if (status != PHX_MC_OK) return status;
-    if (!present) return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcEdge,
-                              static_cast<int64_t>(edge));
+    if (!present)
+      return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcEdge,
+                  static_cast<int64_t>(edge));
     return PHX_MC_OK;
   }
 
@@ -5150,7 +5149,8 @@ class PlcRecoveryBuilder {
         }
         if (sign == 2) continue;
         if (sign < 0) {
-          for (auto& made : flip.tets) std::swap(made[0], made[1]);
+          for (auto& made : flip.tets)
+            std::swap(made[0], made[1]);
         }
         consider();
       }
@@ -5175,9 +5175,8 @@ class PlcRecoveryBuilder {
         }
       }
     }
-    std::stable_sort(flips.begin(), flips.end(), [](const EdgeFlip& x, const EdgeFlip& y) {
-      return x.crossed < y.crossed;
-    });
+    std::stable_sort(flips.begin(), flips.end(),
+                     [](const EdgeFlip& x, const EdgeFlip& y) { return x.crossed < y.crossed; });
     return PHX_MC_OK;
   }
 
@@ -5254,8 +5253,8 @@ class PlcRecoveryBuilder {
       int32_t status = recover_edge_by_removal(edge, a, b, crossing, recovered);
       if (status != PHX_MC_OK || recovered) return status;
       bool lowered = false;
-      status = lower_crossing(edge, a, b, crossing, crossing.size(), kFlipDepth, lowered,
-                              recovered);
+      status =
+          lower_crossing(edge, a, b, crossing, crossing.size(), kFlipDepth, lowered, recovered);
       if (status != PHX_MC_OK || recovered || !lowered) return status;
     }
     bool present = false;
@@ -5312,8 +5311,7 @@ class PlcRecoveryBuilder {
   // (steiner_edge_removal). An unrealizable flip leaves a valid mesh, so
   // later recovery stages may continue from it; every other failure is
   // returned unchanged.
-  int32_t try_planar_source_edge(std::size_t edge, int32_t a, int32_t b,
-                                 bool& recovered) {
+  int32_t try_planar_source_edge(std::size_t edge, int32_t a, int32_t b, bool& recovered) {
     int32_t status = try_edge_removal(edge, a, b, recovered);
     if (status != PHX_MC_OK || recovered) return status;
     const PlcFailure prior = failure_;
@@ -5343,8 +5341,8 @@ class PlcRecoveryBuilder {
     const Expansion ex = bx - ax;
     const Expansion ey = by - ay;
     const auto primary = [&](int32_t vertex) {
-      const Expansion cross = ex * (coordinate(ref(vertex), y) - ay) -
-                              ey * (coordinate(ref(vertex), x) - ax);
+      const Expansion cross =
+          ex * (coordinate(ref(vertex), y) - ay) - ey * (coordinate(ref(vertex), x) - ax);
       return cross * cross;
     };
     const auto secondary = [&](int32_t vertex) {
@@ -5363,9 +5361,9 @@ class PlcRecoveryBuilder {
     const auto lifted = [&](const auto& height) {
       const Expansion hz = height(crossing.after);
       Expansion dh[3];
-      for (int row = 0; row < 3; ++row) dh[row] = height(rows[row]) - hz;
-      return dx[0] * (dy[1] * dh[2] - dh[1] * dy[2]) -
-             dy[0] * (dx[1] * dh[2] - dh[1] * dx[2]) +
+      for (int row = 0; row < 3; ++row)
+        dh[row] = height(rows[row]) - hz;
+      return dx[0] * (dy[1] * dh[2] - dh[1] * dy[2]) - dy[0] * (dx[1] * dh[2] - dh[1] * dx[2]) +
              dh[0] * (dx[1] * dy[2] - dy[1] * dx[2]);
     };
     int sign = lifted(primary).sign();
@@ -5386,8 +5384,8 @@ class PlcRecoveryBuilder {
   // quadrilateral strictly convex, hence flippable. Collinear vertices are
   // admitted. The final triangulation is locally convex along ab and so
   // contains it.
-  int32_t flip_to_planar_edge(const PlanarFrame& frame, int32_t a, int32_t b,
-                              int32_t kind, int64_t entity, bool& covered) {
+  int32_t flip_to_planar_edge(const PlanarFrame& frame, int32_t a, int32_t b, int32_t kind,
+                              int64_t entity, bool& covered) {
     covered = false;
     std::vector<PlanarCrossing> crossings;
     PlanarWalk walk = PlanarWalk::kUncovered;
@@ -5398,8 +5396,7 @@ class PlcRecoveryBuilder {
       bool applied = false;
       for (const PlanarCrossing& crossing : crossings) {
         if (!lifted_nonconvex(frame, a, b, crossing)) continue;
-        const int left_turn =
-            planar_orient(frame, crossing.before, crossing.after, crossing.left);
+        const int left_turn = planar_orient(frame, crossing.before, crossing.after, crossing.left);
         const int right_turn =
             planar_orient(frame, crossing.before, crossing.after, crossing.right);
         if (left_turn == 0 || right_turn == 0 || left_turn == right_turn) {
@@ -5417,8 +5414,8 @@ class PlcRecoveryBuilder {
       if (status != PHX_MC_OK) return status;
     }
     if (walk == PlanarWalk::kVertexOnEdge) {
-      return fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting, kind, entity,
-                  kPlcPoint, blocking);
+      return fail(PHX_MC_CONSTRAINT_INTERSECTION, kPlcIntersecting, kind, entity, kPlcPoint,
+                  blocking);
     }
     if (walk != PlanarWalk::kCovered) return PHX_MC_OK;
     bool present = false;
@@ -5429,19 +5426,18 @@ class PlcRecoveryBuilder {
     return PHX_MC_OK;
   }
 
-  int32_t recover_planar_source_edge(std::size_t edge, int32_t a, int32_t b,
-                                     bool& recovered) {
+  int32_t recover_planar_source_edge(std::size_t edge, int32_t a, int32_t b, bool& recovered) {
     recovered = false;
-    for (std::size_t use = edge_triangle_offsets_[edge];
-         use < edge_triangle_offsets_[edge + 1]; ++use) {
+    for (std::size_t use = edge_triangle_offsets_[edge]; use < edge_triangle_offsets_[edge + 1];
+         ++use) {
       const int32_t* face = candidate_.input_triangles.data() +
                             3 * static_cast<std::size_t>(edge_triangle_rows_[use]);
       PlanarFrame frame;
       frame.plane = {face[0], face[1], face[2]};
       frame.axis = projection_axis(point(face[0]), point(face[1]), point(face[2]));
       if (frame.axis < 0 || !in_plane(frame, a) || !in_plane(frame, b)) continue;
-      const int32_t status = flip_to_planar_edge(frame, a, b, kPlcEdge,
-                                                 static_cast<int64_t>(edge), recovered);
+      const int32_t status =
+          flip_to_planar_edge(frame, a, b, kPlcEdge, static_cast<int64_t>(edge), recovered);
       if (status != PHX_MC_OK || recovered) return status;
     }
     return PHX_MC_OK;
@@ -5467,10 +5463,10 @@ class PlcRecoveryBuilder {
     for (const PlcSourceFace& child : children) {
       for (int side = 0; side < 3; ++side) {
         bool covered = false;
-        const int32_t status = flip_to_planar_edge(
-            frame, child.oriented[static_cast<std::size_t>(side)],
-            child.oriented[static_cast<std::size_t>((side + 1) % 3)], kPlcFacet,
-            source.facet, covered);
+        const int32_t status =
+            flip_to_planar_edge(frame, child.oriented[static_cast<std::size_t>(side)],
+                                child.oriented[static_cast<std::size_t>((side + 1) % 3)], kPlcFacet,
+                                source.facet, covered);
         if (status != PHX_MC_OK || !covered) return status;
       }
     }
@@ -5492,7 +5488,6 @@ class PlcRecoveryBuilder {
     return PHX_MC_OK;
   }
 
-
   // Rebuild the exact current 2D face triangulation from every carrier-chain
   // interval, using the same constrained-Delaunay service as source preparation.
   int32_t current_source_face_triangles(const PlcSourceFace& source,
@@ -5502,8 +5497,7 @@ class PlcRecoveryBuilder {
     std::set<uint64_t> boundary_intervals;
     for (int side = 0; side < 3; ++side) {
       const int32_t first = source.oriented[static_cast<std::size_t>(side)];
-      const int32_t second =
-          source.oriented[static_cast<std::size_t>((side + 1) % 3)];
+      const int32_t second = source.oriented[static_cast<std::size_t>((side + 1) % 3)];
       std::size_t chain_row = edge_chains_.size();
       std::size_t chain_first = 0;
       std::size_t chain_second = 0;
@@ -5531,12 +5525,9 @@ class PlcRecoveryBuilder {
       }
       const std::ptrdiff_t step = chain_first < chain_second ? 1 : -1;
       for (std::ptrdiff_t position = static_cast<std::ptrdiff_t>(chain_first);
-           position != static_cast<std::ptrdiff_t>(chain_second);
-           position += step) {
-        const int32_t vertex =
-            chain[static_cast<std::size_t>(position)].vertex;
-        const int32_t next =
-            chain[static_cast<std::size_t>(position + step)].vertex;
+           position != static_cast<std::ptrdiff_t>(chain_second); position += step) {
+        const int32_t vertex = chain[static_cast<std::size_t>(position)].vertex;
+        const int32_t next = chain[static_cast<std::size_t>(position + step)].vertex;
         boundary.push_back(vertex);
         boundary_intervals.insert(topology::undirected_edge(vertex, next));
       }
@@ -5573,9 +5564,9 @@ class PlcRecoveryBuilder {
                                   point(source.oriented[2])[axis]});
       box_upper[axis] = std::max({point(source.oriented[0])[axis], point(source.oriented[1])[axis],
                                   point(source.oriented[2])[axis]});
-      const double margin = 0x1p-50 * std::max({std::fabs(box_lower[axis]),
-                                                std::fabs(box_upper[axis]),
-                                                std::numeric_limits<double>::min()});
+      const double margin =
+          0x1p-50 * std::max({std::fabs(box_lower[axis]), std::fabs(box_upper[axis]),
+                              std::numeric_limits<double>::min()});
       box_lower[axis] -= margin;
       box_upper[axis] += margin;
     }
@@ -5624,8 +5615,7 @@ class PlcRecoveryBuilder {
             orient3d(corners[0], corners[1], corners[2], ref(first)) == 0 &&
             orient3d(corners[0], corners[1], corners[2], ref(second)) == 0) {
           for (int side = 0; side < 3; ++side) {
-            if (segments_meet(ref(first), ref(second), corners[side],
-                              corners[(side + 1) % 3])) {
+            if (segments_meet(ref(first), ref(second), corners[side], corners[(side + 1) % 3])) {
               return PHX_MC_CONSTRAINT_INTERSECTION;
             }
           }
@@ -5650,19 +5640,16 @@ class PlcRecoveryBuilder {
       return PHX_MC_OK;
     }
     const int32_t status = triangulate_planar_loop(
-        work_points_.data(),
-        static_cast<int64_t>(candidate_.points.size() / 3), boundary.data(),
+        work_points_.data(), static_cast<int64_t>(candidate_.points.size() / 3), boundary.data(),
         static_cast<int64_t>(boundary.size()), internal_constraints, triangles);
     if (status != PHX_MC_OK) {
-      return status == PHX_MC_INTERNAL_ERROR ? status
-                                             : PHX_MC_CONSTRAINT_INTERSECTION;
+      return status == PHX_MC_INTERNAL_ERROR ? status : PHX_MC_CONSTRAINT_INTERSECTION;
     }
     std::map<uint64_t, std::size_t> edge_uses;
     for (const Triple& triangle : triangles) {
       for (int side = 0; side < 3; ++side) {
-        ++edge_uses[topology::undirected_edge(
-            triangle[static_cast<std::size_t>(side)],
-            triangle[static_cast<std::size_t>((side + 1) % 3)])];
+        ++edge_uses[topology::undirected_edge(triangle[static_cast<std::size_t>(side)],
+                                              triangle[static_cast<std::size_t>((side + 1) % 3)])];
       }
     }
     for (uint64_t interval : boundary_intervals) {
@@ -5687,8 +5674,7 @@ class PlcRecoveryBuilder {
     child_rows.reserve(triangles.size());
     for (std::size_t row = 0; row < triangles.size(); ++row) {
       const Triple& face = triangles[row];
-      child_faces.push_back(
-          {face[0], face[1], face[2], static_cast<int32_t>(row)});
+      child_faces.push_back({face[0], face[1], face[2], static_cast<int32_t>(row)});
       child_rows.push_back(static_cast<int32_t>(row));
     }
     std::vector<int32_t> contributors;
@@ -5700,8 +5686,7 @@ class PlcRecoveryBuilder {
         std::copy_n(point(subject[corner]), 3, coordinates + 3 * corner);
       }
       contributors.clear();
-      return exact_facet_coverage(coordinates, work_points_.data(), faces, rows,
-                                  contributors) &&
+      return exact_facet_coverage(coordinates, work_points_.data(), faces, rows, contributors) &&
              !contributors.empty();
     };
     if (!covered_by(parent_faces.front(), child_faces, child_rows)) {
@@ -5801,8 +5786,8 @@ class PlcRecoveryBuilder {
       const int32_t facet = source_faces_.at(use_key).facet;
       source_faces_.erase(use_key);
       source_faces_.erase(other_key);
-      for (const auto& [p, q] : {std::pair{a, b}, std::pair{b, c}, std::pair{c, a},
-                                 std::pair{b, a}, std::pair{a, d}, std::pair{d, b}}) {
+      for (const auto& [p, q] : {std::pair{a, b}, std::pair{b, c}, std::pair{c, a}, std::pair{b, a},
+                                 std::pair{a, d}, std::pair{d, b}}) {
         edges.erase({p, q});
       }
       const Triple first{a, d, c};
@@ -5851,8 +5836,8 @@ class PlcRecoveryBuilder {
       double lower[3], upper[3];
       for (int axis = 0; axis < 3; ++axis) {
         const double a = point(first)[axis], b = point(second)[axis];
-        const double margin = 0x1p-40 * (std::fabs(a) + std::fabs(b)) +
-                              std::numeric_limits<double>::min();
+        const double margin =
+            0x1p-40 * (std::fabs(a) + std::fabs(b)) + std::numeric_limits<double>::min();
         lower[axis] = std::min(a, b) - margin;
         upper[axis] = std::max(a, b) + margin;
       }
@@ -5889,7 +5874,8 @@ class PlcRecoveryBuilder {
     // normal equations of the affine map (only a target for the search).
     double centroid[3] = {0.0, 0.0, 0.0};
     for (int32_t vertex : source.oriented) {
-      for (int axis = 0; axis < 3; ++axis) centroid[axis] += point(vertex)[axis] / 3.0;
+      for (int axis = 0; axis < 3; ++axis)
+        centroid[axis] += point(vertex)[axis] / 3.0;
     }
     double u[3], v[3], w[3];
     geometry::difference(corners[1], corners[0], u);
@@ -5923,8 +5909,7 @@ class PlcRecoveryBuilder {
       for (int axis = 0; axis < 3; ++axis) {
         central_exact[corner][axis] =
             (coordinate(child[corner], axis).scaled(2.0) +
-             coordinate(child[(corner + 1) % 3], axis) +
-             coordinate(child[(corner + 2) % 3], axis))
+             coordinate(child[(corner + 1) % 3], axis) + coordinate(child[(corner + 2) % 3], axis))
                 .scaled(0.25);
         central_carrier[corner][axis] = central_exact[corner][axis].estimate();
       }
@@ -5944,11 +5929,12 @@ class PlcRecoveryBuilder {
             !source_point(corners, SourceStratum::kFacet, parameters, position)) {
           continue;
         }
-        for (int axis = 0; axis < 3; ++axis) carrier[axis] = nearest_double(position[axis]);
+        for (int axis = 0; axis < 3; ++axis)
+          carrier[axis] = nearest_double(position[axis]);
         if (!geometry::point_in_domain(carrier)) continue;
         int side = 0;
-        found = locate_on_triangle(ExactPointRef{carrier, position}, region, side) ==
-                kFeatureInterior;
+        found =
+            locate_on_triangle(ExactPointRef{carrier, position}, region, side) == kFeatureInterior;
       }
     }
     if (!found) return refuse();
@@ -6031,7 +6017,8 @@ class PlcRecoveryBuilder {
     candidate_.vertex_dimension.push_back(2);
     if (index_deviation != 0.0) exact_points_.assign(center, position, carrier);
     source_faces_.erase(key);
-    for (const auto& [child_key, child] : staged_source_faces) source_faces_.emplace(child_key, child);
+    for (const auto& [child_key, child] : staged_source_faces)
+      source_faces_.emplace(child_key, child);
     // The new source index still addresses an artificial corner in work_points_
     // until insertion shifts the corner and volume slots. Legalization uses
     // work-point predicates and must therefore run only after that shift.
@@ -6066,7 +6053,8 @@ class PlcRecoveryBuilder {
         int32_t finite[2] = {-1, -1};
         int finite_count = 0;
         for (int32_t side : sides) {
-          if (!is_ghost(complex.tets[static_cast<std::size_t>(side)])) finite[finite_count++] = side;
+          if (!is_ghost(complex.tets[static_cast<std::size_t>(side)]))
+            finite[finite_count++] = side;
         }
         const auto face_slot = [&](int32_t side) {
           const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(side)];
@@ -6205,7 +6193,6 @@ class PlcRecoveryBuilder {
     return false;
   }
 
-
   // Whether split point s is suppressed under either policy: it lies on a
   // hidden internal edge (never published), or on a facet with a declared
   // plane that does not admit its carrier (declared_plane_admits: a vertex
@@ -6224,18 +6211,19 @@ class PlcRecoveryBuilder {
             edge_triangle_rows_[use])]]);
       }
     } else if (witness.stratum == SourceStratum::kFacet) {
-      facets.push_back(input_.polygon_facets[
-          candidate_.input_polygons[static_cast<std::size_t>(witness.entity)]]);
+      facets.push_back(
+          input_
+              .polygon_facets[candidate_.input_polygons[static_cast<std::size_t>(witness.entity)]]);
     }
     if (plane_normals_.empty()) return false;
     return std::any_of(facets.begin(), facets.end(), [&](int32_t facet) {
       const double* row = input_.facet_planes + 9 * static_cast<std::size_t>(facet);
       if (std::isnan(row[0])) return false;
-      const double tolerance = input_.facet_plane_tolerances == nullptr
-          ? 0.0 : input_.facet_plane_tolerances[facet];
+      const double tolerance =
+          input_.facet_plane_tolerances == nullptr ? 0.0 : input_.facet_plane_tolerances[facet];
       double distance = 0.0;
-      return !declared_plane_admits(row, plane_normals_[static_cast<std::size_t>(facet)],
-                                    tolerance, point(s), distance, input_.affine_metric);
+      return !declared_plane_admits(row, plane_normals_[static_cast<std::size_t>(facet)], tolerance,
+                                    point(s), distance, input_.affine_metric);
     });
   }
 
@@ -6310,7 +6298,8 @@ class PlcRecoveryBuilder {
       std::vector<Triple> rotated;
       for (const Use& use : uses) {
         Triple face = use.oriented;
-        while (face[0] != s) std::rotate(face.begin(), face.begin() + 1, face.end());
+        while (face[0] != s)
+          std::rotate(face.begin(), face.begin() + 1, face.end());
         if (!successor.emplace(face[1], rotated.size()).second) return false;
         targets.insert(face[2]);
         rotated.push_back(face);
@@ -6354,11 +6343,11 @@ class PlcRecoveryBuilder {
         }
         if (fan.old_faces.empty()) return false;
         fan.reference = fan.old_faces.front();
-        const int axis = exact_projection_axis(fan.reference[0], fan.reference[1],
-                                               fan.reference[2]);
+        const int axis =
+            exact_projection_axis(fan.reference[0], fan.reference[1], fan.reference[2]);
         if (axis < 0 || loop.size() < 3) return false;
-        const int orientation = orient2d_projected(
-            ref(fan.reference[0]), ref(fan.reference[1]), ref(fan.reference[2]), axis);
+        const int orientation = orient2d_projected(ref(fan.reference[0]), ref(fan.reference[1]),
+                                                   ref(fan.reference[2]), axis);
         if (!exact_loop_triangles(loop, axis, orientation, fan.new_faces)) return false;
         fans.push_back(std::move(fan));
       }
@@ -6622,10 +6611,10 @@ class PlcRecoveryBuilder {
       const ExactPointRef at = ref(ids[k]);
       for (int axis = 0; axis < 3; ++axis) {
         const double deviation = at.deviation == nullptr ? 0.0 : at.deviation[axis];
-        const double lo = std::nextafter(at.carrier[axis] - deviation,
-                                         -std::numeric_limits<double>::infinity());
-        const double hi = std::nextafter(at.carrier[axis] + deviation,
-                                         std::numeric_limits<double>::infinity());
+        const double lo =
+            std::nextafter(at.carrier[axis] - deviation, -std::numeric_limits<double>::infinity());
+        const double hi =
+            std::nextafter(at.carrier[axis] + deviation, std::numeric_limits<double>::infinity());
         box.lo[static_cast<std::size_t>(axis)] =
             std::min(box.lo[static_cast<std::size_t>(axis)], lo);
         box.hi[static_cast<std::size_t>(axis)] =
@@ -6697,12 +6686,11 @@ class PlcRecoveryBuilder {
     // The standalone suppression-cavity fixture has no triangulation;
     // it uses the original Euclidean predicate on its exact witnesses.
     if (triangulation_ == nullptr) {
-      return insphere_sos(ref(tet[0]), ref(tet[1]), ref(tet[2]), ref(tet[3]), ref(rival),
-                          tet[0], tet[1], tet[2], tet[3], rival) > 0;
+      return insphere_sos(ref(tet[0]), ref(tet[1]), ref(tet[2]), ref(tet[3]), ref(rival), tet[0],
+                          tet[1], tet[2], tet[3], rival) > 0;
     }
-    return triangulation_->delaunay_insphere(
-        ref(tet[0]), ref(tet[1]), ref(tet[2]), ref(tet[3]), ref(rival),
-        tet[0], tet[1], tet[2], tet[3], rival) > 0;
+    return triangulation_->delaunay_insphere(ref(tet[0]), ref(tet[1]), ref(tet[2]), ref(tet[3]),
+                                             ref(rival), tet[0], tet[1], tet[2], tet[3], rival) > 0;
   }
 
   struct WrapContext {
@@ -6740,8 +6728,8 @@ class PlcRecoveryBuilder {
         const int slot = static_cast<int>(found - cell.v.begin());
         const FacetKey side = wrap_side_of(cell.v, slot);
         if (!front
-                 .emplace(side, WrapOpen{cell.v, slot,
-                                         cell.constraints[static_cast<std::size_t>(slot)]})
+                 .emplace(side,
+                          WrapOpen{cell.v, slot, cell.constraints[static_cast<std::size_t>(slot)]})
                  .second) {
           return false;
         }
@@ -6863,7 +6851,8 @@ class PlcRecoveryBuilder {
       std::sort(ranked.begin(), ranked.end());
       std::vector<int32_t> order;
       order.reserve(ranked.size());
-      for (const auto& entry : ranked) order.push_back(entry.second);
+      for (const auto& entry : ranked)
+        order.push_back(entry.second);
       apex_bytes += 64 + 4 * static_cast<int64_t>(order.size());
       return apices.emplace(side, std::move(order)).first->second;
     }
@@ -6907,8 +6896,10 @@ class PlcRecoveryBuilder {
         front.erase(side);
         closed.insert(side);
       }
-      for (const FacetKey& side : step.sealed) closed.insert(side);
-      for (const auto& [side, entry] : step.opened) front.emplace(side, entry);
+      for (const FacetKey& side : step.sealed)
+        closed.insert(side);
+      for (const auto& [side, entry] : step.opened)
+        front.emplace(side, entry);
       filled.push_back(step.cell);
     }
 
@@ -6919,7 +6910,8 @@ class PlcRecoveryBuilder {
         (void)entry;
         front.erase(side);
       }
-      for (const FacetKey& side : step.sealed) closed.erase(side);
+      for (const FacetKey& side : step.sealed)
+        closed.erase(side);
       for (const auto& [side, entry] : step.matched) {
         closed.erase(side);
         front.emplace(side, entry);
@@ -6960,7 +6952,8 @@ class PlcRecoveryBuilder {
       };
       for (;;) {
         auto next = front.begin();
-        while (next != front.end() && sees(next->second)) ++next;
+        while (next != front.end() && sees(next->second))
+          ++next;
         if (next == front.end()) break;
         const FacetKey key = next->first;
         const WrapOpen open = next->second;
@@ -7003,7 +6996,8 @@ class PlcRecoveryBuilder {
       std::set<FacetKey> stuck;
       for (;;) {
         auto next = front.begin();
-        while (next != front.end() && stuck.contains(next->first)) ++next;
+        while (next != front.end() && stuck.contains(next->first))
+          ++next;
         if (next == front.end()) break;
         const FacetKey key = next->first;
         const WrapOpen open = next->second;
@@ -7109,7 +7103,8 @@ class PlcRecoveryBuilder {
     void place(std::vector<uint32_t>& slots, uint32_t id) const {
       const std::size_t mask = slots.size() - 1;
       std::size_t at = static_cast<std::size_t>(node_at(id).print[0]) & mask;
-      while (slots[at] != 0) at = (at + 1) & mask;
+      while (slots[at] != 0)
+        at = (at + 1) & mask;
       slots[at] = id + 1;
     }
 
@@ -7147,9 +7142,8 @@ class PlcRecoveryBuilder {
         chunks.push_back(std::make_unique<Node[]>(kChunk));
       }
       const auto id = static_cast<uint32_t>(node_count++);
-      node_at(id) = Node{print,
-                         parent == kRoot ? std::array<int32_t, 4>{} : filled.back().v,
-                         parent, 0U};
+      node_at(id) =
+          Node{print, parent == kRoot ? std::array<int32_t, 4>{} : filled.back().v, parent, 0U};
       ++nodes;
       --account.nodes_left;
       account.depth = std::max(account.depth, static_cast<int64_t>(filled.size()));
@@ -7191,8 +7185,7 @@ class PlcRecoveryBuilder {
                    const std::vector<int32_t>& interior, bool exhaustive,
                    std::vector<SuppressionCell>& filled, std::size_t& nodes,
                    std::vector<SuppressionCell>* remainder = nullptr,
-                   SuppressionMemo::Lineage* lineage = nullptr,
-                   SearchAccount* account = nullptr,
+                   SuppressionMemo::Lineage* lineage = nullptr, SearchAccount* account = nullptr,
                    const ExactPointRef* center = nullptr) const {
     filled.clear();
     nodes = 0;
@@ -7293,8 +7286,8 @@ class PlcRecoveryBuilder {
       const ExactPointRef center{location.data(), nullptr};
       std::vector<SuppressionCell> rest;
       std::size_t nodes = 0;
-      const bool peeled = wrap_cavity(cavity, placeholder, {}, false, filled, nodes, &rest,
-                                      lineage, nullptr, &center);
+      const bool peeled = wrap_cavity(cavity, placeholder, {}, false, filled, nodes, &rest, lineage,
+                                      nullptr, &center);
       record_wrap_evidence(nodes);
       if (!peeled) continue;
       for (SuppressionCell& cone : rest) {
@@ -7372,7 +7365,8 @@ class PlcRecoveryBuilder {
           entity(entity_in) {}
 
     std::size_t find_root(std::size_t row) {
-      while (parent[row] != row) row = parent[row] = parent[parent[row]];
+      while (parent[row] != row)
+        row = parent[row] = parent[parent[row]];
       return row;
     }
 
@@ -7387,7 +7381,8 @@ class PlcRecoveryBuilder {
 
   // Volume points appended for a replacement that is not committed die.
   int32_t abandon_suppression(const SuppressionState& st) {
-    for (int32_t vertex : st.added) alive_[static_cast<std::size_t>(vertex)] = 0;
+    for (int32_t vertex : st.added)
+      alive_[static_cast<std::size_t>(vertex)] = 0;
     return PHX_MC_OK;
   }
 
@@ -7451,7 +7446,8 @@ class PlcRecoveryBuilder {
         }
       }
     }
-    for (std::size_t row = 0; row < st.cells.size(); ++row) st.row_of.emplace(st.cells[row], row);
+    for (std::size_t row = 0; row < st.cells.size(); ++row)
+      st.row_of.emplace(st.cells[row], row);
     st.parent.resize(st.cells.size());
     std::iota(st.parent.begin(), st.parent.end(), std::size_t{0});
     for (std::size_t row = 0; row < st.cells.size(); ++row) {
@@ -7581,8 +7577,7 @@ class PlcRecoveryBuilder {
       const int slot = suppression_slot_of(wall.v, kSuppressionPlaceholder);
       Triple face{};
       oriented_facet(wall.v.data(), slot, face.data());
-      through.emplace(sorted_triple(face.data()),
-                      wall.constraints[static_cast<std::size_t>(slot)]);
+      through.emplace(sorted_triple(face.data()), wall.constraints[static_cast<std::size_t>(slot)]);
       sides.push_back(FacetKey::of(face.data()));
     }
     for (const SuppressionCell& wall : walls) {
@@ -7619,7 +7614,8 @@ class PlcRecoveryBuilder {
     std::vector<std::size_t> parent(open.size());
     std::iota(parent.begin(), parent.end(), std::size_t{0});
     const auto find = [&](std::size_t row) {
-      while (parent[row] != row) row = parent[row] = parent[parent[row]];
+      while (parent[row] != row)
+        row = parent[row] = parent[parent[row]];
       return row;
     };
     std::map<std::pair<int32_t, int32_t>, std::size_t> edges;
@@ -7635,7 +7631,8 @@ class PlcRecoveryBuilder {
       }
     }
     std::map<std::size_t, std::vector<SuppressionCell>> pockets;
-    for (std::size_t row = 0; row < open.size(); ++row) pockets[find(row)].push_back(open[row]);
+    for (std::size_t row = 0; row < open.size(); ++row)
+      pockets[find(row)].push_back(open[row]);
     for (const auto& [unused, walls] : pockets) {
       (void)unused;
       std::set<int32_t> vertices;
@@ -7659,9 +7656,11 @@ class PlcRecoveryBuilder {
       if (!coned) {
         double location[3] = {0.0, 0.0, 0.0};
         for (int32_t vertex : vertices) {
-          for (int axis = 0; axis < 3; ++axis) location[axis] += point(vertex)[axis];
+          for (int axis = 0; axis < 3; ++axis)
+            location[axis] += point(vertex)[axis];
         }
-        for (double& coordinate : location) coordinate /= static_cast<double>(vertices.size());
+        for (double& coordinate : location)
+          coordinate /= static_cast<double>(vertices.size());
         if (geometry::point_in_domain(location)) {
           const ExactPointRef center{location, nullptr};
           std::vector<SuppressionCell> peeled;
@@ -7747,7 +7746,8 @@ class PlcRecoveryBuilder {
       const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(st.cells[row])];
       double centroid[3] = {0.0, 0.0, 0.0};
       for (int32_t vertex : tet.v) {
-        for (int axis = 0; axis < 3; ++axis) centroid[axis] += 0.25 * point(vertex)[axis];
+        for (int axis = 0; axis < 3; ++axis)
+          centroid[axis] += 0.25 * point(vertex)[axis];
       }
       if (!geometry::point_in_domain(centroid)) continue;
       int32_t vertex = -1;
@@ -7758,10 +7758,8 @@ class PlcRecoveryBuilder {
     }
     std::size_t nodes = 0;
     std::vector<SuppressionCell> wrapped;
-    const bool extra_ok =
-        !extra.empty() &&
-        wrap_cavity(cavity, kSuppressionPlaceholder, extra, false, wrapped, nodes, nullptr,
-                    lineage);
+    const bool extra_ok = !extra.empty() && wrap_cavity(cavity, kSuppressionPlaceholder, extra,
+                                                        false, wrapped, nodes, nullptr, lineage);
     if (!extra.empty()) record_wrap_evidence(nodes);
     if (extra_ok) {
       st.proposals.insert(st.proposals.end(), wrapped.begin(), wrapped.end());
@@ -7794,8 +7792,8 @@ class PlcRecoveryBuilder {
         evidence.exceeded_bytes = account.bytes;
         evidence.exceeded_depth = account.depth;
       }
-      inconclusive_.emplace(st.s, std::array<int64_t, 3>{static_cast<int64_t>(nodes), account.bytes,
-                                                         account.depth});
+      inconclusive_.emplace(
+          st.s, std::array<int64_t, 3>{static_cast<int64_t>(nodes), account.bytes, account.depth});
       return false;
     }
     if (!searched) return false;
@@ -7865,9 +7863,8 @@ class PlcRecoveryBuilder {
     std::vector<SuppressionCell> wrapped;
     std::vector<SuppressionCell> remainder;
     std::size_t nodes = 0;
-    const bool wrap_ok =
-        wrap_cavity(cavity, kSuppressionPlaceholder, {}, false, wrapped, nodes,
-                    partial_only ? &remainder : nullptr, lineage);
+    const bool wrap_ok = wrap_cavity(cavity, kSuppressionPlaceholder, {}, false, wrapped, nodes,
+                                     partial_only ? &remainder : nullptr, lineage);
     record_wrap_evidence(nodes);
     if (wrap_ok) {
       st.proposals.insert(st.proposals.end(), wrapped.begin(), wrapped.end());
@@ -7880,8 +7877,8 @@ class PlcRecoveryBuilder {
     if (dir_status != PHX_MC_OK) return dir_status;
     // 6. (`partial_only`) Partial wrap + cone over remainder (+ option 9 pockets).
     if (partial_only) {
-      done = suppression_fill_partial(st, wrapped, remainder, normals, index_direction, norm,
-                                      reach);
+      done =
+          suppression_fill_partial(st, wrapped, remainder, normals, index_direction, norm, reach);
       return PHX_MC_OK;
     }
     // 2. Cones from one cavity vertex over every wall not through it.
@@ -7890,8 +7887,7 @@ class PlcRecoveryBuilder {
       return PHX_MC_OK;
     }
     // 3. Steiner-assisted fill using centroids of blocking star cells.
-    const int32_t steiner_status =
-        suppression_try_steiner_wrap(st, cavity, blocked, lineage, done);
+    const int32_t steiner_status = suppression_try_steiner_wrap(st, cavity, blocked, lineage, done);
     if (steiner_status != PHX_MC_OK || done) return steiner_status;
     // 4. Cones from one binary64 point over the walls.
     if (suppression_cone_from_point(st, cavity, normals, index_direction, norm, reach)) {
@@ -7931,7 +7927,9 @@ class PlcRecoveryBuilder {
       return st.row_of.contains(cell) || st.absorbed_set.contains(cell) || inside.contains(cell);
     };
     std::vector<int32_t> frontier;
-    for (std::size_t row : rows) frontier.push_back(st.cells[row]);
+    frontier.reserve(rows.size());
+    for (std::size_t row : rows)
+      frontier.push_back(st.cells[row]);
     for (int layer = 0; layer < st.layers && !frontier.empty(); ++layer) {
       std::vector<int32_t> next;
       for (int32_t cell : frontier) {
@@ -7958,10 +7956,9 @@ class PlcRecoveryBuilder {
               if (status != PHX_MC_OK) return status;
               found = st.around.emplace(vertex, std::move(incident)).first;
             }
-            admissible = std::any_of(found->second.begin(), found->second.end(),
-                                     [&](int32_t other) {
-                                       return other != neighbor && !removed_cell(other);
-                                     });
+            admissible = std::any_of(
+                found->second.begin(), found->second.end(),
+                [&](int32_t other) { return other != neighbor && !removed_cell(other); });
           }
           if (!admissible) continue;
           inside.insert(neighbor);
@@ -8204,8 +8201,7 @@ class PlcRecoveryBuilder {
 
   // Updates hints, source face tables, liveness flags, and suppression
   // evidence after a cavity edit commits.
-  int32_t finalize_suppression_state(const SuppressionState& st,
-                                     std::span<const int32_t> created,
+  int32_t finalize_suppression_state(const SuppressionState& st, std::span<const int32_t> created,
                                      const std::vector<int32_t>& enclosed) {
     const TetrahedralComplex& complex = triangulation_->complex();
     local_edits_ = true;
@@ -8215,7 +8211,8 @@ class PlcRecoveryBuilder {
       const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(id)];
       if (is_ghost(tet)) continue;
       if (hint < 0) hint = id;
-      for (int32_t vertex : tet.v) set_vertex_hint(vertex, id);
+      for (int32_t vertex : tet.v)
+        set_vertex_hint(vertex, id);
     }
     if (hint < 0 || !triangulation_->set_hint(hint)) {
       return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, st.s);
@@ -8335,7 +8332,8 @@ class PlcRecoveryBuilder {
       for (const auto& [mark_cell, slot, constraint] : released) {
         complex.set_facet_constraint(mark_cell, slot, constraint);
       }
-      for (int32_t vertex : st.added) alive_[static_cast<std::size_t>(vertex)] = 0;
+      for (int32_t vertex : st.added)
+        alive_[static_cast<std::size_t>(vertex)] = 0;
       return edit_status == EditStatus::kSlotLimit
                  ? fail(PHX_MC_INDEX_RANGE_ERROR, kPlcNonrepresentable, kPlcPoint, st.s)
                  : PHX_MC_OK;
@@ -8367,13 +8365,13 @@ class PlcRecoveryBuilder {
   // relocates s with peeling. The removal commits atomically only when the
   // cavity edit validates and preserves (p, q) and every new subface.
   int32_t remove_witnessed_vertex(int32_t s, int32_t t, int32_t p, int32_t q, int layers,
-                                  bool pinched, bool pockets, SuppressionMemo& memo,
-                                  bool& removed, SuppressionGrowth& growth) {
+                                  bool pinched, bool pockets, SuppressionMemo& memo, bool& removed,
+                                  SuppressionGrowth& growth) {
     removed = false;
     growth = SuppressionGrowth{};
     const PlcRecoveryWitness& witness = candidate_.witnesses[static_cast<std::size_t>(s)];
-    SuppressionState st(s, t, p, q, layers, pinched, pockets,
-                        static_cast<int64_t>(witness.stratum), witness.entity);
+    SuppressionState st(s, t, p, q, layers, pinched, pockets, static_cast<int64_t>(witness.stratum),
+                        witness.entity);
     bool ready = false;
     int32_t status = collect_suppression_faces_and_wedges(st, ready);
     if (status != PHX_MC_OK || !ready) return status;
@@ -8410,8 +8408,8 @@ class PlcRecoveryBuilder {
       }
       triangle = static_cast<int32_t>(edge_triangle_rows_[edge_triangle_offsets_[edge]]);
     }
-    const int32_t facet = input_.polygon_facets[
-        candidate_.input_polygons[static_cast<std::size_t>(triangle)]];
+    const int32_t facet =
+        input_.polygon_facets[candidate_.input_polygons[static_cast<std::size_t>(triangle)]];
     return fail(status, fixed ? kPlcFixedFacet : kPlcSteinerSuppression, kPlcFacet, facet,
                 kPlcPoint, s);
   }
@@ -8471,7 +8469,8 @@ class PlcRecoveryBuilder {
     if (segment) {
       auto& chain = edge_chains_[static_cast<std::size_t>(witness.entity)];
       position = 1;
-      while (position + 1 < chain.size() && chain[position].vertex != s) ++position;
+      while (position + 1 < chain.size() && chain[position].vertex != s)
+        ++position;
       if (position + 1 >= chain.size()) {
         return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, s);
       }
@@ -8590,8 +8589,8 @@ class PlcRecoveryBuilder {
       return fail(PHX_MC_INVALID_INPUT, kPlcRegionLeak, kPlcRegion,
                   first == kPlcVoidRegion ? second : first, kPlcFacet, facet);
     }
-    return fail(PHX_MC_INVALID_INPUT, kPlcInconsistentRegions,
-                kPlcRegion, std::min(first, second), kPlcRegion, std::max(first, second));
+    return fail(PHX_MC_INVALID_INPUT, kPlcInconsistentRegions, kPlcRegion, std::min(first, second),
+                kPlcRegion, std::max(first, second));
   }
 
   int32_t classify_regions() {
@@ -8602,7 +8601,8 @@ class PlcRecoveryBuilder {
     const auto label_of = [](int32_t region) { return region < 0 ? kPlcVoidRegion : region; };
     const auto assign = [&](int32_t tet, int32_t region, int32_t facet) -> int32_t {
       const int32_t current = complex.region(tet);
-      if (current != kNoRegion) return current == region ? PHX_MC_OK : label_conflict(current, region, facet);
+      if (current != kNoRegion)
+        return current == region ? PHX_MC_OK : label_conflict(current, region, facet);
       complex.set_region(tet, region);
       queue.push_back(tet);
       return PHX_MC_OK;
@@ -8664,7 +8664,8 @@ class PlcRecoveryBuilder {
     }
     for (std::size_t t = 0; t < complex.tets.size(); ++t) {
       const Tetrahedron& tet = complex.tets[t];
-      if (tet.v[0] != kDeadVertex && !is_ghost(tet) && complex.region(static_cast<int32_t>(t)) == kNoRegion) {
+      if (tet.v[0] != kDeadVertex && !is_ghost(tet) &&
+          complex.region(static_cast<int32_t>(t)) == kNoRegion) {
         return fail(PHX_MC_INVALID_INPUT, kPlcRegionLeak, kPlcRegion, -1);
       }
     }
@@ -8725,9 +8726,8 @@ class PlcRecoveryBuilder {
       for (std::size_t t = 0; t < complex.tets.size(); ++t) {
         const Tetrahedron& tet = complex.tets[t];
         if (tet.v[0] == kDeadVertex || is_ghost(tet)) continue;
-        if (std::any_of(tet.v, tet.v + 4, [&](int32_t vertex) {
-              return artificial_corner_vertex(vertex);
-            }) &&
+        if (std::any_of(tet.v, tet.v + 4,
+                        [&](int32_t vertex) { return artificial_corner_vertex(vertex); }) &&
             !assign(static_cast<int32_t>(t), kPlcVoidRegion)) {
           return false;
         }
@@ -8757,8 +8757,8 @@ class PlcRecoveryBuilder {
   // every source contact is legal, and recovery has nothing to edit.
   Conformity conforming_faces(std::vector<ConformingFace>& faces) const {
     faces.clear();
-    if (!planar_polygons_.empty() || planar_source_faces_.size() != 0 ||
-        !exact_points_.empty() || input_.affine_metric != nullptr) {
+    if (!planar_polygons_.empty() || planar_source_faces_.size() != 0 || !exact_points_.empty() ||
+        input_.affine_metric != nullptr) {
       return Conformity::kNever;
     }
     for (std::size_t row = 0; row < edge_chains_.size(); ++row) {
@@ -8787,7 +8787,7 @@ class PlcRecoveryBuilder {
     for (std::size_t t = 0; t < triangles; ++t) {
       const Triple key = sorted_triple(candidate_.input_triangles.data() + 3 * t);
       lowest[offsets[static_cast<std::size_t>(key[0]) + 1]++] = {key[1], key[2],
-                                                                  static_cast<int32_t>(t)};
+                                                                 static_cast<int32_t>(t)};
     }
     // offsets[v] .. offsets[v + 1] are now the rows of v.
     const auto subface = [&](const int32_t* face) {
@@ -8832,9 +8832,11 @@ class PlcRecoveryBuilder {
               candidate_.input_triangles.data() + 3 * static_cast<std::size_t>(triangle);
           const FacetKey oriented = FacetKey::of(source);
           ConformingFace conforming{
-              cell, slot,
+              cell,
+              slot,
               input_.polygon_facets[candidate_.input_polygons[static_cast<std::size_t>(triangle)]],
-              triangle, {cell, other}};
+              triangle,
+              {cell, other}};
           if (!ghost && !is_ghost(beyond)) {
             int32_t opposite[3];
             oriented_facet(beyond.v, back, opposite);
@@ -8858,22 +8860,23 @@ class PlcRecoveryBuilder {
       const std::size_t chunk_count = (tet_count + kChunkSize - 1) / kChunkSize;
       std::vector<std::vector<ConformingFace>> chunks(chunk_count);
       std::vector<uint8_t> refused(chunk_count, 0U);
-      const int32_t status = parallel_for(
-          tet_count, ParallelRequest{kChunkSize, workers},
-          [&](std::size_t begin, std::size_t end, ChunkContext& chunk) -> int32_t {
-            const GradualNearestScope mode;
-            if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-            if (!scan_range(begin, end, chunks[chunk.chunk_index])) {
-              refused[chunk.chunk_index] = 1U;
-            }
-            return PHX_MC_OK;
-          });
+      const int32_t status =
+          parallel_for(tet_count, ParallelRequest{kChunkSize, workers},
+                       [&](std::size_t begin, std::size_t end, ChunkContext& chunk) -> int32_t {
+                         const GradualNearestScope mode;
+                         if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                         if (!scan_range(begin, end, chunks[chunk.chunk_index])) {
+                           refused[chunk.chunk_index] = 1U;
+                         }
+                         return PHX_MC_OK;
+                       });
       if (status != PHX_MC_OK ||
           std::find(refused.begin(), refused.end(), uint8_t{1U}) != refused.end()) {
         return Conformity::kRefused;
       }
       std::size_t total = 0;
-      for (const auto& bank : chunks) total += bank.size();
+      for (const auto& bank : chunks)
+        total += bank.size();
       faces.reserve(total);
       for (const auto& bank : chunks) {
         faces.insert(faces.end(), bank.begin(), bank.end());
@@ -8892,7 +8895,8 @@ class PlcRecoveryBuilder {
   bool conforming_embedded(const std::vector<ConformingFace>& faces) const {
     const TetrahedralComplex& complex = triangulation_->complex();
     std::vector<char> referenced(static_cast<std::size_t>(source_point_count_), 0);
-    for (int32_t vertex : candidate_.input_triangles) referenced[static_cast<std::size_t>(vertex)] = 1;
+    for (int32_t vertex : candidate_.input_triangles)
+      referenced[static_cast<std::size_t>(vertex)] = 1;
     for (int64_t row = 0; row < input_.segment_count; ++row) {
       referenced[static_cast<std::size_t>(input_.segments[2 * row])] = 1;
       referenced[static_cast<std::size_t>(input_.segments[2 * row + 1])] = 1;
@@ -8908,8 +8912,8 @@ class PlcRecoveryBuilder {
     }
     for (std::size_t row = 0; row < edge_chains_.size(); ++row) {
       if (edge_chains_[row].size() < 2) continue;
-      const auto begin = edge_triangle_rows_.begin() +
-                         static_cast<std::ptrdiff_t>(edge_triangle_offsets_[row]);
+      const auto begin =
+          edge_triangle_rows_.begin() + static_cast<std::ptrdiff_t>(edge_triangle_offsets_[row]);
       const auto end = edge_triangle_rows_.begin() +
                        static_cast<std::ptrdiff_t>(edge_triangle_offsets_[row + 1]);
       if (std::none_of(begin, end, [&](int32_t triangle) {
@@ -8935,20 +8939,23 @@ class PlcRecoveryBuilder {
     };
     for (std::size_t edge = 0; edge < edge_chains_.size(); ++edge) {
       for (std::size_t interval = 0; interval + 1 < edge_chains_[edge].size(); ++interval) {
-        if (!in_domain(edge_chains_[edge][interval].vertex, edge_chains_[edge][interval + 1].vertex)) {
+        if (!in_domain(edge_chains_[edge][interval].vertex,
+                       edge_chains_[edge][interval + 1].vertex)) {
           return fail(PHX_MC_INVALID_INPUT, kPlcOutsideDomain, kPlcEdge, edge);
         }
       }
     }
     std::vector<uint8_t> referenced(static_cast<std::size_t>(source_point_count_), 0);
-    for (int32_t vertex : candidate_.input_triangles) referenced[static_cast<std::size_t>(vertex)] = 1;
+    for (int32_t vertex : candidate_.input_triangles)
+      referenced[static_cast<std::size_t>(vertex)] = 1;
     for (int64_t row = 0; row < input_.segment_count; ++row) {
       referenced[static_cast<std::size_t>(input_.segments[2 * row])] = 1;
       referenced[static_cast<std::size_t>(input_.segments[2 * row + 1])] = 1;
     }
     for (int32_t vertex = 0; vertex < source_point_count_; ++vertex) {
       if (referenced[static_cast<std::size_t>(vertex)] != 0) continue;
-      if (!in_domain(vertex, -1)) return fail(PHX_MC_INVALID_INPUT, kPlcOutsideDomain, kPlcPoint, vertex);
+      if (!in_domain(vertex, -1))
+        return fail(PHX_MC_INVALID_INPUT, kPlcOutsideDomain, kPlcPoint, vertex);
     }
     return PHX_MC_OK;
   }
@@ -8978,9 +8985,11 @@ class PlcRecoveryBuilder {
     volume_output_.assign(volume_count_, -1);
     for (std::size_t t = 0; t < complex.tets.size(); ++t) {
       const Tetrahedron& tet = complex.tets[t];
-      if (tet.v[0] == kDeadVertex || is_ghost(tet) || complex.region(static_cast<int32_t>(t)) < 0) continue;
+      if (tet.v[0] == kDeadVertex || is_ghost(tet) || complex.region(static_cast<int32_t>(t)) < 0)
+        continue;
       for (int32_t vertex : tet.v) {
-        if (vertex >= first_volume) volume_output_[static_cast<std::size_t>(vertex - first_volume)] = 0;
+        if (vertex >= first_volume)
+          volume_output_[static_cast<std::size_t>(vertex - first_volume)] = 0;
       }
     }
     std::vector<std::size_t> published_volume;
@@ -8993,12 +9002,14 @@ class PlcRecoveryBuilder {
     std::vector<int32_t> published_row(complex.tets.size(), -1);
     for (std::size_t t = 0; t < complex.tets.size(); ++t) {
       const Tetrahedron& tet = complex.tets[t];
-      if (tet.v[0] == kDeadVertex || is_ghost(tet) || complex.region(static_cast<int32_t>(t)) < 0) continue;
+      if (tet.v[0] == kDeadVertex || is_ghost(tet) || complex.region(static_cast<int32_t>(t)) < 0)
+        continue;
       int32_t output_tet[4];
       for (int slot = 0; slot < 4; ++slot) {
         output_tet[slot] = output_vertex(tet.v[slot]);
         if (output_tet[slot] < 0) {
-          status_ = fail(PHX_MC_INVALID_INPUT, kPlcRegionLeak, kPlcRegion, complex.region(static_cast<int32_t>(t)));
+          status_ = fail(PHX_MC_INVALID_INPUT, kPlcRegionLeak, kPlcRegion,
+                         complex.region(static_cast<int32_t>(t)));
           return;
         }
       }
@@ -9079,13 +9090,12 @@ class PlcRecoveryBuilder {
         candidate_.segments == source_protection_edges_) {
       candidate_.protection = std::move(source_protection_);
     } else {
-      candidate_.protection = protection_radii(
-          candidate_.points.data(), static_cast<int64_t>(published_points),
-          candidate_.segments, candidate_.input_triangles, input_.affine_metric);
+      candidate_.protection =
+          protection_radii(candidate_.points.data(), static_cast<int64_t>(published_points),
+                           candidate_.segments, candidate_.input_triangles, input_.affine_metric);
     }
     for (std::size_t row : published_volume) {
-      const double* coordinates =
-          point(first_volume + static_cast<int32_t>(row));
+      const double* coordinates = point(first_volume + static_cast<int32_t>(row));
       candidate_.points.insert(candidate_.points.end(), coordinates, coordinates + 3);
       candidate_.witnesses.push_back(PlcRecoveryWitness{});
       candidate_.vertex_dimension.push_back(3);
@@ -9246,4 +9256,3 @@ int32_t recover_plc(const PlcInput& input, PlcRecovery& result) {
 }
 
 }  // namespace phx::mc
-

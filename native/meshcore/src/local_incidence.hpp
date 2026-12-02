@@ -42,9 +42,7 @@ class LocalIncidence {
   class Star {
    public:
     std::size_t size() const noexcept { return cells_.size(); }
-    std::int32_t operator[](std::size_t index) const noexcept {
-      return cells_[index];
-    }
+    std::int32_t operator[](std::size_t index) const noexcept { return cells_[index]; }
     bool empty() const noexcept { return cells_.empty(); }
     std::span<const std::int32_t> cells() const noexcept { return cells_; }
     auto begin() const noexcept { return cells_.begin(); }
@@ -52,10 +50,9 @@ class LocalIncidence {
 
    private:
     friend class LocalIncidence;
-    Star(const LocalIncidence* owner, std::int32_t vertex,
-         std::uint64_t revision, std::vector<std::int32_t>&& cells)
-        : owner_(owner), vertex_(vertex), revision_(revision),
-          cells_(std::move(cells)) {}
+    Star(const LocalIncidence* owner, std::int32_t vertex, std::uint64_t revision,
+         std::vector<std::int32_t>&& cells)
+        : owner_(owner), vertex_(vertex), revision_(revision), cells_(std::move(cells)) {}
 
     const LocalIncidence* owner_ = nullptr;
     std::int32_t vertex_ = -1;
@@ -69,8 +66,7 @@ class LocalIncidence {
   // it current for the segments it retires, creates and moves.
   void bind_segment_index(TetSegmentIndex& index) noexcept { segment_index_ = &index; }
 
-  bool insert_logical(const TetMesh& mesh, std::int32_t cell,
-                      const LocalCell& vertices);
+  bool insert_logical(const TetMesh& mesh, std::int32_t cell, const LocalCell& vertices);
   bool erase(std::int32_t cell, const LocalCell& vertices);
   // The finite cells containing `vertex` into `cells` (unsorted).
   void collect_star(std::int32_t vertex, std::vector<std::int32_t>& cells) const;
@@ -85,9 +81,9 @@ class LocalIncidence {
   // The finite cell of least ID holding the edge, not among `removed_slots`
   // (-1: none); `seed`, when a live cell holding the edge, starts a walk
   // around it.
-  std::int32_t edge_cell_outside(
-      const TetMesh& mesh, std::int32_t first, std::int32_t second,
-      std::span<const std::int32_t> removed_slots, std::int32_t seed = -1) const;
+  std::int32_t edge_cell_outside(const TetMesh& mesh, std::int32_t first, std::int32_t second,
+                                 std::span<const std::int32_t> removed_slots,
+                                 std::int32_t seed = -1) const;
   // Moves one vertex (moved_vertices holds its record) whose current star
   // is `star`. An interior vertex (dimension three, no witness) goes through
   // TetMesh::relocate_with_complete_star. A facet or segment vertex
@@ -101,16 +97,14 @@ class LocalIncidence {
   // in every incident facet and segment source group. An invalid or
   // inapplicable stencil is refused, not ignored. The stencil is not stored
   // and does not replace any relocation check.
-  TetEditStatus relocate(TetMesh& mesh,
-                         std::span<const TetEditVertex> moved_vertices,
+  TetEditStatus relocate(TetMesh& mesh, std::span<const TetEditVertex> moved_vertices,
                          const Star& star, const SourceStencil* moved_stencil = nullptr);
   // Commits an interior reconnection or collapse through the cavity-local
   // TetMesh route and updates this index. A collapse must pass this index's
   // current star of the removed vertex. A collapse that moves its interior
   // survivor (operation.changed_vertices) also passes the survivor's current
   // star, and its removed cells are the union of both stars.
-  TetEditStatus replace_cavity(TetMesh& mesh, const TetEdit& operation,
-                               const Star* collapsed_star,
+  TetEditStatus replace_cavity(TetMesh& mesh, const TetEdit& operation, const Star* collapsed_star,
                                const Star* survivor_star = nullptr);
   // Cones a star-shaped cavity to one new interior vertex, removing the
   // buried vertices `removed_vertices` (TetMesh::insert_local_cone), through
@@ -151,9 +145,10 @@ class LocalIncidence {
   // is refused. A rounded stencil must prove its exact and represented points
   // lie inside the same axis-aligned source group, off its rim. A missing
   // result means no rounded-plane admission; no edit has been attempted.
-  std::optional<TetEditStatus> collapse_boundary(
-      TetMesh& mesh, const TetEdit& operation, const Star& removed_star,
-      const Star* survivor_star, const SourceStencil* survivor_stencil = nullptr);
+  std::optional<TetEditStatus> collapse_boundary(TetMesh& mesh, const TetEdit& operation,
+                                                 const Star& removed_star,
+                                                 const Star* survivor_star,
+                                                 const SourceStencil* survivor_stencil = nullptr);
   // Swaps the boundary edge ab for cd (a kRingReconnect `operation`): ab is
   // no constrained segment and lies in exactly two constrained facets, abc
   // and abd (operation.removed_facet_ids), of one source group and
@@ -186,15 +181,15 @@ class LocalIncidence {
   // record means no constraint; a failed index is kStaleGeneration. Records
   // are read-only borrows, valid only until the next edit or initialize.
   TetEditStatus boundary_facet(std::array<std::uint64_t, 3> vertices,
-                                const TetSnapshotFacet*& record);
+                               const TetSnapshotFacet*& record);
   TetEditStatus boundary_segment(std::array<std::uint64_t, 2> vertices,
-                                  const TetSnapshotSegment*& record);
+                                 const TetSnapshotSegment*& record);
 
  private:
   struct FaceIdHash {
     std::size_t operator()(const std::array<std::uint64_t, 3>& face) const noexcept {
-      const std::uint64_t mixed = (face[0] * 0x9E3779B97F4A7C15ULL) ^
-                                  (face[1] + (face[1] << 21)) ^ (face[2] * 0xC2B2AE3D27D4EB4FULL);
+      const std::uint64_t mixed = (face[0] * 0x9E3779B97F4A7C15ULL) ^ (face[1] + (face[1] << 21)) ^
+                                  (face[2] * 0xC2B2AE3D27D4EB4FULL);
       return static_cast<std::size_t>((mixed ^ (mixed >> 29)) * 0xBF58476D1CE4E5B9ULL);
     }
   };
@@ -220,13 +215,12 @@ class LocalIncidence {
   bool ensure_boundary_index(const TetMesh& mesh);
   const TetMesh::PreparedFacetGroup* prepared_declared_group(const TetMesh& mesh,
                                                              std::int32_t source);
-  bool rounded_plane_support(const TetMesh& mesh, std::int32_t group,
-                             const SourceStencil& stencil, const double* carrier) const;
+  bool rounded_plane_support(const TetMesh& mesh, std::int32_t group, const SourceStencil& stencil,
+                             const double* carrier) const;
   // Validates and commits a boundary edit resolved by collapse_boundary or
   // swap_boundary_edge, in apply_edit_batch's refusal order, and updates
   // this index and the bank indexes.
-  TetEditStatus commit_boundary_edit(TetMesh& mesh, const TetEdit& operation,
-                                     BoundaryEdit& edit);
+  TetEditStatus commit_boundary_edit(TetMesh& mesh, const TetEdit& operation, BoundaryEdit& edit);
   // The facet or segment vertex branch of relocate.
   TetEditStatus relocate_boundary(TetMesh& mesh, const TetEditVertex& moved, const Star& star,
                                   const SourceStencil* moved_stencil);
@@ -245,7 +239,8 @@ class LocalIncidence {
   BoundaryIndex boundary_index_;
   // Immutable source proofs survive local edits, but not a new mesh binding.
   // Node storage keeps index views valid as more groups are prepared.
-  std::optional<std::unordered_map<std::int32_t, TetMesh::PreparedFacetGroup>> prepared_declared_groups_;
+  std::optional<std::unordered_map<std::int32_t, TetMesh::PreparedFacetGroup>>
+      prepared_declared_groups_;
   bool boundary_index_ready_ = false;
   std::uint64_t topology_revision_ = 0;
 };

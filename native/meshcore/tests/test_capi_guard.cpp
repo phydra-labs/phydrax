@@ -87,9 +87,9 @@ void test_unaddressable_counts_are_invalid_arguments() {
   double measure = 0.0;
   double moment[3] = {0.0, 0.0, 0.0};
   int32_t status = PHX_MC_OK;
-  PHX_CHECK(phx_mc_tetrahedron_intersection_moments(
-                int64_t{1} << 60, tetrahedron, tetrahedron, &measure, moment, &status) ==
-            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_tetrahedron_intersection_moments(int64_t{1} << 60, tetrahedron, tetrahedron,
+                                                    &measure, moment,
+                                                    &status) == PHX_MC_INVALID_ARGUMENT);
   const double square[8] = {0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0};
   const int32_t corners = 4;
   PHX_CHECK(phx_mc_polygon_intersection_moments(huge, 4, square, &corners, 4, square, &corners,
@@ -98,8 +98,8 @@ void test_unaddressable_counts_are_invalid_arguments() {
   const int32_t segment[2] = {0, 1};
   phx_mc_mesh* mesh = nullptr;
   PHX_CHECK(phx_mc_constrained_delaunay_2d(3, square, huge, segment, 0, nullptr, 1, 0.0,
-                                           std::numeric_limits<double>::infinity(), &mesh) ==
-            PHX_MC_INVALID_ARGUMENT);
+                                           std::numeric_limits<double>::infinity(),
+                                           &mesh) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(mesh == nullptr);
 }
 
@@ -136,8 +136,8 @@ void test_allocation_failure_statuses() {
               return phx_mc_polygon_intersection_moments(1, 4, points, &corners, 4, shifted,
                                                          &corners, &area, moment, &item);
             }) == PHX_MC_ALLOCATION_FAILURE);
-  PHX_CHECK(phx_mc_polygon_intersection_moments(1, 4, points, &corners, 4, shifted, &corners,
-                                                &area, moment, &item) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_polygon_intersection_moments(1, 4, points, &corners, 4, shifted, &corners, &area,
+                                                moment, &item) == PHX_MC_OK);
   PHX_CHECK(item == PHX_MC_OK);
   PHX_CHECK_NEAR(area, 0.25, 1e-15);
 }
@@ -169,6 +169,10 @@ void test_plc_source_prepare_c_api() {
       .boundary_policy = PHX_MC_TET_MESH_BOUNDARY_CONFORMING,
       .facet_tolerances = nullptr,
       .segment_tolerances = nullptr,
+      .facet_planes = nullptr,
+      .facet_plane_tolerances = nullptr,
+      .search_node_budget = 0,
+      .search_byte_budget = 0,
       .result = &result,
   };
   PHX_CHECK(phx_mc_plc3d_prepare_source(&request) == PHX_MC_OK);
@@ -177,26 +181,25 @@ void test_plc_source_prepare_c_api() {
 
   int64_t sizes[PHX_MC_PLC3D_SIZES] = {-1, -1, -1, -1, -1, -1};
   PHX_CHECK(phx_mc_plc3d_sizes(result, sizes) == PHX_MC_OK);
-  PHX_CHECK(sizes[0] == 8 && sizes[1] == 0 && sizes[2] == 0 && sizes[3] == 0 &&
-            sizes[4] == 12 && sizes[5] == 12);
+  PHX_CHECK(sizes[0] == 8 && sizes[1] == 0 && sizes[2] == 0 && sizes[3] == 0 && sizes[4] == 12 &&
+            sizes[5] == 12);
   double output_points[24] = {};
   double protection[8] = {};
   int8_t dimensions[8] = {};
   int32_t plc_edges[24] = {};
   int32_t input_triangles[36] = {};
   int32_t input_polygons[12] = {};
-  PHX_CHECK(phx_mc_plc3d_export(
-                result, 8, 0, 0, 0, 12, 12, output_points, nullptr, nullptr, nullptr,
-                nullptr, nullptr, nullptr, nullptr, protection, dimensions, plc_edges,
-                input_triangles, input_polygons) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_plc3d_export(result, 8, 0, 0, 0, 12, 12, output_points, nullptr, nullptr,
+                                nullptr, nullptr, nullptr, nullptr, nullptr, protection, dimensions,
+                                plc_edges, input_triangles, input_polygons) == PHX_MC_OK);
   PHX_CHECK(output_points[0] == 0.0 && output_points[23] == 1.0);
   PHX_CHECK(dimensions[0] == PHX_MC_SOURCE_STRATUM_NONE && protection[0] == 0.0);
   int8_t strata[8] = {};
   int32_t entities[8] = {};
   double parameters[16] = {};
   double deviations[8] = {};
-  PHX_CHECK(phx_mc_plc3d_source_witnesses(result, 8, strata, entities, parameters,
-                                          deviations) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_plc3d_source_witnesses(result, 8, strata, entities, parameters, deviations) ==
+            PHX_MC_OK);
   for (int vertex = 0; vertex < 8; ++vertex) {
     PHX_CHECK(strata[vertex] == PHX_MC_SOURCE_STRATUM_NONE);
     PHX_CHECK(entities[vertex] == -1 && deviations[vertex] == 0.0);
@@ -204,8 +207,8 @@ void test_plc_source_prepare_c_api() {
   int32_t reason = -1, first_kind = -1, second_kind = -1;
   int64_t first = -2, second = -2;
   double certified = -1.0, bound = -1.0;
-  PHX_CHECK(phx_mc_plc3d_failure(result, &reason, &first_kind, &first, &second_kind,
-                                 &second, &certified, &bound) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_plc3d_failure(result, &reason, &first_kind, &first, &second_kind, &second,
+                                 &certified, &bound) == PHX_MC_OK);
   PHX_CHECK(reason == PHX_MC_PLC_NO_FAILURE && first_kind == PHX_MC_PLC_ENTITY_NONE &&
             first == -1 && second_kind == PHX_MC_PLC_ENTITY_NONE && second == -1 &&
             certified == 0.0 && bound == 0.0);
@@ -245,7 +248,8 @@ void test_parallel_c_api() {
   ParallelCapiState state;
   PHX_CHECK(phx_mc_parallel_for(9, 2, 3, fill_parallel_chunk, &state) == PHX_MC_OK);
   PHX_CHECK(state.calls.load() == 5);
-  for (int32_t row = 0; row < 9; ++row) PHX_CHECK(state.values[row] == row + 1);
+  for (int32_t row = 0; row < 9; ++row)
+    PHX_CHECK(state.values[row] == row + 1);
   state.calls.store(0);
   PHX_CHECK(phx_mc_parallel_for(0, 1, 2, fill_parallel_chunk, &state) == PHX_MC_OK);
   PHX_CHECK(state.calls.load() == 0);
@@ -254,10 +258,8 @@ void test_parallel_c_api() {
   PHX_CHECK(phx_mc_parallel_for(4, 1, 2, status_parallel_chunk, &status_calls) ==
             PHX_MC_RANGE_ERROR);
   PHX_CHECK(status_calls.load() == 4);
-  PHX_CHECK(phx_mc_parallel_for(-1, 1, 1, fill_parallel_chunk, &state) ==
-            PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_parallel_for(1, 0, 1, fill_parallel_chunk, &state) ==
-            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_parallel_for(-1, 1, 1, fill_parallel_chunk, &state) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_parallel_for(1, 0, 1, fill_parallel_chunk, &state) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_parallel_for(1, 1, 1, nullptr, nullptr) == PHX_MC_INVALID_ARGUMENT);
 }
 

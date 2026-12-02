@@ -14,9 +14,7 @@ namespace phx::mc::cad {
 
 inline double clean_zero(double x) noexcept { return x == 0.0 ? 0.0 : x; }
 
-inline double dot3(const double a[3], const double b[3]) noexcept {
-  return geometry::dot(a, b);
-}
+inline double dot3(const double a[3], const double b[3]) noexcept { return geometry::dot(a, b); }
 
 inline void cross3(const double a[3], const double b[3], double out[3]) noexcept {
   geometry::cross(a, b, out);
@@ -87,7 +85,8 @@ inline void build_tangent_frame(const double normal[3], double ea[3], double eb[
   }
   double proj[3];
   const double d = dot3(ref, normal);
-  for (int c = 0; c < 3; ++c) proj[c] = ref[c] - d * normal[c];
+  for (int c = 0; c < 3; ++c)
+    proj[c] = ref[c] - d * normal[c];
   normalize3(proj, ea);
   cross3(normal, ea, eb);
   normalize3(eb, eb);
@@ -106,8 +105,7 @@ inline remesh::IntervalVector iv_add(const remesh::IntervalVector& a,
 
 inline remesh::IntervalVector iv_sub(const remesh::IntervalVector& a,
                                      const remesh::IntervalVector& b) noexcept {
-  return {remesh::subtract(a[0], b[0]), remesh::subtract(a[1], b[1]),
-          remesh::subtract(a[2], b[2])};
+  return {remesh::subtract(a[0], b[0]), remesh::subtract(a[1], b[1]), remesh::subtract(a[2], b[2])};
 }
 
 inline remesh::IntervalVector iv_scale(const Interval& s,

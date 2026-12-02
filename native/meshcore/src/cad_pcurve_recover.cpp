@@ -29,12 +29,9 @@ namespace phx::mc::cad {
 namespace {
 
 using remesh::add;
-using remesh::enclosed_difference;
 using remesh::finite;
 using remesh::Interval;
 using remesh::IntervalVector;
-using remesh::magnitude;
-using remesh::mignitude;
 using remesh::multiply;
 using remesh::norm_lower;
 using remesh::norm_upper;
@@ -46,9 +43,7 @@ constexpr double kPi = 2.0 * elementary::constants::kHalfPi.high;
 inline bool solve_3x3(const double col0[3], const double col1[3], const double col2[3],
                       const double rhs[3], double sol[3]) noexcept {
   const double m[9] = {
-      col0[0], col1[0], col2[0],
-      col0[1], col1[1], col2[1],
-      col0[2], col1[2], col2[2],
+      col0[0], col1[0], col2[0], col0[1], col1[1], col2[1], col0[2], col1[2], col2[2],
   };
   return solve_dense_linear(3, m, rhs, sol);
 }
@@ -389,7 +384,8 @@ bool newton_project_point(const CadGeometry& geom, int32_t surface_node, const d
           const double actual_move = std::hypot(next_uv[0] - uv[0], next_uv[1] - uv[1]);
           uv[0] = next_uv[0];
           uv[1] = next_uv[1];
-          for (int k = 0; k < 18; ++k) jet[k] = next_jet[k];
+          for (int k = 0; k < 18; ++k)
+            jet[k] = next_jet[k];
           cur_d2 = nd2;
           accepted = true;
           if (actual_move <= 1e-14 * std::max({1.0, std::fabs(uv[0]), std::fabs(uv[1])})) {
@@ -432,8 +428,8 @@ void krawczyk_refine_projection(const CadGeometry& geom, int32_t surface_node,
   if (ks != KrawczykStatus::kUnique) return;
   for (int it = 0; it < 4; ++it) {
     KrawczykBox next;
-    const KrawczykStatus ns =
-        krawczyk_point_projection_2d(geom, surface_node, target, kbox.lower, kbox.upper, iv_ws, next);
+    const KrawczykStatus ns = krawczyk_point_projection_2d(geom, surface_node, target, kbox.lower,
+                                                           kbox.upper, iv_ws, next);
     if (ns != KrawczykStatus::kUnique && ns != KrawczykStatus::kContracted) break;
     kbox = next;
   }
@@ -547,8 +543,7 @@ bool general_project_point(const CadGeometry& geom, int32_t surface_node, const 
 
 // Computes duv/dt = I^{-1} [C'.Su, C'.Sv]^T at (t, uv).
 bool compute_uv_velocity(const CadGeometry& geom, int32_t curve_node, int32_t surface_node,
-                         double t, const double uv[2], double duv_dt[2],
-                         EvaluationWorkspace& ws) {
+                         double t, const double uv[2], double duv_dt[2], EvaluationWorkspace& ws) {
   double cjet[6], sjet[9];
   if (!geom.jets(curve_node, &t, 1, cjet, ws) || !geom.jets(surface_node, uv, 1, sjet, ws)) {
     return false;
@@ -566,9 +561,9 @@ bool compute_uv_velocity(const CadGeometry& geom, int32_t curve_node, int32_t su
 // Tracks from known (t_prev, uv_prev) to t_next using RK2 predictor + Newton/Krawczyk corrector
 // with continuous periodic unwrapping.
 bool track_step(const CadGeometry& geom, int32_t curve_node, int32_t surface_node,
-                const SurfaceDomainInfo& dom, double t_prev, const double uv_prev[2],
-                double t_next, double uv_out[2], double& residual_out, int& pole_kind_out,
-                double tol_hint, EvaluationWorkspace& pt_ws, IntervalEvaluationWorkspace& iv_ws) {
+                const SurfaceDomainInfo& dom, double t_prev, const double uv_prev[2], double t_next,
+                double uv_out[2], double& residual_out, int& pole_kind_out, double tol_hint,
+                EvaluationWorkspace& pt_ws, IntervalEvaluationWorkspace& iv_ws) {
   double target[3];
   if (!geom.jets(curve_node, &t_next, 0, target, pt_ws)) return false;
 
@@ -678,11 +673,11 @@ void assign_pole_azimuths(const CadGeometry& geom, int32_t curve_node, int32_t s
     double r2 = 0.0, r1 = 0.0;
     int pk2 = 0, pk1 = 0;
     bool extrapolated = false;
-    if (track_step(geom, curve_node, surface_node, dom, ts[adj], uvs[adj].data(), t2, uv2, r2,
-                   pk2, tol_hint, pt_ws, iv_ws) &&
+    if (track_step(geom, curve_node, surface_node, dom, ts[adj], uvs[adj].data(), t2, uv2, r2, pk2,
+                   tol_hint, pt_ws, iv_ws) &&
         pk2 == 0 &&
-        track_step(geom, curve_node, surface_node, dom, t2, uv2, t1, uv1, r1, pk1, tol_hint,
-                   pt_ws, iv_ws) &&
+        track_step(geom, curve_node, surface_node, dom, t2, uv2, t1, uv1, r1, pk1, tol_hint, pt_ws,
+                   iv_ws) &&
         pk1 == 0) {
       const double lim = 2.0 * uv1[free_axis] - uv2[free_axis];
       if (std::isfinite(lim)) {
@@ -716,13 +711,16 @@ bool fit_clamped_bspline_2d(int degree, const std::vector<double>& params,
   if (!(t0 < t1)) return false;
 
   knots_out.assign(static_cast<std::size_t>(n + degree + 1), 0.0);
-  for (int i = 0; i <= degree; ++i) knots_out[static_cast<std::size_t>(i)] = t0;
+  for (int i = 0; i <= degree; ++i)
+    knots_out[static_cast<std::size_t>(i)] = t0;
   for (int j = 1; j <= n - degree - 1; ++j) {
     double sum = 0.0;
-    for (int i = j; i < j + degree; ++i) sum += params[static_cast<std::size_t>(i)];
+    for (int i = j; i < j + degree; ++i)
+      sum += params[static_cast<std::size_t>(i)];
     knots_out[static_cast<std::size_t>(j + degree)] = sum / static_cast<double>(degree);
   }
-  for (int i = n; i <= n + degree; ++i) knots_out[static_cast<std::size_t>(i)] = t1;
+  for (int i = n; i <= n + degree; ++i)
+    knots_out[static_cast<std::size_t>(i)] = t1;
 
   // Dense/banded solve: n <= 257 is small, and banded partial pivoting keeps O(n * p^2).
   // For row r and column c in [r - kl, r + kl + ku], (c - r + kl) lies in [0, 2*kl + ku].
@@ -769,7 +767,8 @@ bool fit_clamped_bspline_2d(int degree, const std::vector<double>& params,
     if (!(best > 0.0) || !std::isfinite(best)) return false;
     const int max_col = std::min(n - 1, k + kl + ku);
     if (piv != k) {
-      for (int c = k; c <= max_col; ++c) std::swap(at(k, c), at(piv, c));
+      for (int c = k; c <= max_col; ++c)
+        std::swap(at(k, c), at(piv, c));
       std::swap(rhs_u[static_cast<std::size_t>(k)], rhs_u[static_cast<std::size_t>(piv)]);
       std::swap(rhs_v[static_cast<std::size_t>(k)], rhs_v[static_cast<std::size_t>(piv)]);
     }
@@ -808,8 +807,10 @@ bool fit_clamped_bspline_2d(int degree, const std::vector<double>& params,
 
   ctrl_uv_out.resize(static_cast<std::size_t>(n) * 2);
   for (int i = 0; i < n; ++i) {
-    ctrl_uv_out[static_cast<std::size_t>(i) * 2 + 0] = clean_zero(sol_u[static_cast<std::size_t>(i)]);
-    ctrl_uv_out[static_cast<std::size_t>(i) * 2 + 1] = clean_zero(sol_v[static_cast<std::size_t>(i)]);
+    ctrl_uv_out[static_cast<std::size_t>(i) * 2 + 0] =
+        clean_zero(sol_u[static_cast<std::size_t>(i)]);
+    ctrl_uv_out[static_cast<std::size_t>(i) * 2 + 1] =
+        clean_zero(sol_v[static_cast<std::size_t>(i)]);
   }
   return true;
 }
@@ -881,7 +882,8 @@ bool extract_bezier_span_iv(int degree, const std::vector<double>& knots,
       q[0][j] = r[0][j + 1];
       q[1][j] = r[1][j + 1];
     }
-    for (int j = 1; j < degree; ++j) t[j] = t[j + 1];
+    for (int j = 1; j < degree; ++j)
+      t[j] = t[j + 1];
     t[degree] = a;
   }
 
@@ -914,7 +916,8 @@ bool extract_bezier_span_iv(int degree, const std::vector<double>& knots,
       q[0][j] = r[0][j];
       q[1][j] = r[1][j];
     }
-    for (int j = 2 * degree; j > degree + 1; --j) t[j] = t[j - 1];
+    for (int j = 2 * degree; j > degree + 1; --j)
+      t[j] = t[j - 1];
     t[degree + 1] = b;
   }
 
@@ -957,14 +960,16 @@ void restrict_bernstein_iv(const Interval* in, int degree, double alpha, double 
   }
   for (int k = 0; k <= degree; ++k) {
     Interval work[4];
-    for (int i = 0; i <= degree; ++i) work[i] = in[i];
+    for (int i = 0; i <= degree; ++i)
+      work[i] = in[i];
     for (int step = 0; step < degree; ++step) {
       const double s = (step < degree - k) ? alpha : beta;
       if (s == 0.0) {
         continue;
       }
       if (s == 1.0) {
-        for (int i = 0; i < degree - step; ++i) work[i] = work[i + 1];
+        for (int i = 0; i < degree - step; ++i)
+          work[i] = work[i + 1];
         continue;
       }
       const Interval w = point(s);
@@ -988,7 +993,8 @@ Interval bernstein_hull_iv(const Interval* coeffs, int degree, double alpha, dou
   Interval restricted[4];
   restrict_bernstein_iv(coeffs, degree, alpha, beta, restricted);
   Interval hull = restricted[0];
-  for (int i = 1; i <= degree; ++i) hull = interval_hull(hull, restricted[i]);
+  for (int i = 1; i <= degree; ++i)
+    hull = interval_hull(hull, restricted[i]);
   return hull;
 }
 
@@ -997,7 +1003,8 @@ Interval eval_bernstein_iv(const Interval* coeffs, int degree, const Interval& s
   if (s.lower == 0.0 && s.upper == 0.0) return coeffs[0];
   if (s.lower == 1.0 && s.upper == 1.0) return coeffs[degree];
   Interval work[4];
-  for (int i = 0; i <= degree; ++i) work[i] = coeffs[i];
+  for (int i = 0; i <= degree; ++i)
+    work[i] = coeffs[i];
   const bool in_unit = (s.lower >= 0.0 && s.upper <= 1.0);
   const Interval om = subtract(point(1.0), s);
   for (int step = 0; step < degree; ++step) {
@@ -1026,8 +1033,8 @@ int curve_smoothness_order(const CadGeometry& geom, int32_t node_idx, double t_l
       return curve_smoothness_order(geom, static_cast<int32_t>(node.integers[0]), t_lo, t_hi,
                                     iv_ws);
     case PHX_MC_CAD_NODE_OFFSET_CURVE: {
-      const int base = curve_smoothness_order(geom, static_cast<int32_t>(node.integers[0]), t_lo,
-                                              t_hi, iv_ws);
+      const int base =
+          curve_smoothness_order(geom, static_cast<int32_t>(node.integers[0]), t_lo, t_hi, iv_ws);
       return std::max(0, base - 1);
     }
     case PHX_MC_CAD_NODE_REPARAMETERIZED: {
@@ -1035,8 +1042,8 @@ int curve_smoothness_order(const CadGeometry& geom, int32_t node_idx, double t_l
       const bool reversed = node.integers[1] != 0;
       const double s0 = node.reals[0] + (reversed ? (1.0 - t_lo) : t_lo) * delta;
       const double s1 = node.reals[0] + (reversed ? (1.0 - t_hi) : t_hi) * delta;
-      return curve_smoothness_order(geom, static_cast<int32_t>(node.integers[0]),
-                                    std::min(s0, s1), std::max(s0, s1), iv_ws);
+      return curve_smoothness_order(geom, static_cast<int32_t>(node.integers[0]), std::min(s0, s1),
+                                    std::max(s0, s1), iv_ws);
     }
     case PHX_MC_CAD_NODE_BSPLINE_CURVE: {
       const int p = static_cast<int>(node.integers[0]);
@@ -1048,7 +1055,8 @@ int curve_smoothness_order(const CadGeometry& geom, int32_t node_idx, double t_l
       while (i < n) {
         const double val = kv[i];
         int j = i + 1;
-        while (j < n && kv[j] == val) ++j;
+        while (j < n && kv[j] == val)
+          ++j;
         const int mult = j - i;
         if (val > t_lo && val < t_hi) {
           order = std::min(order, std::max(0, p - mult));
@@ -1305,23 +1313,21 @@ GapBound bound_span_subinterval(const CadGeometry& geom, int32_t curve_node, int
           const Interval v1_sq = interval_sq(duv_hull[1]);
           const Interval two_u1v1 = multiply(point(2.0), multiply(duv_hull[0], duv_hull[1]));
           for (int c = 0; c < 3; ++c) {
-            const Interval gpm = subtract(
-                Interval{cm_lo[3 + c], cm_hi[3 + c]},
-                add(multiply(Interval{sm_lo[3 + c], sm_hi[3 + c]}, dpm_u),
-                    multiply(Interval{sm_lo[6 + c], sm_hi[6 + c]}, dpm_v)));
+            const Interval gpm =
+                subtract(Interval{cm_lo[3 + c], cm_hi[3 + c]},
+                         add(multiply(Interval{sm_lo[3 + c], sm_hi[3 + c]}, dpm_u),
+                             multiply(Interval{sm_lo[6 + c], sm_hi[6 + c]}, dpm_v)));
             const Interval su{s_lo[3 + c], s_hi[3 + c]};
             const Interval sv{s_lo[6 + c], s_hi[6 + c]};
             const Interval suu{s_lo[9 + c], s_hi[9 + c]};
             const Interval suv{s_lo[12 + c], s_hi[12 + c]};
             const Interval svv{s_lo[15 + c], s_hi[15 + c]};
             const Interval s_dd =
-                add(add(add(multiply(suu, u1_sq), multiply(suv, two_u1v1)),
-                        multiply(svv, v1_sq)),
+                add(add(add(multiply(suu, u1_sq), multiply(suv, two_u1v1)), multiply(svv, v1_sq)),
                     add(multiply(su, d2uv_hull[0]), multiply(sv, d2uv_hull[1])));
             const Interval gpp = subtract(Interval{c_lo[6 + c], c_hi[6 + c]}, s_dd);
-            const Interval t2_enc =
-                add(add(g_mid[static_cast<std::size_t>(c)], multiply(gpm, dt)),
-                    multiply(gpp, half_dt2));
+            const Interval t2_enc = add(add(g_mid[static_cast<std::size_t>(c)], multiply(gpm, dt)),
+                                        multiply(gpp, half_dt2));
             Interval inter;
             if (finite(t2_enc) &&
                 interval_intersect(g_enc[static_cast<std::size_t>(c)], t2_enc, inter)) {
@@ -1374,8 +1380,7 @@ SpanCertResult certify_single_span(const CadGeometry& geom, int32_t curve_node,
     // proven above target_tol and tightened to within 5% of its certified lower bound.
     const bool within_tol = (gb.upper <= target_tol);
     const bool proven_exceeded_tight =
-        (gb.lower > target_tol) &&
-        (gb.upper <= std::max(gb.lower * 1.05, gb.lower + 1e-7));
+        (gb.lower > target_tol) && (gb.upper <= std::max(gb.lower * 1.05, gb.lower + 1e-7));
     if (within_tol || proven_exceeded_tight || cur.depth >= max_depth) {
       out.max_upper = std::max(out.max_upper, gb.upper);
       continue;
@@ -1489,19 +1494,18 @@ GapBound bound_node_subinterval(const CadGeometry& geom, int32_t curve_node, int
               const Interval v1_sq = interval_sq(duv_hull[1]);
               const Interval two_u1v1 = multiply(point(2.0), multiply(duv_hull[0], duv_hull[1]));
               for (int c = 0; c < 3; ++c) {
-                const Interval gpm = subtract(
-                    Interval{cm_lo[3 + c], cm_hi[3 + c]},
-                    add(multiply(Interval{sm_lo[3 + c], sm_hi[3 + c]}, dpm_u),
-                        multiply(Interval{sm_lo[6 + c], sm_hi[6 + c]}, dpm_v)));
+                const Interval gpm =
+                    subtract(Interval{cm_lo[3 + c], cm_hi[3 + c]},
+                             add(multiply(Interval{sm_lo[3 + c], sm_hi[3 + c]}, dpm_u),
+                                 multiply(Interval{sm_lo[6 + c], sm_hi[6 + c]}, dpm_v)));
                 const Interval su{s_lo[3 + c], s_hi[3 + c]};
                 const Interval sv{s_lo[6 + c], s_hi[6 + c]};
                 const Interval suu{s_lo[9 + c], s_hi[9 + c]};
                 const Interval suv{s_lo[12 + c], s_hi[12 + c]};
                 const Interval svv{s_lo[15 + c], s_hi[15 + c]};
-                const Interval s_dd =
-                    add(add(add(multiply(suu, u1_sq), multiply(suv, two_u1v1)),
-                            multiply(svv, v1_sq)),
-                        add(multiply(su, d2uv_hull[0]), multiply(sv, d2uv_hull[1])));
+                const Interval s_dd = add(
+                    add(add(multiply(suu, u1_sq), multiply(suv, two_u1v1)), multiply(svv, v1_sq)),
+                    add(multiply(su, d2uv_hull[0]), multiply(sv, d2uv_hull[1])));
                 const Interval gpp = subtract(Interval{c_lo[6 + c], c_hi[6 + c]}, s_dd);
                 const Interval t2_enc =
                     add(add(g_mid[static_cast<std::size_t>(c)], multiply(gpm, dt)),
@@ -1555,8 +1559,7 @@ SpanCertResult certify_single_node_span(const CadGeometry& geom, int32_t curve_n
     out.max_lower = std::max(out.max_lower, gb.lower);
     const bool within_tol = (gb.upper <= target_tol);
     const bool proven_exceeded_tight =
-        (gb.lower > target_tol) &&
-        (gb.upper <= std::max(gb.lower * 1.05, gb.lower + 1e-7));
+        (gb.lower > target_tol) && (gb.upper <= std::max(gb.lower * 1.05, gb.lower + 1e-7));
     if (within_tol || proven_exceeded_tight || cur.depth >= max_depth) {
       out.max_upper = std::max(out.max_upper, gb.upper);
       continue;
@@ -1678,8 +1681,10 @@ struct EditableBrep {
       for (int a = 0; a < 3; ++a) {
         edges[eu].bbox_min[a] = in.edge_bbox_min()[eu * 3 + static_cast<std::size_t>(a)];
         edges[eu].bbox_max[a] = in.edge_bbox_max()[eu * 3 + static_cast<std::size_t>(a)];
-        edges[eu].orig_p0[a] = orig_pts[static_cast<std::size_t>(edges[eu].v0)][static_cast<std::size_t>(a)];
-        edges[eu].orig_p1[a] = orig_pts[static_cast<std::size_t>(edges[eu].v1)][static_cast<std::size_t>(a)];
+        edges[eu].orig_p0[a] =
+            orig_pts[static_cast<std::size_t>(edges[eu].v0)][static_cast<std::size_t>(a)];
+        edges[eu].orig_p1[a] =
+            orig_pts[static_cast<std::size_t>(edges[eu].v1)][static_cast<std::size_t>(a)];
       }
       edges[eu].alive = true;
     }
@@ -1703,7 +1708,8 @@ struct EditableBrep {
         wf.bbox_max[a] = in.face_bbox_max()[fu * 3 + static_cast<std::size_t>(a)];
       }
       wf.plane_offset = in.face_plane_offset()[fu];
-      wf.has_explicit_bbox = (!wf.is_planar && wf.surface_node >= 0 && std::isfinite(wf.bbox_min[0]));
+      wf.has_explicit_bbox =
+          (!wf.is_planar && wf.surface_node >= 0 && std::isfinite(wf.bbox_min[0]));
 
       const int64_t l_begin = in.face_loop_offset()[fu];
       const int32_t l_count = in.face_loop_count()[fu];
@@ -1803,8 +1809,10 @@ struct EditableBrep {
       }
       if (face_touched) {
         double uv_dom[4] = {
-            std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
-            std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity(),
         };
         bool any = false;
         for (const WorkLoop& l : f.loops) {
@@ -1819,7 +1827,8 @@ struct EditableBrep {
           }
         }
         if (any) {
-          for (int k = 0; k < 4; ++k) f.uv_domain[k] = uv_dom[k];
+          for (int k = 0; k < 4; ++k)
+            f.uv_domain[k] = uv_dom[k];
         }
       }
     }
@@ -1845,8 +1854,10 @@ struct EditableBrep {
         hi[a] = std::max(hi[a], p[static_cast<std::size_t>(a)]);
       }
     };
-    for (int32_t v : src_a) accum(v);
-    for (int32_t v : src_b) accum(v);
+    for (int32_t v : src_a)
+      accum(v);
+    for (int32_t v : src_b)
+      accum(v);
 
     double m_avg[3], m_box[3];
     for (int a = 0; a < 3; ++a) {
@@ -1855,21 +1866,26 @@ struct EditableBrep {
     }
     auto eval_max = [&](const double cand[3]) {
       double md = 0.0;
-      for (int32_t v : src_a) md = std::max(md, dist3_upper(orig_pts[static_cast<std::size_t>(v)].data(), cand));
-      for (int32_t v : src_b) md = std::max(md, dist3_upper(orig_pts[static_cast<std::size_t>(v)].data(), cand));
+      for (int32_t v : src_a)
+        md = std::max(md, dist3_upper(orig_pts[static_cast<std::size_t>(v)].data(), cand));
+      for (int32_t v : src_b)
+        md = std::max(md, dist3_upper(orig_pts[static_cast<std::size_t>(v)].data(), cand));
       return md;
     };
     const double d_avg = eval_max(m_avg);
     if (total <= 2) {
-      for (int a = 0; a < 3; ++a) pos_out[a] = m_avg[a];
+      for (int a = 0; a < 3; ++a)
+        pos_out[a] = m_avg[a];
       return d_avg;
     }
     const double d_box = eval_max(m_box);
     if (d_box < d_avg) {
-      for (int a = 0; a < 3; ++a) pos_out[a] = m_box[a];
+      for (int a = 0; a < 3; ++a)
+        pos_out[a] = m_box[a];
       return d_box;
     }
-    for (int a = 0; a < 3; ++a) pos_out[a] = m_avg[a];
+    for (int a = 0; a < 3; ++a)
+      pos_out[a] = m_avg[a];
     return d_avg;
   }
 
@@ -2067,8 +2083,7 @@ void compute_vertex_displacements(const EditableBrep& brep, HealingReport& repor
   for (const WorkVertex& wv : brep.verts) {
     if (!wv.alive) continue;
     for (int32_t orig_id : wv.sources) {
-      const double d =
-          dist3_upper(brep.orig_pts[static_cast<std::size_t>(orig_id)].data(), wv.pt);
+      const double d = dist3_upper(brep.orig_pts[static_cast<std::size_t>(orig_id)].data(), wv.pt);
       disp[static_cast<std::size_t>(orig_id)] = d;
       report.max_vertex_displacement = std::max(report.max_vertex_displacement, d);
     }
@@ -2142,8 +2157,8 @@ double certified_edge_hausdorff_gap(const EditableBrep& brep, const CadGeometry*
     double clo[9]{}, chi[9]{};
     bool ok = false;
     while (eval_ord >= 0) {
-      if (eval_interval_jets_tight(*cad_geom, e.curve_node, &t_iv.lower, &t_iv.upper, eval_ord,
-                                   clo, chi, iv_ws)) {
+      if (eval_interval_jets_tight(*cad_geom, e.curve_node, &t_iv.lower, &t_iv.upper, eval_ord, clo,
+                                   chi, iv_ws)) {
         ok = true;
         break;
       }
@@ -2384,9 +2399,9 @@ int32_t run_stitch_gapped_topology(EditableBrep& brep, const HealingOptions& opt
         if (collapses_long_edge) continue;
 
         double merged_pos[3];
-        const double max_d = brep.propose_merge_position(
-            cluster_src[static_cast<std::size_t>(ra)], cluster_src[static_cast<std::size_t>(rb)],
-            merged_pos);
+        const double max_d =
+            brep.propose_merge_position(cluster_src[static_cast<std::size_t>(ra)],
+                                        cluster_src[static_cast<std::size_t>(rb)], merged_pos);
         if (max_d > tol) continue;
 
         parent[static_cast<std::size_t>(rb)] = ra;
@@ -2408,7 +2423,8 @@ int32_t run_stitch_gapped_topology(EditableBrep& brep, const HealingOptions& opt
         if (r == static_cast<int32_t>(v)) {
           if (cluster_src[v].size() > brep.verts[v].sources.size()) {
             brep.verts[v].sources = cluster_src[v];
-            for (int a = 0; a < 3; ++a) brep.verts[v].pt[a] = cluster_pos[v][static_cast<std::size_t>(a)];
+            for (int a = 0; a < 3; ++a)
+              brep.verts[v].pt[a] = cluster_pos[v][static_cast<std::size_t>(a)];
             brep.verts[v].tol = std::max(brep.verts[v].tol, tol);
             any_mutated = true;
           }
@@ -2454,7 +2470,8 @@ int32_t run_stitch_gapped_topology(EditableBrep& brep, const HealingOptions& opt
     }
 
     brep::FlatBvh3D ebvh;
-    if (ebvh.build(static_cast<int64_t>(open_edges.size()), emin.data(), emax.data()) == PHX_MC_OK) {
+    if (ebvh.build(static_cast<int64_t>(open_edges.size()), emin.data(), emax.data()) ==
+        PHX_MC_OK) {
       const auto raw_pairs = ebvh.self_overlap_pairs(tol, workers);
 
       // Optional CAD geometry binding for curved edge Hausdorff certification.
@@ -2516,21 +2533,24 @@ int32_t run_stitch_gapped_topology(EditableBrep& brep, const HealingOptions& opt
               } else if (ea.v0 == eb.v1 && ea.v1 == eb.v0) {
                 matched = true;
                 rev = true;
-                h_gap =
-                    certified_edge_hausdorff_gap(brep, cad_ptr, iv_ws, ea_id, eb_id, true, tol);
+                h_gap = certified_edge_hausdorff_gap(brep, cad_ptr, iv_ws, ea_id, eb_id, true, tol);
               }
               if (!matched) continue;
               if (h_gap <= tol) {
-                const double disp_a =
-                    std::max(dist3_upper(ea.orig_p0, brep.verts[static_cast<std::size_t>(ea.v0)].pt),
-                             dist3_upper(ea.orig_p1, brep.verts[static_cast<std::size_t>(ea.v1)].pt));
-                const double disp_b =
-                    std::max(dist3_upper(eb.orig_p0, brep.verts[static_cast<std::size_t>(eb.v0)].pt),
-                             dist3_upper(eb.orig_p1, brep.verts[static_cast<std::size_t>(eb.v1)].pt));
+                const double disp_a = std::max(
+                    dist3_upper(ea.orig_p0, brep.verts[static_cast<std::size_t>(ea.v0)].pt),
+                    dist3_upper(ea.orig_p1, brep.verts[static_cast<std::size_t>(ea.v1)].pt));
+                const double disp_b = std::max(
+                    dist3_upper(eb.orig_p0, brep.verts[static_cast<std::size_t>(eb.v0)].pt),
+                    dist3_upper(eb.orig_p1, brep.verts[static_cast<std::size_t>(eb.v1)].pt));
                 // merge_edge_into discards eb outright and keeps ea unmoved, so eb's interior
                 // displaces by the full Hausdorff gap h_gap (not 0.5 * h_gap).
-                evals[i] = {h_gap, std::max({disp_a, disp_b, h_gap}),
-                            std::min(ea_id, eb_id), std::max(ea_id, eb_id), rev, true};
+                evals[i] = {h_gap,
+                            std::max({disp_a, disp_b, h_gap}),
+                            std::min(ea_id, eb_id),
+                            std::max(ea_id, eb_id),
+                            rev,
+                            true};
               }
             }
             return PHX_MC_OK;
@@ -2542,12 +2562,11 @@ int32_t run_stitch_gapped_topology(EditableBrep& brep, const HealingOptions& opt
       for (const EdgeCand& c : evals) {
         if (c.valid) valid_cands.push_back(c);
       }
-      std::sort(valid_cands.begin(), valid_cands.end(),
-                [](const EdgeCand& x, const EdgeCand& y) {
-                  if (x.gap != y.gap) return x.gap < y.gap;
-                  if (x.ea != y.ea) return x.ea < y.ea;
-                  return x.eb < y.eb;
-                });
+      std::sort(valid_cands.begin(), valid_cands.end(), [](const EdgeCand& x, const EdgeCand& y) {
+        if (x.gap != y.gap) return x.gap < y.gap;
+        if (x.ea != y.ea) return x.ea < y.ea;
+        return x.eb < y.eb;
+      });
 
       std::vector<uint8_t> paired(brep.edges.size(), 0);
       for (const EdgeCand& c : valid_cands) {
@@ -2704,9 +2723,10 @@ struct CollapseUndoLog {
       if (cur.v0 >= 0) EditableBrepIncidence::erase_val(inc.vert_edges[cur.v0], eid);
       if (cur.v1 >= 0) EditableBrepIncidence::erase_val(inc.vert_edges[cur.v1], eid);
     }
-    for (auto& [vid, wv] : saved_verts) brep.verts[static_cast<std::size_t>(vid)] = std::move(wv);
+    for (auto& [vid, wv] : saved_verts)
+      brep.verts[static_cast<std::size_t>(vid)] = std::move(wv);
     for (auto& [eid, we] : saved_edges) {
-      brep.edges[static_cast<std::size_t>(eid)] = std::move(we);
+      brep.edges[static_cast<std::size_t>(eid)] = we;
       const WorkEdge& rest = brep.edges[static_cast<std::size_t>(eid)];
       if (rest.alive) {
         if (rest.v0 >= 0) EditableBrepIncidence::add_unique(inc.vert_edges[rest.v0], eid);
@@ -2739,9 +2759,9 @@ bool try_collapse_edge(EditableBrep& brep, EditableBrepIncidence& inc, int32_t e
   if (0.5 * len > max_tol) return false;
 
   double merged_pos[3];
-  const double max_d = brep.propose_merge_position(
-      brep.verts[static_cast<std::size_t>(u)].sources,
-      brep.verts[static_cast<std::size_t>(v)].sources, merged_pos);
+  const double max_d =
+      brep.propose_merge_position(brep.verts[static_cast<std::size_t>(u)].sources,
+                                  brep.verts[static_cast<std::size_t>(v)].sources, merged_pos);
   if (max_d > max_tol) return false;
 
   struct TriCollapse {
@@ -2855,7 +2875,8 @@ bool try_collapse_edge(EditableBrep& brep, EditableBrepIncidence& inc, int32_t e
     undo->save_vert(brep, u);
     undo->save_vert(brep, v);
     undo->save_edge(brep, e_id);
-    for (int32_t ei : v_edges_snap) undo->save_edge(brep, ei);
+    for (int32_t ei : v_edges_snap)
+      undo->save_edge(brep, ei);
     for (const TriCollapse& tc : tri_collapses) {
       undo->save_edge(brep, tc.e_keep);
       undo->save_edge(brep, tc.e_drop);
@@ -2864,13 +2885,15 @@ bool try_collapse_edge(EditableBrep& brep, EditableBrepIncidence& inc, int32_t e
         undo->save_face(brep, fid);
       }
     }
-    for (int32_t fid : inc_faces) undo->save_face(brep, fid);
+    for (int32_t fid : inc_faces)
+      undo->save_face(brep, fid);
   }
 
   // Execute collapse cleanly.
   WorkVertex& wu = brep.verts[static_cast<std::size_t>(u)];
   WorkVertex& wv = brep.verts[static_cast<std::size_t>(v)];
-  for (int a = 0; a < 3; ++a) wu.pt[a] = merged_pos[a];
+  for (int a = 0; a < 3; ++a)
+    wu.pt[a] = merged_pos[a];
   wu.sources.insert(wu.sources.end(), wv.sources.begin(), wv.sources.end());
   wu.tol = std::max(wu.tol, max_tol);
   wv.sources.clear();
@@ -2898,10 +2921,9 @@ bool try_collapse_edge(EditableBrep& brep, EditableBrepIncidence& inc, int32_t e
     WorkFace& f = brep.faces[static_cast<std::size_t>(fid)];
     if (!f.alive) continue;
     for (WorkLoop& l : f.loops) {
-      l.coedges.erase(
-          std::remove_if(l.coedges.begin(), l.coedges.end(),
-                         [e_id](const WorkCoedge& c) { return c.edge_id == e_id; }),
-          l.coedges.end());
+      l.coedges.erase(std::remove_if(l.coedges.begin(), l.coedges.end(),
+                                     [e_id](const WorkCoedge& c) { return c.edge_id == e_id; }),
+                      l.coedges.end());
     }
     if (affected_faces != nullptr) affected_faces->push_back(fid);
   }
@@ -2987,12 +3009,14 @@ void run_collapse_micro_edges(EditableBrep& brep, const HealingOptions& opts,
         const WorkFace& f = brep.faces[static_cast<std::size_t>(fid)];
         if (!f.alive) continue;
         for (const WorkLoop& l : f.loops) {
-          for (const WorkCoedge& c : l.coedges) dirty_edges.push_back(c.edge_id);
+          for (const WorkCoedge& c : l.coedges)
+            dirty_edges.push_back(c.edge_id);
         }
       }
       std::sort(dirty_edges.begin(), dirty_edges.end());
       dirty_edges.erase(std::unique(dirty_edges.begin(), dirty_edges.end()), dirty_edges.end());
-      for (int32_t de : dirty_edges) push_edge_if_eligible(de);
+      for (int32_t de : dirty_edges)
+        push_edge_if_eligible(de);
     }
   }
   if (any_mutated) brep.refresh_planar_face_uvs();
@@ -3011,8 +3035,8 @@ bool split_uv_polyline_at_fraction(const std::vector<std::array<double, 2>>& uv_
   const std::size_t n = uv_pts.size();
   std::vector<double> cum(n, 0.0);
   for (std::size_t i = 1; i < n; ++i) {
-    cum[i] = cum[i - 1] + std::hypot(uv_pts[i][0] - uv_pts[i - 1][0],
-                                     uv_pts[i][1] - uv_pts[i - 1][1]);
+    cum[i] =
+        cum[i - 1] + std::hypot(uv_pts[i][0] - uv_pts[i - 1][0], uv_pts[i][1] - uv_pts[i - 1][1]);
   }
   const double total = cum.back();
   if (!(total > 0.0)) {
@@ -3023,14 +3047,16 @@ bool split_uv_polyline_at_fraction(const std::vector<std::array<double, 2>>& uv_
   }
   const double target = t * total;
   std::size_t seg = 0;
-  while (seg + 1 < n - 1 && cum[seg + 1] < target) ++seg;
+  while (seg + 1 < n - 1 && cum[seg + 1] < target)
+    ++seg;
   const double seg_len = cum[seg + 1] - cum[seg];
   const double alpha = (seg_len > 0.0) ? std::clamp((target - cum[seg]) / seg_len, 0.0, 1.0) : 0.0;
   out_mid = {
       clean_zero(uv_pts[seg][0] + alpha * (uv_pts[seg + 1][0] - uv_pts[seg][0])),
       clean_zero(uv_pts[seg][1] + alpha * (uv_pts[seg + 1][1] - uv_pts[seg][1])),
   };
-  for (std::size_t i = 0; i <= seg; ++i) out_first.push_back(uv_pts[i]);
+  for (std::size_t i = 0; i <= seg; ++i)
+    out_first.push_back(uv_pts[i]);
   if (std::hypot(out_first.back()[0] - out_mid[0], out_first.back()[1] - out_mid[1]) > 1e-13) {
     out_first.push_back(out_mid);
   }
@@ -3143,9 +3169,8 @@ double compute_face_max_width(const EditableBrep& brep, int32_t f_id, const CadG
         best_edge_len = len;
         if (len > 0.0) {
           for (int c = 0; c < 3; ++c) {
-            edge_dir[c] = (pts[j][static_cast<std::size_t>(c)] -
-                           pts[i][static_cast<std::size_t>(c)]) /
-                          len;
+            edge_dir[c] =
+                (pts[j][static_cast<std::size_t>(c)] - pts[i][static_cast<std::size_t>(c)]) / len;
             edge_origin[c] = pts[i][static_cast<std::size_t>(c)];
           }
         }
@@ -3208,14 +3233,15 @@ bool try_remove_sliver_face(EditableBrep& brep, EditableBrepIncidence& inc, int3
                         (inc.edge_use_count[static_cast<std::size_t>(ed)] - 1);
     if (ext > 2) return false;
 
-    const double h_gap =
-        certified_edge_hausdorff_gap(brep, cad_ptr, iv_ws, ek, ed, rev, max_tol);
+    const double h_gap = certified_edge_hausdorff_gap(brep, cad_ptr, iv_ws, ek, ed, rev, max_tol);
     if (h_gap > max_tol) return false;
     const double face_w = compute_face_max_width(brep, f_id, cad_ptr, pt_ws);
     if (face_w > max_tol) return false;
 
-    for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(ek)]) affected_faces.push_back(fid);
-    for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(ed)]) affected_faces.push_back(fid);
+    for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(ek)])
+      affected_faces.push_back(fid);
+    for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(ed)])
+      affected_faces.push_back(fid);
     inc.unlink_face(brep, f_id);
     brep.faces[static_cast<std::size_t>(f_id)].alive = false;
     inc.merge_edge_local(brep, ek, ed, rev);
@@ -3248,7 +3274,8 @@ bool try_remove_sliver_face(EditableBrep& brep, EditableBrepIncidence& inc, int3
         report.micro_edges_collapsed = prev_micro;
         ++report.sliver_faces_removed;
         ++report.edges_stitched;
-        report.max_edge_displacement = std::max(report.max_edge_displacement, 0.5 * lens[short_idx]);
+        report.max_edge_displacement =
+            std::max(report.max_edge_displacement, 0.5 * lens[short_idx]);
         return true;
       }
     }
@@ -3275,8 +3302,8 @@ bool try_remove_sliver_face(EditableBrep& brep, EditableBrepIncidence& inc, int3
     const double proj[3] = {pa[0] + s * ab[0], pa[1] + s * ab[1], pa[2] + s * ab[2]};
     double max_vc_disp = 0.0;
     for (int32_t orig_id : brep.verts[static_cast<std::size_t>(vc)].sources) {
-      max_vc_disp =
-          std::max(max_vc_disp, dist3_upper(brep.orig_pts[static_cast<std::size_t>(orig_id)].data(), proj));
+      max_vc_disp = std::max(
+          max_vc_disp, dist3_upper(brep.orig_pts[static_cast<std::size_t>(orig_id)].data(), proj));
     }
     if (max_vc_disp > max_tol) return false;
     if (inc.edge_use_count[static_cast<std::size_t>(e_long)] != 2) return false;
@@ -3360,7 +3387,8 @@ bool try_remove_sliver_face(EditableBrep& brep, EditableBrepIncidence& inc, int3
     }
 
     // Commit edit and update local incidence incrementally.
-    for (int a = 0; a < 3; ++a) brep.verts[static_cast<std::size_t>(vc)].pt[a] = clean_zero(proj[a]);
+    for (int a = 0; a < 3; ++a)
+      brep.verts[static_cast<std::size_t>(vc)].pt[a] = clean_zero(proj[a]);
     inc.unlink_face(brep, f_id);
     brep.faces[static_cast<std::size_t>(f_id)].alive = false;
     inc.unlink_face(brep, static_cast<int32_t>(other_fi));
@@ -3423,12 +3451,12 @@ bool try_remove_sliver_face(EditableBrep& brep, EditableBrepIncidence& inc, int3
         return false;
       }
       double m0[3], m1[3];
-      const double d0 = brep.propose_merge_position(
-          brep.verts[static_cast<std::size_t>(wes0.v0)].sources,
-          brep.verts[static_cast<std::size_t>(wes0.v1)].sources, m0);
-      const double d1 = brep.propose_merge_position(
-          brep.verts[static_cast<std::size_t>(wes1.v0)].sources,
-          brep.verts[static_cast<std::size_t>(wes1.v1)].sources, m1);
+      const double d0 =
+          brep.propose_merge_position(brep.verts[static_cast<std::size_t>(wes0.v0)].sources,
+                                      brep.verts[static_cast<std::size_t>(wes0.v1)].sources, m0);
+      const double d1 =
+          brep.propose_merge_position(brep.verts[static_cast<std::size_t>(wes1.v0)].sources,
+                                      brep.verts[static_cast<std::size_t>(wes1.v1)].sources, m1);
       if (d0 > max_tol || d1 > max_tol) return false;
 
       // Execute both end-cap collapses atomically using a lightweight local undo log.
@@ -3507,7 +3535,8 @@ void run_remove_sliver_faces(EditableBrep& brep, const HealingOptions& opts,
       std::sort(affected_faces.begin(), affected_faces.end());
       affected_faces.erase(std::unique(affected_faces.begin(), affected_faces.end()),
                            affected_faces.end());
-      for (int32_t af : affected_faces) push_face_if_sliver(af);
+      for (int32_t af : affected_faces)
+        push_face_if_sliver(af);
     }
   }
   if (any_mutated) brep.refresh_planar_face_uvs();
@@ -3537,8 +3566,10 @@ int32_t run_normalize_periodic_seams(EditableBrep& brep, const HealingOptions& o
 
           int64_t repairs = 0;
           double new_dom[4] = {
-              std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
-              std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+              std::numeric_limits<double>::infinity(),
+              -std::numeric_limits<double>::infinity(),
+              std::numeric_limits<double>::infinity(),
+              -std::numeric_limits<double>::infinity(),
           };
           bool any_uv = false;
 
@@ -3602,8 +3633,7 @@ int32_t run_normalize_periodic_seams(EditableBrep& brep, const HealingOptions& o
             for (int a = 0; a < 2; ++a) {
               if (!per[a]) continue;
               const double P = f.periods[a];
-              const double base =
-                  std::isfinite(f.uv_domain[a * 2]) ? f.uv_domain[a * 2] : 0.0;
+              const double base = std::isfinite(f.uv_domain[a * 2]) ? f.uv_domain[a * 2] : 0.0;
               double lo = std::numeric_limits<double>::infinity();
               double hi = -std::numeric_limits<double>::infinity();
               for (const WorkCoedge& c : l.coedges) {
@@ -3639,9 +3669,8 @@ int32_t run_normalize_periodic_seams(EditableBrep& brep, const HealingOptions& o
             auto can_merge_seam = [&](const WorkCoedge& ca, const WorkCoedge& cb) -> bool {
               if (ca.edge_id != cb.edge_id || ca.sense != cb.sense) return false;
               if (ca.uv_points.size() < 2 || cb.uv_points.size() < 2) return false;
-              const double uv_gap =
-                  std::hypot(ca.uv_points.back()[0] - cb.uv_points.front()[0],
-                             ca.uv_points.back()[1] - cb.uv_points.front()[1]);
+              const double uv_gap = std::hypot(ca.uv_points.back()[0] - cb.uv_points.front()[0],
+                                               ca.uv_points.back()[1] - cb.uv_points.front()[1]);
               if (uv_gap > uv_cont_tol) return false;
               const double t_scale = std::max(1.0, std::fabs(ca.t1 - ca.t0));
               if (std::fabs(ca.t1 - cb.t0) > 1e-9 * t_scale) return false;
@@ -3702,7 +3731,8 @@ int32_t run_normalize_periodic_seams(EditableBrep& brep, const HealingOptions& o
           }
 
           if (any_uv && repairs > 0) {
-            for (int k = 0; k < 4; ++k) f.uv_domain[k] = clean_zero(new_dom[k]);
+            for (int k = 0; k < 4; ++k)
+              f.uv_domain[k] = clean_zero(new_dom[k]);
           }
           face_repairs[fi] = repairs;
         }
@@ -3710,7 +3740,8 @@ int32_t run_normalize_periodic_seams(EditableBrep& brep, const HealingOptions& o
       });
   if (pf_rc != PHX_MC_OK) return pf_rc;
 
-  for (int64_t r : face_repairs) report.seams_normalized += r;
+  for (int64_t r : face_repairs)
+    report.seams_normalized += r;
   return PHX_MC_OK;
 }
 
@@ -3790,8 +3821,8 @@ bool coorient_shell_components(EditableBrep& brep, std::vector<ShellComp>& comps
     if (inc.empty()) continue;
     if (inc.size() == 2) {
       if (inc[0].face_id != inc[1].face_id) {
-        const int8_t rel = (inc[0].sense != inc[1].sense) ? static_cast<int8_t>(1)
-                                                          : static_cast<int8_t>(-1);
+        const int8_t rel =
+            (inc[0].sense != inc[1].sense) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
         adj[static_cast<std::size_t>(inc[0].face_id)].push_back(
             {inc[1].face_id, static_cast<int32_t>(ei), rel});
         adj[static_cast<std::size_t>(inc[1].face_id)].push_back(
@@ -3977,10 +4008,9 @@ int32_t compute_shell_signed_volumes_parallel(const EditableBrep& brep,
                 geometry::difference(&tri[6], ref, c);
                 geometry::cross(b, c, cr);
                 vol6 += geometry::dot(a, cr);
-                abs_det_sum +=
-                    std::fabs(a[0]) * (std::fabs(b[1] * c[2]) + std::fabs(b[2] * c[1])) +
-                    std::fabs(a[1]) * (std::fabs(b[2] * c[0]) + std::fabs(b[0] * c[2])) +
-                    std::fabs(a[2]) * (std::fabs(b[0] * c[1]) + std::fabs(b[1] * c[0]));
+                abs_det_sum += std::fabs(a[0]) * (std::fabs(b[1] * c[2]) + std::fabs(b[2] * c[1])) +
+                               std::fabs(a[1]) * (std::fabs(b[2] * c[0]) + std::fabs(b[0] * c[2])) +
+                               std::fabs(a[2]) * (std::fabs(b[0] * c[1]) + std::fabs(b[1] * c[0]));
                 ++tri_count;
               }
             }
@@ -4052,7 +4082,8 @@ int32_t compute_shell_nesting_depths_bvh(const brep::BrepSession& probe_base,
     const ShellComp& cj = comps[static_cast<std::size_t>(closed_idx[j])];
     for (int32_t wf_id : cj.faces) {
       const int32_t pf = fmap[static_cast<std::size_t>(wf_id)];
-      if (pf >= 0) face_owner[static_cast<std::size_t>(pf)] = {static_cast<int32_t>(j), cj.vol_sign};
+      if (pf >= 0)
+        face_owner[static_cast<std::size_t>(pf)] = {static_cast<int32_t>(j), cj.vol_sign};
     }
   }
 
@@ -4080,7 +4111,8 @@ int32_t compute_shell_nesting_depths_bvh(const brep::BrepSession& probe_base,
               const auto& tri = probe_base.face_tri_coords()[static_cast<std::size_t>(t)];
               fw += brep::ray_plus_x_triangle_winding(ci.sample_pt, &tri[0], &tri[3], &tri[6]);
             }
-            if (fw != 0) windings[static_cast<std::size_t>(j_slot)] += fw * static_cast<int32_t>(vsign);
+            if (fw != 0)
+              windings[static_cast<std::size_t>(j_slot)] += fw * static_cast<int32_t>(vsign);
           }
 
           int32_t depth = 0;
@@ -4142,7 +4174,8 @@ int32_t run_orient_general_shells(EditableBrep& brep, const HealingOptions& opts
     const int8_t desired =
         ((nesting_depth[ci] % 2) == 0) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
     if (comp.vol_sign != desired) {
-      for (int32_t fid : comp.faces) brep.flip_face(fid);
+      for (int32_t fid : comp.faces)
+        brep.flip_face(fid);
       ++report.shells_flipped;
       any_flipped = true;
     }
@@ -4206,9 +4239,8 @@ WholeDomainCert certify_pcurve_whole_domain(
         bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
         for (std::size_t i = begin; i < end; ++i) {
           result.sub_res[i] = certify_single_span(
-              geom, curve_node, surface_node,
-              spans[static_cast<std::size_t>(task_span_idx[i])], result.sub_a[i], result.sub_b[i],
-              target_tol, max_depth, iv_ws);
+              geom, curve_node, surface_node, spans[static_cast<std::size_t>(task_span_idx[i])],
+              result.sub_a[i], result.sub_b[i], target_tol, max_depth, iv_ws);
         }
         return PHX_MC_OK;
       });
@@ -4229,10 +4261,12 @@ WholeDomainCert certify_pcurve_whole_domain(
   return result;
 }
 
-WholeDomainCert certify_pcurve_node_whole_domain(
-    const CadGeometry& geom, int32_t curve_node, int32_t pcurve_node, int32_t surface_node,
-    double t_lo, double t_hi, const double* coeff_lo, const double* coeff_hi, int64_t coeff_count,
-    double target_tol, int32_t max_depth, uint32_t parallelism) {
+WholeDomainCert certify_pcurve_node_whole_domain(const CadGeometry& geom, int32_t curve_node,
+                                                 int32_t pcurve_node, int32_t surface_node,
+                                                 double t_lo, double t_hi, const double* coeff_lo,
+                                                 const double* coeff_hi, int64_t coeff_count,
+                                                 double target_tol, int32_t max_depth,
+                                                 uint32_t parallelism) {
   WholeDomainCert result{};
   if (!std::isfinite(t_lo) || !std::isfinite(t_hi) || !(t_lo <= t_hi)) return result;
 
@@ -4317,26 +4351,26 @@ WholeDomainCert certify_pcurve_node_whole_domain(
     IntervalEvaluationWorkspace iv_ws;
     bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
     for (std::size_t i = 0; i < task_count; ++i) {
-      result.sub_res[i] = certify_single_node_span(geom, curve_node, pcurve_node, surface_node,
-                                                   result.sub_a[i], result.sub_b[i], target_tol,
-                                                   max_depth, iv_ws);
+      result.sub_res[i] =
+          certify_single_node_span(geom, curve_node, pcurve_node, surface_node, result.sub_a[i],
+                                   result.sub_b[i], target_tol, max_depth, iv_ws);
     }
   } else {
     const std::size_t chunk_size = std::max<std::size_t>(1, task_count / (workers * 4u + 1u));
-    const int32_t status = parallel_for(
-        task_count, ParallelRequest{chunk_size, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope mode;
-          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-          IntervalEvaluationWorkspace iv_ws;
-          bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
-          for (std::size_t i = begin; i < end; ++i) {
-            result.sub_res[i] = certify_single_node_span(
-                geom, curve_node, pcurve_node, surface_node, result.sub_a[i], result.sub_b[i],
-                target_tol, max_depth, iv_ws);
-          }
-          return PHX_MC_OK;
-        });
+    const int32_t status =
+        parallel_for(task_count, ParallelRequest{chunk_size, workers},
+                     [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                       const GradualNearestScope mode;
+                       if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                       IntervalEvaluationWorkspace iv_ws;
+                       bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
+                       for (std::size_t i = begin; i < end; ++i) {
+                         result.sub_res[i] = certify_single_node_span(
+                             geom, curve_node, pcurve_node, surface_node, result.sub_a[i],
+                             result.sub_b[i], target_tol, max_depth, iv_ws);
+                       }
+                       return PHX_MC_OK;
+                     });
     if (status != PHX_MC_OK) return result;
   }
 
@@ -4359,8 +4393,7 @@ bool eval_bspline_2d(int32_t degree, const std::vector<double>& knots,
                      const std::vector<double>& ctrl_uv, double t, double uv_out[2]) noexcept {
   if (degree < 1 || degree > 3 || uv_out == nullptr) return false;
   const int ctrl_count = static_cast<int>(ctrl_uv.size() / 2);
-  if (ctrl_count <= degree ||
-      static_cast<int>(knots.size()) != ctrl_count + degree + 1 ||
+  if (ctrl_count <= degree || static_cast<int>(knots.size()) != ctrl_count + degree + 1 ||
       !std::isfinite(t)) {
     return false;
   }
@@ -4381,10 +4414,12 @@ bool eval_bspline_2d(int32_t degree, const std::vector<double>& knots,
   return std::isfinite(uv_out[0]) && std::isfinite(uv_out[1]);
 }
 
-PCurveRecoverResult recover_certified_pcurve(
-    const CadGeometry& geom, int32_t curve_node, double t0, double t1, int32_t surface_node,
-    const double uv_lo[2], const double uv_hi[2], const double periods[2], const double* coeff_lo,
-    const double* coeff_hi, int64_t coeff_count, const PCurveRecoverOptions& opts) {
+PCurveRecoverResult recover_certified_pcurve(const CadGeometry& geom, int32_t curve_node, double t0,
+                                             double t1, int32_t surface_node, const double uv_lo[2],
+                                             const double uv_hi[2], const double periods[2],
+                                             const double* coeff_lo, const double* coeff_hi,
+                                             int64_t coeff_count,
+                                             const PCurveRecoverOptions& opts) {
   PCurveRecoverResult out{};
   const GradualNearestScope fp_scope;
   if (!fp_scope.established()) {
@@ -4395,11 +4430,11 @@ PCurveRecoverResult recover_certified_pcurve(
   // Input contract validation.
   const phx_mc_cad_model& m = geom.model();
   if (curve_node < 0 || curve_node >= m.node_count || surface_node < 0 ||
-      surface_node >= m.node_count || uv_lo == nullptr || uv_hi == nullptr ||
-      !std::isfinite(t0) || !std::isfinite(t1) || !(t0 < t1) ||
-      !std::isfinite(opts.max_healing_tolerance) || opts.max_healing_tolerance < 0.0 ||
-      opts.min_samples < 2 || opts.max_samples < opts.min_samples || opts.degree < 1 ||
-      opts.degree > 3 || opts.cert_max_depth < 0 || opts.cert_max_depth > 24 ||
+      surface_node >= m.node_count || uv_lo == nullptr || uv_hi == nullptr || !std::isfinite(t0) ||
+      !std::isfinite(t1) || !(t0 < t1) || !std::isfinite(opts.max_healing_tolerance) ||
+      opts.max_healing_tolerance < 0.0 || opts.min_samples < 2 ||
+      opts.max_samples < opts.min_samples || opts.degree < 1 || opts.degree > 3 ||
+      opts.cert_max_depth < 0 || opts.cert_max_depth > 24 ||
       coeff_count < m.node_real_offsets[m.node_count] ||
       (coeff_count > 0 && (coeff_lo == nullptr || coeff_hi == nullptr))) {
     out.status = PCurveRecoverStatus::kInvalidInput;
@@ -4662,8 +4697,7 @@ int32_t heal_brep_session(const brep::BrepSession& input, const HealingOptions& 
     return PHX_MC_INTERNAL_ERROR;
   }
   if (!std::isfinite(opts.max_healing_tolerance) || opts.max_healing_tolerance < 0.0 ||
-      !std::isfinite(opts.min_edge_length) || opts.min_edge_length < 0.0 ||
-      opts.parallelism < 1) {
+      !std::isfinite(opts.min_edge_length) || opts.min_edge_length < 0.0 || opts.parallelism < 1) {
     report.succeeded = false;
     report.reason = "invalid healing options";
     return PHX_MC_INVALID_ARGUMENT;
@@ -4707,9 +4741,9 @@ int32_t heal_brep_session(const brep::BrepSession& input, const HealingOptions& 
 
   const bool topology_changed = opts.stitch_gaps || opts.collapse_micro_edges ||
                                 opts.remove_sliver_faces || opts.orient_shells;
-  const std::vector<int32_t> emap = brep.export_to(
-      output, topology_changed, opts.parallelism, &report.output_vertex_source_ids,
-      &report.input_to_output_vertex);
+  const std::vector<int32_t> emap =
+      brep.export_to(output, topology_changed, opts.parallelism, &report.output_vertex_source_ids,
+                     &report.input_to_output_vertex);
 
   // Report any remaining unhealed open edges (in compacted output edge ID order),
   // including non-degenerate closed curves (v0 == v1, e.g. circular cylinder rims).
