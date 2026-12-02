@@ -132,6 +132,12 @@ from ._costs import (
     OperatorActionCostEstimate,
     PreconditionerCostEstimate,
 )
+from ._covariance_shrinkage import (
+    CovarianceShrinkagePlan,
+    CovarianceShrinkageResult,
+    shrink_covariance,
+    ShrinkageEstimatorKind,
+)
 from ._distributed import (
     DistributedAdditiveSchwarzPreconditioner,
     DistributedBlockKrylovMethod,
@@ -966,6 +972,8 @@ __all__ = [
     "ConstraintOperatorKind",
     "ConstraintOperatorPlan",
     "CoordinateBlock",
+    "CovarianceShrinkagePlan",
+    "CovarianceShrinkageResult",
     "Craig",
     "CudssExecutionPolicy",
     "CudssMemoryEvidence",
@@ -1303,6 +1311,7 @@ __all__ = [
     "ShiftedSolveResourcePolicy",
     "ShiftedSolveResult",
     "ShiftedSolveStatus",
+    "ShrinkageEstimatorKind",
     "SimilarityScaledLinearTransform",
     "SkewMode",
     "SmallLinearSolvePlan",
@@ -1562,6 +1571,7 @@ __all__ = [
     "saddle_point_system",
     "select_block_operator",
     "shifted_helmholtz_preconditioner",
+    "shrink_covariance",
     "skew_row_column_low_rank_update",
     "solve",
     "solve_adjoint",
