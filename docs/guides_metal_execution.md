@@ -143,26 +143,58 @@ same rounded input coordinates. It does not run that reference as a GPU route.
 The companion selects optimizations from the actual lowered operation and its
 declared shapes/dtypes; callers retain the same Phydrax APIs.
 
-- **Ordinary reductions:** row-contiguous float32 sums, integer sums/products,
-  and Boolean AND/OR can use MLX's parallel GPU reductions. Admission bounds
+- **Ordinary and extrema reductions:** row-contiguous float32 sums, integer
+  sums/products, Boolean AND/OR, and IEEE 754-safe float32/integer min/max
+  extrema can use MLX's parallel GPU reductions (`TryParallelExtremaReduction`
+  guards NaN propagation and signed-zero ordering). Admission bounds
   conservative reduction scratch to 64 MiB without materializing input layouts.
   StableHLO permits implementation-defined ordinary reduction trees, so float32
   rounding can differ from the earlier serial implementation. This does not
   permit reassociation of explicitly deterministic or compensated event loops.
-  Specialized extrema, paired-index, and window contracts retain their owning
-  implementations.
+  Paired-index and window contracts retain their owning implementations.
 - **Single indexed windows:** a provably injective scatter window bypasses
   destination sorting and searching. Complete-window dropping, full-width
   indices, reducer arithmetic, and NaN/signed-zero behavior remain intact.
   Multiple or overlapping updates retain the stable general route.
-- **Pure bounded regions:** selected static-trip indexed maps and small-state
-  recurrences execute inside one GPU kernel, preserving iteration order and
-  selected-branch-only execution. Admission limits are 4,096 trips, 2,048 mutable
-  elements, 32 KiB of declared temporaries, four million estimated element-work
-  units, 512 operations, and a bounded argument list. All custom calls, including
-  pure callbacks, are excluded. Nested, guarded, dynamic-bound, and unsupported
-  regions retain the existing GPU execution with host orchestration. This is
-  not whole-solver GPU residency.
+- **Multi-mode pure device regions:** bounded pure `stablehlo.while` regions
+  execute on GPU across six explicit admission modes:
+  1. `DataParallelMap` (independent indexed maps up to 65,536 trips, one GPU
+     thread per trip writing directly to output storage);
+  2. `LeadingLaneParallel` (lane-independent loops such as full-width uint64
+     `searchsorted` and batched int32 `searchsorted`, one GPU thread per lane);
+  3. `TrailingChannelParallel` (channel-independent ordered recurrences for
+     small unsegmented event loops, one GPU thread per channel);
+  4. `SegmentGroupParallel` (2D `(segment_group, channel)` parallel dispatch
+     for deterministic and compensated segmented sums and their reverse-mode
+     scans, including skip-branch `CaseOp` tape lookthrough and sentinel
+     out-of-bounds guards);
+  5. `DirectSequential` (single-thread bounded loops up to 2,048 mutable
+     elements, keeping larger carries directly in output storage); and
+  6. `CooperativeSlab` + `BatchedCooperativeSlab` + `ChunkedDeviceWhilePrimitive`
+     (multi-operand pure counted and dynamic loops with threadgroup SRAM
+     promotion up to 16 KiB, 2D batch-parallel dispatch across `vmap` ensembles
+     with active-item masking for heterogeneous termination, explicit
+     threadgroup/device memory barriers, 256-step GPU chunking, and a 4,096-element
+     cooperative-slab admission cap so large-grid vector loops such as Krylov
+     PCG retain multi-SM MLX vector throughput).
+  All custom calls (including pure callbacks), tokens, and unsupported patterns
+  remain on the general host-orchestrated GPU route.
+- **Bounded small control-flow inlining and MLX compile graph invariants:**
+  pure static-trip loops (`trips <= 4`, `trips * bodyOps <= 192`, nested loops
+  permitted only when `trips <= 1`), pure bounded conditional loops
+  (`max_trips <= 2`, `<= 128` ops, no integer division/remainder), and small
+  pure `stablehlo.case` switches (`<= 128` ops, `<= 1 MiB`, no nested loops or
+  integer division/remainder) inline directly into the enclosing compiled graph
+  to eliminate per-call host synchronization. Guarded or side-effecting
+  branches retain `CasePrimitive` / `WhileLoopPrimitive` so unselected branches
+  never execute. Patch `27` repairs MLX `compile_simplify` dead-node scrubbing
+  across multi-pass CSE and `compile_fuse` `split_one` broadcast-split rollback
+  on `>31`-buffer fusion aborts.
+- **Fused threadgroup bitonic sort:** multi-key stable `stablehlo.sort` over
+  axes of length `<= 1024` (up to 3 keys, `<= 24 KiB` threadgroup scratch)
+  executes in one threadgroup-local bitonic sort kernel using full-width
+  signed/unsigned key encodings and IEEE 754 float32 total-order canonicalization.
+  Wider axes and unsupported dtypes retain the general radix/comparison route.
 - **Weighted O(3) contractions:** a matched three-stage float32 `uvu` contraction
   can use one kernel, including intermediate outputs required by JAX-generated
   derivatives. Coefficients and weights remain dynamic; component/path ordering
@@ -394,3 +426,91 @@ after execution. The measurements describe costs, not acceleration:
 
 The backend exposes no compiler cost or memory analysis, so those values remain
 unknown. CPU remains faster for every measured case.
+
+### Device-execution companion
+
+`benchmarks/m1_max_device_execution.json` binds the companion containing
+patches `21`–`27` (multi-mode device regions, bounded small control-flow
+inlining, fused threadgroup bitonic sort, parallel IEEE 754-safe extrema
+reductions, SRAM-promoted and batch-parallel cooperative slabs with the
+4,096-element admission cap, `SegmentGroupParallel` sparse reductions with
+skip-branch `CaseOp` support, and MLX `compile_simplify` / `compile_fuse` graph
+invariant fixes) to its build receipt, 11/11 resolver checks, installed-wheel
+hardware qualification, phase-separated CPU-vs-Metal benchmarks, alternating
+paired comparisons, GPU-scale crossover sweeps, and unshipped `libIOReport`
+hardware telemetry. Its native source identity is
+`47bbc4be4721e652332cd7b56922f24a2ecb097c142789d91de6e954774c6293` and its build
+identity is `974e6afacba98f544ac1041b771eac7849254469924db76919281d1cb53664ee`.
+
+On the same 32-core Apple M1 Max host (macOS 15.7.2, CPython 3.13.11,
+JAX/JAXlib 0.12.0), the rebuilt companion passed all **466 mandatory
+installed-wheel cases** without skips or failures (covering 23-bit float32
+impulse-basis mantissa preservation for matrix multiplication and 1×1
+convolution, adversarial cancellation, extreme-argument `tanh` signed-zero/NaN
+checks, parallel extrema reductions with NaN/signed-zero contracts, all six
+device-region modes including SRAM-promoted and batched cooperative slabs,
+`SegmentGroupParallel` forward/reverse/2nd-order tiled `force-loss`, chunked
+dynamic while loops, small-loop/case inlining, and fused multi-key sort), plus
+the standalone Poisson example. These are local artifacts, not a publication or
+qualification of untested Apple GPUs.
+
+Representative synchronized warm medians, in milliseconds:
+
+| Workload | Capacity / route | CPU | Prior Optimized Metal | Device-Execution Metal | vs Prior Metal | vs CPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Two-key sort (`f32` + `i64`) | 128 × 512 (4 arrays) | 8.592 | — | 0.410 | — | 20.93× faster |
+| Batched Heun ensemble (`vmap`) | 512 trajs × 512 steps, 8 states | 15.503 | — | 2.573 | — | 6.03× faster |
+| Compensated segmented sum | 512 groups × 8 events × 8 ch | 1.872 | — | 0.412 | — | 4.55× faster |
+| Batched `searchsorted` (`i32`) | 128 × 512 | 0.565 | — | 0.269 | — | 2.10× faster |
+| Poisson PINN update | Width 256, depth 4 (64 pts) | 4.287 | 1.788 | 2.710 | 0.66× | 1.58× faster |
+| Streamed sparse forward | 512 recv, `512×4096` tile, comp | 2.203 | 837.410 | 1.836 | 456.11× | 1.20× faster |
+| Streamed sparse forward | 512 recv, `512×4096` tile, det | 0.385 | 710.216 | 1.885 | 376.77× | CPU-favored |
+| Parallel `jnp.max` (`f32`) | 1,000,000 float32 values | 0.177 | — | 0.333 | — | CPU-favored |
+| Ordered indexed map (`lax.map`) | 512 rows, 8 channels | 0.010 | 19.796 | 0.270 | 73.32× | CPU-favored |
+| Fixed Heun + reverse (Revolve) | 512 steps, 1 state | 0.156 | 6,678.827 | 28.223 | 236.64× | CPU-favored |
+| Fixed Heun + reverse (Revolve) | 512 steps, 128 states | 0.539 | 6,674.414 | 71.178 | 93.77× | CPU-favored |
+| Streamed sparse forward | 512 recv, `8×64` tile, det | 0.461 | 710.216 | 34.766 | 20.43× | CPU-favored |
+| Streamed sparse forward | 512 recv, `8×64` tile, comp | 0.517 | 837.410 | 44.947 | 18.63× | CPU-favored |
+| MACE coupling forward | 256 nodes, streamed (`4×32` tile) | 1.530 | 1,049.646 | 75.127 | 13.97× | CPU-favored |
+| MACE energy and forces | 16 atoms, exact | 3.881 | 2,632.658 | 542.759 | 4.85× | CPU-favored |
+| MACE energy and forces | 16 atoms, streamed | 3.133 | 986.006 | 408.224 | 2.42× | CPU-favored |
+| Prepared Morton query | 512 sources, 128 queries, 8 nbrs | 12.254 | 52.098 | 18.602 | 2.80× | CPU-favored |
+| Krylov PCG | `n = 16` | 0.081 | 20.941 | 8.104 | 2.58× | CPU-favored |
+| Krylov PCG | `n = 65,536` | 2.575 | 28.365 | 9.400 | 3.02× | CPU-favored |
+| Krylov PCG | `n = 1,048,576` | 14.552 | — | 61.742 | — | CPU-favored |
+
+GPU-scale crossover sweeps on the same M1 Max host (synchronized warm medians in milliseconds, all accuracy checks passed):
+
+| Workload | Capacity sweep | CPU (ms) | Metal (ms) | CPU / Metal |
+| --- | --- | ---: | ---: | ---: |
+| 2D Poisson PINN Laplacian + grad (`w=256, d=4`) | `N = 64` / `1,024` / `4,096` / `8,192` | 4.221 / 20.213 / 90.579 / 212.758 | 2.319 / 4.169 / 10.336 / 19.648 | **1.82×** / **4.85×** / **8.76×** / **10.83×** |
+| 2D spectral diffusion (`8 × rfft2/irfft2`) | `64²` / `256²` / `512²` / `1024²` | 0.192 / 1.925 / 4.697 / 15.996 | 1.343 / 1.738 / 2.659 / 3.416 | 0.14× / **1.11×** / **1.77×** / **4.68×** |
+| Batched 512-step Heun primal (`state=16`) | `B = 1` / `16` / `128` / `1,024` | 0.059 / 0.375 / 2.744 / 22.402 | 5.777 / 5.959 / 7.820 / 10.212 | 0.01× / 0.06× / 0.35× / **2.19×** |
+| Prepared Morton nearest (`q = 512, k = 8`) | `src = 128` / `512` / `1,024` / `4,096` | 20.207 / 32.132 / 60.532 / 61.807 | 18.666 / 26.220 / 37.419 / 45.750 | **1.08×** / **1.23×** / **1.62×** / **1.35×** |
+
+Alternating-order paired benchmarks confirm negligible overhead between
+`ordered-map-gather` and `direct-gather` (0.287 ms vs 0.259 ms on Metal) and
+between `compensated` and `deterministic` segmented sums (0.324 ms vs 0.343 ms).
+All 12 MACE configurations match CPU outputs within `9.68e-5` relative error
+(`<= 8.63e-7` on coupling) and all 4 larger MACE-64 configurations (`64 atoms,
+32 channels`) match within `7.57e-5`; the width-256 Poisson PINN matches all 500
+CPU losses and all 5 sampled derivative checks within `rtol=1e-4, atol=1e-5`
+(`relative_l2 = 0.003372`); and streamed sparse `hub-32` plus all `8×64`,
+`128×1024`, and `512×4096` tile sweeps pass with zero nonfinite values.
+
+Patch `25`'s 4,096-element cooperative-slab admission cap resolves the earlier
+Krylov PCG `n = 65,536` regression (`89.395 ms -> 9.400 ms`, 3.02× faster than
+the prior optimized companion), while trading off small-tile MACE coupling
+(`256 nodes, streamed 4×32 tile`: `36.970 ms -> 75.127 ms`, still 13.97× faster
+than prior `1,049.646 ms`); that regression is retained transparently. CPU
+remains the recommendation for unbatched single-trajectory Heun, Krylov PCG,
+small-tile (`8×64`) streamed sparse, large-tile 2nd-order `force-loss`
+(`1,982–5,035 ms`), batched Heun reverse-mode gradients (`B = 16, 128`:
+`3,749–4,084 ms`), and MACE (including MACE-64 at `8,412 ms` streamed vs `240 ms`
+CPU). Developer-only `tools/profile_metal_ioreport.py` discovered 442 live
+`libIOReport` counters on the M1 Max host (recording e.g. `+12.56 GB/s` DRAM
+delta and `+1.37 W` GPU power on `pinn-256-n4096`, `+5.60 GB/s` DRAM delta on
+`krylov-1m`, and `+1.26 W` GPU power with `-1.09 GB/s` DRAM delta on
+SRAM-resident `batched-heun-1024`); these counters are system-wide (not
+process-isolated, including desktop WindowServer activity) and `libIOReport` is
+never linked into `phydrax-metal`.

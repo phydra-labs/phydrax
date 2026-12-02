@@ -1,0 +1,263 @@
+diff --git a/src/pjrt_plugin/ops/sort_fft_complex.cc b/src/pjrt_plugin/ops/sort_fft_complex.cc
+index 0bd51c8..10baf15 100644
+--- a/src/pjrt_plugin/ops/sort_fft_complex.cc
++++ b/src/pjrt_plugin/ops/sort_fft_complex.cc
+@@ -5,7 +5,9 @@
+ 
+ #include <algorithm>
+ #include <limits>
++#include <sstream>
+ 
++#include "pjrt_plugin/ops/device_region_codegen.h"
+ #include "pjrt_plugin/ops/handler_utils.h"
+ #include "stablehlo/dialect/ChloOps.h"
+ #include "stablehlo/dialect/StablehloOps.h"
+@@ -261,6 +263,239 @@ mlx::core::array PrepareSortKey(const mlx::core::array& input, const SortKey& ke
+     return key.ascending ? prepared : mlx::core::bitwise_invert(prepared);
+ }
+ 
++struct TgSortKeySpec {
++    const char* storageType;
++    const char* loadExprPrefix;
++    const char* loadExprSuffix;
++    int byteWidth;
++};
++
++std::optional<TgSortKeySpec> ClassifyTgSortKey(mlx::core::Dtype dtype) {
++    if (dtype == mlx::core::uint8)
++        return TgSortKeySpec{"uint", "uint(", ")", 4};
++    if (dtype == mlx::core::int8)
++        return TgSortKeySpec{"uint", "uint(uchar(", ") ^ 0x80u)", 4};
++    if (dtype == mlx::core::uint16)
++        return TgSortKeySpec{"uint", "uint(", ")", 4};
++    if (dtype == mlx::core::int16)
++        return TgSortKeySpec{"uint", "uint(ushort(", ") ^ 0x8000u)", 4};
++    if (dtype == mlx::core::uint32)
++        return TgSortKeySpec{"uint", "uint(", ")", 4};
++    if (dtype == mlx::core::int32)
++        return TgSortKeySpec{"uint", "(uint(", ") ^ 0x80000000u)", 4};
++    if (dtype == mlx::core::uint64)
++        return TgSortKeySpec{"ulong", "ulong(", ")", 8};
++    if (dtype == mlx::core::int64)
++        return TgSortKeySpec{"ulong", "(ulong(", ") ^ 0x8000000000000000ul)", 8};
++    return std::nullopt;
++}
++
++bool IsSimpleFusedSortPayload(mlx::core::Dtype dtype) {
++    return dtype == mlx::core::bool_ || dtype == mlx::core::int8 || dtype == mlx::core::uint8 ||
++           dtype == mlx::core::int16 || dtype == mlx::core::uint16 || dtype == mlx::core::int32 ||
++           dtype == mlx::core::uint32 || dtype == mlx::core::int64 || dtype == mlx::core::uint64 ||
++           dtype == mlx::core::float32;
++}
++
++bool TryFusedThreadgroupSort(mlir::stablehlo::SortOp sortOp, const std::vector<SortKey>& keys,
++                             int axis, ValueMap& values) {
++    const size_t numInputs = sortOp.getInputs().size();
++    if (numInputs == 0 || keys.empty() || keys.size() > 3)
++        return false;
++    std::vector<mlx::core::array> rawInputs;
++    rawInputs.reserve(numInputs);
++    for (size_t i = 0; i < numInputs; ++i) {
++        auto* in = RequireValue(values, sortOp.getInputs()[i], "stablehlo.sort");
++        if (!in)
++            return false;
++        rawInputs.push_back(*in);
++    }
++    const auto& refShape = rawInputs[0].shape();
++    const int ndim = static_cast<int>(refShape.size());
++    if (axis < 0 || axis >= ndim)
++        return false;
++    const int sortLen = refShape[axis];
++    if (sortLen <= 1) {
++        for (size_t i = 0; i < numInputs; ++i)
++            values.emplace(ToKey(sortOp->getResult(i)), rawInputs[i]);
++        return true;
++    }
++    if (sortLen > 1024)
++        return false;
++    size_t totalSize = rawInputs[0].size();
++    if (totalSize == 0 || totalSize > static_cast<size_t>(std::numeric_limits<int>::max()))
++        return false;
++    const int outerRows = static_cast<int>(totalSize / static_cast<size_t>(sortLen));
++    int paddedN = 2;
++    while (paddedN < sortLen)
++        paddedN <<= 1;
++    const int tgSize = std::min(paddedN, 256);
++    if (outerRows <= 0 || outerRows > std::numeric_limits<int>::max() / tgSize)
++        return false;
++
++    // Move sort axis to last dimension if needed (zero-cost when already last).
++    std::vector<int> toLastPerm;
++    bool needsTranspose = (axis != ndim - 1);
++    if (needsTranspose) {
++        toLastPerm.reserve(ndim);
++        for (int d = 0; d < ndim; ++d)
++            if (d != axis)
++                toLastPerm.push_back(d);
++        toLastPerm.push_back(axis);
++    }
++    auto orient = [&](const mlx::core::array& a) {
++        return needsTranspose ? mlx::core::transpose(a, toLastPerm) : a;
++    };
++
++    std::vector<mlx::core::array> prepKeys;
++    std::vector<TgSortKeySpec> keySpecs;
++    prepKeys.reserve(keys.size());
++    keySpecs.reserve(keys.size());
++    int tgBytesPerElem = 4;  // uint s_idx
++    for (size_t k = 0; k < keys.size(); ++k) {
++        if (keys[k].operand.argument < 0 ||
++            static_cast<size_t>(keys[k].operand.argument) >= numInputs)
++            return false;
++        auto pk = PrepareSortKey(orient(rawInputs[keys[k].operand.argument]), keys[k]);
++        auto spec = ClassifyTgSortKey(pk.dtype());
++        if (!spec)
++            return false;
++        tgBytesPerElem += spec->byteWidth;
++        prepKeys.push_back(mlx::core::reshape(mlx::core::contiguous(pk), {static_cast<int>(totalSize)}));
++        keySpecs.push_back(*spec);
++    }
++    if (paddedN * tgBytesPerElem > 24576)
++        return false;
++
++    bool fusePayloads = (numInputs <= 4) && (keys.size() + 2 * numInputs <= 26);
++    if (fusePayloads) {
++        for (size_t i = 0; i < numInputs; ++i)
++            fusePayloads = fusePayloads && IsSimpleFusedSortPayload(rawInputs[i].dtype());
++    }
++
++    std::ostringstream src;
++    src << "uint row = threadgroup_position_in_grid.x;\n";
++    src << "uint tid = thread_position_in_threadgroup.x;\n";
++    src << "uint tg_size = threads_per_threadgroup.x;\n";
++    src << "uint base = row * " << sortLen << "u;\n";
++    src << "threadgroup uint s_idx[" << paddedN << "];\n";
++    for (size_t k = 0; k < keys.size(); ++k)
++        src << "threadgroup " << keySpecs[k].storageType << " s_k" << k << "[" << paddedN << "];\n";
++
++    src << "for (uint e = tid; e < " << paddedN << "u; e += tg_size) {\n";
++    src << "  if (e < " << sortLen << "u) {\n";
++    src << "    s_idx[e] = e;\n";
++    for (size_t k = 0; k < keys.size(); ++k) {
++        src << "    s_k" << k << "[e] = " << keySpecs[k].loadExprPrefix << "key" << k
++            << "[base + e]" << keySpecs[k].loadExprSuffix << ";\n";
++    }
++    src << "  } else {\n";
++    src << "    s_idx[e] = 0xffffffffu;\n";
++    for (size_t k = 0; k < keys.size(); ++k)
++        src << "    s_k" << k << "[e] = 0u;\n";
++    src << "  }\n}\n";
++    src << "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
++
++    src << "for (uint stage = 2u; stage <= " << paddedN << "u; stage <<= 1u) {\n";
++    src << "  for (uint step = stage >> 1u; step > 0u; step >>= 1u) {\n";
++    src << "    for (uint p = tid; p < " << (paddedN >> 1) << "u; p += tg_size) {\n";
++    src << "      uint lo = ((p & ~(step - 1u)) << 1u) | (p & (step - 1u));\n";
++    src << "      uint hi = lo | step;\n";
++    src << "      bool asc = ((lo & stage) == 0u);\n";
++    src << "      uint ia = s_idx[lo];\n";
++    src << "      uint ib = s_idx[hi];\n";
++    src << "      bool ap = (ia == 0xffffffffu);\n";
++    src << "      bool bp = (ib == 0xffffffffu);\n";
++    src << "      bool a_gt_b = false;\n";
++    src << "      if (ap != bp) {\n";
++    src << "        a_gt_b = ap;\n";
++    src << "      } else if (!ap) {\n";
++    for (size_t k = 0; k < keys.size(); ++k) {
++        src << "        " << (k == 0 ? "if" : "else if") << " (s_k" << k << "[lo] != s_k" << k
++            << "[hi]) a_gt_b = (s_k" << k << "[lo] > s_k" << k << "[hi]);\n";
++    }
++    src << "        else a_gt_b = (ia > ib);\n";
++    src << "      }\n";
++    src << "      if ((ap != bp || !ap) && (asc ? a_gt_b : !a_gt_b)) {\n";
++    src << "        s_idx[lo] = ib; s_idx[hi] = ia;\n";
++    for (size_t k = 0; k < keys.size(); ++k) {
++        src << "        " << keySpecs[k].storageType << " tk" << k << " = s_k" << k
++            << "[lo]; s_k" << k << "[lo] = s_k" << k << "[hi]; s_k" << k << "[hi] = tk" << k
++            << ";\n";
++    }
++    src << "      }\n    }\n";
++    src << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
++    src << "  }\n}\n";
++
++    std::vector<std::string> inNames, outNames;
++    std::vector<mlx::core::array> kInputs = prepKeys;
++    std::vector<mlx::core::Shape> outShapes;
++    std::vector<mlx::core::Dtype> outDtypes;
++    for (size_t k = 0; k < keys.size(); ++k)
++        inNames.push_back("key" + std::to_string(k));
++
++    mlx::core::Shape orientedShape = orient(rawInputs[0]).shape();
++    if (fusePayloads) {
++        for (size_t i = 0; i < numInputs; ++i) {
++            inNames.push_back("in" + std::to_string(i));
++            outNames.push_back("out" + std::to_string(i));
++            kInputs.push_back(mlx::core::reshape(mlx::core::contiguous(orient(rawInputs[i])),
++                                                 {static_cast<int>(totalSize)}));
++            outShapes.push_back({static_cast<int>(totalSize)});
++            outDtypes.push_back(rawInputs[i].dtype());
++        }
++        src << "for (uint e = tid; e < " << sortLen << "u; e += tg_size) {\n";
++        src << "  uint src_i = base + s_idx[e];\n";
++        for (size_t i = 0; i < numInputs; ++i)
++            src << "  out" << i << "[base + e] = in" << i << "[src_i];\n";
++        src << "}\n";
++    } else {
++        outNames.push_back("perm");
++        outShapes.push_back({static_cast<int>(totalSize)});
++        outDtypes.push_back(mlx::core::int32);
++        src << "for (uint e = tid; e < " << sortLen << "u; e += tg_size) {\n";
++        src << "  perm[base + e] = int(s_idx[e]);\n";
++        src << "}\n";
++    }
++
++    std::string sourceStr = src.str();
++    std::string hashKey = sourceStr;
++    for (const auto& arr : kInputs)
++        hashKey += ":i" + std::to_string(static_cast<int>(arr.dtype().val()));
++    for (const auto& dt : outDtypes)
++        hashKey += ":o" + std::to_string(static_cast<int>(dt.val()));
++    std::string kname = "phydrax_tg_sort_" + device_regions_detail::Sha256Hex32(hashKey);
++
++    auto kernel = mlx::core::fast::metal_kernel(kname, inNames, outNames, sourceStr, "", true,
++                                                false, {});
++    auto kernelOut = kernel(kInputs, outShapes, outDtypes, {outerRows * tgSize, 1, 1},
++                            {tgSize, 1, 1}, {}, std::nullopt, false, mlx::core::Device::gpu);
++
++    std::vector<int> invPerm;
++    if (needsTranspose) {
++        invPerm.resize(ndim);
++        for (int d = 0; d < ndim; ++d)
++            invPerm[toLastPerm[d]] = d;
++    }
++    auto restore = [&](const mlx::core::array& a) {
++        auto reshaped = mlx::core::reshape(a, orientedShape);
++        return needsTranspose ? mlx::core::transpose(reshaped, invPerm) : reshaped;
++    };
++
++    if (fusePayloads) {
++        for (size_t i = 0; i < numInputs; ++i)
++            values.emplace(ToKey(sortOp->getResult(i)), restore(kernelOut[i]));
++    } else {
++        auto perm = mlx::core::reshape(kernelOut[0], orientedShape);
++        for (size_t i = 0; i < numInputs; ++i) {
++            auto gathered = mlx::core::take_along_axis(orient(rawInputs[i]), perm, ndim - 1);
++            values.emplace(ToKey(sortOp->getResult(i)),
++                           needsTranspose ? mlx::core::transpose(gathered, invPerm) : gathered);
++        }
++    }
++    return true;
++}
++
+ bool HandleSort(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::array>& outputs,
+                 ExecContext& ctx) {
+     auto sortOp = CastOp<mlir::stablehlo::SortOp>(op, "stablehlo.sort");
+@@ -274,6 +509,8 @@ bool HandleSort(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::ar
+         return false;
+     }
+     int axis = static_cast<int>(sortOp.getDimension());
++    if (TryFusedThreadgroupSort(sortOp, keys, axis, values))
++        return true;
+     std::optional<mlx::core::array> indices;
+     for (size_t i = keys.size(); i-- > 0;) {
+         if (keys[i].operand.argument < 0 ||

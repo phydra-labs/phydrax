@@ -794,3 +794,141 @@ def test_explicit_float32_literal_cast_preserves_rounding_and_ieee_classes(
     )
     assert np.asarray(selected).view(np.uint32).item() == 0x80000000
     record_metal_execution(record_property, result, selected)
+
+
+def _mantissa_impulse_weight_matrix() -> np.ndarray:
+    # Probe every single FP32 significand bit (2^-1 .. 2^-23), odd-mantissa
+    # rounding boundaries, and alternating signs so any FP16/BF16/TF32 or
+    # 1-ULP mantissa truncation fails bit-for-bit.
+    rows = 32
+    cols = 32
+    weights = np.zeros((rows, cols), dtype=np.float32)
+    for bit in range(1, 24):
+        delta = np.float32(2.0 ** (-bit))
+        weights[bit - 1, bit - 1] = np.float32(1.0) + delta
+        weights[bit - 1, cols - bit] = -(np.float32(1.0) + delta)
+    # Odd-mantissa exact representable products and scaled mantissa tails.
+    for row in range(23, rows):
+        odd_bits = np.uint32(0x3F800001 | ((row - 22) << 1))
+        weights[row, :] = np.asarray(odd_bits, np.uint32).view(np.float32)
+        weights[row, row % cols] = -weights[row, row % cols]
+    return weights
+
+
+def test_fp32_dot_general_impulse_basis_preserves_all_23_mantissa_bits(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    weights = _mantissa_impulse_weight_matrix()
+    impulse = np.eye(weights.shape[0], dtype=np.float32)
+    expected = (impulse.astype(np.float64) @ weights.astype(np.float64)).astype(
+        np.float32
+    )
+
+    @jax.jit
+    def program(basis: jax.Array, matrix: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return (
+            lax.dot_general(basis, matrix, (((1,), (0,)), ((), ()))),
+            lax.dot_general(
+                basis,
+                matrix,
+                (((1,), (0,)), ((), ())),
+                precision=lax.Precision.HIGHEST,
+            ),
+        )
+
+    implicit, explicit = program(_put(impulse, device), _put(weights, device))
+    for product in (implicit, explicit):
+        actual = np.asarray(product)
+        assert actual.dtype == np.float32
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    record_metal_execution(record_property, implicit, explicit)
+
+
+def test_fp32_conv1x1_impulse_basis_preserves_all_23_mantissa_bits(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    weights = _mantissa_impulse_weight_matrix()
+    channels = weights.shape[0]
+    # NHWC activations carrying one-hot impulses along channels (N=1, H=4, W=8).
+    impulse = np.eye(channels, dtype=np.float32).reshape(1, 4, 8, channels)
+    kernel = weights.reshape(1, 1, channels, channels)
+    expected = (
+        (impulse.reshape(-1, channels).astype(np.float64) @ weights.astype(np.float64))
+        .astype(np.float32)
+        .reshape(1, 4, 8, channels)
+    )
+    dimension_numbers = ("NHWC", "HWIO", "NHWC")
+
+    @jax.jit
+    def program(
+        activations: jax.Array, weights_4d: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return (
+            lax.conv_general_dilated(
+                activations,
+                weights_4d,
+                window_strides=(1, 1),
+                padding="VALID",
+                dimension_numbers=dimension_numbers,
+            ),
+            lax.conv_general_dilated(
+                activations,
+                weights_4d,
+                window_strides=(1, 1),
+                padding="VALID",
+                dimension_numbers=dimension_numbers,
+                precision=lax.Precision.HIGHEST,
+            ),
+        )
+
+    implicit, explicit = program(_put(impulse, device), _put(kernel, device))
+    for product in (implicit, explicit):
+        actual = np.asarray(product)
+        assert actual.dtype == np.float32
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    record_metal_execution(record_property, implicit, explicit)
+
+
+def test_fp32_dot_general_adversarial_k_cancellation(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    # Exact representable small-tail sum (16 * (1 + 2^-23)) alongside a high
+    # condition-number K-axis cancellation row pair bounded by Higham's gamma_K.
+    exact_left = np.full((1, 16), np.float32(1.0 + 2.0**-23), dtype=np.float32)
+    exact_right = np.ones((16, 1), dtype=np.float32)
+    exact_sum = jax.jit(jnp.matmul)(_put(exact_left, device), _put(exact_right, device))
+    expected_exact = np.asarray(16.0 + 2.0**-19, np.float32)
+    assert np.asarray(exact_sum).view(np.uint32).item() == expected_exact.view(np.uint32)
+
+    depth = 128
+    half = depth // 2
+    left = np.zeros((4, depth), dtype=np.float32)
+    right = np.ones((depth, 4), dtype=np.float32)
+    rng = np.random.default_rng(20261101)
+    small = rng.uniform(-1.0, 1.0, size=(4, half)).astype(np.float32)
+    large = np.asarray([1e5, 1e6, -5e5, 2.5e5], dtype=np.float32)[:, None]
+    left[:, :half] = large + small
+    left[:, half:] = -large + np.float32(2.0**-20) * (small + np.float32(1.5))
+    right[:, 1] = np.where(np.arange(depth) % 2 == 0, np.float32(1.0), np.float32(-1.0))
+    right[:, 2] = np.linspace(0.5, 1.5, depth, dtype=np.float32)
+    right[:, 3] = np.float32(1.0 + 2.0**-22)
+
+    exact = left.astype(np.float64) @ right.astype(np.float64)
+    gamma = depth * _F32_UNIT_ROUNDOFF / (1.0 - depth * _F32_UNIT_ROUNDOFF)
+    bound = gamma * (np.abs(left).astype(np.float64) @ np.abs(right).astype(np.float64))
+
+    @jax.jit
+    def program(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return (
+            lax.dot_general(a, b, (((1,), (0,)), ((), ()))),
+            lax.dot_general(
+                a, b, (((1,), (0,)), ((), ())), precision=lax.Precision.HIGHEST
+            ),
+        )
+
+    implicit, explicit = program(_put(left, device), _put(right, device))
+    for product in (implicit, explicit):
+        assert product.dtype == np.float32
+        error = np.abs(np.asarray(product, np.float64) - exact)
+        assert np.all(error <= bound), float(np.max(error / bound))
+    record_metal_execution(record_property, exact_sum, implicit, explicit)

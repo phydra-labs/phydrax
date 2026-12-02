@@ -170,6 +170,9 @@ REQUIRED_FILES: Mapping[str, RequiredFile] = {
             "test_compiled_scalar_output_alias_preserves_ordered_callback",
             "test_bfloat16_host_callback_preserves_dtype_and_strided_result",
             "test_explicit_float32_literal_cast_preserves_rounding_and_ieee_classes",
+            "test_fp32_dot_general_impulse_basis_preserves_all_23_mantissa_bits",
+            "test_fp32_conv1x1_impulse_basis_preserves_all_23_mantissa_bits",
+            "test_fp32_dot_general_adversarial_k_cancellation",
         ),
     ),
     "tests/integration/test_metal_native_lifecycle.py": RequiredFile(
@@ -298,6 +301,22 @@ REQUIRED_FILES: Mapping[str, RequiredFile] = {
                 "uint64",
             ),
             "test_metal_unrecognized_sort_comparator_is_refused_without_single_key_fallback",
+            *_cases(
+                "test_metal_fused_threadgroup_sort_sizes_and_stability",
+                "0",
+                "1",
+                "2",
+                "3",
+                "17",
+                "32",
+                "33",
+                "128",
+                "512",
+                "513",
+                "1024",
+                "1025",
+            ),
+            "test_metal_fused_threadgroup_sort_three_keys_and_multi_payload",
             *_cases(
                 "test_metal_single_point_scatter_full_width_bounds_and_reducers",
                 "False-int64-int64",
@@ -541,6 +560,31 @@ REQUIRED_FILES: Mapping[str, RequiredFile] = {
                 ),
             ),
             "test_array_tree_lineage_uint64_matches_independent_host_mix",
+            *_cases(
+                "test_parallel_float32_extrema_large_nan_signed_zero_and_init",
+                "max",
+                "min",
+            ),
+            *_cases(
+                "test_parallel_float32_extrema_multi_output_and_strided",
+                "max",
+                "min",
+            ),
+            *_cases(
+                "test_parallel_integer_extrema_full_width_boundaries",
+                *(
+                    f"{kind}-{dtype}"
+                    for kind in ("max", "min")
+                    for dtype in (
+                        "int8",
+                        "uint8",
+                        "int32",
+                        "uint32",
+                        "int64",
+                        "uint64",
+                    )
+                ),
+            ),
         ),
     ),
     "tests/integration/test_metal_device_regions.py": RequiredFile(
@@ -570,6 +614,40 @@ REQUIRED_FILES: Mapping[str, RequiredFile] = {
             ),
             "test_dynamic_bounds_remain_correct_general_gpu_loop",
             "test_device_region_reads_strided_inputs_and_parallel_carried_assignments",
+            "test_data_parallel_map_large_trip_count_matches_host",
+            "test_leading_lane_parallel_searchsorted_uint64_and_batched_int32",
+            *_cases(
+                "test_trailing_channel_parallel_streamed_segments_primal_and_derivatives",
+                "deterministic",
+                "compensated",
+            ),
+            "test_reverse_gather_duplicate_indices_fused_add_dus_is_exact",
+            "test_cooperative_slab_wide_state_and_device_scratch_matches_host",
+            *_cases(
+                "test_chunked_dynamic_while_across_chunk_boundaries",
+                "0",
+                "1",
+                "255",
+                "256",
+                "257",
+                "520",
+            ),
+            "test_small_while_inlining_zero_to_four_trips_and_bounded_conditional",
+            "test_pure_case_inlining_and_unselected_branch_isolation",
+            "test_cooperative_slab_sram_promotion_and_bitwise_replay",
+            *_cases(
+                "test_batched_cooperative_slab_vmap_diffrax_primal_and_grad",
+                "batch-2",
+                "batch-16",
+            ),
+            "test_batched_cooperative_slab_heterogeneous_termination_and_unmasked_guard",
+            *_cases(
+                "test_segment_group_parallel_sorted_unsorted_hub_skew_and_reverse",
+                "deterministic",
+                "compensated",
+            ),
+            "test_predicated_skip_branch_case_inside_counted_scan",
+            "test_streamed_relation_tiled_second_order_force_loss",
         ),
     ),
     "tests/integration/test_metal_contraction_fusion.py": RequiredFile(

@@ -601,3 +601,81 @@ admission, and literal staged shader. The existing `HandleWhile`, `HandleCase`,
 and `HandleDotGeneral` remain the authoritative general dispatchers. Their
 numeric loops and effect contracts were not fragmented or weakened to satisfy
 metrics. All source-defined limits and unsupported-pattern routes remain visible.
+
+## 14. Device-execution optimization outcome
+
+Executed on worktree/branch `metal-device-execution` (branched from `dev`
+`0299c2951`). Core Phydrax numerical modules remain untouched. Changes are owned
+by `native/metal/patches/21-device-region-parallel-and-scratch.patch`,
+`22-control-flow-inlining-and-sync.patch`, `23-fused-threadgroup-sort.patch`,
+`24-parallel-extrema-reductions.patch`,
+`25-sram-and-batched-device-regions.patch`,
+`26-segment-parallel-and-case-sync.patch`,
+`27-mlx-compile-graph-invariants.patch`, `native/metal/sources.lock.json`,
+unshipped developer diagnostics (`tools/metal_ioreport_probe.cpp`,
+`tools/profile_metal_ioreport.py`), paired benchmark infrastructure
+(`benchmarks/_runtime.py`, `benchmarks/metal_execution_scaling.py`), and the
+installed-wheel qualification inventory (`tools/qualify_metal_wheels.py` and
+Metal integration suites). No Apple Neural Engine (ANE) code, `ane-native`
+code, `libIOReport` wheel linkage, TF32 relaxation, CPU numerical fallback, or
+compatibility suffix was added.
+
+Exact local artifacts:
+
+| Artifact | SHA256 |
+| --- | --- |
+| `phydrax-0.2.2-py3-none-any.whl` | `9f4cecb6a20245dff7e1efc81b89af8851446b8caa0ccb8fab84f93f47ad34fb` |
+| `phydrax_metal-0.2.2-py3-none-macosx_14_0_arm64.whl` | `85193f27e67bd6186d9797ddf2d062ac1cc4213c1aaadbe978c215dfaee5a52f` |
+
+Native source identity is
+`47bbc4be4721e652332cd7b56922f24a2ecb097c142789d91de6e954774c6293`; build
+identity is `974e6afacba98f544ac1041b771eac7849254469924db76919281d1cb53664ee`.
+Permanent verification and benchmark evidence is retained in
+`benchmarks/m1_max_device_execution.json`.
+
+All 11 resolver checks (`tools.check_metal_extras`) passed. Isolated fresh-venv
+hardware qualification (`tools.qualify_metal_wheels`) on Apple M1 Max (macOS
+15.7.2, CPython 3.13.11, JAX/JAXlib 0.12.0) passed all **466 mandatory cases**
+with zero skips and zero failures, plus `examples/metal_scientific_execution.py`.
+Qualification caught and drove fixes for five subtle native defects before
+final sign-off: Apple Metal MSL `tanh(|x| > 44.36) -> NaN` and `tanh(-0.0f) ->
++0.0f` (fixed via `hlo_tanh`), `CooperativeSlab` threadgroup compile bloat from
+per-scalar barriers (fixed via uniform `LocalPrivate` scalar registers and
+batched scalar writeback), a `CooperativeSlab` RAW/WAR data race on scalar
+windows and loop-reused scratch slabs caught by periodic MACE bitwise-replay
+qualification (fixed by synchronizing on destination storage class and adding
+explicit pre-write and loop-wrap `mem_device` barriers), upstream MLX
+`compile_simplify` resurrecting a Pass-0 deleted `Select` node from lingering
+`parents_map` entries on Pass 1 (exposed by `128×1024` tiled 2nd-order
+`force-loss`), and a `compile_fuse` `split_one` reference-aliasing bug where
+`const array& a` mutated in place to `b` before rollback (fixed in Patch `27`
+with value snapshotting, rehash-safe `merge_one`, and sibling tracking).
+
+Measured outcomes — including GPU-scale wins over CPU (`20.93×` on two-key
+sort, `1.82×`–`10.83×` on 2D Poisson PINN Laplacian+grad across `N = 64..8,192`,
+`6.03×` on `B = 512` and `2.19×` on `B = 1,024` batched 512-step Diffrax Heun,
+`1.11×`–`4.68×` on 2D spectral diffusion across `256²..1024²`, `4.55×` micro /
+`1.20×` streamed `512×4096` on compensated segmented sums, `2.10×` on batched
+`searchsorted`, `1.08×`–`1.62×` on `q = 512` prepared Morton across
+`128..4,096` sources, and `1.58×` per step on width-256 Poisson PINN), huge
+Metal-vs-prior speedups (`9.51×` vs Phase 1 / `3.02×` vs prior on Krylov PCG
+`n = 65,536` resolving the earlier regression; `236.6×` / `93.8×` on 512-step
+Heun; `377×`–`456×` on `512×4096` streamed sparse forward; `4.85×` / `2.42×` on
+16-atom MACE), retained regressions (MACE coupling 256-node streamed `4×32`
+tile: `36.970 ms -> 75.127 ms`), and honest nonclaims — are documented in
+[Apple GPU execution](../guides_metal_execution.md#device-execution-companion).
+
+### Complexity and runtime audit
+
+No new Python function exceeds Ruff McCabe complexity 15 (`C901`), and all new
+production Python functions remain under 120 NLOC (`profile_command` is 116
+lines, cognitive complexity 28, owning alternating idle/active `IOReport`
+metering windows and policy-refusal validation). C++ cognitive complexity is
+unavailable on this host and recorded as `null` rather than zero. Central
+fail-closed native dispatchers (`RegionCodegen::emitBlock`,
+`RegionCodegen::emitPointwise`, `TryEmitCooperativeSlab`,
+`TryEmitBatchedCooperativeSlab`, `TryEmitSegmentGroupParallel`,
+`TryFusedThreadgroupSort`, `TryParallelExtremaReduction`, `HandleWhile`, and
+`HandleCase`) retain explicit opcode/mode admission, synchronization
+invariants, and IEEE 754 semantics without opaque registries or artificial
+fragmentation.
