@@ -2,12 +2,18 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Native JAX and host-NumPy kernels for spherical harmonic and Wigner-D transforms."""
+"""Native JAX and host-NumPy spherical harmonic and Wigner-D transforms.
+
+Sampling, quadrature, and transform kernels are adapted from S2FFT 1.5.0
+(https://github.com/astro-informatics/s2fft/tree/v1.5.0), especially the
+Fourier–Risbo kernel construction. See LICENSES/S2FFT-MIT.txt and
+Price & McEwen (2024), https://doi.org/10.1016/j.jcp.2024.113109.
+"""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
 from typing import Any, assert_never, Literal, TypeAlias
 
@@ -20,6 +26,8 @@ from jax.core import ShapedArray
 from jax.extend import core as jax_core
 from jax.interpreters import ad, batching, mlir
 from jax.typing import ArrayLike, DTypeLike
+from numpy.typing import NDArray
+from scipy.special import gammaln, roots_legendre
 
 import phydrax.ein as ein
 
@@ -28,7 +36,7 @@ from ..typing import parse
 
 SphericalSampling: TypeAlias = Literal["mw", "mwss", "dh", "gl"]
 
-_PRICE_MCEWEN_MAX_STABLE_SPIN = 6
+MAX_RECURSIVE_SPIN = 6
 
 
 # ---------------------------------------------------------------------------
@@ -119,8 +127,8 @@ def thetas(bandlimit: int, sampling: SphericalSampling = "mw") -> np.ndarray:
             t = np.arange(2 * bandlimit, dtype=np.float64)
             return (2.0 * t + 1.0) * np.pi / (4 * bandlimit)
         case "gl":
-            nodes, _ = np.polynomial.legendre.leggauss(bandlimit)
-            return np.flip(np.arccos(nodes)).astype(np.float64, copy=False)
+            nodes, _ = roots_legendre(bandlimit)
+            return np.arccos(nodes[::-1])
         case _:
             assert_never(scheme)
 
@@ -225,10 +233,8 @@ def quad_weights(
         case "dh":
             return _quad_weights_dh_theta(bandlimit) * (2.0 * np.pi / (2 * bandlimit - 1))
         case "gl":
-            _, gl_weights = np.polynomial.legendre.leggauss(bandlimit)
-            return np.flip(gl_weights).astype(np.float64, copy=False) * (
-                2.0 * np.pi / (2 * bandlimit - 1)
-            )
+            _, gl_weights = roots_legendre(bandlimit)
+            return gl_weights[::-1] * (2.0 * np.pi / (2 * bandlimit - 1))
         case _:
             assert_never(scheme)
 
@@ -419,14 +425,19 @@ def risbo_wigner_d_full(
     center = bandlimit - 1
     if degree == 0:
         return dl.at[center, center].set(jnp.asarray(1.0, dtype=dtype))
+    coshb = jnp.cos(angle / 2.0)
+    sinhb = jnp.sin(angle / 2.0)
+    # Make the south-pole value exact without losing its angle derivatives.
+    coshb = jnp.where(
+        angle == jnp.asarray(math.pi, dtype=dtype),
+        coshb - lax.stop_gradient(coshb),
+        coshb,
+    )
     if degree == 1:
-        cosb = jnp.cos(angle)
-        sinb = jnp.sin(angle)
-        coshb = jnp.cos(angle / 2.0)
-        sinhb = jnp.sin(angle / 2.0)
-        sin_s2 = sinb / jnp.sqrt(jnp.asarray(2.0, dtype=dtype))
         c2 = coshb * coshb
         s2 = sinhb * sinhb
+        cosb = c2 - s2
+        sin_s2 = jnp.sqrt(jnp.asarray(2.0, dtype=dtype)) * coshb * sinhb
         block = jnp.array(
             [
                 [c2, sin_s2, s2],
@@ -437,8 +448,7 @@ def risbo_wigner_d_full(
         )
         return dl.at[center - 1 : center + 2, center - 1 : center + 2].set(block)
 
-    coshb = -jnp.cos(angle / 2.0)
-    sinhb = jnp.sin(angle / 2.0)
+    coshb = -coshb
     prev_start = center - (degree - 1)
     prev_stop = center + degree
     prev = dl[prev_start:prev_stop, prev_start:prev_stop]
@@ -540,6 +550,50 @@ def _interior_polar_layout(
             assert_never(scheme)
 
 
+def _price_mcewen_ladders(
+    bandlimit: int, degrees: NDArray[np.int64], /
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Rolled ladder coefficients shared across angles, orders, and backends."""
+    rows = np.arange(bandlimit + 1, dtype=np.int64)[:, None]
+    q = (rows - (bandlimit - degrees - 1)) % (bandlimit + 1)
+    denominator = (q + 1) * (2 * degrees - q)
+    active = (q < bandlimit) & (denominator > 0)
+    safe_denominator = np.where(active, denominator, 1)
+    ladder = np.where(active, 2.0 / np.sqrt(safe_denominator), 0.0)
+    previous = q * (2 * degrees - q + 1)
+    previous = np.sqrt(np.where(active, previous, 0) / safe_denominator)
+    return ladder, previous
+
+
+def _price_mcewen_host_seeds(
+    log_cos: NDArray[np.float64],
+    log_sin: NDArray[np.float64],
+    bandlimit: int,
+    degrees: NDArray[np.int64],
+    spin: int,
+    /,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Log-magnitude and parity of Price–McEwen's two extreme-order seeds."""
+    twice_degrees = 2 * degrees
+    k_pair = np.stack((degrees - spin, degrees + spin))
+    active = (k_pair >= 0) & (k_pair <= twice_degrees)
+    k = np.where(active, k_pair, 0)
+    complementary_k = twice_degrees - k
+    log_binomial = 0.5 * (
+        gammaln(twice_degrees + 1) - gammaln(k + 1) - gammaln(complementary_k + 1)
+    )
+    log_seeds = (
+        log_binomial[:, None, :]
+        + complementary_k[:, None, :] * log_cos[None, :, None]
+        + k[:, None, :] * log_sin[None, :, None]
+    )
+    columns = np.arange(2 * bandlimit - 1, dtype=np.int64)
+    negative_phase = np.where(columns < bandlimit - 1, columns - spin + 1 + bandlimit, 0)
+    sign_exponents = negative_phase[:, None] + degrees - spin
+    signs = np.where((sign_exponents & 1) == 0, 1.0, -1.0)
+    return np.where(active[:, None, :], log_seeds, 0.0), signs
+
+
 def _compute_price_mcewen_tables(
     beta: Array,
     bandlimit: int,
@@ -585,22 +639,9 @@ def _compute_price_mcewen_tables(
     neg_half_phase = _parity_sign_jax(mm + 1 + bandlimit, dtype)
     vsign = vsign.at[: bandlimit - 1].multiply(neg_half_phase)
 
-    # Rolled ladder recurrence coefficients cpi, cp2 of shape (L + 1, L - L_lower).
-    rows = jnp.arange(bandlimit + 1, dtype=jnp.int32)[:, None]
-    q = (rows - (bandlimit - el_int[None, :] - 1)) % (bandlimit + 1)
-    denom = (q + 1) * (2 * el_int[None, :] - q)
-    valid_cpi = (q < bandlimit) & (denom > 0)
-    safe_denom = jnp.where(valid_cpi, denom, 1).astype(dtype)
-    cpi = jnp.where(valid_cpi, 2.0 / jnp.sqrt(safe_denom), jnp.asarray(0.0, dtype=dtype))
-    denom_prev = q * (2 * el_int[None, :] - q + 1)
-    valid_cp2 = valid_cpi & (q >= 1) & (denom_prev > 0)
-    safe_prev = jnp.where(valid_cp2, denom_prev, 0).astype(dtype)
-    cp2 = jnp.where(
-        valid_cp2,
-        jnp.sqrt(safe_prev / safe_denom),
-        jnp.asarray(0.0, dtype=dtype),
-    )
-    return lrenorm, vsign, cpi, cp2
+    degrees = np.arange(lower_bandlimit, bandlimit, dtype=np.int64)
+    cpi, cp2 = _price_mcewen_ladders(bandlimit, degrees)
+    return lrenorm, vsign, jnp.asarray(cpi, dtype=dtype), jnp.asarray(cp2, dtype=dtype)
 
 
 def generate_spherical_precomputes(
@@ -612,11 +653,40 @@ def generate_spherical_precomputes(
 ) -> tuple[Array, Array, Array, Array]:
     """Generate ``O(L^2)`` Price-McEwen recursion tables for interior polar nodes."""
     interior, _, _, _ = _interior_polar_layout(bandlimit, sampling, forward)
-    return _compute_price_mcewen_tables(
-        jnp.asarray(interior, dtype=jnp.float64),
+    degrees = np.arange(lower_bandlimit, bandlimit, dtype=np.int64)
+    lrenorm, vsign = _price_mcewen_host_seeds(
+        np.log(np.cos(interior / 2)),
+        np.log(np.sin(interior / 2)),
         bandlimit,
+        degrees,
         spin,
-        lower_bandlimit=lower_bandlimit,
+    )
+    cpi, cp2 = _price_mcewen_ladders(bandlimit, degrees)
+    return jnp.asarray(lrenorm), jnp.asarray(vsign), jnp.asarray(cpi), jnp.asarray(cp2)
+
+
+def recursive_precompute_bytes(
+    bandlimit: int,
+    sampling: SphericalSampling,
+    /,
+    *,
+    directional_orders: int = 1,
+    lower_bandlimit: int = 0,
+) -> int:
+    """Float64 upper bound on the retained forward and inverse recurrence tables."""
+    if sampling in ("mw", "mwss"):
+        forward_interior = 2 * bandlimit - 1
+        inverse_interior = bandlimit - 1
+    else:
+        forward_interior = inverse_interior = ntheta(bandlimit, sampling)
+    active_degrees = bandlimit - lower_bandlimit
+    log_seeds = 2 * (forward_interior + inverse_interior) * directional_orders
+    signs = 2 * (2 * bandlimit - 1) * directional_orders
+    shared_ladders = 4 * (bandlimit + 1)
+    return (
+        (log_seeds + signs + shared_ladders)
+        * active_degrees
+        * np.dtype(np.float64).itemsize
     )
 
 
@@ -629,22 +699,20 @@ def generate_wigner_precomputes(
 ) -> tuple[Array, Array, Array, Array]:
     """Generate ``O(N * L^2)`` Price-McEwen tables shared across directional orders."""
     interior, _, _, _ = _interior_polar_layout(bandlimit, sampling, forward)
-    beta = jnp.asarray(interior, dtype=jnp.float64)
-    spins = -jnp.arange(
-        -(directional_bandlimit - 1),
-        directional_bandlimit,
-        dtype=jnp.int32,
-    )
-    lrenorm_all, vsign_all, cpi_all, cp2_all = jax.vmap(
-        lambda s: _compute_price_mcewen_tables(
-            beta,
-            bandlimit,
-            s,
-            lower_bandlimit=lower_bandlimit,
+    degrees = np.arange(lower_bandlimit, bandlimit, dtype=np.int64)
+    order_count = 2 * directional_bandlimit - 1
+    lrenorm = np.empty((order_count, 2, interior.size, degrees.size), dtype=np.float64)
+    vsign = np.empty((order_count, 2 * bandlimit - 1, degrees.size), dtype=np.float64)
+    log_cos = np.log(np.cos(interior / 2))
+    log_sin = np.log(np.sin(interior / 2))
+    for index, spin in enumerate(
+        range(directional_bandlimit - 1, -directional_bandlimit, -1)
+    ):
+        lrenorm[index], vsign[index] = _price_mcewen_host_seeds(
+            log_cos, log_sin, bandlimit, degrees, spin
         )
-    )(spins)
-    # cpi and cp2 do not depend on spin; retain one shared copy.
-    return lrenorm_all, vsign_all, cpi_all[0], cp2_all[0]
+    cpi, cp2 = _price_mcewen_ladders(bandlimit, degrees)
+    return jnp.asarray(lrenorm), jnp.asarray(vsign), jnp.asarray(cpi), jnp.asarray(cp2)
 
 
 def _renormalize_step(
@@ -703,14 +771,46 @@ def price_mcewen_slices(
         angles,
     )
 
-    lrenorm_all, vsign, cpi, cp2 = _compute_price_mcewen_tables(
-        safe_angles, bandlimit, spin_int, lower_bandlimit=0
+    out = fold_price_mcewen_slices(
+        safe_angles,
+        bandlimit,
+        spin_int,
+        jnp.zeros((2 * bandlimit - 1, n_theta, bandlimit), dtype=dtype),
+        lambda table, column, values: table.at[column].set(values),
     )
-    tan_h = jnp.tan(0.5 * safe_angles)
+
+    # d^l_{m,-s}(0) = delta_{m,-s}, d^l_{m,-s}(pi) = (-1)^{l-s} delta_{m,+s}.
+    orders = jnp.arange(1 - bandlimit, bandlimit, dtype=jnp.int32)
+    north_slice = (orders[:, None] == -spin_int) & valid_el
+    south_slice = ((orders[:, None] == spin_int) & valid_el) * _parity_sign_jax(
+        el_int - spin_int, dtype
+    )
+    out = jnp.where(at_north[None, :, None], north_slice[:, None, :], out)
+    return jnp.where(at_south[None, :, None], south_slice[:, None, :], out)
+
+
+def fold_price_mcewen_slices(
+    angles: Array,
+    bandlimit: int,
+    spin: int | Array,
+    initial: Array,
+    consume: Callable[[Array, Array, Array], Array],
+    /,
+) -> Array:
+    """Fold interior-angle slices over orders without storing a point-mode table."""
+    dtype = angles.dtype
+    n_theta = angles.size
+    spin_int = jnp.asarray(spin, dtype=jnp.int32)
+    el_int = jnp.arange(bandlimit, dtype=jnp.int32)
+    valid_el = el_int >= jnp.abs(spin_int)
+    lrenorm_all, vsign, cpi, cp2 = _compute_price_mcewen_tables(
+        angles, bandlimit, spin_int, lower_bandlimit=0
+    )
+    tan_h = jnp.tan(0.5 * angles)
     cot_h = 1.0 / tan_h
     mm = (-spin_int).astype(dtype)
     lind = bandlimit - 1
-    out = jnp.zeros((2 * bandlimit - 1, n_theta, bandlimit), dtype=dtype)
+    out = initial
 
     for pass_idx in (0, 1):
         sind = 0 if pass_idx == 0 else 2 * bandlimit - 2
@@ -727,7 +827,7 @@ def price_mcewen_slices(
         # m_step = 0 (|m| = L - 1, ell = L - 1).
         d0 = vsign[sind, lind] * jnp.exp(lrenorm[:, lind])
         d0 = jnp.where(valid_el[lind], d0, jnp.asarray(0.0, dtype=dtype))
-        out = out.at[sind, :, lind].set(d0)
+        out = consume(out, jnp.asarray(sind), jnp.zeros_like(lrenorm).at[:, lind].set(d0))
 
         # m_step = 1 (|m| = L - 2), skip for L == 2 on pass 0 (handled by pass 1 at m = 0).
         if bandlimit > 2 or pass_idx == 1:
@@ -738,7 +838,7 @@ def price_mcewen_slices(
                 dl_iter_1 * vsign[col_1][None, :] * jnp.exp(lrenorm),
                 jnp.asarray(0.0, dtype=dtype),
             )
-            out = out.at[col_1].set(d1)
+            out = consume(out, jnp.asarray(col_1), d1)
 
         def _body(
             m: Array,
@@ -769,7 +869,7 @@ def price_mcewen_slices(
                 dl_entry * vsign[col][None, :] * jnp.exp(lr),
                 jnp.asarray(0.0, dtype=dtype),
             )
-            out_arr = out_arr.at[col].set(d_val)
+            out_arr = consume(out_arr, col, d_val)
             d_prev, d_curr, lr = _renormalize_step(d_prev, d_curr, dl_entry, lr, active)
             return out_arr, d_prev, d_curr, lr
 
@@ -780,22 +880,6 @@ def price_mcewen_slices(
             (out, dl_iter_0, dl_iter_1, lrenorm),
         )
 
-    # Analytical north/south pole values: d^l_{m,-s}(0) = delta_{m,-s},
-    # d^l_{m,-s}(pi) = (-1)^{l-s} delta_{m,+s} for l >= |s|.
-    north_slice = jnp.zeros((2 * bandlimit - 1, bandlimit), dtype=dtype)
-    north_slice = north_slice.at[bandlimit - 1 - spin_int].set(
-        jnp.where(valid_el, jnp.asarray(1.0, dtype=dtype), jnp.asarray(0.0, dtype=dtype))
-    )
-    south_slice = jnp.zeros((2 * bandlimit - 1, bandlimit), dtype=dtype)
-    south_slice = south_slice.at[bandlimit - 1 + spin_int].set(
-        jnp.where(
-            valid_el,
-            _parity_sign_jax(el_int - spin_int, dtype),
-            jnp.asarray(0.0, dtype=dtype),
-        )
-    )
-    out = jnp.where(at_north[None, :, None], north_slice[:, None, :], out)
-    out = jnp.where(at_south[None, :, None], south_slice[:, None, :], out)
     return out
 
 
@@ -1443,28 +1527,49 @@ def _uniform_nsamps(n_theta: int, sampling: SphericalSampling) -> int:
 
 
 def _price_mcewen_slices_numpy(
-    theta: np.ndarray,
+    theta: NDArray[np.float64],
     bandlimit: int,
     spin: int,
     reality: bool,
-) -> np.ndarray:
-    """Host-NumPy Price-McEwen slices ``(n_theta, L, m_dim)`` for interior GL angles."""
-    m_start = bandlimit - 1 if reality else 0
-    m_dim = bandlimit if reality else 2 * bandlimit - 1
-    n_theta = theta.shape[0]
-    out = np.zeros((n_theta, bandlimit, m_dim), dtype=np.float64)
-    if bandlimit == 1:
-        if spin == 0:
-            out[:, 0, 0] = 1.0
-        return out
-
-    # Reuse the JAX slice kernel on host angles (GL has no poles) or pure NumPy recursion.
-    slices = np.asarray(
-        price_mcewen_slices(jnp.asarray(theta, dtype=jnp.float64), bandlimit, spin),
-        dtype=np.float64,
+) -> NDArray[np.float64]:
+    """Build the low-spin GL kernel on host, retaining one order slice at a time."""
+    degrees = np.arange(bandlimit, dtype=np.int64)
+    log_seeds, signs = _price_mcewen_host_seeds(
+        np.log(np.cos(theta / 2)), np.log(np.sin(theta / 2)), bandlimit, degrees, spin
     )
-    # slices has shape (2L-1, n_theta, L) -> transpose to (n_theta, L, 2L-1) and slice m.
-    return np.transpose(slices[m_start:], (1, 2, 0)).copy()
+    cpi, cp2 = _price_mcewen_ladders(bandlimit, degrees)
+    tan_half = np.tan(theta / 2)[:, None]
+    cot_half = 1.0 / tan_half
+    width = 2 * bandlimit - 1
+    order_start = bandlimit - 1 if reality else 0
+    kernel = np.empty((theta.size, bandlimit, width - order_start), dtype=np.float64)
+
+    for half in (1,) if reality else (0, 1):
+        start, direction, b = (width - 1, -1, -spin) if half else (0, 1, spin)
+        log_scale = log_seeds[half]
+        previous = np.zeros_like(log_scale)
+        current = np.zeros_like(log_scale)
+        for step in range(bandlimit - 1 + half):
+            column = start + direction * step
+            order = bandlimit - 1 - step
+            seed = (degrees == order) & (degrees >= abs(spin))
+            if step:
+                a = step - bandlimit
+                factor = 0.5 * ((a + b) * cot_half + (b - a) * tan_half)
+                next_value = cpi[step - 1] * factor * current - cp2[step - 1] * previous
+                active = (degrees > order) & (degrees >= abs(spin))
+                entry = np.where(seed, 1.0, np.where(active, next_value, 0.0))
+            else:
+                entry = np.broadcast_to(seed, log_scale.shape)
+            kernel[:, :, column - order_start] = entry * signs[column] * np.exp(log_scale)
+
+            # Rescale the two recurrence states together instead of exponentiating
+            # their cumulative norms until each order is written.
+            scale = np.maximum(np.abs(current), np.abs(entry))
+            scale = np.where(scale > 0, scale, 1.0)
+            previous, current = current / scale, entry / scale
+            log_scale += np.log(scale)
+    return kernel
 
 
 def spin_spherical_kernel(
@@ -1522,7 +1627,7 @@ def spin_spherical_kernel(
                 norm="forward",
             )
             dl[:, el, :] = evaluated[:n_theta]
-    elif abs(spin) <= _PRICE_MCEWEN_MAX_STABLE_SPIN:
+    elif abs(spin) <= MAX_RECURSIVE_SPIN:
         dl = _price_mcewen_slices_numpy(theta, bandlimit, spin, reality)
     else:
         dl = np.zeros((n_theta, bandlimit, m_dim), dtype=np.float64)
@@ -1896,6 +2001,7 @@ __all__ = [
     "f_shape",
     "flm_shape",
     "flmn_shape",
+    "fold_price_mcewen_slices",
     "generate_spherical_precomputes",
     "generate_wigner_precomputes",
     "mw_to_mwss",
@@ -1909,6 +2015,7 @@ __all__ = [
     "price_mcewen_slices",
     "quad_weights",
     "quad_weights_transform",
+    "recursive_precompute_bytes",
     "recursive_spherical_forward",
     "recursive_spherical_inverse",
     "recursive_wigner_forward",

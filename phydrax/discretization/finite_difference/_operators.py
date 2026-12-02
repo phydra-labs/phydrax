@@ -221,8 +221,8 @@ def prepare_linear_stencil(
 class PreparedStencilOperator(AbstractLinearOperator):
     """Masked tensor-axis stencil with rectangular transpose and weighted adjoint."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     stencil_set: BoundaryStencilSet
     axis: int = eqx.field(static=True)
     indices: Array

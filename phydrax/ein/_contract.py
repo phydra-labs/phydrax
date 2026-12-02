@@ -1,6 +1,8 @@
 #
 #  Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# Planning and subscript parsing draw on opt_einsum 3.4.0 (parser.py, paths.py,
+# and helpers.py), copyright (c) 2014 Daniel Smith (LICENSES/OPT-EINSUM-MIT.txt).
 
 """Native Einstein contractions and bounded shape-only path planning."""
 
@@ -9,9 +11,9 @@ from __future__ import annotations
 import bisect
 import heapq
 import itertools
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from math import prod
+from math import comb, prod
 from numbers import Integral
 from time import perf_counter
 from typing import Any, assert_never, Literal, overload
@@ -23,6 +25,7 @@ from jax import Array
 from jax.core import Tracer
 from jax.typing import DTypeLike
 
+from .._validation import finite_real_scalar
 from ..typing import parse
 
 
@@ -46,10 +49,10 @@ def get_symbol(index: int, /) -> str:
         raise ValueError("Symbol index must be nonnegative.")
     if offset < 52:
         return _EINSUM_SYMBOLS_BASE[offset]
-    if offset >= 55296:
-        # Skip UTF-16 surrogate code points U+D800..U+DFFF.
-        return chr(offset + 2048)
-    return chr(offset + 140)
+    codepoint = offset + 140
+    if codepoint >= 0xD800:
+        codepoint += 0x800  # Skip the UTF-16 surrogate range.
+    return chr(codepoint)
 
 
 def _check_deadline(deadline: float | None, /) -> None:
@@ -69,8 +72,8 @@ def _gen_unused_symbols(used: frozenset[str], count: int, /) -> str:
 
 
 def _find_output_subscript(input_terms: Sequence[str], /) -> str:
-    joined = "".join(input_terms)
-    return "".join(char for char in sorted(set(joined)) if joined.count(char) == 1)
+    counts = Counter("".join(input_terms))
+    return "".join(char for char in sorted(counts) if counts[char] == 1)
 
 
 def _expand_ellipses(
@@ -157,7 +160,13 @@ def _resolve_label_sizes(
                 f"Einstein sum subscript {term!r} does not match rank {len(shape)} "
                 f"for operand {operand_index}."
             )
+        operand_sizes: dict[str, int] = {}
         for char, dim in zip(term, shape, strict=True):
+            if operand_sizes.setdefault(char, dim) != dim:
+                raise ValueError(
+                    f"Repeated label {char!r} must have equal dimensions "
+                    f"within operand {operand_index}."
+                )
             previous = size_dict.get(char)
             if previous is None or previous == 1:
                 size_dict[char] = dim
@@ -246,10 +255,13 @@ def _path_flops(
     output_set: frozenset[str],
     size_dict: Mapping[str, int],
     /,
+    *,
+    deadline: float | None = None,
 ) -> int:
     live = list(input_sets)
     total = 0
     for positions in path:
+        _check_deadline(deadline)
         selected = [live.pop(index) for index in sorted(positions, reverse=True)]
         idx_contract = frozenset[str]().union(*selected)
         idx_remain = output_set.union(*live)
@@ -264,11 +276,14 @@ def _ssa_to_linear(
     ssa_path: Sequence[tuple[int, ...]],
     num_inputs: int,
     /,
+    *,
+    deadline: float | None = None,
 ) -> ContractionPath:
     ids = list(range(num_inputs))
     linear: list[tuple[int, ...]] = []
     next_ssa = num_inputs
     for ssa_step in ssa_path:
+        _check_deadline(deadline)
         positions = sorted(bisect.bisect_left(ids, ssa_id) for ssa_id in ssa_step)
         for position in reversed(positions):
             ids.pop(position)
@@ -335,9 +350,13 @@ def _push_best_neighbor(
     size_dict: Mapping[str, int],
     queue: list[tuple[int, int, int, int]],
     /,
+    *,
+    deadline: float | None,
 ) -> None:
     best: tuple[int, int, int, int] | None = None
-    for k2 in neighbors:
+    for index, k2 in enumerate(neighbors):
+        if deadline is not None and (index & 255) == 0:
+            _check_deadline(deadline)
         if k2 == k1:
             continue
         id2 = remaining.get(k2)
@@ -405,6 +424,7 @@ def _greedy_ssa_path(
 
     # Stage 1: eagerly fold identical-index-set Hadamard products.
     for ssa_id, key in enumerate(input_sets):
+        _check_deadline(deadline)
         existing_id = remaining.get(key)
         if existing_id is not None:
             ssa_path.append((existing_id, ssa_id))
@@ -416,6 +436,7 @@ def _greedy_ssa_path(
 
     dim_to_keys: dict[str, set[frozenset[str]]] = defaultdict(set)
     for key in remaining:
+        _check_deadline(deadline)
         for dim in key - effective_output:
             dim_to_keys[dim].add(key)
 
@@ -444,6 +465,7 @@ def _greedy_ssa_path(
                 footprints,
                 size_dict,
                 queue,
+                deadline=deadline,
             )
 
     while queue:
@@ -468,6 +490,7 @@ def _greedy_ssa_path(
                     footprints,
                     size_dict,
                     queue,
+                    deadline=deadline,
                 )
             continue
 
@@ -514,6 +537,7 @@ def _greedy_ssa_path(
                 footprints,
                 size_dict,
                 queue,
+                deadline=deadline,
             )
 
     # Stage 3: greedily contract remaining disjoint/outer-product components.
@@ -635,6 +659,7 @@ def _dp_combine_pair_levels(
 ) -> tuple[int, int]:
     all_mask = metrics.all_mask
     for s1, (cost1, tree1) in left_level.items():
+        _check_deadline(deadline)
         if cost1 >= best_upper:
             continue
         legs1 = metrics.legs_of(s1)
@@ -672,10 +697,14 @@ def _optimal_dp_path(
 ) -> tuple[ContractionPath, int]:
     num_inputs = len(input_sets)
     greedy_ssa = _greedy_ssa_path(input_sets, output_set, size_dict, deadline=deadline)
-    greedy_path = _ssa_to_linear(greedy_ssa, num_inputs)
-    best_upper = _path_flops(greedy_path, input_sets, output_set, size_dict)
+    greedy_path = _ssa_to_linear(greedy_ssa, num_inputs, deadline=deadline)
+    best_upper = _path_flops(
+        greedy_path, input_sets, output_set, size_dict, deadline=deadline
+    )
+    if best_upper == 0:
+        return greedy_path, best_upper
 
-    all_symbols = tuple(dict.fromkeys(char for term in input_sets for char in term))
+    all_symbols = tuple(size_dict)
     symbol_bit = {char: 1 << index for index, char in enumerate(all_symbols)}
     metrics = _BitmaskMetrics(
         tuple(sum(symbol_bit[char] for char in term) for term in input_sets),
@@ -710,7 +739,48 @@ def _optimal_dp_path(
 
     optimal_flops, optimal_tree = optimal_entry
     ssa_path = _tree_to_ssa(optimal_tree, num_inputs)
-    return _ssa_to_linear(ssa_path, num_inputs), optimal_flops
+    return (
+        _ssa_to_linear(ssa_path, num_inputs, deadline=deadline),
+        optimal_flops,
+    )
+
+
+def _planner_search_state_bound(count: int, optimizer: ContractionOptimizer, /) -> int:
+    if count <= 2:
+        return 0
+    # At startup, each pair can be scored once. After a successful contraction
+    # there are at most count-1 queue entries to replace with active pairs,
+    # each considering at most (live_count - 1) neighbors.
+    greedy = comb(count, 2) + (count - 1) * comb(count - 1, 2)
+    if optimizer == "greedy":
+        return greedy
+    # DP only scores disjoint nonempty subsets. Assign each input to the left
+    # subtree, right subtree, or neither, then quotient by left/right symmetry.
+    return greedy + (3**count - 2 ** (count + 1) + 1) // 2
+
+
+def _plan_path(
+    input_terms: tuple[str, ...],
+    output_sub: str,
+    size_dict: dict[str, int],
+    optimizer: ContractionOptimizer,
+    /,
+    *,
+    deadline: float | None = None,
+) -> tuple[ContractionPath, int]:
+    input_sets = tuple(frozenset(term) for term in input_terms)
+    output_set = frozenset(output_sub)
+    count = len(input_sets)
+    if count < 3:
+        path: ContractionPath = (tuple(range(count)),)
+        return path, _path_flops(
+            path, input_sets, output_set, size_dict, deadline=deadline
+        )
+    if optimizer == "optimal":
+        return _optimal_dp_path(input_sets, output_set, size_dict, deadline=deadline)
+    ssa = _greedy_ssa_path(input_sets, output_set, size_dict, deadline=deadline)
+    path = _ssa_to_linear(ssa, count, deadline=deadline)
+    return path, _path_flops(path, input_sets, output_set, size_dict, deadline=deadline)
 
 
 def contract_path_shapes(
@@ -721,46 +791,18 @@ def contract_path_shapes(
     optimize: ContractionOptimizer = "greedy",
     deadline: float | None = None,
 ) -> tuple[ContractionPath, int]:
-    """Plan a deterministic contraction path and exact FLOP count from shapes alone."""
+    """Plan a deterministic path and estimate FLOPs with the product/sum cost model."""
     optimizer = parse(optimize, ContractionOptimizer, "optimize")
     if deadline is not None:
-        if isinstance(deadline, bool) or not isinstance(deadline, int | float):
-            raise TypeError("deadline must be a float or None.")
-        _check_deadline(float(deadline))
-    deadline_ = None if deadline is None else float(deadline)
+        deadline = finite_real_scalar(deadline, "deadline")
+        _check_deadline(deadline)
 
     shapes_ = _validate_shapes(shapes)
     input_terms, output_sub, size_dict = _parse_equation_shapes(equation, shapes_)
-    input_sets = tuple(frozenset(term) for term in input_terms)
-    output_set = frozenset(output_sub)
-
-    num_operands = len(input_sets)
-    if num_operands == 1:
-        path: ContractionPath = ((0,),)
-        flops = _path_flops(path, input_sets, output_set, size_dict)
-        _check_deadline(deadline_)
-        return path, flops
-    if num_operands == 2:
-        path = ((0, 1),)
-        flops = _path_flops(path, input_sets, output_set, size_dict)
-        _check_deadline(deadline_)
-        return path, flops
-
-    match optimizer:
-        case "greedy":
-            ssa_path = _greedy_ssa_path(
-                input_sets, output_set, size_dict, deadline=deadline_
-            )
-            path = _ssa_to_linear(ssa_path, num_operands)
-            flops = _path_flops(path, input_sets, output_set, size_dict)
-        case "optimal":
-            path, flops = _optimal_dp_path(
-                input_sets, output_set, size_dict, deadline=deadline_
-            )
-        case _:
-            assert_never(optimizer)
-
-    _check_deadline(deadline_)
+    path, flops = _plan_path(
+        input_terms, output_sub, size_dict, optimizer, deadline=deadline
+    )
+    _check_deadline(deadline)
     return path, flops
 
 
@@ -814,10 +856,8 @@ def _convert_interleaved_args(
         output_list = tuple(raw_out)
 
     try:
-        ordered_labels: list[Any] = list(
-            dict.fromkeys(
-                label for sub in subscript_lists for label in sub if label is not Ellipsis
-            )
+        counts = Counter(
+            label for sub in subscript_lists for label in sub if label is not Ellipsis
         )
     except TypeError as error:
         raise TypeError(
@@ -825,13 +865,13 @@ def _convert_interleaved_args(
         ) from error
 
     try:
-        canonical_labels: list[Any] = sorted(ordered_labels)
+        canonical_labels: list[Any] = sorted(counts)
     except TypeError as error:
         if output_list is None:
             raise TypeError(
                 "Implicit output interleaved subscripts require mutually comparable labels."
             ) from error
-        canonical_labels = ordered_labels
+        canonical_labels = list(counts)
 
     symbol_map = {
         label: get_symbol(index) for index, label in enumerate(canonical_labels)
@@ -840,10 +880,12 @@ def _convert_interleaved_args(
         _convert_subscript_labels(sub, symbol_map, is_output=False)
         for sub in subscript_lists
     )
-    if output_list is not None:
-        output_str = _convert_subscript_labels(output_list, symbol_map, is_output=True)
-        return f"{input_str}->{output_str}", array_operands
-    return input_str, array_operands
+    if output_list is None:
+        output_list = tuple(label for label in canonical_labels if counts[label] == 1)
+        if any(any(label is Ellipsis for label in sub) for sub in subscript_lists):
+            output_list = (Ellipsis, *output_list)
+    output_str = _convert_subscript_labels(output_list, symbol_map, is_output=True)
+    return f"{input_str}->{output_str}", array_operands
 
 
 def _parse_contract_operands(operands: tuple[Any, ...], /) -> tuple[str, tuple[Any, ...]]:
@@ -856,23 +898,26 @@ def _parse_contract_operands(operands: tuple[Any, ...], /) -> tuple[str, tuple[A
     return _convert_interleaved_args(operands)
 
 
-def _validate_memory_limit(memory_limit: int | str | None, /) -> None:
+def _validate_memory_limit(
+    memory_limit: int | str | None, /
+) -> int | Literal["max_input"] | None:
     if memory_limit is None:
-        return
+        return None
     if isinstance(memory_limit, str):
         if memory_limit != "max_input":
             raise ValueError(
                 "memory_limit must be None, -1, a positive integer, or 'max_input'."
             )
-        return
+        return "max_input"
     if isinstance(memory_limit, bool) or not isinstance(memory_limit, Integral):
         raise TypeError("memory_limit must be None, an integer, or 'max_input'.")
     limit = int(memory_limit)
     if limit < 1 and limit != -1:
         raise ValueError("memory_limit must be positive or -1.")
+    return None if limit == -1 else limit
 
 
-def _normalize_explicit_path(optimize: Sequence[Any], /) -> ContractionPath:
+def _normalize_explicit_path(optimize: Sequence[Any], count: int, /) -> ContractionPath:
     items = list(optimize)
     if items and items[0] == "einsum_path":
         items = items[1:]
@@ -898,8 +943,44 @@ def _normalize_explicit_path(optimize: Sequence[Any], /) -> ContractionPath:
             raise ValueError(
                 "Each contraction path step needs distinct nonnegative integer indices."
             )
+        if max(indices) >= count:
+            raise ValueError("Contraction path operand index is outside the live list.")
+        count += 1 - len(indices)
         steps.append(tuple(indices))
+    if count != 1:
+        raise ValueError("Contraction path must reduce to one live operand.")
     return tuple(steps)
+
+
+def _enforce_memory_limit(
+    path: ContractionPath,
+    input_terms: tuple[str, ...],
+    output_sub: str,
+    shapes: tuple[tuple[int, ...], ...],
+    memory_limit: int | Literal["max_input"],
+    /,
+) -> None:
+    limit = (
+        max(prod(shape) for shape in shapes)
+        if memory_limit == "max_input"
+        else memory_limit
+    )
+    live = [
+        dict(zip(term, shape, strict=True))
+        for term, shape in zip(input_terms, shapes, strict=True)
+    ]
+    output = set(output_sub)
+    for positions in path[:-1]:
+        merged: dict[str, int] = {}
+        for position in sorted(positions, reverse=True):
+            for label, dim in live.pop(position).items():
+                if merged.get(label, 1) == 1:
+                    merged[label] = dim
+        keep = output.union(*live)
+        result = {label: dim for label, dim in merged.items() if label in keep}
+        if prod(result.values()) > limit:
+            raise MemoryError("Contraction path exceeds memory_limit in elements.")
+        live.append(result)
 
 
 def _resolve_planner_mode(
@@ -921,14 +1002,32 @@ def _resolve_planner_mode(
             assert_never(mode)
 
 
-def _planning_shape(operand: Any, /) -> tuple[int, ...]:
+def _planning_shape(operand: Any, /, *, require_static: bool = False) -> tuple[int, ...]:
     if isinstance(operand, Array | Tracer):
+        if require_static and any(not isinstance(dim, int) for dim in operand.shape):
+            raise ValueError("memory_limit requires static operand shapes.")
         return tuple(dim if isinstance(dim, int) else 8 for dim in operand.shape)
     if isinstance(operand, np.ndarray):
         return operand.shape
     if isinstance(operand, bool | int | float | complex | np.generic):
         return ()
     return np.asarray(operand).shape
+
+
+def _validate_jax_diagonals(equation: str, operands: tuple[Any, ...], /) -> None:
+    # JAX can squeeze singleton axes before extracting a diagonal, which
+    # must not broadcast within a single operand.
+    for term, operand in zip(
+        equation.replace(" ", "").partition("->")[0].split(","), operands
+    ):
+        before, ellipsis, after = term.partition("...")
+        labels = before + after
+        if len(labels) != len(set(labels)):
+            shape = _planning_shape(operand)
+            if ellipsis and len(shape) >= len(labels):
+                shape = shape[: len(before)] + shape[len(shape) - len(after) :]
+            if len(labels) == len(shape):
+                _resolve_label_sizes((labels,), (shape,))
 
 
 def _normalize_jax_operand(operand: Any, /) -> Any:
@@ -938,6 +1037,28 @@ def _normalize_jax_operand(operand: Any, /) -> Any:
     ):
         return operand
     return jnp.asarray(operand)
+
+
+def _has_empty_reduction(output: str, sizes: Mapping[str, int], /) -> bool:
+    return any(size == 0 and label not in output for label, size in sizes.items())
+
+
+def _empty_numpy_reduction(
+    shape: tuple[int, ...],
+    arrays: tuple[np.ndarray[Any, Any], ...],
+    out: np.ndarray[Any, Any] | None,
+    dtype: np.dtype[Any] | None,
+    /,
+) -> np.ndarray[Any, Any]:
+    if dtype is None:
+        dtype = np.result_type(*arrays) if out is None else np.result_type(*arrays, out)
+    if any(not np.can_cast(array.dtype, dtype, casting="safe") for array in arrays):
+        raise TypeError("Contraction operands cannot safely cast to the requested dtype.")
+    # Delegate output buffer and dtype semantics to unoptimized NumPy.
+    # Only the scalar view and final output are needed, even for large paths.
+    unit = np.broadcast_to(np.ones((), dtype=dtype), shape)
+    result = np.einsum("i,...->...", np.empty(0, dtype=dtype), unit, out=out, dtype=dtype)
+    return result if isinstance(result, np.ndarray) else np.asarray(result)
 
 
 def _has_ascii_einsum_chars_only(equation: str, /) -> bool:
@@ -965,11 +1086,12 @@ def _to_ascii_equation(
 def _execute_numpy_stepwise(
     input_terms: tuple[str, ...],
     output_sub: str,
-    operands: tuple[Any, ...],
+    operands: tuple[np.ndarray[Any, Any], ...],
     path: ContractionPath,
     *,
     out: np.ndarray[Any, Any] | None,
     dtype: np.dtype[Any] | None,
+    use_blas: bool,
 ) -> np.ndarray[Any, Any]:
     live_terms = list(input_terms)
     live_values: list[Any] = list(operands)
@@ -989,7 +1111,11 @@ def _execute_numpy_stepwise(
             step_out = "".join(char for char in ordered_chars if char in keep)
 
         step_eq = _to_ascii_equation(selected_terms, step_out)
-        kwargs: dict[str, Any] = {"optimize": False}
+        kwargs: dict[str, Any] = {
+            "optimize": ["einsum_path", (0, 1)]
+            if use_blas and len(ordered) == 2
+            else False
+        }
         if dtype is not None:
             kwargs["dtype"] = dtype
         if is_last and out is not None:
@@ -1010,34 +1136,66 @@ def _contract_jax(
     optimize: ContractionOptimize,
     precision: jax.lax.PrecisionLike,
     preferred_element_type: DTypeLike | None,
+    memory_limit: int | Literal["max_input"] | None,
 ) -> Array:
     if out is not None:
         raise ValueError("The 'out' argument is not supported for backend='jax'.")
 
     normalized_operands = tuple(_normalize_jax_operand(op) for op in operands)
-    jax_optimize: bool | list[tuple[int, ...]]
-    if optimize is False:
-        jax_optimize = False
+    count = len(normalized_operands)
+    mode = None
+    if isinstance(optimize, Sequence) and not isinstance(optimize, str | bytes):
+        path = _normalize_explicit_path(optimize, count)
+        if any(len(step) > 2 for step in path):
+            raise NotImplementedError("JAX contraction paths require unary/binary steps.")
     elif isinstance(optimize, bool | str):
-        if len(normalized_operands) <= 2:
-            _ = _resolve_planner_mode(optimize, len(normalized_operands))
-            jax_optimize = False
-        else:
-            planner = _resolve_planner_mode(optimize, len(normalized_operands))
-            shapes = tuple(_planning_shape(op) for op in normalized_operands)
-            path, _ = contract_path_shapes(equation, shapes, optimize=planner)
-            jax_optimize = list(path)
-    elif isinstance(optimize, Sequence):
-        jax_optimize = list(_normalize_explicit_path(optimize))
+        if optimize is not False:
+            mode = _resolve_planner_mode(optimize, count)
+        path = ((0, 1),) * (count - 1) if count > 1 else ((0,),)
     else:
         raise TypeError(
             "optimize must be a bool, strategy name, or sequence of integer tuples."
         )
 
+    has_zero_extent = any(0 in getattr(op, "shape", ()) for op in normalized_operands)
+    if (
+        (mode is not None and count > 2)
+        or (memory_limit is not None and len(path) > 1)
+        or has_zero_extent
+    ):
+        shapes = tuple(
+            _planning_shape(op, require_static=memory_limit is not None)
+            for op in normalized_operands
+        )
+        terms, output, sizes = _parse_equation_shapes(equation, shapes)
+        if mode is not None:
+            path, _ = _plan_path(terms, output, sizes, mode)
+        if memory_limit is not None:
+            _enforce_memory_limit(path, terms, output, shapes, memory_limit)
+        if has_zero_extent and _has_empty_reduction(output, sizes):
+            # An empty sum is zero; factoring it into a product would multiply
+            # the identity by unsummed NaNs or infinities.
+            for term, op in zip(terms, normalized_operands, strict=True):
+                for label, dim in zip(term, getattr(op, "shape", ()), strict=True):
+                    if not isinstance(dim, int):
+                        sizes[label] = dim
+            shape = tuple(sizes[label] for label in output)
+            if preferred_element_type is not None:
+                return jnp.zeros(shape, dtype=preferred_element_type)
+            dtype = jnp.result_type(*normalized_operands)
+            if all(
+                getattr(op, "weak_type", type(op) in (int, float, complex))
+                for op in normalized_operands
+            ):
+                return jax.lax.full(shape, dtype.type(0).item())
+            return jnp.zeros(shape, dtype=dtype)
+    else:
+        _validate_jax_diagonals(equation, normalized_operands)
+
     return jnp.einsum(
         equation,
         *normalized_operands,
-        optimize=jax_optimize,
+        optimize=list(path),
         precision=precision,
         preferred_element_type=preferred_element_type,
     )
@@ -1052,62 +1210,58 @@ def _contract_numpy(
     use_blas: bool,
     precision: jax.lax.PrecisionLike,
     preferred_element_type: DTypeLike | None,
+    memory_limit: int | Literal["max_input"] | None,
 ) -> np.ndarray[Any, Any]:
     if precision is not None:
         raise ValueError("precision is only supported for backend='jax'.")
     dtype = None if preferred_element_type is None else np.dtype(preferred_element_type)
-    shapes = tuple(_planning_shape(op) for op in operands)
+    arrays = tuple(np.asarray(op) for op in operands)
+    count = len(arrays)
+    shapes = tuple(op.shape for op in arrays)
+    input_terms, output_sub, sizes = _parse_equation_shapes(equation, shapes)
 
-    explicit_path: ContractionPath | None = None
-    planned_path: ContractionPath | None = None
-    planner_mode: ContractionOptimizer | None = None
     if optimize is False:
-        np_optimize: Any = False
+        path: ContractionPath = (tuple(range(count)),)
     elif isinstance(optimize, bool | str):
-        planner_mode = _resolve_planner_mode(optimize, len(operands))
-        if len(operands) <= 2:
-            np_optimize = bool(use_blas)
-        else:
-            planned_path, _ = contract_path_shapes(
-                equation, shapes, optimize=planner_mode
-            )
-            np_optimize = ["einsum_path", *planned_path]
-    elif isinstance(optimize, Sequence):
-        explicit_path = _normalize_explicit_path(optimize)
-        np_optimize = ["einsum_path", *explicit_path]
+        planner = _resolve_planner_mode(optimize, count)
+        path, _ = _plan_path(input_terms, output_sub, sizes, planner)
+    elif isinstance(optimize, Sequence) and not isinstance(optimize, bytes):
+        path = _normalize_explicit_path(optimize, count)
     else:
         raise TypeError(
             "optimize must be a bool, strategy name, or sequence of integer tuples."
         )
+    if memory_limit is not None and len(path) > 1:
+        _enforce_memory_limit(path, input_terms, output_sub, shapes, memory_limit)
+    if _has_empty_reduction(output_sub, sizes):
+        return _empty_numpy_reduction(
+            tuple(sizes[label] for label in output_sub), arrays, out, dtype
+        )
 
-    if not _has_ascii_einsum_chars_only(equation):
-        input_terms, output_sub, _ = _parse_equation_shapes(equation, shapes)
-        unique_count = len(frozenset("".join(input_terms)))
-        if unique_count <= 52:
-            equation = _to_ascii_equation(input_terms, output_sub)
-        else:
-            if explicit_path is not None:
-                step_path = explicit_path
-            elif planned_path is not None:
-                step_path = planned_path
-            elif optimize is False:
-                step_path = (tuple(range(len(operands))),)
-            elif planner_mode is not None:
-                step_path, _ = contract_path_shapes(
-                    equation, shapes, optimize=planner_mode
-                )
-            else:
-                raise RuntimeError("Unreachable NumPy contraction planning state.")
-            return _execute_numpy_stepwise(
-                input_terms, output_sub, operands, step_path, out=out, dtype=dtype
-            )
+    # A single c_einsum resolves dtype from all inputs and the output buffer.
+    # Optimized NumPy steps otherwise infer only from their local inputs.
+    use_blas = use_blas and optimize is not False
+    if dtype is None and (len(path) > 1 or (use_blas and count > 1)):
+        dtype = np.result_type(*arrays) if out is None else np.result_type(*arrays, out)
+    if use_blas and count > 1 and dtype is not None:
+        # NumPy's BLAS lowering can reduce input-only axes before its final
+        # multiply casts to dtype. Promote before such reductions, not after.
+        arrays = tuple(
+            array.astype(dtype, casting="safe", copy=False) for array in arrays
+        )
+    if len(sizes) > 52 or (not use_blas and len(path) > 1):
+        return _execute_numpy_stepwise(
+            input_terms, output_sub, arrays, path, out=out, dtype=dtype, use_blas=use_blas
+        )
 
-    kwargs: dict[str, Any] = {"optimize": np_optimize}
+    if "." in equation or not _has_ascii_einsum_chars_only(equation):
+        equation = _to_ascii_equation(input_terms, output_sub)
+    kwargs: dict[str, Any] = {"optimize": ["einsum_path", *path] if use_blas else False}
     if out is not None:
         kwargs["out"] = out
     if dtype is not None:
         kwargs["dtype"] = dtype
-    result = np.einsum(equation, *operands, **kwargs)
+    result = np.einsum(equation, *arrays, **kwargs)
     return result if isinstance(result, np.ndarray) else np.asarray(result)
 
 
@@ -1160,11 +1314,16 @@ def contract(
     precision: jax.lax.PrecisionLike = None,
     preferred_element_type: DTypeLike | None = None,
 ) -> Any:
-    """Evaluate an Einstein contraction on JAX or NumPy operands."""
+    """Evaluate an Einstein contraction on JAX or NumPy operands.
+
+    ``memory_limit`` caps nonfinal path results in elements; ``"max_input"``
+    uses the largest input size. A path over the limit is rejected rather than
+    changed. This is not a bound on total or backend workspace memory.
+    """
     backend_ = parse(backend, ContractionBackend, "backend")
     if not isinstance(use_blas, bool):
         raise TypeError("use_blas must be a bool.")
-    _validate_memory_limit(memory_limit)
+    memory_limit_ = _validate_memory_limit(memory_limit)
 
     equation, array_operands = _parse_contract_operands(operands)
     match backend_:
@@ -1176,6 +1335,7 @@ def contract(
                 optimize=optimize,
                 precision=precision,
                 preferred_element_type=preferred_element_type,
+                memory_limit=memory_limit_,
             )
         case "numpy":
             return _contract_numpy(
@@ -1186,6 +1346,7 @@ def contract(
                 use_blas=use_blas,
                 precision=precision,
                 preferred_element_type=preferred_element_type,
+                memory_limit=memory_limit_,
             )
         case "auto":
             if any(isinstance(op, Array | Tracer) for op in array_operands):
@@ -1196,6 +1357,7 @@ def contract(
                     optimize=optimize,
                     precision=precision,
                     preferred_element_type=preferred_element_type,
+                    memory_limit=memory_limit_,
                 )
             return _contract_numpy(
                 equation,
@@ -1205,6 +1367,7 @@ def contract(
                 use_blas=use_blas,
                 precision=precision,
                 preferred_element_type=preferred_element_type,
+                memory_limit=memory_limit_,
             )
         case _:
             assert_never(backend_)

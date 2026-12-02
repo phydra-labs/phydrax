@@ -13,7 +13,7 @@ from jax import Array
 from phydrax._strict import StrictModule
 
 from ..._bounds import Bounds
-from ...linalg import AbstractSparseLinearOperator
+from ...linalg import AbstractSparseLinearOperator, ArraySpace
 from ...sparse import EdgeRelation, SparseCoordinateOperator, SparseLinearMap
 from ._barrier import cone_barrier_oracle, ConeBarrierOracle
 from ._clarabel import _audit_result
@@ -79,15 +79,18 @@ def _augment_dense_bounds(
     fixed = jnp.asarray(program.fixed_bound_indices, dtype=jnp.int32)
     lower = jnp.asarray(program.lower_bound_indices, dtype=jnp.int32)
     upper = jnp.asarray(program.upper_bound_indices, dtype=jnp.int32)
-    identity = jnp.eye(program.num_variables, dtype=program.linear.dtype)
+
+    def coordinate_rows(indices: Array) -> Array:
+        return jax.nn.one_hot(indices, program.num_variables, dtype=program.linear.dtype)
+
     # Bound lowering is only selected for dense constraint matrices.
     dense_matrix = cast("Array", program.constraint_matrix)
     matrix = jnp.concatenate(
         (
             dense_matrix,
-            identity[jnp.asarray(fixed)],
-            -identity[jnp.asarray(lower)],
-            identity[jnp.asarray(upper)],
+            coordinate_rows(fixed),
+            -coordinate_rows(lower),
+            coordinate_rows(upper),
         ),
         axis=0,
     )
@@ -180,12 +183,23 @@ def _augment_sparse_bounds(
             (relation.valid, jnp.ones((bound_columns.shape[0],), dtype=jnp.bool_))
         ),
     )
-    augmented_matrix = SparseLinearMap(
-        augmented_relation,
-        jnp.concatenate(
-            (matrix.coefficients.reshape(-1).astype(dtype), bound_coefficients)
-        ),
-        operator_id=f"{matrix.operator_id}:native-bound-lowering",
+    coefficients = jnp.concatenate(
+        (matrix.coefficients, bound_coefficients.astype(matrix.coefficients.dtype))
+    )
+    identifier = f"{matrix.operator_id}:native-bound-lowering"
+    augmented_matrix = (
+        SparseCoordinateOperator(
+            augmented_relation,
+            coefficients,
+            source=matrix.source,
+            target=ArraySpace(
+                (total_constraints,), dtype=cast(ArraySpace, matrix.target).dtype
+            ),
+            accumulation_dtype=matrix.accumulation_dtype,
+            operator_id=identifier,
+        )
+        if isinstance(matrix, SparseCoordinateOperator)
+        else SparseLinearMap(augmented_relation, coefficients, operator_id=identifier)
     )
     rhs = jnp.concatenate(
         (
@@ -225,8 +239,14 @@ def _operator_finite(
     if operator is None:
         return jnp.ones(batch_shape, dtype=jnp.bool_)
     if isinstance(operator, (SparseCoordinateOperator, SparseLinearMap)):
+        valid = operator.relation.valid
+        if (
+            isinstance(operator, SparseCoordinateOperator)
+            and operator.block_shape is not None
+        ):
+            valid = valid[..., None, None]
         valid_values = jnp.where(
-            operator.relation.valid,
+            valid,
             operator.coefficients,
             jnp.zeros((), dtype=operator.coefficients.dtype),
         )
@@ -285,21 +305,17 @@ def prepare_native_conic(
     method = policy.method
     if not isinstance(method, NativeHomogeneousConic):
         raise TypeError("policy method must be NativeHomogeneousConic.")
-    embedded = (
-        _augment_sparse_bounds(program)[0]
-        if program.constraint_is_sparse
-        and _has_bounds(program)
-        and _can_lower_sparse_bounds(program)
-        else program
-    )
-    sparse = embedded.constraint_is_sparse or embedded.quadratic_is_sparse
-    newton = (
-        prepare_factorized_newton(embedded, policy)
-        if sparse
-        and method.newton == "factorized"
-        and _uses_homogeneous_embedding(program)
-        else None
-    )
+    sparse = program.constraint_is_sparse or program.quadratic_is_sparse
+    newton = None
+    if sparse and method.newton == "factorized" and _uses_homogeneous_embedding(program):
+        embedded = program
+        if _has_bounds(program):
+            embedded = (
+                _augment_sparse_bounds(program)[0]
+                if program.constraint_is_sparse
+                else _augment_dense_bounds(program)[0]
+            )
+        newton = prepare_factorized_newton(embedded, policy)
     return PreparedNativeConic(cone_barrier_oracle(program.cone), newton)
 
 
@@ -350,6 +366,7 @@ def solve_native_conic_program(
         homogeneous = solve_homogeneous_conic(
             embedded,
             embedded_barrier,
+            input_finite=input_finite,
             maximum_steps=policy.termination.maximum_steps,
             tolerance=policy.termination.absolute,
             policy=policy,
@@ -407,7 +424,7 @@ def solve_native_conic_program(
     state = _NativeConicState(
         primal,
         dual,
-        jnp.ones(program.batch_shape, dtype=jnp.bool_),
+        input_finite,
         jnp.zeros(program.batch_shape, dtype=jnp.int32),
     )
     tolerance = policy.termination.absolute

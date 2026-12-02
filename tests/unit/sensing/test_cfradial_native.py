@@ -98,6 +98,37 @@ def test_cfradial_netcdf3_admission_unpacking_and_maximum_gates(tmp_path: Path) 
         )
 
 
+def test_cfradial_rejects_transposed_equal_extent_gate_axes(tmp_path: Path) -> None:
+    source = tmp_path / "transposed.nc"
+    with netcdf_file(str(source), "w") as nc:
+        nc.coordinate_frame = "radar"
+        nc.createDimension("time", 2)
+        nc.createDimension("range", 2)
+        for name, axis, units, values in (
+            ("azimuth", "time", "rad", [0.0, 1.0]),
+            ("elevation", "time", "rad", [0.1, 0.2]),
+            ("range", "range", "m", [100.0, 200.0]),
+        ):
+            coord = nc.createVariable(name, "d", (axis,))
+            coord[:] = np.asarray(values)
+            coord.units = units
+        ref = nc.createVariable("reflectivity", "d", ("range", "time"))
+        ref[:] = np.asarray([[1, 2], [3, 4]], dtype=np.float64)
+        ref.units = "1"
+
+    with pytest.raises(ValueError, match="dimensions disagree"):
+        CfRadialProvider().read(
+            source,
+            _reference_manifest(source),
+            campaign_id="radar",
+            quantity_units={"reflectivity": phx.units.ONE},
+            angle_unit=phx.units.RADIAN,
+            range_unit=phx.units.METER,
+            frame_id="radar",
+            maximum_gates=4,
+        )
+
+
 def test_cfradial_netcdf4_vlen_metadata_float32_fill_and_missing_values(
     tmp_path: Path,
 ) -> None:
@@ -223,15 +254,20 @@ def test_cfradial_refuses_non_text_units_and_invalid_magic(tmp_path: Path) -> No
     with h5py.File(bad_dtype, "w") as handle:
         handle.attrs["coordinate_frame"] = "radar-frame"
         az = handle.create_dataset("azimuth", data=np.asarray([0.0], dtype=np.float64))
+        az.dims[0].label = "time"
         az.attrs["units"] = "rad"
         el = handle.create_dataset("elevation", data=np.asarray([0.0], dtype=np.float64))
+        el.dims[0].label = "time"
         el.attrs["units"] = "rad"
         rg = handle.create_dataset("range", data=np.asarray([100.0], dtype=np.float64))
+        rg.make_scale("range")
         rg.attrs["units"] = "m"
         ref = handle.create_dataset(
             "reflectivity",
             data=np.asarray([["not-numeric"]], dtype=h5py.string_dtype("utf-8")),
         )
+        ref.dims[0].label = "time"
+        ref.dims[1].attach_scale(rg)
         ref.attrs["units"] = "1"
     with pytest.raises(ValueError, match="real numeric"):
         CfRadialProvider().read(

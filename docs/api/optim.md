@@ -11,11 +11,24 @@ Phydrax owns distribution evolution and does not mirror upstream optimizer APIs.
 A workflow accepts an external optimizer only when it has an explicit adapter
 for that optimizer family.
 
+Native gradient transformations can be composed with `chain`. Workflows with a
+gradient-transformation adapter also accept compatible transformations from an
+already imported Optax installation; importing Phydrax does not import Optax.
+Direct transformation users pass Euclidean gradients: for complex leaves,
+conjugate the gradient that JAX returns for a real objective. The shared training
+kernel does this conversion automatically.
+
+`clip_by_global_norm` scales a finite update tree using a single global Euclidean
+norm and preserves its leaf dtypes. `apply_updates` adds at the promoted
+parameter/update precision before converting the result to the parameter dtype.
+
+Native `lbfgs` uses a strong-Wolfe line search by default. A rejected search
+does not move the parameters, and a zero gradient is an accepted no-op.
+
 ## Adam
 
 `phydrax.optim.adam(learning_rate, *, b1=0.9, b2=0.999, eps=1e-8)` is the
-canonical Optax-compatible Adam transform used by native workflows. Initialization
-and update accept the Optax keyword contracts, `init(params=...)` and
+native Adam transform. Initialize and update it with `init(params=...)` and
 `update(updates=..., state=..., params=...)`.
 
 Each leaf's moment arithmetic and bias corrections use an explicit static
@@ -28,8 +41,8 @@ first moments are complex; second moments accumulate the real squared magnitude
 rounded to one in half precision. Learning-rate scaling is applied before the
 final explicit conversion to the gradient leaf's dtype.
 
-The state remains a two-element Optax chain containing `ScaleByAdamState` and
-`EmptyState`; its scalar step counter remains int32. A zero gradient history
+The state is a two-element chain containing `AdamState` and `EmptyState`; its
+scalar step counter is int32. A zero gradient history
 produces finite zero updates, including for float16 and bfloat16. Learning rates
 must be finite and nonnegative, decays must lie in `[0, 1)`, and epsilon must be
 finite and positive. This transform does not refuse low-precision leaves or
@@ -298,7 +311,8 @@ factorization, preconditioner, Krylov-basis, and workspace budgets.
 `"matrix-free"` keeps unpreconditioned native GMRES on the full
 embedding, with orthant rows equilibrated by `1/(s_i + z_i)`. `primal_step`,
 `dual_step`, and `extrapolation` only parameterize the first-order route used for
-batched programs and sparse programs with native bounds.
+batched programs and sparse programs whose bounded constraint matrices cannot
+be lowered as scalar edge relations.
 Dense programs solve the full embedding by dense LU unless
 `NativeHomogeneousConic(newton="reduced")` is selected. That route forms the same
 reduced quasi-definite system as dense blocks, for programs whose cone blocks are

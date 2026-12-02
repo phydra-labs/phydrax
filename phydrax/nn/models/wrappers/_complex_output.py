@@ -2,10 +2,12 @@
 #  Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-from typing import Literal, overload
+from typing import overload
 
 import jax.numpy as jnp
 from jax import Array
+
+from phydrax._model._array import ModelInputSize
 
 from ...._doc import DOC_KEY0
 from ...._strict import StrictModule
@@ -33,7 +35,7 @@ class ComplexOutputModel(StrictModule, ParameterOwner):
     _imag_model: _AbstractBaseModel | None = None
 
     # Cached metadata
-    _in_size: int | tuple[int, ...] | Literal["scalar"] = 1
+    _in_size: ModelInputSize = 1
     _base_out_size: int = 1
 
     @overload
@@ -96,7 +98,7 @@ class ComplexOutputModel(StrictModule, ParameterOwner):
             self._base_out_size = out_sz // 2
 
     @property
-    def in_size(self) -> int | tuple[int, ...] | Literal["scalar"]:
+    def in_size(self) -> ModelInputSize:
         return self._in_size
 
     @property

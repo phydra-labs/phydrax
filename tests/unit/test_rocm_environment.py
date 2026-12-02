@@ -179,6 +179,8 @@ def test_external_sdk_is_evidence_not_owned_userspace() -> None:
         ("7.1.0", False),
         ("10.0.0", False),
         ("10.10.0", False),
+        ("10.1.invalid", False),
+        ("10.1.0 trailing text", False),
     ],
 )
 def test_system_rocm_sdk_admits_10_1_without_owned_bundle(

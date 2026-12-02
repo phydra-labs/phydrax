@@ -95,13 +95,16 @@ def test_constant_chains_report_nan_rhat_and_zero_ess() -> None:
     assert jnp.array_equal(tail_vals, jnp.zeros((3,), dtype=jnp.float64))
 
 
-def test_odd_draw_counts_trim_consistently_and_preserve_shapes() -> None:
+def test_odd_draw_counts_split_at_midpoint_and_preserve_shapes() -> None:
     odd_draws = jr.normal(jr.key(303), (4, 101, 2), dtype=jnp.float64)
-    even_prefix = odd_draws[:, :100, :]
+    odd_draws = odd_draws.at[:, 50, :].set(1000.0)
+    even_without_midpoint = jnp.concatenate(
+        (odd_draws[:, :50], odd_draws[:, 51:]), axis=1
+    )
 
-    assert jnp.array_equal(rhat(odd_draws), rhat(even_prefix))
-    assert jnp.array_equal(ess_bulk(odd_draws), ess_bulk(even_prefix))
-    assert jnp.array_equal(ess_tail(odd_draws), ess_tail(even_prefix))
+    assert jnp.array_equal(rhat(odd_draws), rhat(even_without_midpoint))
+    assert jnp.array_equal(ess_bulk(odd_draws), ess_bulk(even_without_midpoint))
+    assert jnp.array_equal(ess_tail(odd_draws), ess_tail(even_without_midpoint))
 
     minimal_odd = jr.normal(jr.key(304), (2, 5, 1), dtype=jnp.float64)
     assert rhat(minimal_odd).shape == (1,)
@@ -140,3 +143,24 @@ def test_axis_transposition_nan_isolation_and_input_validation() -> None:
         rhat(jnp.zeros((2, 3), dtype=jnp.float64))
     with pytest.raises(ValueError, match="prob"):
         ess_tail(draws, prob=1.0)
+    with pytest.raises(ValueError, match="in range"):
+        rhat(draws, chain_axis=3)
+
+
+def test_folded_constant_does_not_hide_separation_or_nonfinite_input() -> None:
+    separated = jnp.broadcast_to(jnp.array([[-1.0], [1.0]]), (2, 20))
+    assert float(rhat(separated)) == jnp.inf
+    # The independent sample units are the chains, not their identical draws.
+    assert float(ess_bulk(separated)) == pytest.approx(40.0 / 19.0)
+
+    finite = jr.normal(jr.key(33), (2, 21))
+    # Even an infinite middle draw (which is not ranked) invalidates diagnostics.
+    bad = finite.at[1, 10].set(jnp.inf)
+    for diagnostic in (
+        potential_scale_reduction,
+        rhat,
+        effective_sample_size,
+        ess_bulk,
+        ess_tail,
+    ):
+        assert bool(jnp.isnan(diagnostic(bad)))

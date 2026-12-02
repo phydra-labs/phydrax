@@ -2183,10 +2183,23 @@ def _zstd_compress(data: bytes, level: int | None, /) -> bytes:
     return bytes(zstd.compress(data, options=options))
 
 
-def _zstd_decompress(data: bytes, /) -> bytes:
+def _zstd_decompress(data: bytes, size: int, /) -> bytes:
     zstd: Any = _zstd_module()
     try:
-        return bytes(zstd.decompress(data))
+        decoder = zstd.ZstdDecompressor(
+            options={
+                zstd.DecompressionParameter.window_log_max: max(
+                    10, (size - 1).bit_length()
+                )
+            }
+        )
+        raw: bytes = decoder.decompress(data, max_length=size + 1)
+        if not decoder.eof or decoder.unused_data or len(raw) != size:
+            raise AtomisticStoreError(
+                "malformed",
+                "A Zstandard shard chunk is not one complete frame of the expected size.",
+            )
+        return raw
     except zstd.ZstdError as error:
         raise AtomisticStoreError(
             "malformed", "A Zstandard shard chunk could not be decompressed."
@@ -2274,17 +2287,11 @@ def _decode_chunk_bytes(
 ) -> bytes:
     match shard.compression:
         case "none":
-            raw = data
+            return data
         case "zstd":
-            raw = _zstd_decompress(data)
+            return _zstd_decompress(data, spec.chunk_bytes)
         case _:
             assert_never(shard.compression)
-    if len(raw) != spec.chunk_bytes:
-        raise AtomisticStoreError(
-            "malformed",
-            f"A shard chunk decoded to {len(raw)} bytes, not {spec.chunk_bytes}.",
-        )
-    return raw
 
 
 @dataclass(frozen=True, slots=True)
@@ -2719,46 +2726,28 @@ def _read_rows(
         return _frozen(np.zeros((0, *spec.trailing), dtype=spec.dtype))
     metadata = _read_member(root, files, f"{name}/zarr.json")
     _validate_array_metadata(metadata, spec, files.shard, name)
-    first, last = _chunk_bounds(runs, spec.rows_per_chunk)
     le_dtype = spec.dtype if spec.dtype.itemsize == 1 else spec.dtype.newbyteorder("<")
     chunk_shape = (spec.rows_per_chunk, *spec.trailing)
-    decoded_chunks: dict[int, npt.NDArray[Any]] = {}
-    for chunk in np.unique(_ranges(first, last - first + 1)).tolist():
-        key = _chunk_key(chunk, len(spec.trailing))
-        data = _read_member(root, files, f"{name}/{key}")
-        _validate_chunk(data, spec, files.shard)
-        raw = _decode_chunk_bytes(data, spec, files.shard)
-        view = np.frombuffer(raw, dtype=le_dtype).reshape(chunk_shape)
-        decoded_chunks[chunk] = (
-            view if view.dtype == spec.dtype else view.astype(spec.dtype)
-        )
-    pieces: list[npt.NDArray[Any]] = []
+    output = np.empty((int(np.sum(end - begin)), *spec.trailing), dtype=spec.dtype)
+    cached: tuple[int, npt.NDArray[Any]] | None = None
+    offset = 0
     for start, stop in zip(begin.tolist(), end.tolist(), strict=True):
-        row_count = stop - start
-        first_chunk = start // spec.rows_per_chunk
-        last_chunk = (stop - 1) // spec.rows_per_chunk
-        if first_chunk == last_chunk:
-            offset = start - first_chunk * spec.rows_per_chunk
-            piece = np.array(
-                decoded_chunks[first_chunk][offset : offset + row_count],
-                copy=True,
-            )
-        else:
-            parts = [
-                decoded_chunks[chunk_idx][
-                    max(0, start - chunk_idx * spec.rows_per_chunk) : min(
-                        spec.rows_per_chunk, stop - chunk_idx * spec.rows_per_chunk
-                    )
-                ]
-                for chunk_idx in range(first_chunk, last_chunk + 1)
-            ]
-            piece = np.concatenate(parts, axis=0)
-        if piece.dtype != spec.dtype or piece.shape != (row_count, *spec.trailing):
-            raise AtomisticStoreError(
-                "inconsistent", f"Decoded rows of {name!r} differ from their spec."
-            )
-        pieces.append(piece)
-    return _frozen(pieces[0] if len(pieces) == 1 else np.concatenate(pieces, axis=0))
+        for chunk in range(
+            start // spec.rows_per_chunk, (stop - 1) // spec.rows_per_chunk + 1
+        ):
+            if cached is None or cached[0] != chunk:
+                key = _chunk_key(chunk, len(spec.trailing))
+                data = _read_member(root, files, f"{name}/{key}")
+                _validate_chunk(data, spec, files.shard)
+                raw = _decode_chunk_bytes(data, spec, files.shard)
+                cached = (chunk, np.frombuffer(raw, dtype=le_dtype).reshape(chunk_shape))
+            chunk_start = chunk * spec.rows_per_chunk
+            first = max(0, start - chunk_start)
+            last = min(spec.rows_per_chunk, stop - chunk_start)
+            count = last - first
+            output[offset : offset + count] = cached[1][first:last]
+            offset += count
+    return _frozen(output)
 
 
 def _whole(spec: _ArraySpec, /) -> _Runs:

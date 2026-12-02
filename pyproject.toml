@@ -36,6 +36,7 @@ license-files = [
   "LICENSES/AIMNETCENTRAL-MIT.txt",
   "LICENSES/ASDEX-MIT.txt",
   "LICENSES/BEMPP-CL-MIT.txt",
+  "LICENSES/BLACKJAX-APACHE-2.0.txt",
   "LICENSES/CEPHES-BSD-3-CLAUSE.txt",
   "LICENSES/E3NN-MIT.txt",
   "LICENSES/ELK-BSD-3-CLAUSE.txt",
@@ -51,6 +52,8 @@ license-files = [
   "LICENSES/NUMERAX-MIT.txt",
   "LICENSES/NVALCHEMI-TOOLKIT-APACHE-2.0.txt",
   "LICENSES/NVALCHEMI-TOOLKIT-OPS-APACHE-2.0.txt",
+  "LICENSES/OPT-EINSUM-MIT.txt",
+  "LICENSES/OPTAX-APACHE-2.0.txt",
   "LICENSES/PARALLEL-MCMC-BSD-3-CLAUSE.txt",
   "LICENSES/PETSC-BSD-2-CLAUSE.txt",
   "LICENSES/PYTHON-SGP4-MIT.txt",
@@ -58,6 +61,7 @@ license-files = [
   "LICENSES/QUADAX-MIT.txt",
   "LICENSES/RIPPLE-MIT.txt",
   "LICENSES/ROBERT-PARRISH-LEBEDEV-BSD-2-CLAUSE.txt",
+  "LICENSES/S2FFT-MIT.txt",
   "LICENSES/SCIPY-BSD-3-CLAUSE.txt",
   "LICENSES/SCIPY-XSF-BSD-3-CLAUSE.txt",
   "LICENSES/SEQJAX-MIT.txt",
@@ -192,8 +196,8 @@ opticstudio = [
   "zospy>=2.2.0,<3; sys_platform == 'win32'",
 ]
 privacy = [
-  # dp-accounting 0.7.0 pins typing-extensions~=4.9.0, incompatible with core typing-extensions>=4.16.
-  "dp-accounting>=0.6.0,<0.7",
+  # The research qualification profile and certificates identify this exact accountant.
+  "dp-accounting==0.6.0",
 ]
 pygmt = [
   "pygmt>=0.19.0,<0.20",
@@ -441,10 +445,6 @@ replace-imports-with-any = [
 # not apply to such classes; reordering fields to satisfy it would change PyTree
 # leaf order, fingerprints, filter specifications, and checkpoints.
 invalid-dataclass-field-order = "ignore"
-# StrictModule and Equinox modules freeze attributes after `__init__`, but
-# Equinox omits `frozen_default=True` so custom `__init__` methods can assign
-# fields. Narrowing an attribute type on an immutable StrictModule subclass is sound.
-incompatible-mutable-override = "ignore"
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"

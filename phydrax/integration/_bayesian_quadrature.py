@@ -71,7 +71,7 @@ class GaussianKernelMean(AbstractKernelMean):
     shape is checked explicitly rather than silently broadcast.
     """
 
-    kernel: SquaredExponentialKernel | ScaleKernel
+    kernel: SquaredExponentialKernel | ScaleKernel  # ty: ignore[incompatible-mutable-override]
     location: Array
     scale: Array
     target_id: str = eqx.field(static=True)

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any
 
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 
 from ..._model import AbstractArrayModel
+from ..._model._array import ModelInputSize
 from ..._model._component import ModelExecutionContract
 from ...typing import checked
 from .._contracts import (
@@ -25,7 +26,7 @@ class OrdinalCumulativeLinkHead(AbstractArrayModel):
 
     location_model: AbstractArrayModel
     cutpoints: OrderedOrdinalCutpoints
-    _in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    _in_size: ModelInputSize = eqx.field(static=True)
     _out_size: int = eqx.field(static=True)
 
     @checked
@@ -46,13 +47,11 @@ class OrdinalCumulativeLinkHead(AbstractArrayModel):
         self._out_size = cutpoints.class_count - 1
 
     @property
-    def in_size(  # ty: ignore[incompatible-property-override]
-        self,
-    ) -> int | tuple[int, ...] | Literal["scalar"]:
+    def in_size(self) -> ModelInputSize:
         return self._in_size
 
     @property
-    def out_size(self) -> int:  # ty: ignore[incompatible-property-override]
+    def out_size(self) -> int:
         return self._out_size
 
     @property

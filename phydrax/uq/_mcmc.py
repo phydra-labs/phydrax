@@ -342,8 +342,8 @@ def sample_nuts(
     targets many-chain accelerator workloads with unequal NUTS trajectory lengths;
     sequential and vectorized execution remain available for cheaper targets.
     """
-    if int(max_num_doublings) <= 0:
-        raise ValueError("max_num_doublings must be positive.")
+    if not 1 <= int(max_num_doublings) <= 31:
+        raise ValueError("max_num_doublings must be in [1, 31].")
     if trajectory not in ("sequential", "causal"):
         raise ValueError("trajectory must be 'sequential' or 'causal'.")
     causal = (
@@ -543,6 +543,7 @@ def _sample_mcmc(
     sample_keys = split_keys[:, 1]
     settings = {
         "algorithm": algorithm,
+        "transition_scheme": "native-hamiltonian",
         "num_chains": chains,
         "num_warmup": warmup_steps,
         "target_acceptance_rate": target,
@@ -984,6 +985,14 @@ def _adapt_mcmc(
         target_acceptance_rate=target_acceptance_rate,
         **extra_parameters,
     )
+
+    def checked_step_sizes(values: Array) -> Array:
+        if not bool(jnp.all(jnp.isfinite(values) & (values > 0.0))):
+            raise FloatingPointError(
+                "MCMC warmup produced a nonfinite or nonpositive step size."
+            )
+        return values
+
     if chain_method in ("vectorized", "interleaved"):
         started = time.perf_counter()
 
@@ -1002,7 +1011,7 @@ def _adapt_mcmc(
         return (
             results.state,
             results.state,
-            results.parameters["step_size"],
+            checked_step_sizes(results.parameters["step_size"]),
             results.parameters["inverse_mass_matrix"],
             durations,
             duration,
@@ -1030,7 +1039,7 @@ def _adapt_mcmc(
     return (
         batched_states,
         batched_states,
-        jnp.stack(step_sizes),
+        checked_step_sizes(jnp.stack(step_sizes)),
         jnp.stack(mass_matrices),
         duration_array,
         float(sum(durations)),
@@ -1400,9 +1409,9 @@ def _prepared_hmc_transition(
     initial_energy = hmc_energy(metric.kinetic_energy)(initial)
     proposed_energy = hmc_energy(metric.kinetic_energy)(final)
     delta = safe_energy_diff(initial_energy, proposed_energy)
-    divergent = jnp.asarray(-delta > 1000.0)
+    divergent = jnp.abs(delta) > 1000.0
     selected, acceptance_info = static_binomial_sampling(
-        acceptance_key, delta, initial, final
+        acceptance_key, jnp.where(divergent, -jnp.inf, delta), initial, final
     )
     accepted, acceptance_rate, _ = acceptance_info
     next_state = HMCState(
@@ -2086,7 +2095,11 @@ def _read_mcmc_checkpoint(
         state["sample_tree"], arrays, sample_template
     )
     expected_draw_shape = (chains, completed)
-    step_sizes = _checkpoint_array(arrays, "step_sizes", leading=chains)
+    step_sizes = _checkpoint_array(arrays, "step_sizes", shape=(chains,))
+    if not bool(jnp.all(jnp.isfinite(step_sizes) & (step_sizes > 0.0))):
+        raise CheckpointCorruptionError(
+            "Checkpoint MCMC step sizes must be finite and positive."
+        )
     inverse_mass_matrices = _checkpoint_array(
         arrays, "inverse_mass_matrices", leading=chains
     )

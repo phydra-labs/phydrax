@@ -250,7 +250,7 @@ class MACELESPotential(AbstractAtomisticPotential):
         )
 
     @property
-    def configuration(  # ty: ignore[incompatible-property-override]
+    def configuration(
         self,
     ) -> MACEArchitecture:
         return self.mace.configuration

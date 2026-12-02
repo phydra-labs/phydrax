@@ -15,7 +15,7 @@ import platform as platform_module
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 
 fmi2Component = ctypes.c_void_p
@@ -52,19 +52,19 @@ FMI2_TERMINATED: Final[int] = 3
 _LOGGER_CALLBACK_TYPE = ctypes.CFUNCTYPE(
     None,
     fmi2ComponentEnvironment,
-    fmi2String,
+    ctypes.c_void_p,
     fmi2Status,
-    fmi2String,
-    fmi2String,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
 )
 
 
 def _noop_logger(
     environment: int | None,
-    instance_name: bytes | None,
+    instance_name: int | None,
     status: int,
-    category: bytes | None,
-    message: bytes | None,
+    category: int | None,
+    message: int | None,
 ) -> None:
     del environment, instance_name, status, category, message
 
@@ -80,7 +80,7 @@ class _FMI2CallbackFunctions(ctypes.Structure):
 
 
 class FMICallError(RuntimeError):
-    """Raised when an FMI 2.0 C API call returns an error, fatal, or pending status."""
+    """A native call failed or did not return the expected kind of result."""
 
     function: str
     status: int
@@ -226,7 +226,19 @@ class FMI2CoSimulationLibrary:
     _dll_dir: Any
     _lib: ctypes.CDLL | None
     _component: ctypes.c_void_p | None
-    _fatal: bool
+    phase: (
+        Literal[
+            "instantiated",
+            "initialized",
+            "pending",
+            "discarded",
+            "canceled",
+            "error",
+            "fatal",
+            "terminated",
+        ]
+        | None
+    )
 
     def __init__(
         self,
@@ -258,7 +270,7 @@ class FMI2CoSimulationLibrary:
         self._dll_dir = None
         self._lib = None
         self._component = None
-        self._fatal = False
+        self.phase = None
 
         if sys.platform == "win32":
             self._dll_dir = os.add_dll_directory(str(self.binary_path.parent))
@@ -424,23 +436,33 @@ class FMI2CoSimulationLibrary:
                 fmi2Status,
             )
 
+    @property
+    def abandoned(self) -> bool:
+        """Unusable native instance; its code and callbacks must remain loaded."""
+        return self.phase in ("fatal", "pending")
+
     def _require_component(self) -> ctypes.c_void_p:
-        if self._fatal:
+        if self.phase == "fatal":
             raise RuntimeError("FMU entered fatal state; further calls are forbidden.")
         if self._component is None:
             raise RuntimeError("FMU component is not instantiated.")
         return self._component
 
-    def _check_status(
-        self, function: str, status: int, *, allow_discard: bool = False
-    ) -> int:
-        if status == FMI2_FATAL:
-            self._fatal = True
-            raise FMICallError(function, status)
-        if status in (FMI2_OK, FMI2_WARNING) or (
-            allow_discard and status == FMI2_DISCARD
-        ):
+    def _check_status(self, function: str, status: int, *, step: bool = False) -> int:
+        if status in (FMI2_OK, FMI2_WARNING):
             return status
+        if step:
+            if status == FMI2_DISCARD:
+                self.phase = "discarded"
+                return status
+            if status == FMI2_PENDING:
+                self.phase = "pending"
+                return status
+        if status == FMI2_ERROR:
+            self.phase = "error"
+        elif status != FMI2_DISCARD:
+            # Fatal and unrecognized return codes give no safe calling sequence.
+            self.phase = "fatal"
         raise FMICallError(function, status)
 
     def instantiate(self, *, visible: bool = False, logging_on: bool = False) -> None:
@@ -463,6 +485,7 @@ class FMI2CoSimulationLibrary:
                 "fmi2Instantiate", FMI2_ERROR, "FMU returned a NULL component"
             )
         self._component = ctypes.c_void_p(raw_component)
+        self.phase = "instantiated"
 
     def setup_experiment(
         self,
@@ -490,35 +513,38 @@ class FMI2CoSimulationLibrary:
 
     def exit_initialization_mode(self) -> int:
         status = int(self._fmi2ExitInitializationMode(self._require_component()))
-        return self._check_status("fmi2ExitInitializationMode", status)
+        self._check_status("fmi2ExitInitializationMode", status)
+        self.phase = "initialized"
+        return status
 
-    def terminate(self) -> int:
-        if self._fatal or self._component is None:
-            return FMI2_FATAL if self._fatal else FMI2_OK
-        status = int(self._fmi2Terminate(self._component))
-        return self._check_status("fmi2Terminate", status)
+    def terminate(self) -> None:
+        if self.phase in ("initialized", "discarded"):
+            status = int(self._fmi2Terminate(self._require_component()))
+            self._check_status("fmi2Terminate", status)
+            self.phase = "terminated"
 
     def free_instance(self) -> None:
-        if self._component is None:
-            return
-        component, self._component = self._component, None
-        if not self._fatal:
-            self._fmi2FreeInstance(component)
+        if self._component is not None and not self.abandoned:
+            self._fmi2FreeInstance(self._component)
+            self._component = None
+            self.phase = None
 
     def free_library(self) -> None:
+        if self.abandoned:
+            return
+        if self._component is not None:
+            raise RuntimeError("Free the FMI component before unloading its library.")
         lib, self._lib = self._lib, None
         try:
-            if lib is not None and not self._fatal and lib._handle:
+            if lib is not None:
                 if sys.platform == "win32":
-                    free_lib = ctypes.windll.kernel32.FreeLibrary
-                    free_lib.argtypes = [ctypes.c_void_p]
-                    free_lib.restype = ctypes.c_int
-                    free_lib(ctypes.c_void_p(lib._handle))
+                    from _ctypes import FreeLibrary
+
+                    FreeLibrary(lib._handle)
                 else:
-                    dlclose = self._libc["dlclose"]
-                    dlclose.argtypes = [ctypes.c_void_p]
-                    dlclose.restype = ctypes.c_int
-                    dlclose(ctypes.c_void_p(lib._handle))
+                    from _ctypes import dlclose
+
+                    dlclose(lib._handle)
         finally:
             dll_dir, self._dll_dir = self._dll_dir, None
             if dll_dir is not None:
@@ -648,14 +674,22 @@ class FMI2CoSimulationLibrary:
                 1 if no_set_fmu_state_prior else 0,
             )
         )
-        return self._check_status("fmi2DoStep", status, allow_discard=True)
+        return self._check_status("fmi2DoStep", status, step=True)
 
-    def cancel_step(self) -> int:
+    def cancel_step(self) -> None:
+        if self.phase != "pending":
+            raise RuntimeError("No pending FMI step to cancel.")
         status = int(self._fmi2CancelStep(self._require_component()))
-        return self._check_status("fmi2CancelStep", status)
+        try:
+            self._check_status("fmi2CancelStep", status)
+        except FMICallError:
+            # Failed cancellation does not establish that asynchronous work stopped.
+            self.phase = "fatal"
+            raise
+        self.phase = "canceled"
 
     def get_real_status(self, kind: int) -> float:
-        value = fmi2Real(0.0)
+        value = fmi2Real(float("nan"))
         status = int(
             self._fmi2GetRealStatus(
                 self._require_component(), fmi2StatusKind(kind), ctypes.byref(value)
@@ -665,13 +699,17 @@ class FMI2CoSimulationLibrary:
         return float(value.value)
 
     def get_boolean_status(self, kind: int) -> bool:
-        value = fmi2Boolean(0)
+        value = fmi2Boolean(-1)
         status = int(
             self._fmi2GetBooleanStatus(
                 self._require_component(), fmi2StatusKind(kind), ctypes.byref(value)
             )
         )
         self._check_status("fmi2GetBooleanStatus", status)
+        if value.value not in (0, 1):
+            raise FMICallError(
+                "fmi2GetBooleanStatus", status, "invalid Boolean status value"
+            )
         return bool(value.value)
 
     def get_fmu_state(self) -> ctypes.c_void_p:
@@ -693,13 +731,17 @@ class FMI2CoSimulationLibrary:
             raise ValueError("FMU state operations were not advertised.")
         status = int(self._fmi2SetFMUstate(self._require_component(), state))
         self._check_status("fmi2SetFMUstate", status)
+        if self.phase in ("error", "canceled", "discarded"):
+            self.phase = "initialized"
 
     def free_fmu_state(self, state: ctypes.c_void_p) -> None:
         if self._fmi2FreeFMUstate is None:
             raise ValueError("FMU state operations were not advertised.")
-        if self._fatal or self._component is None:
+        if self.abandoned or state.value is None:
             return
-        status = int(self._fmi2FreeFMUstate(self._component, ctypes.byref(state)))
+        status = int(
+            self._fmi2FreeFMUstate(self._require_component(), ctypes.byref(state))
+        )
         self._check_status("fmi2FreeFMUstate", status)
 
 

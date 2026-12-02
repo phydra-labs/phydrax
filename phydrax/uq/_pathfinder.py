@@ -1,11 +1,15 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# Parts of the Pathfinder approximation adapted and modified from BlackJAX 1.7.1,
+# Apache License 2.0. Copyright 2020- The Blackjax Authors.
+#
 
 """Native JAX Pathfinder variational inference (Zhang et al. 2022)."""
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple
@@ -62,6 +66,7 @@ class PathfinderInfo(NamedTuple):
     """Full trajectory of candidate approximations explored by Pathfinder."""
 
     path: PathfinderState
+    optimization_steps: Array
 
 
 class _LBFGSPathRecord(NamedTuple):
@@ -94,8 +99,7 @@ def _lbfgs_recover_alpha(
     candidate = jax.lax.cond(pred, compute_next, lambda: alpha_prev)
     valid = pred & jnp.all(jnp.isfinite(candidate)) & jnp.all(candidate > 0.0)
     alpha_next = jnp.where(valid, candidate, alpha_prev)
-    mask = jnp.broadcast_to(valid, alpha_prev.shape)
-    return alpha_next, mask
+    return alpha_next, valid
 
 
 def _lbfgs_inverse_hessian_factors(
@@ -106,9 +110,8 @@ def _lbfgs_inverse_hessian_factors(
     history_width = s_mat.shape[-1]
     s_t_z = s_mat.T @ z_mat
     eta = jnp.diag(s_t_z)
-    eps = jnp.asarray(jnp.finfo(dtype).eps, dtype=dtype)
-    # Inactive padded zero columns receive unit diagonal in R so triangular solves stay well-conditioned.
-    diag_shift = jnp.where(eta > 0.0, eps, jnp.asarray(1.0, dtype=dtype))
+    # Only inactive padded columns need an artificial pivot.
+    diag_shift = (eta == 0.0).astype(dtype)
     r_mat = jnp.triu(s_t_z) + jnp.diag(diag_shift)
 
     beta = jnp.hstack((alpha[:, None] * z_mat, s_mat))
@@ -180,7 +183,7 @@ def _trace_lbfgs_path(
         f=val0,
         g=grad0,
         alpha=jnp.ones_like(x0),
-        update_mask=jnp.zeros_like(x0, dtype=jnp.bool_),
+        update_mask=jnp.asarray(False),
     )
     initial_active = jnp.linalg.norm(grad0) > jnp.asarray(gtol, dtype=dtype)
 
@@ -322,20 +325,22 @@ def _pathfinder_approximate(
     # Store target log-density gradient (negated objective gradient) per Algorithm 4.
     logdensity_grads = -history.g
     alphas = history.alpha
-    update_mask = history.update_mask[1:]
+    admitted = history.update_mask[1:]
+    included = jnp.concatenate(
+        (jnp.zeros((1,), dtype=jnp.int32), jnp.cumsum(admitted, dtype=jnp.int32))
+    )
+    admitted_indices = jnp.nonzero(admitted, size=maxiter)[0]
     s_diffs = jnp.diff(positions, axis=0)
     z_diffs = jnp.diff(history.g, axis=0)
-    s_masked = jnp.where(update_mask, s_diffs, jnp.zeros_like(s_diffs))
-    z_masked = jnp.where(update_mask, z_diffs, jnp.zeros_like(z_diffs))
-    s_padded = jnp.pad(s_masked, ((maxcor, 0), (0, 0)), mode="constant")
-    z_padded = jnp.pad(z_masked, ((maxcor, 0), (0, 0)), mode="constant")
+    offsets = jnp.arange(-maxcor, 0, dtype=jnp.int32)
 
     def evaluate_path_point(
         index: Array, point_key: PRNGKey
     ) -> tuple[Array, Array, Array]:
-        window_idx = index + jnp.arange(maxcor, dtype=jnp.int32)
-        s_win = s_padded[window_idx]
-        z_win = z_padded[window_idx]
+        slots = included[index] + offsets
+        selected = admitted_indices[jnp.maximum(slots, 0)]
+        s_win = jnp.where(slots[:, None] >= 0, s_diffs[selected], 0.0)
+        z_win = jnp.where(slots[:, None] >= 0, z_diffs[selected], 0.0)
         theta = positions[index]
         theta_grad = logdensity_grads[index]
         alpha_l = alphas[index]
@@ -376,7 +381,7 @@ def _pathfinder_approximate(
     )
     best_index = jnp.argmax(masked_elbos)
     best_state = jax.tree_util.tree_map(lambda leaf: leaf[best_index], path_state)
-    return best_state, PathfinderInfo(path=path_state)
+    return best_state, PathfinderInfo(path=path_state, optimization_steps=iter_num)
 
 
 def _pathfinder_sample(
@@ -555,10 +560,12 @@ def fit_pathfinder(
         raise ValueError(
             "max_steps, history_size, and max_line_search_steps must be positive."
         )
-    if float(gradient_tolerance) < 0.0:
-        raise ValueError("gradient_tolerance must be non-negative.")
-    if float(relative_objective_tolerance) < 0.0:
-        raise ValueError("relative_objective_tolerance must be non-negative.")
+    gtol = float(gradient_tolerance)
+    ftol = float(relative_objective_tolerance)
+    if not math.isfinite(gtol) or gtol < 0.0:
+        raise ValueError("gradient_tolerance must be finite and non-negative.")
+    if not math.isfinite(ftol) or ftol < 0.0:
+        raise ValueError("relative_objective_tolerance must be finite and non-negative.")
 
     position = problem.initial_position if initial_position is None else initial_position
     problem.parameter_space.constrain(position)
@@ -582,8 +589,8 @@ def fit_pathfinder(
             maxiter=steps,
             maxcor=history,
             maxls=line_search_steps,
-            gtol=float(gradient_tolerance),
-            ftol=float(relative_objective_tolerance),
+            gtol=gtol,
+            ftol=ftol,
         )
     )(approximation_key, position)
     jax.block_until_ready(state.elbo)
@@ -604,7 +611,6 @@ def fit_pathfinder(
     ):
         raise FloatingPointError("Pathfinder produced non-finite posterior draws.")
 
-    optimization_steps = int(jnp.sum(jnp.isfinite(info.path.elbo)))
     return PathfinderResult(
         problem=problem,
         state=state,
@@ -616,7 +622,7 @@ def fit_pathfinder(
         root_key=key,
         approximation_duration_seconds=approximation_duration,
         sampling_duration_seconds=sampling_duration,
-        optimization_steps=optimization_steps,
+        optimization_steps=int(info.optimization_steps),
     )
 
 

@@ -59,7 +59,7 @@ def _scalar_objective(
     del payload, keys
     residual = parameters.weight - fixed.target
     return (
-        _ObjectiveContribution(jnp.sum(residual**2), jnp.asarray(1.0)),
+        _ObjectiveContribution(jnp.sum(jnp.abs(residual) ** 2), jnp.asarray(1.0)),
         model_state,
         {"residual": residual},
     )
@@ -199,6 +199,119 @@ def test_native_transformations_match_closed_form_and_compress() -> None:
         updates, cstate = prepared.update(grad, cstate, params)
         assert updates.shape == (2,)
         assert cstate.plan_id == prepared.plan.plan_id
+
+
+def test_apply_updates_adds_before_rounding_to_parameter_dtype() -> None:
+    params = jnp.asarray([65504.0], dtype=jnp.float16)
+    updates = jnp.asarray([-65520.0], dtype=jnp.float32)
+
+    result = phx.optim.apply_updates(params, updates)
+
+    assert result.dtype == params.dtype
+    np.testing.assert_array_equal(result, [-16.0])
+
+
+@pytest.mark.parametrize("scale", [1.0e-30, 1.0e30])
+def test_clip_keeps_nonzero_complex_direction_at_extreme_scales(scale: float) -> None:
+    gradient = {
+        "complex": jnp.asarray((3.0 + 4.0j) * scale, dtype=jnp.complex64),
+        "real": jnp.asarray(12.0 * scale, dtype=jnp.float32),
+    }
+    optimizer = phx.optim.clip_by_global_norm(2.0 * scale)
+    clipped, _ = jax.jit(optimizer.update)(gradient, optimizer.init(gradient))
+
+    np.testing.assert_allclose(clipped["complex"] / scale, (6.0 + 8.0j) / 13.0, rtol=1e-6)
+    np.testing.assert_allclose(clipped["real"] / scale, 24.0 / 13.0, rtol=1e-6)
+
+
+def test_rprop_tracks_signs_when_products_underflow() -> None:
+    gradient = jnp.asarray([1e-30, 1e-30], dtype=jnp.float32)
+    optimizer = phx.optim.rprop(0.1)
+    _, state = optimizer.update(gradient, optimizer.init(gradient))
+    update, _ = optimizer.update(
+        gradient * jnp.asarray([1.0, -1.0], dtype=gradient.dtype), state
+    )
+
+    np.testing.assert_allclose(update, [-0.12, 0.0], rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("rate", "expected"), [(10.0, [-0.2, 0.0, -0.1]), (0.0, [0.0] * 3)]
+)
+def test_rprop_bounds_the_first_update_and_respects_a_disabled_rate(
+    rate: float, expected: list[float]
+) -> None:
+    optimizer = phx.optim.rprop(rate, min_step_size=0.05, max_step_size=0.2)
+    state = optimizer.init(jnp.asarray(0.0))
+
+    for gradient, wanted in zip([1.0, -1.0, 1.0], expected, strict=True):
+        update, state = optimizer.update(jnp.asarray(gradient), state)
+        np.testing.assert_allclose(update, wanted, rtol=1e-6)
+
+
+@pytest.mark.parametrize("complex_parameter", [False, True], ids=["float32", "complex64"])
+def test_native_lbfgs_commits_mixed_precision_descent_and_stationary_steps(
+    complex_parameter: bool,
+) -> None:
+    weight, target = (
+        (
+            jnp.asarray(2.0 - 1.0j, dtype=jnp.complex64),
+            jnp.asarray(0.5 + 0.25j, dtype=jnp.complex64),
+        )
+        if complex_parameter
+        else (jnp.asarray(2.0, dtype=jnp.float32), jnp.asarray(0.5, dtype=jnp.float32))
+    )
+    tree = _ScalarRegressor(weight=weight, target=target)
+    rule = OptaxUpdateRule(
+        phx.optim.lbfgs(0.5), rule_id="lbfgs", reevaluates_objective=True
+    )
+    kernel = prepare_training_kernel(
+        tree,
+        (
+            KernelObjective(
+                objective_id="fit",
+                kind=ObjectiveKind.DATA_FIT,
+                route=DerivativeRoute.DIRECT,
+                fn=_scalar_objective,
+            ),
+        ),
+        TrainingKernelSpec(rule, context="native-lbfgs-precision", rejection_budget=0),
+        root_authority=ComponentAuthority.MODEL,
+    )
+    state = kernel.init(tree, jr.key(0))
+
+    for _ in range(2):
+        state, evidence = run_training_attempt(kernel, state, None)
+        assert evidence.outcome == TrainingAttemptOutcome.ACCEPTED
+        np.testing.assert_allclose(state.parameters.weight, target, atol=1e-7)
+
+
+def test_optax_zoom_in_native_chain_handles_complex_objective_slope() -> None:
+    optax = pytest.importorskip("optax")
+    target = jnp.asarray(2.0j, dtype=jnp.complex128)
+    tree = _ScalarRegressor(weight=jnp.asarray(-1.0j), target=target)
+    optimizer = phx.optim.chain(
+        phx.optim.sgd(0.5), optax.scale_by_zoom_linesearch(max_linesearch_steps=5)
+    )
+    rule = OptaxUpdateRule(optimizer, rule_id="optax-zoom", reevaluates_objective=True)
+    kernel = prepare_training_kernel(
+        tree,
+        (
+            KernelObjective(
+                objective_id="fit",
+                kind=ObjectiveKind.DATA_FIT,
+                route=DerivativeRoute.DIRECT,
+                fn=_scalar_objective,
+            ),
+        ),
+        TrainingKernelSpec(rule, context="complex-optax-zoom", rejection_budget=0),
+        root_authority=ComponentAuthority.MODEL,
+    )
+
+    state, evidence = run_training_attempt(kernel, kernel.init(tree, jr.key(0)), None)
+
+    assert evidence.outcome == TrainingAttemptOutcome.ACCEPTED
+    np.testing.assert_allclose(state.parameters.weight, target, atol=1e-12)
 
 
 def test_optax_transformations_interop_with_training_kernel_and_functional_solver() -> (

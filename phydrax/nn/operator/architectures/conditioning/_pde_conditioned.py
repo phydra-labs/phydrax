@@ -9,6 +9,7 @@ from typing import Literal
 
 from jax import Array
 
+from phydrax._model._array import ModelInputSize
 from phydrax._strict import StrictModule
 from phydrax.equations._tokens import PDETokenBatch
 from phydrax.nn._keys import EvalKey
@@ -74,7 +75,7 @@ class PDEConditionedOperator(AbstractOperatorModel):
     operator: AbstractOperatorModel
     encoder: PDEConditionEncoder
     input_name: str
-    in_size: int | tuple[int, ...] | Literal["scalar"]
+    in_size: ModelInputSize
     out_size: int | tuple[int, ...] | Literal["scalar"]
 
     @checked

@@ -28,6 +28,14 @@ uv run --extra tests pytest -n auto --ff
 Rerunning a failed statistical test is not an acceptance policy. Statistical tests use
 deterministic key addressing and a tolerance justified by their standard error.
 
+Static checks enforce mutable field overrides. For an immutable abstract
+Equinox slot whose concrete implementations narrow the type, expose a read-only
+property under `TYPE_CHECKING` and keep `eqx.AbstractVar` at runtime. For an
+inherited *stored* field that must retain its dataclass constructor and PyTree
+position, keep the concrete field and document the Equinox checker limitation
+with a line-local `ty: ignore[incompatible-mutable-override]`. Neither
+exception applies to writable objects or class variables.
+
 ## Configuration boundaries in tests
 
 The `strict_jax` marker enters a native configuration context for strict dtype

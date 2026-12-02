@@ -5,6 +5,7 @@
 
 from typing import Any
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import pytest
@@ -332,3 +333,19 @@ def test_causal_hmc_exposes_low_memory_adjoint_end_to_end(
     assert jnp.allclose(low_info.acceptance_rate, dense_info.acceptance_rate, atol=2e-11)
     assert low_info.is_accepted == dense_info.is_accepted
     assert phx.uq.CausalHMCConfig(adjoint=policy).as_dict()["adjoint_route"] == route
+
+
+def test_causal_hmc_refuses_asymmetric_dense_metric() -> None:
+    kernel = build_causal_hmc_kernel(phx.uq.CausalHMCConfig(linearization="dense-exact"))
+    state = hmc_init(jnp.zeros(2), _logdensity)
+    # A Cholesky of the symmetrized metric would succeed while the original
+    # off-diagonal entries are not a consistent precision for the momentum draw.
+    with pytest.raises(eqx.EquinoxRuntimeError, match="symmetric and positive definite"):
+        kernel(
+            jax.random.key(4),
+            state,
+            _logdensity,
+            0.1,
+            jnp.asarray([[2.0, 0.8], [0.0, 1.0]]),
+            1,
+        )

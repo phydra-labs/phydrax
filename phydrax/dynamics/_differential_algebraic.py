@@ -61,8 +61,8 @@ DAELinearSetup: TypeAlias = Callable[
 class _ActiveDAESetupOperator(AbstractLinearOperator):
     """Use the exact identity setup for an inactive replay root."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     operator: AbstractLinearOperator
     active: Array
 

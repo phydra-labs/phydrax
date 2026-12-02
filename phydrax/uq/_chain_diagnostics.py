@@ -1,6 +1,9 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# Portions adapted and modified from BlackJAX 1.7.1, Apache License 2.0.
+# Copyright 2020- The Blackjax Authors.
+#
 
 """Native JAX rank-normalized MCMC chain diagnostics (Vehtari et al. 2021)."""
 
@@ -19,7 +22,7 @@ from scipy.fft import next_fast_len
 def _real_dtype(array: Array, /) -> jnp.dtype[Any]:
     """Select an explicit floating dtype for diagnostic arithmetic."""
     if jnp.issubdtype(array.dtype, jnp.floating):
-        return array.dtype
+        return jnp.promote_types(array.dtype, jnp.float32)
     return jnp.dtype(jnp.float64)
 
 
@@ -29,6 +32,10 @@ def _to_standard_axes(samples: ArrayLike, chain_axis: int, sample_axis: int) -> 
     ndim = array.ndim
     if ndim < 2:
         raise ValueError("MCMC diagnostics require at least chain and draw axes.")
+    if not -ndim <= chain_axis < ndim or not -ndim <= sample_axis < ndim:
+        raise ValueError("chain_axis and sample_axis must be in range.")
+    if jnp.iscomplexobj(array):
+        raise TypeError("MCMC diagnostics require real draws.")
     c = chain_axis % ndim
     s = sample_axis % ndim
     if c == s:
@@ -38,11 +45,9 @@ def _to_standard_axes(samples: ArrayLike, chain_axis: int, sample_axis: int) -> 
 
 
 def _split_chains(x: Array, /) -> Array:
-    """Split each chain in half along axis 1, dropping any trailing odd draw."""
-    num_draws = x.shape[1]
-    half = num_draws // 2
-    trimmed = x[:, : 2 * half]
-    return jnp.concatenate((trimmed[:, :half], trimmed[:, half:]), axis=0)
+    """Split each chain in half, dropping the middle draw for odd lengths."""
+    half = x.shape[1] // 2
+    return jnp.concatenate((x[:, :half], x[:, -half:]), axis=0)
 
 
 def _average_ranks(x_flat: Array, real_dtype: jnp.dtype[Any], /) -> Array:
@@ -75,7 +80,7 @@ def _average_ranks(x_flat: Array, real_dtype: jnp.dtype[Any], /) -> Array:
     inverse = jnp.argsort(order, axis=0)
     ranks = jnp.take_along_axis(avg_rank_sorted, inverse, axis=0)
 
-    contaminated = jnp.any(jnp.isnan(x_flat), axis=0, keepdims=True)
+    contaminated = jnp.any(~jnp.isfinite(x_flat), axis=0, keepdims=True)
     return jnp.where(contaminated, jnp.asarray(jnp.nan, dtype=real_dtype), ranks)
 
 
@@ -94,6 +99,15 @@ def _rank_normalize(x: Array, real_dtype: jnp.dtype[Any], /) -> Array:
     return z_scores.reshape((num_chains, num_draws, *extra_shape))
 
 
+def _center_chains(x: Array, dtype: jnp.dtype[Any], /) -> tuple[Array, Array]:
+    """Return centered draws and chain means relative to a common origin."""
+    values = x.astype(dtype)
+    origin = values[:, :1]
+    shifted = values - origin
+    offset = jnp.mean(shifted, axis=1, keepdims=True)
+    return shifted - offset, (origin - origin[:1]) + offset
+
+
 def potential_scale_reduction(
     samples: ArrayLike, chain_axis: int = 0, sample_axis: int = 1
 ) -> Array:
@@ -105,10 +119,8 @@ def potential_scale_reduction(
     if num_draws < 2:
         raise ValueError("potential_scale_reduction requires at least two draws.")
 
-    real_dtype = _real_dtype(x)
-    x_real = x.astype(real_dtype)
-    per_chain_mean = jnp.mean(x_real, axis=1, keepdims=True)
-    per_chain_var = jnp.var(x_real, axis=1, ddof=1, keepdims=True)
+    centered, per_chain_mean = _center_chains(x, _real_dtype(x))
+    per_chain_var = jnp.sum(centered**2, axis=1, keepdims=True) / (num_draws - 1)
     between_var = num_draws * jnp.var(per_chain_mean, axis=0, ddof=1, keepdims=True)
     within_var = jnp.mean(per_chain_var, axis=0, keepdims=True)
     ratio = (between_var / within_var + (num_draws - 1.0)) / num_draws
@@ -122,8 +134,7 @@ def rhat(samples: ArrayLike, chain_axis: int = 0, sample_axis: int = 1) -> Array
         raise ValueError("rhat requires at least two chains and four draws.")
 
     real_dtype = _real_dtype(x)
-    x_real = x.astype(real_dtype)
-    x_split = _split_chains(x_real)
+    x_split = _split_chains(x)
 
     bulk_rhat = potential_scale_reduction(
         _rank_normalize(x_split, real_dtype), chain_axis=0, sample_axis=1
@@ -131,12 +142,19 @@ def rhat(samples: ArrayLike, chain_axis: int = 0, sample_axis: int = 1) -> Array
 
     num_split_chains, num_split_draws = x_split.shape[0], x_split.shape[1]
     extra_shape = x_split.shape[2:]
-    pooled = x_split.reshape((num_split_chains * num_split_draws, *extra_shape))
-    folded = jnp.abs(x_split - jnp.median(pooled, axis=0))
+    x_real = x_split.astype(real_dtype)
+    pooled = x_real.reshape((num_split_chains * num_split_draws, *extra_shape))
+    folded = jnp.abs(x_real - jnp.median(pooled, axis=0))
     tail_rhat = potential_scale_reduction(
         _rank_normalize(folded, real_dtype), chain_axis=0, sample_axis=1
     )
-    return jnp.maximum(bulk_rhat, tail_rhat)
+    # One diagnostic can be undefined (e.g. a constant folded trace) while
+    # the other identifies nonconvergence. Nonfinite input is always invalid.
+    return jnp.where(
+        jnp.all(jnp.isfinite(x), axis=(0, 1)),
+        jnp.fmax(bulk_rhat, tail_rhat),
+        jnp.nan,
+    )
 
 
 def effective_sample_size(
@@ -145,17 +163,13 @@ def effective_sample_size(
     """Compute multi-chain ESS using FFT autocovariance and Geyer's IMS criterion."""
     x = _to_standard_axes(samples, chain_axis, sample_axis)
     num_chains, num_draws = x.shape[0], x.shape[1]
+    if num_chains < 1:
+        raise ValueError("effective_sample_size requires at least one chain.")
     if num_draws < 2:
         raise ValueError("effective_sample_size requires at least two draws.")
 
     real_dtype = _real_dtype(x)
-    x_real = x.astype(real_dtype)
-
-    first_draw = x_real[:, 0:1]
-    has_variation = jnp.any(x_real != first_draw, axis=(0, 1), keepdims=True)
-
-    chain_means = jnp.mean(x_real, axis=1, keepdims=True)
-    centered = x_real - chain_means
+    centered, chain_means = _center_chains(x, real_dtype)
     fft_size = next_fast_len(2 * num_draws)
     spectrum = jnp.fft.rfft(centered, n=fft_size, axis=1)
     autocov = jnp.fft.irfft(spectrum * jnp.conjugate(spectrum), n=fft_size, axis=1)
@@ -165,24 +179,21 @@ def effective_sample_size(
     mean_var0 = mean_autocov[:, 0:1] * jnp.asarray(
         num_draws / (num_draws - 1.0), dtype=real_dtype
     )
-    is_degenerate = jnp.isfinite(mean_var0) & (~has_variation | (mean_var0 <= 0.0))
 
     weighted_var = mean_var0 * jnp.asarray(
         (num_draws - 1.0) / num_draws, dtype=real_dtype
     )
     if num_chains > 1:
         weighted_var = weighted_var + jnp.var(chain_means, axis=0, ddof=1, keepdims=True)
+    is_degenerate = weighted_var <= 0.0
     safe_var = jnp.where(is_degenerate, jnp.ones_like(weighted_var), weighted_var)
 
-    num_draws_even = num_draws - (num_draws % 2)
-    rho_tail = 1.0 - (mean_var0 - mean_autocov[:, 1:num_draws_even]) / safe_var
+    rho_tail = 1.0 - (mean_var0 - mean_autocov[:, 1:]) / safe_var
     rho_hat = jnp.concatenate((jnp.ones_like(mean_var0), rho_tail), axis=1)
-    # Remove leading chain axis (size 1) -> shape (num_draws_even, *extra).
     rho_lags = jnp.squeeze(rho_hat, axis=0)
+    num_pairs = num_draws // 2
     rho_even = rho_lags[0::2]
-    rho_odd = rho_lags[1::2]
-    num_pairs = rho_even.shape[0]
-    pair_sums = rho_even + rho_odd
+    pair_sums = rho_even[:num_pairs] + rho_lags[1::2]
 
     # Geyer's initial positive sequence: contiguous prefix with pair_sums > 0.
     positive_pairs = pair_sums > 0.0
@@ -197,7 +208,7 @@ def effective_sample_size(
     )
 
     # Include the following even lag when it remains positive (Vehtari et al. 2021).
-    safe_next = jnp.minimum(positive_count, num_pairs - 1)
+    safe_next = jnp.minimum(positive_count, rho_even.shape[0] - 1)
     safe_prev = jnp.maximum(positive_count - 1, 0)
     next_even = jnp.take_along_axis(rho_even, safe_next[None, ...], axis=0)[0]
     prev_sum = jnp.take_along_axis(monotone_sums, safe_prev[None, ...], axis=0)[0]
@@ -205,7 +216,7 @@ def effective_sample_size(
         positive_count > 0, jnp.minimum(next_even, prev_sum), next_even
     )
     extra_even = jnp.where(
-        (positive_count < num_pairs) & (next_even > 0.0),
+        (positive_count < rho_even.shape[0]) & (next_even > 0.0),
         bounded_extra,
         jnp.zeros_like(next_even),
     )
@@ -222,8 +233,10 @@ def effective_sample_size(
 
     degenerate_mask = jnp.squeeze(is_degenerate, axis=(0, 1))
     ess = jnp.where(degenerate_mask, jnp.zeros_like(ess), ess)
-    has_nan = jnp.any(jnp.isnan(x_real), axis=(0, 1))
-    return jnp.where(has_nan, jnp.asarray(jnp.nan, dtype=real_dtype), ess)
+    usable = jnp.all(jnp.isfinite(x), axis=(0, 1)) & jnp.squeeze(
+        jnp.isfinite(weighted_var), axis=(0, 1)
+    )
+    return jnp.where(usable, ess, jnp.asarray(jnp.nan, dtype=real_dtype))
 
 
 def ess_bulk(samples: ArrayLike, chain_axis: int = 0, sample_axis: int = 1) -> Array:
@@ -233,9 +246,9 @@ def ess_bulk(samples: ArrayLike, chain_axis: int = 0, sample_axis: int = 1) -> A
         raise ValueError("ess_bulk requires at least two chains and four draws.")
 
     real_dtype = _real_dtype(x)
-    x_split = _split_chains(x.astype(real_dtype))
-    z_scores = _rank_normalize(x_split, real_dtype)
-    return effective_sample_size(z_scores, chain_axis=0, sample_axis=1)
+    z_scores = _rank_normalize(_split_chains(x), real_dtype)
+    ess = effective_sample_size(z_scores, chain_axis=0, sample_axis=1)
+    return jnp.where(jnp.all(jnp.isfinite(x), axis=(0, 1)), ess, jnp.nan)
 
 
 def ess_tail(
@@ -265,11 +278,11 @@ def ess_tail(
     upper_bound = jnp.quantile(pooled, q_high, axis=0)
 
     lower_indicator = (x_split <= lower_bound[None, None]).astype(real_dtype)
-    upper_indicator = (x_split >= upper_bound[None, None]).astype(real_dtype)
+    upper_indicator = (x_split <= upper_bound[None, None]).astype(real_dtype)
     lower_ess = effective_sample_size(lower_indicator, chain_axis=0, sample_axis=1)
     upper_ess = effective_sample_size(upper_indicator, chain_axis=0, sample_axis=1)
 
-    contaminated = jnp.any(jnp.isnan(x_split), axis=(0, 1))
+    contaminated = jnp.any(~jnp.isfinite(x), axis=(0, 1))
     return jnp.where(
         contaminated,
         jnp.asarray(jnp.nan, dtype=real_dtype),

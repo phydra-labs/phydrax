@@ -6,15 +6,18 @@ from __future__ import annotations
 
 import importlib.metadata
 from dataclasses import dataclass, field
+from typing import Literal
 
 from .._fingerprint import canonical_fingerprint
 from .._validation import canonical_identifier, finite_real_scalar
+from ..typing import parse
 from ._accounting import AccountingMethod, PrivacyBudget
 from ._definition import NeighboringRelation, PrivateDataScope, TrustModel
 
 
 _NATIVE_PROVIDER_ID = "phydrax-native"
 _NATIVE_PROVIDER_VERSION = importlib.metadata.version("phydrax")
+type DPSGDDType = Literal["float32", "float64"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,7 +31,7 @@ class DPSGDPlan:
     clipping_norm: float
     normalize_by: float = 1.0
     microbatch_size: int | None = None
-    dtype: str = "float32"
+    dtype: DPSGDDType = "float32"
     accounting_method: AccountingMethod = AccountingMethod.PLD
     provider_id: str = _NATIVE_PROVIDER_ID
     provider_version: str = _NATIVE_PROVIDER_VERSION
@@ -68,8 +71,7 @@ class DPSGDPlan:
             raise ValueError(
                 "Variable Poisson batches currently support only microbatch_size=1."
             )
-        if self.dtype not in ("float32", "float64"):
-            raise ValueError("Private DP-SGD supports only float32 or float64.")
+        dtype = parse(self.dtype, DPSGDDType, "dtype")
         if not isinstance(self.accounting_method, AccountingMethod):
             raise TypeError("accounting_method must be an AccountingMethod.")
         provider_id = canonical_identifier(self.provider_id, "provider ID")
@@ -86,8 +88,7 @@ class DPSGDPlan:
         object.__setattr__(self, "iterations", iterations)
         object.__setattr__(self, "clipping_norm", clipping_norm)
         object.__setattr__(self, "normalize_by", normalize_by)
-        if self.microbatch_size is not None:
-            object.__setattr__(self, "microbatch_size", self.microbatch_size)
+        object.__setattr__(self, "dtype", dtype)
         object.__setattr__(self, "provider_id", provider_id)
         object.__setattr__(self, "provider_version", provider_version)
         object.__setattr__(self, "plan_id", canonical_fingerprint(self._content_record()))

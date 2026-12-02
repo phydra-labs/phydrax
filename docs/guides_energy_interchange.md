@@ -192,25 +192,33 @@ The declared runtime subset is:
 
 - FMI **2.0 synchronous Co-Simulation**, not Model Exchange or asynchronous
   `fmi2Pending`. An asynchronously declared FMU is rejected before loading.
+  An unexpected pending step is canceled and fails the call; resuming requires
+  a saved state. If cancellation fails, the worker is closed.
 - Scalar Real, Integer, Boolean, String and Enumeration variable mappings by
   name/value reference. Units/causality/variability are retained, and every
   `UnitDefinitions/Unit` is kept as an `FMIUnit` with its `BaseUnit` exponents,
   factor, and offset (exact decimal text). Inputs can be
-  set at communication points; parameters are set only before initialization.
-  Boolean and integer writes are type checked, not silently coerced.
+  set at communication points or during initialization; parameters are set
+  before initialization. Boolean and integer writes are type checked, not
+  silently coerced. After setting inputs in a running simulation, step or
+  restore the previous state before reading outputs.
 - Real instantiate, setup-experiment, enter/exit-initialization, scalar get/set,
   and `fmi2DoStep` calls. Fixed communication step restrictions are enforced when
   variable steps are not advertised.
-- OK and warning results retain the reached communication point. Discard reads
-  the actual `fmi2LastSuccessfulTime` and `fmi2Terminated` status. An early return
-  never pretends the requested time was reached; the caller chooses the next
-  action. Invalid returned time/status is a failure. FMI2 events remain internal
-  to the Co-Simulation FMU; no external event iteration/convergence is claimed.
+- OK and warning results report the actual double-precision communication
+  point, which can be earlier than the requested time if a single step cannot
+  reach it exactly. Discard reads `fmi2LastSuccessfulTime` and `fmi2Terminated`.
+  After a discard, restore a checkpoint before taking another step. Values
+  read after a non-terminating discard are diagnostic only. An invalid or
+  unavailable status fails the call without advancing the host clock. FMI2
+  events remain internal to the FMU; no external event iteration is performed.
 - `save_state`, `restore_state`, and `free_state` call the real native state API
   only if `canGetAndSetFMUstate` is advertised. State tokens belong to one live
-  session, at most 64 are retained, and all native states are freed on close.
-  They are not snapshots reconstructed from observable outputs. Although model
-  inspection reports serialization capability, this API does not expose state
+  session, and at most 64 are retained. A native error can be recovered only by
+  successfully restoring a saved state; a fatal status closes the worker. On
+  ordinary close, the worker frees the native states. They are not snapshots
+  reconstructed from observable outputs. Although model inspection reports
+  serialization capability, this API does not expose state
   serialization or derivatives.
 
 ```python
@@ -270,9 +278,11 @@ the independent variable declares no unit. The binding records
 session as a host participant of a `PartitionedCouplingDeclaration`, whose
 `time_unit` must equal the binding's. Each window
 sets every bound input at the accepted communication point and performs one
-`fmi2DoStep` to the window end. An early return, a termination request, or a
-non-finite input (refused before any process I/O) fails the window with an
-`FMIWindowStatus`. The participant has no adjoint: its `derivative_support` is
+`fmi2DoStep` to the window end. A discard, a termination request, or a
+non-finite input (refused before setting any FMU input) fails the window with an
+`FMIWindowStatus`. A discarded step is not eligible to run another window
+without restore, even if it reached the accepted time without advancing.
+The participant has no adjoint: its `derivative_support` is
 route `"none"` with the derivative-free alternatives. Such declarations execute
 only through `prepare_host_coupling` and `advance_host_coupling_window`; see
 [partitioned coupling](guides_partitioned_coupling.md#host-participants).

@@ -346,7 +346,7 @@ class PartiallyInputConvexNetwork(_AbstractStructuredInputModel):
     context_layers: tuple[Linear, ...]
     state_layers: tuple[Linear, ...]
     # Structured 2-input model: in_size stores (context_size, convex_size).
-    in_size: tuple[_CanonicalSize, _CanonicalSize]  # ty: ignore[incompatible-attribute-override]
+    in_size: tuple[_CanonicalSize, _CanonicalSize]
     out_size: Literal["scalar"]
     width_size: int
     activation: ConvexActivation

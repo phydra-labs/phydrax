@@ -36,8 +36,8 @@ class SignedHermitianSpectralCoordinates(AbstractRealCoordinateMap, NonTrainable
     fixed_signs: Array
     representative_indices: Array
     partner_indices: Array
-    source_space: ArraySpace
-    coordinate_space: ArraySpace
+    source_space: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    coordinate_space: ArraySpace  # ty: ignore[incompatible-mutable-override]
     mode_shape: tuple[int, ...] = eqx.field(static=True)
     component_shape: tuple[int, ...] = eqx.field(static=True)
     state_shape: tuple[int, ...] = eqx.field(static=True)

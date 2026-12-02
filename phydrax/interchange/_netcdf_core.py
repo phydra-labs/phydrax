@@ -2,20 +2,19 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Shared bounded CF-NetCDF reader backed by core h5py and scipy.io.netcdf_file."""
+"""Shared bounded CF-NetCDF reader for classic CDF and NetCDF-4/HDF5."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Generator, Mapping
+import struct
+from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import Any, Literal
 
 import h5py
 import numpy as np
-from scipy.io import netcdf_file
 
 from .._external_resource import OpenedResource
 from .._hdf5_resource import HDF5Limits, inspect_hdf5_resource
@@ -39,15 +38,182 @@ _NETCDF4_BOOKKEEPING_ATTRS: frozenset[str] = frozenset(
     }
 )
 
-_NETCDF3_REAL_DTYPES: Mapping[tuple[str, int], np.dtype[Any]] = MappingProxyType(
-    {
-        ("b", 1): np.dtype(np.int8),
-        ("h", 2): np.dtype(np.int16),
-        ("i", 4): np.dtype(np.int32),
-        ("f", 4): np.dtype(np.float32),
-        ("d", 8): np.dtype(np.float64),
-    }
-)
+_CLASSIC_DTYPES = {
+    1: np.dtype("i1"),
+    2: np.dtype("S1"),
+    3: np.dtype(">i2"),
+    4: np.dtype(">i4"),
+    5: np.dtype(">f4"),
+    6: np.dtype(">f8"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ClassicVariable:
+    offset: int
+    dtype: np.dtype[Any]
+    shape: tuple[int, ...]
+    dimensions: tuple[str, ...]
+    attrs: dict[str, Any]
+    record: bool
+
+
+class _ClassicNetCDF:
+    """Read the CDF-1/2 header without reading any variable payloads."""
+
+    def __init__(
+        self, resource: OpenedResource, max_attrs: int, max_rank: int, /
+    ) -> None:
+        self.stream = resource.stream
+        self.size = resource.manifest.size_bytes
+        self.attr_limit = max_attrs
+        self.attr_byte_limit = 64_000_000
+        version = self._take(4)[-1]
+        records = self._uint()
+        if records == 0xFFFFFFFF:
+            raise ValueError(
+                "Streaming NetCDF-3 with unknown record count is unsupported."
+            )
+        dimensions: list[tuple[str, int]] = []
+        unlimited: int | None = None
+        for index in range(self._count(10, 4096)):
+            name, extent = self._name(), self._uint()
+            if extent == 0:
+                if unlimited is not None:
+                    raise ValueError(
+                        "Classic NetCDF-3 has multiple unlimited dimensions."
+                    )
+                unlimited = index
+                extent = records
+            dimensions.append((name, extent))
+        if len({name for name, _ in dimensions}) != len(dimensions):
+            raise ValueError("Classic NetCDF-3 has duplicate dimensions.")
+        self.attrs = self._attributes()
+        self.variables: dict[str, _ClassicVariable] = {}
+        record_sizes: list[int] = []
+        for _ in range(self._count(11, 4096)):
+            name = self._name()
+            rank = self._uint()
+            if rank > max_rank:
+                raise ValueError("Classic NetCDF-3 variable exceeds its rank limit.")
+            dim_ids = tuple(self._uint() for _ in range(rank))
+            if (
+                any(item >= len(dimensions) for item in dim_ids)
+                or unlimited in dim_ids[1:]
+            ):
+                raise ValueError("Classic NetCDF-3 has invalid variable dimensions.")
+            record = bool(dim_ids and dim_ids[0] == unlimited)
+            dim_names = tuple(dimensions[item][0] for item in dim_ids)
+            shape = tuple(dimensions[item][1] for item in dim_ids)
+            attrs = self._attributes()
+            dtype = self._dtype()
+            self._uint()  # vsize is redundant and may be saturated at UINT32_MAX.
+            offset = (
+                self._uint() if version == 1 else struct.unpack(">Q", self._take(8))[0]
+            )
+            if name in self.variables:
+                raise ValueError("Classic NetCDF-3 has duplicate variables.")
+            self.variables[name] = _ClassicVariable(
+                offset, dtype, shape, dim_names, attrs, record
+            )
+            if record:
+                record_sizes.append(math.prod(shape[1:]) * dtype.itemsize)
+        self.record_stride = (
+            record_sizes[0]
+            if len(record_sizes) == 1
+            else sum(n + (-n % 4) for n in record_sizes)
+        )
+        header_end = self.stream.tell()
+        for variable in self.variables.values():
+            count = records if variable.record else 1
+            elements = math.prod(
+                variable.shape[1:] if variable.record else variable.shape
+            )
+            if not count:
+                continue
+            end = (
+                variable.offset
+                + (count - 1) * self.record_stride
+                + elements * variable.dtype.itemsize
+            )
+            if variable.offset < header_end or end > self.size:
+                raise ValueError(
+                    "Classic NetCDF-3 variable data are outside the resource."
+                )
+
+    def _take(self, size: int, /) -> bytes:
+        if size > self.size - self.stream.tell():
+            raise ValueError("Classic NetCDF-3 resource is truncated.")
+        data = self.stream.read(size)
+        if len(data) != size:
+            raise ValueError("Classic NetCDF-3 resource is truncated.")
+        return data
+
+    def _uint(self) -> int:
+        return struct.unpack(">I", self._take(4))[0]
+
+    def _count(self, expected_tag: int, limit: int, /) -> int:
+        tag, count = struct.unpack(">II", self._take(8))
+        if (tag, count) == (0, 0):
+            return 0
+        if tag != expected_tag or count > limit:
+            raise ValueError(
+                "Classic NetCDF-3 header list is invalid or exceeds resource limits."
+            )
+        return count
+
+    def _name(self) -> str:
+        size = self._uint()
+        if not 0 < size <= 256:
+            raise ValueError("Classic NetCDF-3 name length is invalid.")
+        return self._padded(size).decode("utf-8")
+
+    def _padded(self, size: int, /) -> bytes:
+        data = self._take(size)
+        self._take(-size % 4)
+        return data
+
+    def _dtype(self) -> np.dtype[Any]:
+        dtype = _CLASSIC_DTYPES.get(self._uint())
+        if dtype is None:
+            raise ValueError("Classic NetCDF-3 has an unknown data type.")
+        return dtype
+
+    def _attributes(self) -> dict[str, Any]:
+        count = self._count(12, self.attr_limit)
+        self.attr_limit -= count
+        attrs: dict[str, Any] = {}
+        for _ in range(count):
+            name, dtype, length = self._name(), self._dtype(), self._uint()
+            size = length * dtype.itemsize
+            if size > self.attr_byte_limit:
+                raise ValueError("Classic NetCDF-3 attributes exceed their byte limit.")
+            self.attr_byte_limit -= size
+            raw = self._padded(size)
+            if name in attrs:
+                raise ValueError("Classic NetCDF-3 has duplicate attributes.")
+            attrs[name] = raw if dtype.kind == "S" else np.frombuffer(raw, dtype=dtype)
+        return attrs
+
+    def read(self, variable: _ClassicVariable, /) -> np.ndarray:
+        dtype = variable.dtype
+        if (
+            not variable.record
+            or self.record_stride == math.prod(variable.shape[1:]) * dtype.itemsize
+        ):
+            count = math.prod(variable.shape)
+            if count:
+                self.stream.seek(variable.offset)
+                raw = self._take(count * dtype.itemsize)
+            else:
+                raw = b""
+            return np.frombuffer(raw, dtype=dtype).reshape(variable.shape)
+        output = np.empty(variable.shape, dtype=dtype)
+        stride_items = math.prod(variable.shape[1:])
+        for index, row in enumerate(output.reshape((variable.shape[0], stride_items))):
+            self.stream.seek(variable.offset + index * self.record_stride)
+            row[:] = np.frombuffer(self._take(stride_items * dtype.itemsize), dtype=dtype)
+        return output
 
 
 def decode_netcdf_text_attr(value: Any, name: str, /) -> str:
@@ -124,6 +290,46 @@ def _sentinel_mask(raw: np.ndarray, attrs: Mapping[str, Any], /) -> np.ndarray:
     return masked
 
 
+def _mask_cf_range(
+    raw: np.ndarray, attrs: Mapping[str, Any], masked: np.ndarray, /
+) -> None:
+    lower, upper = attrs.get("valid_min"), attrs.get("valid_max")
+    valid_range = attrs.get("valid_range")
+    if valid_range is not None:
+        bounds = np.asarray(valid_range)
+        if (
+            lower is not None
+            or upper is not None
+            or bounds.shape != (2,)
+            or not _is_real_numeric_dtype(bounds.dtype)
+        ):
+            raise ValueError(
+                "CF valid_range must be two real values without valid_min or valid_max."
+            )
+        lower, upper = bounds
+    endpoints: list[int | float | None] = []
+    for key, value in (("valid_min", lower), ("valid_max", upper)):
+        arr = np.asarray(value)
+        if value is None:
+            endpoints.append(None)
+        elif (
+            arr.size == 1
+            and _is_real_numeric_dtype(arr.dtype)
+            and np.isfinite(arr.item())
+        ):
+            # Keep integer bounds exact, including int64 and uint64.
+            endpoints.append(arr.item())
+        else:
+            raise ValueError(f"CF {key} must be a finite real scalar.")
+    low, high = endpoints
+    if low is not None and high is not None and low > high:
+        raise ValueError("CF valid range bounds are reversed.")
+    if low is not None:
+        masked |= raw < low
+    if high is not None:
+        masked |= raw > high
+
+
 def _cf_scalar_float(attrs: Mapping[str, Any], key: str, /) -> float | None:
     raw = attrs.get(key)
     if raw is None:
@@ -140,35 +346,47 @@ def _cf_scalar_float(attrs: Mapping[str, Any], key: str, /) -> float | None:
 def unpack_cf_array(
     raw: np.ndarray, attrs: Mapping[str, Any], name: str, /
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Unpack one CF-1.8 numeric array: raw-dtype fill/missing mask then float64 scaling."""
+    """Mask packed values in their source domain, then apply CF unpacking."""
     if not _is_real_numeric_dtype(raw.dtype):
         raise ValueError(f"CF variable {name!r} must have a real numeric dtype.")
+    unsigned = attrs.get("_Unsigned")
+    if (
+        unsigned is not None
+        and decode_netcdf_text_attr(unsigned, "_Unsigned").strip().lower() != "false"
+    ):
+        raise ValueError("CF unsigned packed reinterpretation is not supported.")
     masked = _sentinel_mask(raw, attrs)
+    _mask_cf_range(raw, attrs, masked)
     scale_factor = _cf_scalar_float(attrs, "scale_factor")
     add_offset = _cf_scalar_float(attrs, "add_offset")
     unpacked = raw.astype(np.float64, copy=True)
-    if np.any(masked):
-        unpacked[masked] = np.nan
+    unpacked[masked] = np.nan
     if scale_factor is not None:
-        unpacked = unpacked * scale_factor
+        unpacked *= scale_factor
     if add_offset is not None:
-        unpacked = unpacked + add_offset
-    if np.any(masked):
-        unpacked[masked] = np.nan
-    valid = (~masked) & np.isfinite(unpacked)
+        unpacked += add_offset
+    valid = np.isfinite(unpacked)
     return unpacked, valid
 
 
-def _logical_attrs(
-    raw_attrs: Mapping[str, Any], flavor: NetCDFFlavor, /
-) -> dict[str, Any]:
-    if flavor == "netcdf4":
-        return {
-            str(key): value
-            for key, value in raw_attrs.items()
-            if str(key) not in _NETCDF4_BOOKKEEPING_ATTRS
-        }
-    return {str(key): value for key, value in raw_attrs.items()}
+@dataclass(frozen=True, slots=True)
+class _NetCDF4Attrs(Mapping[str, Any]):
+    """Expose logical attributes without decoding unrelated HDF5 values."""
+
+    _attrs: Any
+
+    def __getitem__(self, key: str) -> Any:
+        if key in _NETCDF4_BOOKKEEPING_ATTRS:
+            raise KeyError(key)
+        return self._attrs[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return (key for key in self._attrs if key not in _NETCDF4_BOOKKEEPING_ATTRS)
+
+    def __len__(self) -> int:
+        return len(self._attrs) - sum(
+            key in self._attrs for key in _NETCDF4_BOOKKEEPING_ATTRS
+        )
 
 
 def _is_hdf5_dimension_scale(dataset: Any, /) -> bool:
@@ -185,7 +403,12 @@ def _hdf5_variable_dimensions(dataset: Any, name: str, /) -> tuple[str, ...]:
     for axis in range(dataset.ndim):
         dim_scale = dataset.dims[axis]
         label = str(dim_scale.label).strip()
-        if len(dim_scale) >= 1:
+        scale_count = len(dim_scale)
+        if scale_count > 1:
+            raise ValueError(
+                f"NetCDF-4 variable {name!r} has multiple dimension scales on axis {axis}."
+            )
+        if scale_count == 1:
             scale_ds = dim_scale[0]
             if scale_ds.ndim != 1 or scale_ds.shape[0] != dataset.shape[axis]:
                 raise ValueError(
@@ -256,9 +479,7 @@ class NetCDFReader:
 
     def variable_is_real_numeric(self, name: str) -> bool:
         var = self._get_var(name)
-        if self.flavor == "netcdf4":
-            return _is_real_numeric_dtype(np.dtype(var.dtype))
-        return (str(var.typecode()), int(var.itemsize())) in _NETCDF3_REAL_DTYPES
+        return _is_real_numeric_dtype(np.dtype(var.dtype))
 
     def variable_dimensions(self, name: str) -> tuple[str, ...]:
         var = self._get_var(name)
@@ -268,8 +489,7 @@ class NetCDFReader:
 
     def variable_attrs(self, name: str) -> Mapping[str, Any]:
         var = self._get_var(name)
-        raw = var.attrs if self.flavor == "netcdf4" else vars(var).get("_attributes", {})
-        return _logical_attrs(raw, self.flavor)
+        return _NetCDF4Attrs(var.attrs) if self.flavor == "netcdf4" else var.attrs
 
     def text_attr(
         self,
@@ -280,11 +500,15 @@ class NetCDFReader:
         required: bool = True,
     ) -> str | None:
         source = self.attrs if variable is None else self.variable_attrs(variable)
-        if name not in source:
+        try:
+            value = source[name]
+        except KeyError:
             if required:
-                raise ValueError(f"Required NetCDF attribute {name!r} is absent.")
+                raise ValueError(
+                    f"Required NetCDF attribute {name!r} is absent."
+                ) from None
             return None
-        return decode_netcdf_text_attr(source[name], name)
+        return decode_netcdf_text_attr(value, name)
 
     def read_raw_variable(
         self,
@@ -295,35 +519,36 @@ class NetCDFReader:
         max_bytes: int | None = None,
     ) -> np.ndarray:
         var = self._get_var(name)
-        elem_limit = self._max_elements if max_elements is None else max_elements
-        byte_limit = self._max_data_bytes if max_bytes is None else max_bytes
-        if self.flavor == "netcdf4":
-            dtype = np.dtype(var.dtype)
-            if not _is_real_numeric_dtype(dtype):
-                raise ValueError(f"NetCDF variable {name!r} is not real numeric.")
-            shape = tuple(int(extent) for extent in var.shape)
+        elem_limit = (
+            self._max_elements
+            if max_elements is None
+            else min(max_elements, self._max_elements)
+        )
+        byte_limit = (
+            self._max_data_bytes
+            if max_bytes is None
+            else min(max_bytes, self._max_data_bytes)
+        )
+        dtype = np.dtype(var.dtype)
+        if not _is_real_numeric_dtype(dtype):
+            raise ValueError(f"NetCDF variable {name!r} is not real numeric.")
+        _check_bounds(
+            name,
+            tuple(int(extent) for extent in var.shape),
+            dtype.itemsize,
+            max_elements=elem_limit,
+            max_bytes=byte_limit,
+        )
+        if self.flavor == "netcdf4" and var.chunks is not None:
             _check_bounds(
-                name,
-                shape,
+                f"{name} chunk",
+                var.chunks,
                 dtype.itemsize,
                 max_elements=elem_limit,
                 max_bytes=byte_limit,
             )
-            native = dtype.newbyteorder("=")
-            return np.array(var[()], dtype=native, copy=True)
-        type_key = (str(var.typecode()), int(var.itemsize()))
-        native_dtype = _NETCDF3_REAL_DTYPES.get(type_key)
-        if native_dtype is None:
-            raise ValueError(f"NetCDF variable {name!r} is not real numeric.")
-        shape = tuple(int(extent) for extent in var.shape)
-        _check_bounds(
-            name,
-            shape,
-            native_dtype.itemsize,
-            max_elements=elem_limit,
-            max_bytes=byte_limit,
-        )
-        return np.array(var.data, dtype=native_dtype, copy=True)
+        raw = np.asarray(var[()]) if self.flavor == "netcdf4" else self._handle.read(var)
+        return raw.astype(dtype.newbyteorder("="), copy=False)
 
     def read_cf_variable(
         self,
@@ -394,7 +619,7 @@ def open_netcdf_resource(
             with h5py.File(resource.stream, mode="r") as handle:
                 yield NetCDFReader(
                     "netcdf4",
-                    _logical_attrs(handle.attrs, "netcdf4"),
+                    _NetCDF4Attrs(handle.attrs),
                     handle,
                     max_elements,
                     max_data_bytes,
@@ -404,21 +629,14 @@ def open_netcdf_resource(
         return
 
     resource.stream.seek(0)
-    try:
-        handle = netcdf_file(resource.stream, mode="r", mmap=False)
-    except (OSError, RuntimeError, TypeError, ValueError) as error:
-        raise ValueError("Classic NetCDF-3 resource is invalid.") from error
-    try:
-        raw_attrs: Mapping[str, Any] = vars(handle).get("_attributes", {})
-        yield NetCDFReader(
-            "netcdf3",
-            _logical_attrs(raw_attrs, "netcdf3"),
-            handle,
-            max_elements,
-            max_data_bytes,
-        )
-    finally:
-        handle.close()
+    handle = _ClassicNetCDF(resource, max_attributes, max_rank)
+    yield NetCDFReader(
+        "netcdf3",
+        handle.attrs,
+        handle,
+        max_elements,
+        max_data_bytes,
+    )
 
 
 __all__ = [

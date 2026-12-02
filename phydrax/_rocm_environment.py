@@ -395,10 +395,12 @@ def _has_owned_bundle(facts: RocmEnvironmentFacts, versions: dict[str, str], /) 
 
 
 def _admits_external_sdk_version(version: str, /) -> bool:
-    match = re.match(r"^(\d+)\.(\d+)(?:\.\d+)?(?:\b|$)", version.strip())
-    if match is None:
-        return False
-    return (int(match.group(1)), int(match.group(2))) == (10, 1)
+    return (
+        re.fullmatch(
+            r"10\.1(?:\.\d+)?(?:[-+][A-Za-z0-9][A-Za-z0-9.-]*)?", version.strip()
+        )
+        is not None
+    )
 
 
 def _assess_userspace(

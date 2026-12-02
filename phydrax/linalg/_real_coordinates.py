@@ -321,7 +321,7 @@ def prepare_real_coordinate_tree(
 class ComplexCartesianCoordinates(AbstractRealCoordinateMap, NonTrainableState):
     """Full Cartesian real coordinates for one native-complex array space."""
 
-    source_space: ArraySpace
+    source_space: ArraySpace  # ty: ignore[incompatible-mutable-override]
     pair_axis: int = eqx.field(static=True)
 
     @checked
@@ -438,7 +438,7 @@ class HermitianInvolutionCoordinates(AbstractRealCoordinateMap, NonTrainableStat
     pairing must be invariant under ``J``.
     """
 
-    source_space: ArraySpace
+    source_space: ArraySpace  # ty: ignore[incompatible-mutable-override]
     conjugate_indices: Array
     involution_phases: Array
     fixed_indices: Array

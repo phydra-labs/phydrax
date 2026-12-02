@@ -2340,6 +2340,7 @@ dependencies = [
 wheels = [
     { url = "https://files.pythonhosted.org/packages/47/bb/55ab9fc71b3b8ca3957ca725ac494dabc619763fc50d2740b42b145e6a94/nvidia_cudnn_cu13-9.29.0.40-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:3adbba481f59362871f90aa538bb8e38821a2017e4e6853ecfd52e9057d25379", size = 582142148, upload-time = "2026-12-02T18:25:46.09Z" },
     { url = "https://files.pythonhosted.org/packages/b7/93/026d80a7faa58a6df3e2fbefb68f8951362d62d91ef9a7f2cea3d586612f/nvidia_cudnn_cu13-9.29.0.40-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:281e8733cf5fa4b43c062d39b4286a053567ac21f786de87a7c1794bd5e92c82", size = 498414755, upload-time = "2026-12-02T20:43:23.201Z" },
+    { url = "https://files.pythonhosted.org/packages/72/1f/be49a32a69014d8fb1d11542928deb9bb23c187c8164a3b4d091d33986a4/nvidia_cudnn_cu13-9.29.0.40-py3-none-win_amd64.whl", hash = "sha256:62d58751d449331dd064c94935a8c89b39c8812b27c10b793e1c457f7a87b0c5", size = 408467699, upload-time = "2026-12-02T21:34:34.308Z" },
     { url = "https://files.pythonhosted.org/packages/b3/c7/a238244ac41973287f863ec7b11a900e2d8fab1741c09d8abd2eee4b14ef/nvidia_cudnn_cu13-9.29.0.40-py3-none-win_arm64.whl", hash = "sha256:cd738126611a966646694d5915e5fc68f0299bc603c1c676b58b28e29e7d656a", size = 257751431, upload-time = "2026-12-02T20:46:23.015Z" },
 ]
 
@@ -3010,7 +3011,7 @@ requires-dist = [
     { name = "cutensornet-cu13", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'cuda13-tensor') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13-tensor')", specifier = "==2.14.0" },
     { name = "cyipopt", marker = "extra == 'ipopt'", specifier = ">=1.7.0,<2" },
     { name = "diffrax", specifier = ">=0.7.2,<0.8" },
-    { name = "dp-accounting", marker = "extra == 'privacy'", specifier = ">=0.6.0,<0.7" },
+    { name = "dp-accounting", marker = "extra == 'privacy'", specifier = "==0.6.0" },
     { name = "eccodes", marker = "extra == 'grib'", specifier = ">=2.50.1,<3" },
     { name = "equinox", specifier = ">=0.13.8,<0.14" },
     { name = "gdstk", marker = "extra == 'layout'", specifier = ">=1.0.2,<2" },

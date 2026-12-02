@@ -270,7 +270,7 @@ def _flat_input_size(model: AbstractArrayModel, owner: str, /) -> int:
 class OneVsRestModel(AbstractFittedModel):
     models: tuple[AbstractArrayModel, ...]
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
 
@@ -353,7 +353,7 @@ class OneVsOneModel(AbstractFittedModel):
     models: tuple[AbstractArrayModel, ...]
     pairs: tuple[tuple[int, int], ...] = eqx.field(static=True)
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
 
@@ -468,7 +468,7 @@ class OutputCodeModel(AbstractFittedModel):
     models: tuple[AbstractArrayModel, ...]
     codebook: tuple[tuple[int, ...], ...] = eqx.field(static=True)
     labels: Array = fixed_field()
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
 
@@ -614,7 +614,7 @@ class OutputCodeRecipe(AbstractRecipe):
 
 class MultilabelModel(AbstractFittedModel):
     models: tuple[AbstractArrayModel, ...]
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
 
@@ -719,7 +719,7 @@ def _append_chain_batch(batch: MLBatch, appended: Array, appended_mask: Array) -
 
 class ClassifierChainModel(AbstractFittedModel):
     models: tuple[AbstractArrayModel, ...]
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
 
@@ -775,7 +775,7 @@ class ClassifierChainModel(AbstractFittedModel):
 
 class SmoothClassifierChainModel(AbstractFittedModel):
     models: tuple[AbstractArrayModel, ...]
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     in_size: int = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
 

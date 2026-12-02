@@ -344,7 +344,12 @@ class AbstractPreparedDensityFilter(StrictModule, NonTrainableState):
 
     __strict_abstract__ = True
 
-    plan: eqx.AbstractVar[AbstractDensityFilterPlan]
+    if TYPE_CHECKING:
+
+        @property
+        def plan(self) -> AbstractDensityFilterPlan: ...
+    else:
+        plan: eqx.AbstractVar[AbstractDensityFilterPlan]
 
     @abc.abstractmethod
     def apply(self, density: ArrayLike, /) -> Array:

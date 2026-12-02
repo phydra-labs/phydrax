@@ -41,6 +41,8 @@ _LAS_MIN_HEADER_SIZES: dict[int, int] = {
     3: 235,
     4: 375,
 }
+_LAS_MAX_POINT_FORMATS = (1, 1, 3, 5, 10)
+_LAS_READ_CHUNK_BYTES = 1024 * 1024
 _LAS_MIN_RECORD_LENGTHS: dict[int, int] = {
     0: 20,
     1: 28,
@@ -64,6 +66,8 @@ class _ParsedLasHeader:
     point_format: int
     record_length: int
     point_count: int
+    point_data_end: int
+    gps_time_basis: str
     scales: tuple[float, float, float]
     offsets: tuple[float, float, float]
 
@@ -81,8 +85,7 @@ def _read_exact(stream: BinaryIO, size: int, /) -> bytes:
 
 
 def _resolve_las_point_count(
-    stream: BinaryIO,
-    base_header: bytes,
+    extended_count: int,
     version_minor: int,
     point_format: int,
     legacy_count: int,
@@ -90,10 +93,6 @@ def _resolve_las_point_count(
 ) -> int:
     if version_minor != 4:
         return legacy_count
-    extended_header = base_header + _read_exact(
-        stream, _LAS14_HEADER_BYTES - _LAS_BASE_HEADER_BYTES
-    )
-    extended_count = struct.unpack_from("<Q", extended_header, 247)[0]
     if legacy_count != 0 and extended_count != 0 and legacy_count != extended_count:
         raise ValueError(
             f"LAS 1.4 legacy point count ({legacy_count}) disagrees with extended point count ({extended_count})."
@@ -137,9 +136,9 @@ def _parse_las_header(stream: BinaryIO, file_size: int, /) -> _ParsedLasHeader:
     min_record_length = _LAS_MIN_RECORD_LENGTHS.get(point_format)
     if min_record_length is None:
         raise ValueError(f"Unsupported LAS point data record format {point_format}.")
-    if point_format >= 6 and version_minor < 4:
+    if point_format > _LAS_MAX_POINT_FORMATS[version_minor]:
         raise ValueError(
-            f"LAS point format {point_format} requires LAS 1.4, got LAS 1.{version_minor}."
+            f"LAS point format {point_format} is not defined in LAS 1.{version_minor}."
         )
     record_length = struct.unpack_from("<H", header, 105)[0]
     if record_length < min_record_length:
@@ -147,13 +146,43 @@ def _parse_las_header(stream: BinaryIO, file_size: int, /) -> _ParsedLasHeader:
             f"LAS PointDataRecordLength={record_length} is smaller than format {point_format} minimum {min_record_length}."
         )
     legacy_count = struct.unpack_from("<I", header, 107)[0]
+    extension = _read_exact(stream, min_header_size - _LAS_BASE_HEADER_BYTES)
+    if version_minor == 0:
+        if offset_to_point_data < header_size + 2:
+            raise ValueError("LAS 1.0 point data offset omits its start signature.")
+        stream.seek(offset_to_point_data - 2)
+        if _read_exact(stream, 2) != b"\xcc\xdd":
+            raise ValueError("Invalid LAS 1.0 point data start signature.")
+    point_data_end = file_size
+    trailing_offsets: list[int] = []
+    if version_minor >= 3:
+        trailing_offsets.append(struct.unpack_from("<Q", extension)[0])
+    if version_minor >= 4:
+        trailing_offsets.append(struct.unpack_from("<Q", extension, 8)[0])
+    for offset in trailing_offsets:
+        if offset:
+            if not offset_to_point_data <= offset <= file_size:
+                raise ValueError(
+                    "LAS trailing data offset lies outside the file payload."
+                )
+            point_data_end = min(point_data_end, offset)
+    extended_count = (
+        struct.unpack_from("<Q", extension, 20)[0] if version_minor == 4 else 0
+    )
+    global_encoding = struct.unpack_from("<H", header, 6)[0]
+    if version_minor < 2:
+        gps_time_basis = "legacy GPS time tag (time encoding unspecified)"
+    elif global_encoding & 1:
+        gps_time_basis = "adjusted standard GPS time (GPS seconds minus 1000000000)"
+    else:
+        gps_time_basis = "GPS week time (seconds within the GPS week)"
     sx, sy, sz, ox, oy, oz = struct.unpack_from("<6d", header, 131)
     if not all(math.isfinite(value) for value in (sx, sy, sz, ox, oy, oz)):
         raise ValueError("LAS scale factors and offsets must be finite.")
     if sx <= 0.0 or sy <= 0.0 or sz <= 0.0:
         raise ValueError("LAS scale factors must be strictly positive.")
     point_count = _resolve_las_point_count(
-        stream, header, version_minor, point_format, legacy_count
+        extended_count, version_minor, point_format, legacy_count
     )
     return _ParsedLasHeader(
         version_minor=version_minor,
@@ -161,6 +190,8 @@ def _parse_las_header(stream: BinaryIO, file_size: int, /) -> _ParsedLasHeader:
         point_format=point_format,
         record_length=record_length,
         point_count=point_count,
+        point_data_end=point_data_end,
+        gps_time_basis=gps_time_basis,
         scales=(sx, sy, sz),
         offsets=(ox, oy, oz),
     )
@@ -207,56 +238,60 @@ def _las_record_dtype(point_format: int, record_length: int, /) -> np.dtype[Any]
 def _read_las_records(
     stream: BinaryIO,
     header: _ParsedLasHeader,
-    file_size: int,
     maximum_points: int,
     /,
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     count = header.point_count
-    if count < 1 or count > maximum_points:
+    if count < 1:
+        raise ValueError("LAS source declares no points.")
+    if count > maximum_points:
         raise MemoryError(
             f"LAS point count {count} exceeds bounded maximum_points={maximum_points}."
         )
     payload_bytes = count * header.record_length
-    if header.offset_to_point_data + payload_bytes > file_size:
+    if header.offset_to_point_data + payload_bytes > header.point_data_end:
         raise ValueError("LAS point data is truncated relative to header point count.")
     stream.seek(header.offset_to_point_data)
-    raw = _read_exact(stream, payload_bytes)
     dtype = _las_record_dtype(header.point_format, header.record_length)
-    records = np.frombuffer(raw, dtype=dtype, count=count)
     sx, sy, sz = header.scales
     ox, oy, oz = header.offsets
-    points = np.column_stack(
-        (
-            records["x"].astype(np.float64) * sx + ox,
-            records["y"].astype(np.float64) * sy + oy,
-            records["z"].astype(np.float64) * sz + oz,
-        )
-    )
-    intensity = np.array(records["intensity"], dtype=np.uint16, copy=True)
-    if header.point_format <= 5:
-        flags = records["flags"]
-        return_number = np.array(flags & np.uint8(0x07), dtype=np.uint8, copy=True)
-        number_of_returns = np.array(
-            (flags >> np.uint8(3)) & np.uint8(0x07), dtype=np.uint8, copy=True
-        )
-        classification = np.array(
-            records["classification"] & np.uint8(0x1F), dtype=np.uint8, copy=True
-        )
-    else:
-        return_flags = records["return_flags"]
-        return_number = np.array(return_flags & np.uint8(0x0F), dtype=np.uint8, copy=True)
-        number_of_returns = np.array(
-            (return_flags >> np.uint8(4)) & np.uint8(0x0F), dtype=np.uint8, copy=True
-        )
-        classification = np.array(records["classification"], dtype=np.uint8, copy=True)
-    extracted: dict[str, np.ndarray] = {
-        "intensity": intensity,
-        "return_number": return_number,
-        "number_of_returns": number_of_returns,
-        "classification": classification,
+    points = np.empty((count, 3), dtype=np.float64)
+    extracted = {
+        "intensity": np.empty(count, dtype=np.uint16),
+        "return_number": np.empty(count, dtype=np.uint8),
+        "number_of_returns": np.empty(count, dtype=np.uint8),
+        "classification": np.empty(count, dtype=np.uint8),
     }
     if header.point_format in _LAS_GPS_TIME_FORMATS:
-        extracted["gps_time"] = np.array(records["gps_time"], dtype=np.float64, copy=True)
+        extracted["gps_time"] = np.empty(count, dtype=np.float64)
+    records_per_chunk = _LAS_READ_CHUNK_BYTES // header.record_length
+    legacy = header.point_format <= 5
+    return_bits = 3 if legacy else 4
+    return_mask = (1 << return_bits) - 1
+    classification_mask = 0x1F if legacy and header.version_minor != 0 else 0xFF
+    for start in range(0, count, records_per_chunk):
+        stop = min(count, start + records_per_chunk)
+        raw = _read_exact(stream, (stop - start) * header.record_length)
+        records = np.frombuffer(raw, dtype=dtype)
+        for axis, (name, scale, offset) in enumerate(
+            zip(("x", "y", "z"), (sx, sy, sz), (ox, oy, oz), strict=True)
+        ):
+            coords = points[start:stop, axis]
+            np.multiply(records[name], scale, out=coords)
+            coords += offset
+        extracted["intensity"][start:stop] = records["intensity"]
+        flags = records["flags" if legacy else "return_flags"]
+        np.bitwise_and(flags, return_mask, out=extracted["return_number"][start:stop])
+        n_returns = extracted["number_of_returns"][start:stop]
+        np.right_shift(flags, return_bits, out=n_returns)
+        np.bitwise_and(n_returns, return_mask, out=n_returns)
+        np.bitwise_and(
+            records["classification"],
+            classification_mask,
+            out=extracted["classification"][start:stop],
+        )
+        if "gps_time" in extracted:
+            extracted["gps_time"][start:stop] = records["gps_time"]
     return points, extracted
 
 
@@ -338,7 +373,6 @@ class LasPointProvider:
             points, extracted = _read_las_records(
                 resource.stream,
                 header,
-                resource.manifest.size_bytes,
                 int(maximum_points),
             )
         count = points.shape[0]
@@ -402,6 +436,11 @@ class LasPointProvider:
             preserved_fields=tuple(field.quantity.name for field in attributes),
             assumptions=(
                 "Declared coordinate contract matches the LAS scaled coordinate frame.",
+            )
+            + (
+                (f"GPS time values are stored as {header.gps_time_basis}.",)
+                if "gps_time" in extracted
+                else ()
             ),
             losses=(loss,),
             stage="lidar-point-admission",

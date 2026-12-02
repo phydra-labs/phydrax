@@ -2,6 +2,8 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
+from typing import Any
+
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
@@ -137,3 +139,66 @@ def test_tempered_smc_observation_prediction_preserves_particle_axes() -> None:
         "epistemic",
         "observation",
     )
+
+
+def test_tempered_smc_handles_zero_likelihood_mass_and_refuses_no_ess_progress() -> None:
+    problem = phx.uq.PosteriorProblem(
+        phx.uq.ParameterSpace(jnp.asarray(0.0), priors=phx.uq.Normal(0.0, 1.0)),
+        lambda x: jnp.where(x > 0.0, 0.0, -jnp.inf),
+    )
+
+    def symmetric_prior(key: Any, count: int) -> Any:
+        positives = jnp.abs(jr.normal(key, (count // 2,)))
+        return jnp.concatenate((positives, -positives))
+
+    settings: dict[str, Any] = dict(
+        key=jr.key(39),
+        num_particles=32,
+        prior_position_sampler=symmetric_prior,
+        num_mcmc_steps=1,
+        num_integration_steps=1,
+        step_size=1e-8,
+    )
+    result = phx.uq.sample_tempered_smc(problem, target_ess=0.4, **settings)
+    assert float(result.log_evidence) == pytest.approx(-jnp.log(2.0))
+    assert result.num_tempering_steps == 1
+    assert bool(jnp.all(result.samples > 0.0))
+    assert float(result.effective_sample_sizes[-1]) == pytest.approx(16.0)
+
+    with pytest.raises(FloatingPointError, match="cannot increase temperature"):
+        phx.uq.sample_tempered_smc(problem, target_ess=0.8, **settings)
+
+
+@pytest.mark.parametrize("invalid", [jnp.nan, jnp.inf, -jnp.inf])
+def test_tempered_smc_refuses_invalid_likelihood_ensemble(invalid: float) -> None:
+    problem = phx.uq.PosteriorProblem(
+        phx.uq.ParameterSpace(jnp.asarray(0.0), priors=phx.uq.Normal(0.0, 1.0)),
+        lambda _: jnp.asarray(invalid),
+    )
+    with pytest.raises(FloatingPointError, match="finite likelihood mass"):
+        phx.uq.sample_tempered_smc(
+            problem,
+            key=jr.key(1),
+            num_particles=8,
+            num_mcmc_steps=1,
+            num_integration_steps=1,
+        )
+
+
+@pytest.mark.parametrize(
+    ("inverse_mass", "message"),
+    [
+        ([1.0, 0.0], "strictly positive"),
+        ([[1.0, 1.0], [0.0, 1.0]], "symmetric"),
+        ([[1.0, 2.0], [2.0, 1.0]], "positive definite"),
+    ],
+)
+def test_tempered_smc_refuses_invalid_metric(inverse_mass: Any, message: str) -> None:
+    problem = phx.uq.PosteriorProblem(
+        phx.uq.ParameterSpace(jnp.zeros(2), priors=phx.uq.Normal(0.0, 1.0)),
+        lambda value: -0.5 * jnp.vdot(value, value),
+    )
+    with pytest.raises(ValueError, match=message):
+        phx.uq.sample_tempered_smc(
+            problem, key=jr.key(1), inverse_mass_matrix=jnp.asarray(inverse_mass)
+        )

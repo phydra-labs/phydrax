@@ -35,6 +35,7 @@ from ..linalg import (
     solve as solve_linear,
     TolerancePolicy,
 )
+from ..linalg._norm import scaled_norm
 from ..nonlinear import (
     AbstractNonlinearMethod,
     implicit_root_result,
@@ -352,16 +353,7 @@ class FunctionalCollocationPlan(StrictModule):
                 "least_squares_solver must be an AbstractLeastSquaresMethod or None."
             )
         if adjoint is None:
-            resolved_adjoint = ImplicitRootDerivativePolicy(
-                tangent_linear_policy=LinearSolvePolicy(
-                    GMRES(restart=128),
-                    tolerance=TolerancePolicy(
-                        relative=linear_rtol,
-                        absolute=linear_atol,
-                        max_steps=1024,
-                    ),
-                )
-            )
+            resolved_adjoint = ImplicitRootDerivativePolicy()
         elif isinstance(adjoint, ImplicitRootDerivativePolicy):
             resolved_adjoint = adjoint
         else:
@@ -1011,15 +1003,105 @@ def _guard_unknowns_converged(
     )
 
 
+def _collocation_linear_policy(
+    plan: FunctionalCollocationPlan, /, *, symmetric: bool
+) -> LinearSolvePolicy:
+    return LinearSolvePolicy(
+        MINRES() if symmetric else GMRES(restart=128),
+        tolerance=TolerancePolicy(
+            relative=1e-11 if plan.rtol == 0.0 else min(plan.rtol * 1e-3, 1e-11),
+            absolute=1e-13 if plan.atol == 0.0 else min(plan.atol * 1e-3, 1e-13),
+            max_steps=1024,
+        ),
+        differentiation=DifferentiationPolicy("none"),
+    )
+
+
+def _collocation_tangent_solve(
+    plan: FunctionalCollocationPlan,
+    space: ArraySpace,
+    failed: Array,
+    /,
+    *,
+    symmetric: bool,
+) -> Callable[[Callable[[Array], Array], Array], Array]:
+    tangent_policy = plan.adjoint.tangent_linear_policy
+    if tangent_policy is None:
+        tangent_policy = _collocation_linear_policy(plan, symmetric=symmetric)
+    adjoint_policy = plan.adjoint.adjoint_linear_policy
+    if adjoint_policy is None:
+        adjoint_policy = tangent_policy
+
+    def linear_action(
+        policy: LinearSolvePolicy,
+    ) -> Callable[[Callable[[Array], Array], Array], Array]:
+        algorithmic = eqx.tree_at(
+            lambda selected: selected.differentiation,
+            policy,
+            DifferentiationPolicy("none"),
+        )
+
+        def solve_action(action: Callable[[Array], Array], rhs: Array) -> Array:
+            checked_rhs = eqx.error_if(
+                rhs,
+                failed,
+                "Implicit collocation derivatives require a converged primal solve.",
+            )
+            operator = FunctionLinearOperator(
+                action,
+                source=space,
+                target=space,
+                transpose_action=action if symmetric else None,
+                properties=(
+                    OperatorProperties(
+                        self_adjoint=True, evidence={"self_adjoint": "asserted"}
+                    )
+                    if symmetric
+                    else None
+                ),
+                operator_id="functional-collocation-implicit-jacobian",
+                closure_convert=False,
+            )
+            solved = solve_linear(LinearSystem(operator), checked_rhs, policy=algorithmic)
+            return eqx.error_if(
+                jnp.asarray(solved.value, dtype=space.dtype),
+                ~jnp.all(solved.diagnostics.converged)
+                | ~jnp.all(solved.diagnostics.finite),
+                "Implicit collocation derivative solve did not converge.",
+            )
+
+        return solve_action
+
+    def tangent_solve(linearized: Callable[[Array], Array], rhs: Array) -> Array:
+        return jax.lax.custom_linear_solve(
+            linearized,
+            rhs,
+            solve=linear_action(tangent_policy),
+            transpose_solve=linear_action(adjoint_policy),
+        )
+
+    return tangent_solve
+
+
 def _solve_root_collocation(
     initial_unknowns: _FunctionalUnknowns,
     packed_args: tuple[
         FunctionalDifferentialBoundaryProblem, FunctionalCollocationPlan, Any
     ],
     plan: FunctionalCollocationPlan,
+    initial_residual: Array,
     /,
 ) -> tuple[_FunctionalUnknowns, NonlinearResult | LeastSquaresResult]:
     if isinstance(plan.root_finder, AbstractNonlinearMethod):
+        tangent_policy = plan.adjoint.tangent_linear_policy
+        derivative_policy = ImplicitRootDerivativePolicy(
+            tangent_linear_policy=(
+                _collocation_linear_policy(plan, symmetric=False)
+                if tangent_policy is None
+                else tangent_policy
+            ),
+            adjoint_linear_policy=plan.adjoint.adjoint_linear_policy,
+        )
         termination = NonlinearTermination(
             absolute_residual=plan.atol,
             relative_residual=plan.rtol,
@@ -1036,7 +1118,7 @@ def _solve_root_collocation(
             initial_unknowns,
             method=plan.root_finder,
             termination=termination,
-            derivative_policy=plan.adjoint,
+            derivative_policy=derivative_policy,
             args=packed_args,
         )
         solved_unknowns = cast(_FunctionalUnknowns, nl_result.state)
@@ -1076,6 +1158,17 @@ def _solve_root_collocation(
             )
         ),
     )
+    residual_goal = plan.atol + plan.rtol * scaled_norm(initial_residual)
+    residual_norm = scaled_norm(jnp.asarray(primal_result.residual))
+    status = primal_result.status
+    status = jnp.where(
+        (status == int(OptimizationStatus.SUCCESS))
+        & (~jnp.isfinite(residual_norm) | (residual_norm > residual_goal)),
+        int(OptimizationStatus.CERTIFICATION_FAILED),
+        status,
+    )
+    primal_result = eqx.tree_at(lambda result: result.status, primal_result, status)
+    failed = status != int(OptimizationStatus.SUCCESS)
 
     def coordinate_residual(coordinates: Array) -> Array:
         return jnp.asarray(
@@ -1089,68 +1182,7 @@ def _solve_root_collocation(
             source.flatten(primal_result.parameters), dtype=coord_space.dtype
         )
 
-    linear_rtol = 1e-11 if plan.rtol == 0.0 else min(plan.rtol * 1e-3, 1e-11)
-    linear_atol = 1e-13 if plan.atol == 0.0 else min(plan.atol * 1e-3, 1e-13)
-    default_policy = LinearSolvePolicy(
-        GMRES(restart=128),
-        tolerance=TolerancePolicy(
-            relative=linear_rtol,
-            absolute=linear_atol,
-            max_steps=max(256, 4 * initial_coordinates.size),
-        ),
-        differentiation=DifferentiationPolicy("none"),
-    )
-    tangent_policy = (
-        default_policy
-        if plan.adjoint.tangent_linear_policy is None
-        else eqx.tree_at(
-            lambda policy: policy.differentiation,
-            plan.adjoint.tangent_linear_policy,
-            DifferentiationPolicy("none"),
-        )
-    )
-    adjoint_policy = (
-        tangent_policy
-        if plan.adjoint.adjoint_linear_policy is None
-        else eqx.tree_at(
-            lambda policy: policy.differentiation,
-            plan.adjoint.adjoint_linear_policy,
-            DifferentiationPolicy("none"),
-        )
-    )
-
-    def _linear_action(
-        policy: LinearSolvePolicy,
-    ) -> Callable[[Callable[[Array], Array], Array], Array]:
-        def solve_action(action: Callable[[Array], Array], rhs: Array) -> Array:
-            def typed_action(vector: Array) -> Array:
-                return jnp.asarray(action(vector), dtype=coord_space.dtype)
-
-            operator = FunctionLinearOperator(
-                typed_action,
-                source=coord_space,
-                target=coord_space,
-                operator_id="functional-collocation-root-jacobian",
-                closure_convert=False,
-            )
-            solved = solve_linear(
-                LinearSystem(operator),
-                jnp.asarray(rhs, dtype=coord_space.dtype),
-                policy=policy,
-            )
-            return jnp.asarray(solved.value, dtype=rhs.dtype)
-
-        return solve_action
-
-    def tangent_solve(
-        linearized: Callable[[Array], Array], right_hand_side: Array
-    ) -> Array:
-        return jax.lax.custom_linear_solve(
-            linearized,
-            right_hand_side,
-            solve=_linear_action(tangent_policy),
-            transpose_solve=_linear_action(adjoint_policy),
-        )
+    tangent_solve = _collocation_tangent_solve(plan, coord_space, failed, symmetric=False)
 
     solved_coordinates = custom_root(
         coordinate_residual,
@@ -1160,7 +1192,6 @@ def _solve_root_collocation(
     )
     solved_unknowns = cast(_FunctionalUnknowns, source.unflatten(solved_coordinates))
     if plan.throw:
-        failed = primal_result.status != int(OptimizationStatus.SUCCESS)
         solved_unknowns = _guard_unknowns_converged(
             solved_unknowns,
             failed,
@@ -1220,50 +1251,8 @@ def _solve_least_squares_collocation(
             source.flatten(primal_result.parameters), dtype=coord_space.dtype
         )
 
-    linear_rtol = 1e-11 if plan.rtol == 0.0 else min(plan.rtol * 1e-3, 1e-11)
-    linear_atol = 1e-13 if plan.atol == 0.0 else min(plan.atol * 1e-3, 1e-13)
-    derivative_policy = LinearSolvePolicy(
-        MINRES(),
-        tolerance=TolerancePolicy(
-            relative=linear_rtol,
-            absolute=linear_atol,
-            max_steps=max(256, 4 * initial_coordinates.size),
-        ),
-        differentiation=DifferentiationPolicy("none"),
-    )
-
-    def tangent_solve(
-        linearized: Callable[[Array], Array], right_hand_side: Array
-    ) -> Array:
-        def solve_action(action: Callable[[Array], Array], rhs: Array) -> Array:
-            def typed_action(vector: Array) -> Array:
-                return jnp.asarray(action(vector), dtype=coord_space.dtype)
-
-            operator = FunctionLinearOperator(
-                typed_action,
-                source=coord_space,
-                target=coord_space,
-                transpose_action=typed_action,
-                properties=OperatorProperties(
-                    self_adjoint=True,
-                    evidence={"self_adjoint": "asserted"},
-                ),
-                operator_id="functional-collocation-ls-hessian",
-                closure_convert=False,
-            )
-            solved = solve_linear(
-                LinearSystem(operator),
-                jnp.asarray(rhs, dtype=coord_space.dtype),
-                policy=derivative_policy,
-            )
-            return jnp.asarray(solved.value, dtype=rhs.dtype)
-
-        return jax.lax.custom_linear_solve(
-            linearized,
-            right_hand_side,
-            solve=solve_action,
-            symmetric=True,
-        )
+    failed = primal_result.status != int(OptimizationStatus.SUCCESS)
+    tangent_solve = _collocation_tangent_solve(plan, coord_space, failed, symmetric=True)
 
     solved_coordinates = custom_root(
         coordinate_stationarity,
@@ -1273,7 +1262,6 @@ def _solve_least_squares_collocation(
     )
     solved_unknowns = cast(_FunctionalUnknowns, source.unflatten(solved_coordinates))
     if plan.throw:
-        failed = primal_result.status != int(OptimizationStatus.SUCCESS)
         solved_unknowns = _guard_unknowns_converged(
             solved_unknowns,
             failed,
@@ -1356,7 +1344,7 @@ def solve_functional_differential(
     backend_result: NonlinearResult | LeastSquaresResult
     if resolved_method == "root":
         solved_unknowns, backend_result = _solve_root_collocation(
-            initial_unknowns, packed_args, plan
+            initial_unknowns, packed_args, plan, initial_residual
         )
         nonlinear_solver = type(plan.root_finder).__name__
     else:

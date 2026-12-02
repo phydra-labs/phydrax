@@ -7,6 +7,7 @@ from __future__ import annotations
 import abc
 from collections.abc import Callable, Sequence
 from math import comb, floor
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -40,7 +41,12 @@ class AbstractFeatureLibrary(StrictModule):
     """A fixed ordered dictionary over explicit state and input layouts."""
 
     state_layout: eqx.AbstractVar[StateLayout]
-    input_layout: eqx.AbstractVar[InputLayout | None]
+    if TYPE_CHECKING:
+
+        @property
+        def input_layout(self) -> InputLayout | None: ...
+    else:
+        input_layout: eqx.AbstractVar[InputLayout | None]
     feature_names: eqx.AbstractVar[tuple[str, ...]]
     library_id: eqx.AbstractVar[str]
 

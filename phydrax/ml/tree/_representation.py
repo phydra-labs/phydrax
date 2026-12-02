@@ -463,8 +463,8 @@ class TreeEnsemble(AbstractFittedModel):
     node_gain: Array = fixed_field()
     node_cover: Array = fixed_field()
     base_score: Array
-    feature_schema: FeatureSchema = eqx.field(static=True)
-    target_schema: TargetSchema = eqx.field(static=True)
+    feature_schema: FeatureSchema = eqx.field(static=True)  # ty: ignore[incompatible-mutable-override]
+    target_schema: TargetSchema = eqx.field(static=True)  # ty: ignore[incompatible-mutable-override]
     objective_transform: ObjectiveTransform = eqx.field(static=True)
     aggregation: EnsembleAggregation = eqx.field(static=True)
     case_shape: tuple[int, ...] = eqx.field(static=True)

@@ -26,6 +26,7 @@ from .._precision import (
 )
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
+from .._validation import finite_real_scalar, positive_finite_float, positive_integer
 from ..ein import contract, contract_path_shapes, get_symbol
 from ..typing import checked
 from ._contraction_provider import (
@@ -104,14 +105,11 @@ class ContractionPlannerPolicy(StrictModule):
         maximum_search_states: int = 250_000,
         maximum_planning_seconds: float = 30.0,
     ) -> None:
-        if not isinstance(maximum_search_states, Integral) or isinstance(
-            maximum_search_states, bool
-        ):
-            raise TypeError("maximum_search_states must be an integer.")
-        states = int(maximum_search_states)
-        seconds = float(maximum_planning_seconds)
-        if states < 1 or not 0.0 < seconds < float("inf"):
-            raise ValueError("Planner state and time bounds must be finite and positive.")
+        states = positive_integer(maximum_search_states, "maximum_search_states")
+        seconds = positive_finite_float(
+            finite_real_scalar(maximum_planning_seconds, "maximum_planning_seconds"),
+            "maximum_planning_seconds",
+        )
         self.maximum_search_states = states
         self.maximum_planning_seconds = seconds
         self.policy_id = canonical_fingerprint(
@@ -231,7 +229,7 @@ def _bounded_contract_path(
     optimizer: str,
     timeout: float,
     /,
-) -> tuple[tuple[tuple[int, ...], ...], int]:
+) -> tuple[tuple[int, ...], ...]:
     deadline = perf_counter() + timeout
     match optimizer:
         case "greedy":
@@ -240,12 +238,8 @@ def _bounded_contract_path(
             mode = "optimal"
         case _:
             raise ValueError("optimizer must be 'greedy' or 'optimal'.")
-    try:
-        return contract_path_shapes(equation, shapes, optimize=mode, deadline=deadline)
-    except TimeoutError:
-        raise
-    except Exception as error:
-        raise RuntimeError(f"Contraction planner failed: {error}") from error
+    path, _ = contract_path_shapes(equation, shapes, optimize=mode, deadline=deadline)
+    return path
 
 
 def _equation(structure: ContractionStructure, /) -> str:
@@ -332,8 +326,13 @@ def plan_contraction(
             "Prepared contractions support real/complex 32/64-bit storage only."
         )
     contraction_dtype, accumulation_dtype = precision_.resolve_contraction(dtype_)
-    precision_probe = jnp.empty((), dtype=accumulation_dtype)
-    output_dtype = str(precision_.output(precision_probe).dtype)
+    output_dtype = accumulation_dtype
+    if precision_.output_dtype is not None:
+        output_dtype = str(
+            jax.eval_shape(
+                precision_.output, jax.ShapeDtypeStruct((), accumulation_dtype)
+            ).dtype
+        )
     key = _plan_cache_key(
         structure, resources_, planner_, precision_, optimizer_, dtype_, path_identity
     )
@@ -364,20 +363,18 @@ def plan_contraction(
     equation = _equation(structure)
     if imported_path is not None:
         path_ = imported_path
-        planner_flops = 0
         source = "imported"
         provenance = path_identity
     elif path_planner is not None:
         from ._cutensornet import plan_cutensornet_path
 
         path_, build = plan_cutensornet_path(structure, contraction_dtype, path_planner)
-        planner_flops = 0
         source = "cutensornet"
         provenance = canonical_fingerprint(
             {"request": path_planner.planner_id, "build": build}
         )
     else:
-        path_, planner_flops = _bounded_contract_path(
+        path_ = _bounded_contract_path(
             equation,
             shapes,
             optimizer_,
@@ -389,6 +386,8 @@ def plan_contraction(
         )
         if path_ and len(path_[-1]) == 1:
             path_ = path_[:-1]
+    if len(path_) > resources_.maximum_schedule_steps:
+        raise MemoryError("Contraction path exceeds maximum_schedule_steps.")
     schedule = build_contraction_schedule(
         structure,
         path_,
@@ -397,16 +396,29 @@ def plan_contraction(
     largest = max(
         (step.output_elements for step in schedule.steps), default=output_elements
     )
-    flops = max(planner_flops, schedule.total_estimated_flops)
+    flops = schedule.total_estimated_flops
     storage_operand_bytes = operand_elements * precision_itemsize(dtype_)
     output_bytes = output_elements * precision_itemsize(output_dtype)
-    workspace_bytes = (
-        storage_operand_bytes
-        + schedule.peak_live_elements * precision_itemsize(accumulation_dtype)
-        + output_bytes
+    compute_itemsize = precision_itemsize(contraction_dtype)
+    accumulation_itemsize = precision_itemsize(accumulation_dtype)
+    live_bytes = schedule.peak_live_elements * accumulation_itemsize
+    if compute_itemsize != accumulation_itemsize:
+        # Each nonfinal result can overlap its narrower cast before the input
+        # values and the wider result retire.
+        for step in schedule.steps[:-1]:
+            live_bytes = max(
+                live_bytes,
+                step.live_elements_before * compute_itemsize
+                + step.output_elements * (accumulation_itemsize + compute_itemsize),
+            )
+    # The executor retains the original inputs and any precision-converted
+    # input tuple for the whole replay, independent of logical SSA retirement.
+    converted_operand_bytes = (
+        operand_elements * compute_itemsize if contraction_dtype != dtype_ else 0
     )
-    if len(schedule.steps) > resources_.maximum_schedule_steps:
-        raise MemoryError("Contraction path exceeds maximum_schedule_steps.")
+    workspace_bytes = (
+        storage_operand_bytes + converted_operand_bytes + live_bytes + output_bytes
+    )
     if largest > resources_.maximum_intermediate_elements:
         raise MemoryError("Contraction path exceeds maximum_intermediate_elements.")
     if workspace_bytes > resources_.maximum_workspace_bytes:

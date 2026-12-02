@@ -7,7 +7,7 @@ from __future__ import annotations
 from abc import abstractmethod
 from collections.abc import Sequence
 from math import prod
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -86,7 +86,12 @@ class AbstractControlParameterization(AbstractComponentSlot):
     slot_semantic_id: ClassVar[str] = "phydrax.control.parameterization"
 
     control_shape: tuple[int, ...] = eqx.field(static=True)
-    time_grid: eqx.AbstractVar[TimeGrid | None]
+    if TYPE_CHECKING:
+
+        @property
+        def time_grid(self) -> TimeGrid | None: ...
+    else:
+        time_grid: eqx.AbstractVar[TimeGrid | None]
     parameter_shape: tuple[int, ...] = eqx.field(static=True)
     parameterization_id: str = eqx.field(static=True)
     approximation_id: str = eqx.field(static=True)

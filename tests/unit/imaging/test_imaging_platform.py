@@ -512,6 +512,7 @@ def _build_nifti1_bytes(
     scl_slope: float = 1.0,
     scl_inter: float = 0.0,
     xyzt_units: int = 2,
+    time_offset: float = 0.0,
     qform_code: int = 0,
     sform_code: int = 1,
     quatern: tuple[float, float, float, float, float, float] = (
@@ -533,6 +534,7 @@ def _build_nifti1_bytes(
     struct.pack_into(endian + "8f", header, 76, *pixdim)
     struct.pack_into(endian + "3f", header, 108, float(vox_offset), scl_slope, scl_inter)
     header[123] = xyzt_units
+    struct.pack_into(endian + "f", header, 136, time_offset)
     struct.pack_into(endian + "2h", header, 252, qform_code, sform_code)
     struct.pack_into(endian + "6f", header, 256, *quatern)
     smat = (
@@ -633,6 +635,8 @@ def _build_mgh_bytes(
 def test_real_nifti_roundtrip_preserves_values_affine_and_rights(tmp_path: Path) -> None:
     source = tmp_path / "source.nii.gz"
     values = np.arange(8.0, dtype=np.float64).reshape((2, 2, 2))
+    values[0, 0, 0] = np.nan
+    mask = np.isfinite(values)
     matrix = np.asarray(
         (
             (2.0, 0.0, 0.0, 10.0),
@@ -665,12 +669,15 @@ def test_real_nifti_roundtrip_preserves_values_affine_and_rights(tmp_path: Path)
         asset_id="nifti",
         modality="synthetic-mri",
         reference_frame="patient",
+        valid_mask=mask,
     )
     assert asset.references == (reference,)
     assert asset.metadata is not None
     assert asset.metadata["provider"] == "native-nifti"
     export = provider.write(asset, tmp_path / "restored.nii.gz", allow_semantic_loss=True)
-    assert {"references", "derivation", "deidentification"} <= set(export.lost_semantics)
+    assert {"references", "derivation", "deidentification", "valid_mask"} <= set(
+        export.lost_semantics
+    )
     reloaded = provider.read(
         export.path,
         layout,
@@ -680,8 +687,10 @@ def test_real_nifti_roundtrip_preserves_values_affine_and_rights(tmp_path: Path)
         asset_id="nifti-reloaded",
         modality="synthetic-mri",
         reference_frame="patient",
+        valid_mask=mask,
     )
     np.testing.assert_array_equal(reloaded.values, values)
+    np.testing.assert_array_equal(reloaded.valid_mask, mask)
     np.testing.assert_allclose(reloaded.spatial_affine.matrix, matrix)
 
 
@@ -690,8 +699,9 @@ def test_real_timed_nifti_roundtrip_preserves_temporal_axis(tmp_path: Path) -> N
     values = np.arange(24.0, dtype=np.float64).reshape((2, 2, 2, 3))
     raw = _build_nifti1_bytes(
         values,
-        pixdim=(1.0, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0),
+        pixdim=(1.0, 1.0, 1.0, 1.0, 0.1, 1.0, 1.0, 1.0),
         xyzt_units=2 | 8,
+        time_offset=0.25,
         qform_code=1,
         sform_code=1,
         sform=np.eye(4, dtype=np.float64),
@@ -699,7 +709,7 @@ def test_real_timed_nifti_roundtrip_preserves_temporal_axis(tmp_path: Path) -> N
     source.write_bytes(gzip.compress(raw, mtime=0))
     reference = _file_manifest(source, "timed-nifti")
     time_axis = phx.measurement.SampleTimeAxis(
-        "dynamic-series", np.asarray((0.0, 0.5, 1.0)), phx.units.SECOND
+        "dynamic-series", np.asarray((0.25, 0.35, 0.45)), phx.units.SECOND
     )
     provider = phx.imaging.NiftiImageProvider()
     spec = phx.imaging.ImageFieldSpec.named(
@@ -731,6 +741,20 @@ def test_real_timed_nifti_roundtrip_preserves_temporal_axis(tmp_path: Path) -> N
         time_axis=time_axis,
     )
     np.testing.assert_array_equal(reloaded.values, values)
+    with pytest.raises(ValueError, match="time offset"):
+        provider.read(
+            export.path,
+            spec,
+            _deid(),
+            _file_manifest(export.path, "timed-reloaded"),
+            _derivation(),
+            asset_id="wrong-start",
+            modality="dynamic-mri",
+            reference_frame="patient",
+            time_axis=phx.measurement.SampleTimeAxis(
+                "wrong-start", np.asarray((0.0, 0.1, 0.2)), phx.units.SECOND
+            ),
+        )
 
 
 def test_nifti_big_endian_nifti2_vox_offset_scaling_qfac_and_shear(
@@ -881,6 +905,88 @@ def test_nifti_big_endian_nifti2_vox_offset_scaling_qfac_and_shear(
         reference_frame="patient",
     )
     np.testing.assert_allclose(shear_reloaded.spatial_affine.matrix, sheared, atol=1e-6)
+
+
+@pytest.mark.parametrize("has_qform", (True, False))
+def test_nifti_geometry_without_sform(tmp_path: Path, has_qform: bool) -> None:
+    values = np.arange(24.0).reshape((2, 3, 4))
+    source = tmp_path / "geometry.nii"
+    axis_component = 1.0 / np.sqrt(3.0)
+    source.write_bytes(
+        _build_nifti1_bytes(
+            values,
+            pixdim=(1.0, 2.0, 3.0, 4.0, 1.0, 1.0, 1.0, 1.0),
+            qform_code=int(has_qform),
+            sform_code=0,
+            quatern=(axis_component, axis_component, axis_component, 0.0, 0.0, 0.0),
+        )
+    )
+    asset = phx.imaging.NiftiImageProvider().read(
+        source,
+        phx.imaging.ImageFieldSpec.named(
+            "signal", phx.units.ONE, phx.measurement.ValueKind.REAL_SCALAR
+        ),
+        _deid(),
+        _file_manifest(source, "geometry"),
+        _derivation(),
+        asset_id="geometry",
+        modality="synthetic-mri",
+        reference_frame="patient",
+    )
+    if has_qform:
+        spacing = np.diag((2.0, 3.0, 4.0))
+        rotation = asset.spatial_affine.matrix[:3, :3] @ np.linalg.inv(spacing)
+        np.testing.assert_allclose(rotation, np.full((3, 3), 2.0 / 3.0) - np.eye(3))
+        np.testing.assert_allclose(rotation.T @ rotation, np.eye(3), atol=1e-12)
+    else:
+        np.testing.assert_allclose(
+            asset.spatial_affine.matrix,
+            (
+                (-2.0, 0.0, 0.0, 1.0),
+                (0.0, 3.0, 0.0, -3.0),
+                (0.0, 0.0, 4.0, -6.0),
+                (0.0, 0.0, 0.0, 1.0),
+            ),
+        )
+
+
+@pytest.mark.parametrize("compressed", (False, True))
+def test_nifti_decoded_limit_bounds_scaled_values(
+    tmp_path: Path, compressed: bool
+) -> None:
+    values = np.arange(64 * 2 * 2, dtype=np.int16).reshape((64, 2, 2))
+    raw = _build_nifti1_bytes(values, datatype=4, bitpix=16, scl_slope=0.5)
+    source = tmp_path / ("scale.nii.gz" if compressed else "scale.nii")
+    source.write_bytes(gzip.compress(raw, mtime=0) if compressed else raw)
+    provider = phx.imaging.NiftiImageProvider()
+    spec = phx.imaging.ImageFieldSpec.named(
+        "signal", phx.units.ONE, phx.measurement.ValueKind.REAL_SCALAR
+    )
+    reference = _file_manifest(source, "scale")
+    with pytest.raises(MemoryError, match="maximum_decoded_bytes"):
+        provider.read(
+            source,
+            spec,
+            _deid(),
+            reference,
+            _derivation(),
+            asset_id="scale",
+            modality="synthetic-mri",
+            reference_frame="patient",
+            maximum_decoded_bytes=len(raw),
+        )
+    asset = provider.read(
+        source,
+        spec,
+        _deid(),
+        reference,
+        _derivation(),
+        asset_id="scale",
+        modality="synthetic-mri",
+        reference_frame="patient",
+        maximum_decoded_bytes=values.size * np.dtype(np.float64).itemsize,
+    )
+    np.testing.assert_array_equal(asset.values, values * 0.5)
 
 
 def test_freesurfer_mgh_and_mgz_admission_with_ras_and_tr(tmp_path: Path) -> None:

@@ -5,6 +5,7 @@
 
 import importlib.metadata
 import json
+from dataclasses import replace
 from typing import Any, Literal
 
 import equinox as eqx
@@ -19,6 +20,7 @@ from phydrax.privacy._provider import (
     _add_gaussian_noise,
     _clipped_grad,
     _poisson_batches,
+    _prepare_private_gradient,
 )
 
 
@@ -258,6 +260,19 @@ def test_native_clipped_grad_zeros_padding_and_nan_gradients() -> None:
     np.testing.assert_array_equal(np.asarray(all_padded["b"]), 0.0)
 
 
+@pytest.mark.parametrize("microbatch_size", [None, 1], ids=["vectorized", "scan"])
+def test_jitted_private_gradient_preserves_direction_at_float32_limit(
+    microbatch_size: int | None,
+) -> None:
+    def loss(weight: jax.Array, example: jax.Array) -> jax.Array:
+        return jnp.sum(weight * example[0])
+
+    clipped = _clipped_grad(loss, l2_clip_norm=1.0, microbatch_size=microbatch_size)
+    data = jnp.asarray([[3.0e38, -3.0e38]], dtype=jnp.float32)
+    actual = jax.jit(clipped)(jnp.zeros(2, dtype=jnp.float32), data)
+    np.testing.assert_allclose(actual, np.array([1.0, -1.0]) / np.sqrt(2.0), rtol=2e-7)
+
+
 def test_native_clipped_grad_microbatch_equivalence_and_prng_splitting() -> None:
     def stochastic_loss(
         params: dict[str, jax.Array],
@@ -313,6 +328,25 @@ def test_native_clipped_grad_microbatch_equivalence_and_prng_splitting() -> None
             )
 
 
+def test_private_preparation_refuses_legacy_noise_key() -> None:
+    with pytest.raises(TypeError, match="typed PRNG key"):
+        _prepare_private_gradient(
+            _privacy(), noise_key=jr.key_data(jr.key(1)), sampler_seed=1
+        )
+
+
+def test_private_preparation_refuses_unrepresentable_aggregate(
+    dp_accounting_runtime: None,
+) -> None:
+    training = _privacy(1)
+    mechanism = replace(training.mechanism, clipping_norm=1.0e38, normalize_by=10.0)
+    prepared = _prepare_private_gradient(
+        replace(training, mechanism=mechanism), noise_key=jr.key(1), sampler_seed=2
+    )
+    with pytest.raises(ValueError, match="sum exceeds"):
+        prepared.batch_iterator(8)
+
+
 def test_native_gaussian_privatizer_is_stateless_and_typed() -> None:
     gradient = {
         "w": jnp.asarray([1.0, -2.0, 0.5], dtype=jnp.float32),
@@ -346,7 +380,9 @@ def test_native_poisson_sampler_is_deterministic_across_checkpoint_resume() -> N
         )
     )
     assert len(full) == 10
+    oracle = np.random.default_rng(12345)
     for batch in full:
+        np.testing.assert_array_equal(batch, np.flatnonzero(oracle.random(32) < 0.35))
         assert batch.ndim == 1
         assert np.all(batch >= 0) and np.all(batch < 32)
         assert np.unique(batch).size == batch.size

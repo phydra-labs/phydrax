@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import abc
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -709,7 +709,12 @@ class AbstractExternalAtomisticProvider(StrictModule, NonTrainableState):
     host ``provider_id`` (the label or the decoded digest).
     """
 
-    provider_identity: eqx.AbstractVar[IdentityWords | None]
+    if TYPE_CHECKING:
+
+        @property
+        def provider_identity(self) -> IdentityWords | None: ...
+    else:
+        provider_identity: eqx.AbstractVar[IdentityWords | None]
     provider_label: eqx.AbstractVar[str | None]
     conservative: eqx.AbstractVar[bool]
     differentiable: eqx.AbstractVar[bool]

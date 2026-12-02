@@ -23,6 +23,7 @@ from phydrax._holomorphic_linear import (
     HolomorphicLinearFrameCertificate,
 )
 from phydrax._model import AbstractArrayModel
+from phydrax._model._array import ModelInputSize
 from phydrax._numerics._least_squares import (
     normalize_least_squares_design,
     solve_weighted_least_squares,
@@ -97,7 +98,7 @@ class _CountingArrayModel(AbstractArrayModel):
 
     inner: AbstractArrayModel
     counter: _InvocationCounter = eqx.field(static=True)
-    in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    in_size: ModelInputSize = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
 
     def __init__(

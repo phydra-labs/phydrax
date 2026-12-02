@@ -166,3 +166,23 @@ def test_blackjax_kernel_custom_info_adapter_and_position_extractor() -> None:
     assert int(evidence.num_integration_steps) == 2
     assert jnp.allclose(evidence.energy, -evidence.log_density)
     assert kernel.position(next_state).shape == (2,)
+
+
+def test_blackjax_keyed_kernel_preserves_invalid_transition_evidence() -> None:
+    blackjax = pytest.importorskip("blackjax")
+    kernel = phx.uq.BlackJAXKernel(blackjax.mclmc, step_size=0.2, L=1.0)
+
+    def log_density(position: jax.Array) -> jax.Array:
+        return jnp.where(
+            jnp.linalg.norm(position) < 1e-8, -jnp.vdot(position, position), jnp.nan
+        )
+
+    position = jnp.zeros(2)
+    with pytest.raises(ValueError, match="requires a PRNG key"):
+        kernel.init(position, log_density)
+    state = kernel.init(position, log_density, key=jr.key(4))
+    next_state, evidence = kernel.step(jr.key(5), state, log_density)
+
+    assert jnp.array_equal(kernel.position(next_state), position)
+    assert bool(evidence.divergent)
+    assert jnp.isfinite(evidence.log_density)

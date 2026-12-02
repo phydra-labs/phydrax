@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -68,7 +69,12 @@ def _apply_matrix(
 class AbstractGaugeRepresentation(StrictModule, NonTrainableState):
     """Finite matrix representation acting on one declared payload color axis."""
 
-    group: eqx.AbstractVar[AbstractLieGroup]
+    if TYPE_CHECKING:
+
+        @property
+        def group(self) -> AbstractLieGroup: ...
+    else:
+        group: eqx.AbstractVar[AbstractLieGroup]
     dimension: eqx.AbstractVar[int]
     color_axis: eqx.AbstractVar[int]
     representation_id: eqx.AbstractVar[str]

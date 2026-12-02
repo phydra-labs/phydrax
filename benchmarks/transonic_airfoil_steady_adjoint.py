@@ -16,7 +16,10 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from _runtime import (
+from jax import Array
+
+import phydrax as phx
+from benchmarks._runtime import (
     capture_environment,
     compiler_evidence,
     logical_array_bytes,
@@ -24,9 +27,6 @@ from _runtime import (
     measure_repeated,
     measure_synchronized,
 )
-from jax import Array
-
-import phydrax as phx
 from phydrax.applications.compressible_flow import (
     AirfoilOGridPlan,
     AirfoilSectionPlan,

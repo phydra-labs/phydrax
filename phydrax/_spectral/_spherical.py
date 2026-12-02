@@ -4,18 +4,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from math import prod
-from typing import Any, Literal, TypeAlias
+from typing import Literal, NamedTuple, TypeAlias
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.core import ShapedArray
-from jax.extend import core as jax_core
-from jax.interpreters import ad, batching, mlir
-from jax.typing import ArrayLike, DTypeLike
+from jax.typing import ArrayLike
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._model import register_artifact_value
@@ -26,11 +22,13 @@ from ._spherical_kernels import (
     f_shape,
     flm_shape,
     generate_spherical_precomputes,
+    MAX_RECURSIVE_SPIN,
     ntheta,
     phis_equiang,
     precomputed_spherical_forward,
     precomputed_spherical_inverse,
     quad_weights,
+    recursive_precompute_bytes,
     recursive_spherical_forward,
     recursive_spherical_inverse,
     SphericalSampling,
@@ -95,156 +93,16 @@ def _validate_precompute_limit(
     return value
 
 
-def _recursive_transform_impl(
-    values: Array,
-    precomputes: Sequence[Array],
-    *,
-    bandlimit: int,
-    spin: int,
-    sampling: SphericalSampling,
-    reality: bool,
-    inverse: bool,
-) -> Array:
-    if inverse:
-        return recursive_spherical_inverse(
-            values,
-            bandlimit,
-            spin,
-            sampling,
-            reality,
-            precomputes,
-        )
-    return recursive_spherical_forward(
-        values,
-        bandlimit,
-        spin,
-        sampling,
-        reality,
-        precomputes,
-    )
-
-
-def _recursive_linear_impl(
-    values: Array,
-    *precomputes: Array,
-    transpose: bool,
-    source_shape: tuple[int, ...],
-    source_dtype: DTypeLike,
-    **configuration: Any,
-) -> Array:
-    def apply(field: Array) -> Array:
-        return _recursive_transform_impl(field, precomputes, **configuration)
-
-    if transpose:
-        # Retain the backend's real-linear adjoint, including its FFT scaling
-        # and real-field order convention. Never assume inverse == adjoint.
-        _, pullback = jax.vjp(apply, jnp.zeros(source_shape, dtype=source_dtype))
-
-        def action(field: Array) -> Array:
-            return pullback(field)[0]
-
-    else:
-        action = apply
-    fields = values.reshape((-1, *values.shape[-2:]))
-    result = jax.vmap(action)(fields)
-    return result.reshape((*values.shape[:-2], *result.shape[-2:]))
-
-
-def _recursive_linear_abstract(
-    *operands: ShapedArray, **configuration: Any
-) -> ShapedArray:
-    shapes = tuple(jax.ShapeDtypeStruct(value.shape, value.dtype) for value in operands)
-    result = jax.eval_shape(
-        lambda *values: _recursive_linear_impl(*values, **configuration), *shapes
-    )
-    return ShapedArray(result.shape, result.dtype)
-
-
-_recursive_linear_p = jax_core.Primitive("phydrax_recursive_spherical_linear")
-_recursive_linear_p.def_impl(_recursive_linear_impl)
-_recursive_linear_p.def_abstract_eval(_recursive_linear_abstract)
-mlir.register_lowering(
-    _recursive_linear_p,
-    mlir.lower_fun(_recursive_linear_impl, multiple_results=False),
-)
-
-
-def _recursive_linear_jvp(
-    primals: Sequence[Array],
-    tangents: Sequence[Array | ad.Zero],
-    **configuration: Any,
-) -> tuple[Array, Array | ad.Zero]:
-    values_tangent, *table_tangents = tangents
-    if any(not isinstance(tangent, ad.Zero) for tangent in table_tangents):
-        raise ValueError(
-            "Recursive spherical precomputes are fixed preparation state; "
-            "differentiate sampled values or harmonic coefficients, not the tables."
-        )
-    output = _recursive_linear_p.bind(*primals, **configuration)
-    tangent = (
-        ad.Zero(jax.typeof(output))
-        if isinstance(values_tangent, ad.Zero)
-        else _recursive_linear_p.bind(values_tangent, *primals[1:], **configuration)
-    )
-    return output, tangent
-
-
-def _recursive_linear_transpose(
-    cotangent: Array | ad.Zero,
-    values: ad.UndefinedPrimal,
-    *precomputes: Array | ad.UndefinedPrimal,
-    **configuration: Any,
-) -> tuple[Array | ad.Zero | None, ...]:
-    if any(ad.is_undefined_primal(table) for table in precomputes):
-        raise ValueError("Recursive spherical precomputes are fixed preparation state.")
-    if isinstance(cotangent, ad.Zero):
-        result = ad.Zero(values.aval)
-    else:
-        configuration = {**configuration, "transpose": not configuration["transpose"]}
-        result = _recursive_linear_p.bind(cotangent, *precomputes, **configuration)
-    return (result, *(None for _ in precomputes))
-
-
-def _recursive_linear_batch(
-    operands: Sequence[Array], axes: Sequence[int | None], **configuration: Any
-) -> tuple[Array, int | None]:
-    value_axis, *table_axes = axes
-    if any(axis is not None for axis in table_axes):
-        raise ValueError(
-            "Batch sampled fields, not recursive spherical preparation tables."
-        )
-    if value_axis is None:
-        return _recursive_linear_p.bind(*operands, **configuration), None
-    values = jnp.moveaxis(operands[0], value_axis, 0)
-    return _recursive_linear_p.bind(values, *operands[1:], **configuration), 0
-
-
-ad.primitive_jvps[_recursive_linear_p] = _recursive_linear_jvp
-ad.primitive_transposes[_recursive_linear_p] = _recursive_linear_transpose
-batching.primitive_batchers[_recursive_linear_p] = _recursive_linear_batch
-
-
-def _fixed_recursive_transform(
-    values: Array, precomputes: tuple[Array, ...], **configuration: Any
-) -> Array:
-    """Apply a fixed linear transform with paired native forward/adjoint rules.
-
-    Both orientations remain linear primitives under higher AD, so neither a
-    custom_vjp primal nor its native pullback is differentiated a second time.
-    """
-    return _recursive_linear_p.bind(
-        values,
-        *precomputes,
-        transpose=False,
-        source_shape=values.shape,
-        source_dtype=values.dtype,
-        **configuration,
-    )
+class _PriceMcEwenInteriorTables(NamedTuple):
+    log_seeds: Array
+    signs: Array
+    ladder: Array
+    previous_ladder: Array
 
 
 class _RecursiveSphericalExecution(StrictModule, NonTrainableState):
-    forward_precomputes: tuple[Array, ...]
-    inverse_precomputes: tuple[Array, ...]
+    forward_tables: _PriceMcEwenInteriorTables
+    inverse_tables: _PriceMcEwenInteriorTables
 
     def __init__(
         self,
@@ -254,7 +112,7 @@ class _RecursiveSphericalExecution(StrictModule, NonTrainableState):
         sampling: SphericalSampling,
         max_precompute_bytes: int,
     ) -> None:
-        estimate = 256 * bandlimit**2
+        estimate = recursive_precompute_bytes(bandlimit, sampling)
         limit = _validate_precompute_limit(
             max_precompute_bytes,
             estimate=estimate,
@@ -277,8 +135,8 @@ class _RecursiveSphericalExecution(StrictModule, NonTrainableState):
             raise ValueError(
                 f"Spherical recursive preparation exceeds max_precompute_bytes; actual size is {actual} bytes."
             )
-        self.forward_precomputes = forward
-        self.inverse_precomputes = inverse
+        self.forward_tables = _PriceMcEwenInteriorTables(*forward)
+        self.inverse_tables = _PriceMcEwenInteriorTables(*inverse)
 
     def forward(
         self,
@@ -290,14 +148,8 @@ class _RecursiveSphericalExecution(StrictModule, NonTrainableState):
         sampling: SphericalSampling,
         reality: bool,
     ) -> Array:
-        return _fixed_recursive_transform(
-            values,
-            self.forward_precomputes,
-            bandlimit=bandlimit,
-            spin=spin,
-            sampling=sampling,
-            reality=reality,
-            inverse=False,
+        return recursive_spherical_forward(
+            values, bandlimit, spin, sampling, reality, self.forward_tables
         )
 
     def inverse(
@@ -310,14 +162,8 @@ class _RecursiveSphericalExecution(StrictModule, NonTrainableState):
         sampling: SphericalSampling,
         reality: bool,
     ) -> Array:
-        return _fixed_recursive_transform(
-            coefficients,
-            self.inverse_precomputes,
-            bandlimit=bandlimit,
-            spin=spin,
-            sampling=sampling,
-            reality=reality,
-            inverse=True,
+        return recursive_spherical_inverse(
+            coefficients, bandlimit, spin, sampling, reality, self.inverse_tables
         )
 
 
@@ -457,20 +303,11 @@ class SphericalHarmonicPlan(StrictModule, NonTrainableState):
         if selected_reality and selected_spin != 0:
             raise ValueError("reality acceleration is valid only for spin-zero fields.")
         execution_value = parse(selected_execution, SphericalExecution, "execution")
-        theta = np.asarray(thetas(selected_bandlimit, sampling_value), dtype=np.float64)
-        phi = np.asarray(
-            phis_equiang(selected_bandlimit, sampling_value), dtype=np.float64
-        )
-        pixel_weights = np.asarray(
-            quad_weights(
-                selected_bandlimit,
-                sampling_value,
-                spin=0,
-            ),
-            dtype=np.float64,
-        )
-        phi_weight = 2.0 * np.pi / phi.size
-        theta_weights = pixel_weights / phi_weight
+        if execution_value == "recursive" and abs(selected_spin) > MAX_RECURSIVE_SPIN:
+            raise ValueError(
+                f"recursive spherical execution requires abs(spin) <= {MAX_RECURSIVE_SPIN}; "
+                "use precomputed execution."
+            )
         if execution_value == "recursive":
             transform: _RecursiveSphericalExecution | _PrecomputedSphericalExecution
             transform = _RecursiveSphericalExecution(
@@ -487,6 +324,11 @@ class SphericalHarmonicPlan(StrictModule, NonTrainableState):
                 reality=selected_reality,
                 max_precompute_bytes=max_precompute_bytes,
             )
+        theta = thetas(selected_bandlimit, sampling_value)
+        phi = phis_equiang(selected_bandlimit, sampling_value)
+        pixel_weights = quad_weights(selected_bandlimit, sampling_value)
+        phi_weight = 2.0 * np.pi / phi.size
+        theta_weights = pixel_weights / phi_weight
         self.theta = jnp.asarray(theta)
         self.phi = jnp.asarray(phi)
         self.theta_quadrature_weights = jnp.asarray(theta_weights)
@@ -551,8 +393,11 @@ class SphericalHarmonicPlan(StrictModule, NonTrainableState):
         )
 
     def _inverse_field(self, coefficients: Array, /) -> Array:
+        degrees = jnp.arange(self.bandlimit)[:, None]
+        orders = jnp.arange(1 - self.bandlimit, self.bandlimit)
+        valid = (jnp.abs(orders) <= degrees) & (degrees >= abs(self.spin))
         return self.transform.inverse(
-            coefficients,
+            jnp.where(valid, coefficients, 0),
             bandlimit=self.bandlimit,
             spin=self.spin,
             sampling=self.sampling,
@@ -585,7 +430,7 @@ class SphericalHarmonicPlan(StrictModule, NonTrainableState):
         return jnp.moveaxis(result, -3, -1)
 
     def synthesis(self, coefficients: ArrayLike, /) -> Array:
-        """Transform scalar or channel-last ``(ell, m)`` arrays to sampled fields."""
+        """Transform modes to sampled fields; padded coefficients are ignored."""
         array = jnp.asarray(coefficients)
         scalar = tuple(array.shape[-2:]) == self.coefficient_shape
         if scalar:
@@ -610,7 +455,12 @@ class SphericalHarmonicPlan(StrictModule, NonTrainableState):
 
 
 register_artifact_value(
-    "phydrax.spectral.internal:RecursiveSphericalExecution",
+    "phydrax.spectral.internal:PriceMcEwenInteriorTables",
+    _PriceMcEwenInteriorTables,
+)
+# S2FFT artifacts carry a different set of recurrence tables.
+register_artifact_value(
+    "phydrax.spectral.internal:PriceMcEwenSphericalExecution",
     _RecursiveSphericalExecution,
 )
 register_artifact_value(

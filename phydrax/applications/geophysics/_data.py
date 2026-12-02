@@ -19,12 +19,14 @@ import numpy as np
 
 from ..._array_archive import array_collection_digest
 from ..._external_resource import (
+    OpenedResource,
     read_bounded_resource,
     ResourceLimits,
     ResourceReadError,
 )
 from ..._fingerprint import canonical_fingerprint
 from ...interchange import AdapterError, AdapterLoss, AdapterReport, AdapterStatus
+from ...interchange._netcdf_core import open_netcdf_resource
 from ...units import (
     conversion_factor,
     DEGREE,
@@ -1455,6 +1457,7 @@ def read_cf(
                         "policy",
                         "Zarr directory links or excessive depth are prohibited.",
                     )
+                subdirs.sort()
                 for filename in sorted(files):
                     member = Path(directory) / filename
                     resource = read_bounded_resource(
@@ -1470,7 +1473,11 @@ def read_cf(
                     destination.write_bytes(resource.data)
                     manifests.append(asdict(resource.manifest))
             dataset = xr.open_zarr(
-                snapshot, decode_cf=False, chunks=None, consolidated=None
+                snapshot,
+                decode_cf=False,
+                chunks=None,
+                consolidated=None,
+                create_default_indexes=False,
             )
         else:
             resource = read_bounded_resource(relative, trusted_root=root, limits=limits)
@@ -1483,6 +1490,7 @@ def read_cf(
                     snapshot,
                     engine="cfgrib",
                     decode_cf=False,
+                    create_default_indexes=False,
                     chunks=None,
                     backend_kwargs={
                         "indexpath": "",
@@ -1500,8 +1508,26 @@ def read_cf(
                 if selected_engine not in {"scipy", "h5netcdf"}:
                     raise ValueError("NetCDF engine must be scipy or h5netcdf.")
                 _require(selected_engine)
+                with (
+                    snapshot.open("rb") as stream,
+                    open_netcdf_resource(
+                        OpenedResource(stream, resource.manifest),
+                        max_elements=max(1, limits.max_bytes // 9),
+                        max_data_bytes=limits.max_bytes,
+                        max_attributes=limits.max_attributes,
+                    ) as admitted,
+                ):
+                    expected = "netcdf3" if selected_engine == "scipy" else "netcdf4"
+                    if admitted.flavor != expected:
+                        raise ValueError(
+                            f"NetCDF engine {selected_engine!r} requires {expected} input."
+                        )
                 dataset = xr.open_dataset(
-                    snapshot, engine=selected_engine, decode_cf=False, chunks=None
+                    snapshot,
+                    engine=selected_engine,
+                    decode_cf=False,
+                    chunks=None,
+                    create_default_indexes=False,
                 )
         with dataset:
             if format == "grib":

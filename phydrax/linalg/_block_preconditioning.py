@@ -372,7 +372,7 @@ class BlockFactorizationPreconditioner(AbstractPreconditioner):
     schur_operator_id: str = eqx.field(static=True)
     schur_input_ids: tuple[str, str, str, str] = eqx.field(static=True)
     form: BlockFactorizationForm = eqx.field(static=True)
-    space: BlockSpace = fixed_field()
+    space: BlockSpace = fixed_field()  # ty: ignore[incompatible-mutable-override]
     __hash__ = object.__hash__
 
     @checked

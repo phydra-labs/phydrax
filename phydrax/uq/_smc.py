@@ -1,6 +1,9 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# Portions adapted and modified from BlackJAX 1.7.1, Apache License 2.0.
+# Copyright 2020- The Blackjax Authors.
+#
 
 from __future__ import annotations
 
@@ -23,6 +26,8 @@ from .._fingerprint import array_tree_fingerprint
 from .._frozendict import frozendict
 from .._sampling._hamiltonian_primitives import (
     build_hmc_kernel,
+    EuclideanMetric,
+    gaussian_euclidean_metric,
     hmc_init,
     HMCInfo,
 )
@@ -62,6 +67,7 @@ class SMCInfo(NamedTuple):
 
     ancestors: Array
     log_likelihood_increment: Array
+    valid_weights: Array
     update_info: HMCInfo
 
 
@@ -151,10 +157,10 @@ def _dichotomy_solver(
         return root_a
 
     return jax.lax.cond(
-        f_max > 0.0,
+        f_max >= 0.0,
         lambda _: max_delta,
         lambda _: jax.lax.cond(
-            f_min > 0.0,
+            (f_min > 0.0) & ~jnp.isnan(f_max),
             solve_interior,
             lambda _: jnp.asarray(jnp.nan, dtype=dtype),
             operand=None,
@@ -189,7 +195,7 @@ def _build_adaptive_tempered_smc_kernel(
     target_ess: float,
     num_mcmc_steps: int,
     step_size: Array,
-    inverse_mass_matrix: Array,
+    metric: EuclideanMetric,
     num_integration_steps: int,
     batch_size: int,
 ) -> Callable[[PRNGKey, TemperedSMCState], tuple[TemperedSMCState, SMCInfo]]:
@@ -204,25 +210,9 @@ def _build_adaptive_tempered_smc_kernel(
         state: TemperedSMCState,
     ) -> tuple[TemperedSMCState, SMCInfo]:
         dtype = state.tempering_param.dtype
-        zero = jnp.asarray(0.0, dtype=dtype)
         one = jnp.asarray(1.0, dtype=dtype)
         max_delta = one - state.tempering_param
-
-        current_loglik = batched_loglikelihood(state.particles)
-        num_particles = current_loglik.shape[0]
-        target_log_ess = jnp.log(
-            jnp.asarray(num_particles * target_ess_fraction, dtype=dtype)
-        )
-
-        def ess_gap(delta_candidate: Array) -> Array:
-            log_w = jnp.nan_to_num(delta_candidate * current_loglik)
-            return _log_ess(log_w) - target_log_ess
-
-        delta = jnp.clip(
-            _dichotomy_solver(ess_gap, zero, max_delta),
-            zero,
-            max_delta,
-        )
+        num_particles = state.weights.shape[0]
 
         updating_key, resampling_key = jr.split(step_key, 2)
         ancestors = _resample_weights(resampling_key, state.weights, resampling_method)
@@ -232,8 +222,11 @@ def _build_adaptive_tempered_smc_kernel(
         )
 
         def tempered_logposterior(position: PyTree[Any]) -> Array:
-            return logprior_fn(position) + state.tempering_param * loglikelihood_fn(
-                position
+            logprior = logprior_fn(position)
+            return jax.lax.cond(
+                state.tempering_param == 0.0,
+                lambda: logprior,
+                lambda: logprior + state.tempering_param * loglikelihood_fn(position),
             )
 
         def rejuvenate_one(
@@ -248,7 +241,7 @@ def _build_adaptive_tempered_smc_kernel(
                     carry,
                     tempered_logposterior,
                     step_size,
-                    inverse_mass_matrix,
+                    metric,
                     integration_steps,
                 )
 
@@ -260,10 +253,34 @@ def _build_adaptive_tempered_smc_kernel(
             rejuvenate_one, batch_size
         )(particle_keys, resampled_particles)
 
-        next_log_weights = delta * batched_loglikelihood(rejuvenated_particles)
+        loglik = batched_loglikelihood(rejuvenated_particles)
+        max_loglik = jnp.max(loglik)
+        valid_weights = jnp.isfinite(max_loglik)
+        # Fit the ESS schedule on the same unweighted ensemble we will reweight.
+        # Center first to keep the ESS and normalized weights shift invariant.
+        centered_loglik = loglik - max_loglik
+        target_log_ess = jnp.log(
+            jnp.asarray(num_particles * target_ess_fraction, dtype=dtype)
+        )
+
+        def incremental_log_weights(delta_candidate: Array) -> Array:
+            return jnp.where(
+                delta_candidate == 0.0, 0.0, delta_candidate * centered_loglik
+            )
+
+        def ess_gap(delta_candidate: Array) -> Array:
+            return (
+                _log_ess(incremental_log_weights(delta_candidate)).astype(dtype)
+                - target_log_ess
+            )
+
+        delta = _dichotomy_solver(ess_gap, jnp.zeros_like(max_delta), max_delta)
+        next_log_weights = incremental_log_weights(delta)
         logsum_weights = logsumexp(next_log_weights)
-        log_evidence_increment = logsum_weights - jnp.log(
-            jnp.asarray(num_particles, dtype=logsum_weights.dtype)
+        log_evidence_increment = (
+            delta * max_loglik
+            + logsum_weights
+            - jnp.log(jnp.asarray(num_particles, dtype=logsum_weights.dtype))
         )
         next_weights = jnp.exp(next_log_weights - logsum_weights)
         next_state = TemperedSMCState(
@@ -274,6 +291,7 @@ def _build_adaptive_tempered_smc_kernel(
         return next_state, SMCInfo(
             ancestors=ancestors,
             log_likelihood_increment=log_evidence_increment,
+            valid_weights=valid_weights & jnp.isfinite(log_evidence_increment),
             update_info=update_info,
         )
 
@@ -463,17 +481,30 @@ def sample_tempered_smc(
     if inverse_mass_matrix is None:
         mass_matrix = jnp.ones(dimension, dtype=jnp.float64)
     else:
-        mass_matrix = jnp.asarray(inverse_mass_matrix, dtype=jnp.float64)
+        mass_matrix = jnp.asarray(inverse_mass_matrix)
+        if jnp.iscomplexobj(mass_matrix):
+            raise TypeError("inverse_mass_matrix must be real.")
+        mass_matrix = mass_matrix.astype(jnp.float64)
         if mass_matrix.shape not in ((dimension,), (dimension, dimension)):
             raise ValueError(
                 "inverse_mass_matrix must have shape (dimension,) or (dimension, dimension)."
             )
         if not bool(jnp.all(jnp.isfinite(mass_matrix))):
             raise ValueError("inverse_mass_matrix must be finite.")
+        if mass_matrix.ndim == 1:
+            if bool(jnp.any(mass_matrix <= 0.0)):
+                raise ValueError("inverse_mass_matrix must be strictly positive.")
+        else:
+            if not bool(jnp.allclose(mass_matrix, mass_matrix.T)):
+                raise ValueError("Dense inverse_mass_matrix must be symmetric.")
+            mass_matrix = 0.5 * (mass_matrix + mass_matrix.T)
+            if not bool(jnp.all(jnp.isfinite(jnp.linalg.cholesky(mass_matrix)))):
+                raise ValueError("Dense inverse_mass_matrix must be positive definite.")
 
     root_key = jnp.asarray(key)
     prior_key, transition_key, final_resampling_key = jr.split(root_key, 3)
     settings = {
+        "tempering_scheme": "rejuvenated-ensemble-ess",
         "num_particles": particles_count,
         "target_ess": float(target_ess),
         "num_mcmc_steps": mcmc_steps,
@@ -503,7 +534,7 @@ def sample_tempered_smc(
         target_ess=float(target_ess),
         num_mcmc_steps=mcmc_steps,
         step_size=jnp.asarray(step_size, dtype=jnp.float64),
-        inverse_mass_matrix=mass_matrix,
+        metric=gaussian_euclidean_metric(mass_matrix),
         num_integration_steps=integration_steps,
         batch_size=sequential_batch,
     )
@@ -530,7 +561,7 @@ def sample_tempered_smc(
         started,
     )
 
-    if float(progress.state.tempering_param) < 1.0 - 1e-7:
+    if float(progress.state.tempering_param) < 1.0:
         raise RuntimeError(
             f"Tempered SMC did not reach unit temperature within {tempering_steps} steps."
         )
@@ -669,11 +700,19 @@ def _advance_tempering(
     started: float,
 ) -> None:
     for step in range(progress.completed, tempering_steps):
-        if float(progress.state.tempering_param) >= 1.0 - 1e-7:
+        if float(progress.state.tempering_param) >= 1.0:
             break
         step_key = jr.fold_in(transition_key, step)
-        progress.state, info = kernel(step_key, progress.state)
-        jax.block_until_ready(progress.state.tempering_param)
+        next_state, info = kernel(step_key, progress.state)
+        if not bool(info.valid_weights):
+            raise FloatingPointError(
+                "Tempered SMC requires finite likelihood mass and a finite evidence increment."
+            )
+        if not bool(next_state.tempering_param > progress.state.tempering_param):
+            raise FloatingPointError(
+                "Tempered SMC cannot increase temperature at the requested target_ess."
+            )
+        progress.state = next_state
         progress.temperatures = jnp.concatenate(
             (
                 progress.temperatures,

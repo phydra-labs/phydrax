@@ -544,9 +544,17 @@ def _read_cfradial_assets(
         )
     if az_shape[0] * rg_shape[0] > maximum_gates:
         raise MemoryError("CF/Radial volume exceeds maximum_gates.")
-    azimuth, _ = dataset.read_cf_variable("azimuth", max_elements=maximum_gates)
-    elevation, _ = dataset.read_cf_variable("elevation", max_elements=maximum_gates)
-    ranges, _ = dataset.read_cf_variable("range", max_elements=maximum_gates)
+    ray_dims = dataset.variable_dimensions("azimuth")
+    range_dims = dataset.variable_dimensions("range")
+    if ray_dims != dataset.variable_dimensions("elevation") or ray_dims == range_dims:
+        raise ValueError("CF/Radial ray and range dimensions do not match polar support.")
+    azimuth, az_valid = dataset.read_cf_variable("azimuth", max_elements=maximum_gates)
+    elevation, el_valid = dataset.read_cf_variable(
+        "elevation", max_elements=maximum_gates
+    )
+    ranges, range_valid = dataset.read_cf_variable("range", max_elements=maximum_gates)
+    if not (az_valid.all() and el_valid.all() and range_valid.all()):
+        raise ValueError("CF/Radial support coordinates must all be valid.")
     support = PolarVolumeSupport(
         azimuth,
         elevation,
@@ -555,9 +563,6 @@ def _read_cfradial_assets(
         angle_unit,
         range_unit,
     )
-    gate_count = support.sample_shape[0] * support.sample_shape[1]
-    if gate_count > maximum_gates:
-        raise MemoryError("CF/Radial volume exceeds maximum_gates.")
     known = (
         "reflectivity",
         "velocity",
@@ -582,13 +587,14 @@ def _read_cfradial_assets(
         field_elements = math.prod(field_shape) if field_shape else 1
         if field_elements > maximum_gates:
             raise MemoryError("CF/Radial volume exceeds maximum_gates.")
-        if field_elements != gate_count:
+        if field_shape != support.sample_shape or dataset.variable_dimensions(name) != (
+            *ray_dims,
+            *range_dims,
+        ):
             raise ValueError(
-                f"CF/Radial field {name!r} shape {field_shape} disagrees with polar support {support.sample_shape}."
+                f"CF/Radial field {name!r} dimensions disagree with (ray, range) polar support."
             )
-        unpacked, valid = dataset.read_cf_variable(name, max_elements=maximum_gates)
-        values = unpacked.reshape(support.sample_shape)
-        valid_mask = valid.reshape(support.sample_shape)
+        values, valid_mask = dataset.read_cf_variable(name, max_elements=maximum_gates)
         field = QuantityField(
             f"{campaign_id}.{name}",
             QuantitySpec(
@@ -655,8 +661,8 @@ class CfRadialProvider:
             open_reference_artifact(source, reference) as resource,
             open_netcdf_resource(
                 resource,
-                max_elements=max(max_gates, 100_000_000),
-                max_data_bytes=max(max_gates * 16, 1_600_000_000),
+                max_elements=max_gates,
+                max_data_bytes=max_gates * 8,
             ) as dataset,
         ):
             assets = _read_cfradial_assets(

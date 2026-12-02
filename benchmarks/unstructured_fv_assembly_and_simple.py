@@ -26,7 +26,9 @@ from typing import Any, Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
-from _runtime import (
+
+import phydrax as phx
+from benchmarks._runtime import (
     capture_environment,
     compiler_evidence,
     CompilerMemoryAnalysis,
@@ -34,8 +36,6 @@ from _runtime import (
     measure_lower_and_compile,
     measure_repeated,
 )
-
-import phydrax as phx
 
 
 fv = phx.discretization

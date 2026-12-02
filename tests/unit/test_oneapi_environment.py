@@ -173,13 +173,14 @@ def test_dynamic_jax_plugins_entry_point_detection_catches_competing_plugins(
 ) -> None:
     entries = (
         SimpleNamespace(
-            name="xla_oneapi", dist=SimpleNamespace(name="jax_oneapi_plugin")
+            name="xla_oneapi", dist=SimpleNamespace(name="JAX.OneAPI_Plugin")
         ),
         SimpleNamespace(
             name="xla_rocm10", dist=SimpleNamespace(name="jax_rocm10_plugin")
         ),
         SimpleNamespace(name="cuda", dist=SimpleNamespace(name="phydrax_cuda13_pjrt")),
         SimpleNamespace(name="custom_accel", dist=None),
+        SimpleNamespace(name="sycl", dist=None),
     )
     distributions = (
         SimpleNamespace(metadata={"Name": "jax-oneapi-plugin"}, version="0.11.2"),
@@ -199,6 +200,7 @@ def test_dynamic_jax_plugins_entry_point_detection_catches_competing_plugins(
         "jax-rocm10-plugin",
         "phydrax-cuda13-pjrt",
         "unattributed:custom_accel",
+        "unattributed:sycl",
     )
     report = assess_oneapi_environment(replace(_facts(), competing_plugins=competing))
     assert not report.successful

@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 
 import equinox as eqx
@@ -170,7 +171,7 @@ def read_sinex_positions(
     )
 
 
-def _parse_rinex_version_line(line: str, /) -> tuple[int, str]:
+def _parse_rinex_version_line(line: str, /) -> tuple[int, int, str]:
     label = line[60:].strip()
     if "COMPACT RINEX FORMAT" in line.upper() or label.upper().startswith("CRINEX"):
         raise ValueError(
@@ -208,7 +209,7 @@ def _parse_rinex_version_line(line: str, /) -> tuple[int, str]:
         default_sys = sys_char
     else:
         raise ValueError(f"Unsupported RINEX satellite system code {sys_char!r}.")
-    return major, default_sys
+    return major, minor, default_sys
 
 
 def _consume_rinex_v2_obs_line(
@@ -262,13 +263,11 @@ def _consume_rinex_v3_obs_line(
 
 def _finalize_rinex_header(
     major: int,
-    default_sys: str,
     v2_expected: int | None,
     v2_types: list[str],
     sys_expected: dict[str, int],
     sys_types: dict[str, list[str]],
-    body_start: int,
-) -> tuple[int, str, tuple[str, ...], dict[str, tuple[str, ...]], int]:
+) -> tuple[tuple[str, ...], dict[str, tuple[str, ...]]]:
     if major == 2:
         if (
             v2_expected is None
@@ -276,7 +275,7 @@ def _finalize_rinex_header(
             or len(set(v2_types)) != len(v2_types)
         ):
             raise ValueError("RINEX 2 header lacks valid unique # / TYPES OF OBSERV.")
-        return major, default_sys, tuple(v2_types), {}, body_start
+        return tuple(v2_types), {}
     if not sys_types:
         raise ValueError("RINEX 3/4 header lacks SYS / # / OBS TYPES.")
     finalized: dict[str, tuple[str, ...]] = {}
@@ -286,45 +285,94 @@ def _finalize_rinex_header(
                 f"RINEX 3/4 SYS / # / OBS TYPES for {sys_id!r} is incomplete or duplicated."
             )
         finalized[sys_id] = tuple(codes)
-    return major, default_sys, (), finalized, body_start
+    return (), finalized
+
+
+def _rinex_scale_factors(
+    scale_records: list[tuple[str, int, int, list[str]]],
+    sys_obs_types: dict[str, tuple[str, ...]],
+    /,
+) -> dict[tuple[str, str], int]:
+    factors: dict[tuple[str, str], int] = {}
+    for system, scale, count, codes in scale_records:
+        declared = sys_obs_types.get(system)
+        if (
+            declared is None
+            or len(codes) != count
+            or any(code not in declared for code in codes)
+        ):
+            raise ValueError(
+                "RINEX SYS / SCALE FACTOR does not match declared observations."
+            )
+        for code in codes or declared:
+            if (system, code) in factors:
+                raise ValueError("Duplicate RINEX scale factor for an observable.")
+            factors[system, code] = scale
+    return factors
+
+
+def _read_rinex_scale_line(
+    line: str, records: list[tuple[str, int, int, list[str]]], /
+) -> None:
+    codes = line[10:60].split()
+    if len(codes) > 12:
+        raise ValueError("RINEX scale factor line exceeds 12 observation types.")
+    if line[:10].strip():
+        system = line[0].upper()
+        scale = int(line[2:6])
+        count = int(line[8:10].strip() or "0")
+        if scale not in (1, 10, 100, 1000) or count < 0:
+            raise ValueError("Invalid RINEX scale factor or observation count.")
+        records.append((system, scale, count, codes))
+    elif records and len(records[-1][3]) < records[-1][2]:
+        records[-1][3].extend(codes)
+    else:
+        raise ValueError("Unexpected RINEX scale factor continuation.")
 
 
 def _parse_rinex_header(
-    lines: list[str], limits: ResourceLimits, /
-) -> tuple[int, str, tuple[str, ...], dict[str, tuple[str, ...]], int]:
-    if not lines:
+    lines: Iterator[str], limits: ResourceLimits, time_reference: TimeReferenceContract, /
+) -> tuple[
+    int, int, str, tuple[str, ...], dict[str, tuple[str, ...]], dict[tuple[str, str], int]
+]:
+    first = next(lines, None)
+    if first is None:
         raise ValueError("RINEX observation file is empty.")
-    major, default_sys = _parse_rinex_version_line(lines[0])
+    major, minor, default_sys = _parse_rinex_version_line(first)
     v2_expected: int | None = None
     v2_types: list[str] = []
     sys_expected: dict[str, int] = {}
     sys_types: dict[str, list[str]] = {}
     current_sys: str | None = None
+    scale_records: list[tuple[str, int, int, list[str]]] = []
     header_records = 1
 
-    for index in range(1, len(lines)):
-        line = lines[index]
+    for line in lines:
         label = line[60:].strip()
-        if label != "COMMENT":
-            header_records += 1
-            if header_records > limits.max_attributes:
-                raise ValueError("RINEX header exceeds resource attribute limit.")
+        header_records += 1
+        if header_records > limits.max_attributes:
+            raise ValueError("RINEX header exceeds resource attribute limit.")
         if label == "END OF HEADER":
-            return _finalize_rinex_header(
-                major,
-                default_sys,
-                v2_expected,
-                v2_types,
-                sys_expected,
-                sys_types,
-                index + 1,
+            v2_codes, system_codes = _finalize_rinex_header(
+                major, v2_expected, v2_types, sys_expected, sys_types
             )
+            factors = _rinex_scale_factors(scale_records, system_codes)
+            return major, minor, default_sys, v2_codes, system_codes, factors
         if major == 2 and label == "# / TYPES OF OBSERV":
             v2_expected = _consume_rinex_v2_obs_line(line, v2_expected, v2_types)
         elif major in (3, 4) and label == "SYS / # / OBS TYPES":
             current_sys = _consume_rinex_v3_obs_line(
                 line, current_sys, sys_expected, sys_types
             )
+        elif major in (3, 4) and label == "SYS / SCALE FACTOR":
+            _read_rinex_scale_line(line, scale_records)
+        elif label == "TIME OF FIRST OBS":
+            time_system = line[48:51].strip()
+            source_scale = {"GPS": "gps", "GLO": "utc", "UTC": "utc"}.get(time_system)
+            if source_scale is not None and time_reference.scale != source_scale:
+                raise ValueError(
+                    f"RINEX declared time system {time_system!r} conflicts with the supplied source-time contract."
+                )
     raise ValueError("RINEX observation file is missing END OF HEADER.")
 
 
@@ -366,7 +414,7 @@ def _parse_rinex_slot(raw_field: str, /) -> float | None:
         ) from error
     if not np.isfinite(value):
         raise ValueError("RINEX observation values must be finite.")
-    return value
+    return value if value != 0.0 else None
 
 
 def _check_rinex_node_budget(
@@ -381,11 +429,10 @@ def _check_rinex_node_budget(
 
 def _read_v2_epoch_svs(
     header: str,
-    lines: list[str],
-    idx: int,
+    lines: Iterator[str],
     count: int,
     default_sys: str,
-) -> tuple[list[str], int]:
+) -> list[str]:
     epoch_svs: list[str] = []
     sv_line = header
     while len(epoch_svs) < count:
@@ -394,29 +441,47 @@ def _read_v2_epoch_svs(
             token = sv_line[32 + 3 * slot : 32 + 3 * (slot + 1)]
             epoch_svs.append(_normalize_rinex_sv(token, default_sys))
         if len(epoch_svs) < count:
-            if idx >= len(lines):
-                raise ValueError("Truncated RINEX 2 satellite list continuation.")
-            sv_line = lines[idx]
-            idx += 1
+            sv_line = _next_rinex_record(lines, "RINEX 2 satellite list continuation")
     if len(set(epoch_svs)) != len(epoch_svs):
         raise ValueError("Duplicate satellite within one RINEX 2 epoch.")
-    return epoch_svs, idx
+    return epoch_svs
+
+
+def _next_rinex_record(lines: Iterator[str], context: str, /) -> str:
+    line = next(lines, None)
+    if line is None:
+        raise ValueError(f"Truncated {context}.")
+    return line
+
+
+def _skip_rinex_event(lines: Iterator[str], flag: int, count: int, /) -> None:
+    if count < 0:
+        raise ValueError("Invalid RINEX special event count.")
+    for _ in range(count):
+        line = _next_rinex_record(lines, "RINEX special event block")
+        if flag == 4 and line[60:].strip() in {
+            "# / TYPES OF OBSERV",
+            "SYS / # / OBS TYPES",
+            "SYS / SCALE FACTOR",
+            "TIME OF FIRST OBS",
+            "RCV CLOCK OFFS APPL",
+            "WAVELENGTH FACT L1/2",
+        }:
+            raise ValueError("RINEX event changes the admitted observation schema.")
 
 
 def _read_v2_epoch_observations(
-    lines: list[str],
-    idx: int,
+    lines: Iterator[str],
     epoch_svs: list[str],
     lines_per_sv: int,
     req_cols: tuple[tuple[int, int], ...],
-    sv_set: set[str],
-) -> tuple[dict[str, dict[int, float]], int]:
+) -> dict[str, dict[int, float]]:
     epoch_map: dict[str, dict[int, float]] = {}
     for sv in epoch_svs:
-        if idx + lines_per_sv > len(lines):
-            raise ValueError("Truncated RINEX 2 observation block.")
-        sv_lines = lines[idx : idx + lines_per_sv]
-        idx += lines_per_sv
+        sv_lines = [
+            _next_rinex_record(lines, "RINEX 2 observation block")
+            for _ in range(lines_per_sv)
+        ]
         sv_obs: dict[int, float] = {}
         for req_idx, obs_col in req_cols:
             line_no, slot_no = divmod(obs_col, 5)
@@ -426,13 +491,11 @@ def _read_v2_epoch_observations(
             if parsed is not None:
                 sv_obs[req_idx] = parsed
         epoch_map[sv] = sv_obs
-        sv_set.add(sv)
-    return epoch_map, idx
+    return epoch_map
 
 
 def _parse_rinex_v2_body(
-    lines: list[str],
-    start_index: int,
+    lines: Iterator[str],
     default_sys: str,
     obs_types: tuple[str, ...],
     requested: tuple[str, ...],
@@ -443,24 +506,18 @@ def _parse_rinex_v2_body(
     times: list[float] = []
     records: list[dict[str, dict[int, float]]] = []
     sv_set: set[str] = set()
-    idx = start_index
 
-    while idx < len(lines):
-        header = lines[idx]
+    for header in lines:
         if not header.strip():
-            idx += 1
             continue
-        idx += 1
-        if len(header) < 30:
+        if len(header) < 32:
             raise ValueError("Malformed RINEX 2 epoch header.")
         flag = int(header[28:29])
         count = int(header[29:32].strip())
         if flag == 6:
             raise ValueError("RINEX epoch flag 6 (cycle slip record) is not supported.")
         if flag in (2, 3, 4, 5):
-            if count < 0 or idx + count > len(lines):
-                raise ValueError("Truncated RINEX 2 special event block.")
-            idx += count
+            _skip_rinex_event(lines, flag, count)
             continue
         if flag not in (0, 1) or count < 0:
             raise ValueError(f"Unsupported RINEX 2 epoch flag {flag} or count {count}.")
@@ -476,69 +533,71 @@ def _parse_rinex_v2_body(
             int(header[13:15].strip()),
             header[15:26],
         )
-        epoch_svs, idx = _read_v2_epoch_svs(header, lines, idx, count, default_sys)
-        epoch_map, idx = _read_v2_epoch_observations(
-            lines, idx, epoch_svs, lines_per_sv, req_cols, sv_set
-        )
+        epoch_svs = _read_v2_epoch_svs(header, lines, count, default_sys)
+        sv_set.update(epoch_svs)
+        _check_rinex_node_budget(len(times) + 1, len(sv_set), len(requested), limits)
+        epoch_map = _read_v2_epoch_observations(lines, epoch_svs, lines_per_sv, req_cols)
         times.append(epoch_sec)
         records.append(epoch_map)
-        _check_rinex_node_budget(len(times), len(sv_set), len(requested), limits)
     return times, records, sv_set
 
 
 def _parse_rinex_v3_body(
-    lines: list[str],
-    start_index: int,
+    lines: Iterator[str],
     sys_obs_types: dict[str, tuple[str, ...]],
+    high_precision_epoch: bool,
+    factors: dict[tuple[str, str], int],
     requested: tuple[str, ...],
     limits: ResourceLimits,
 ) -> tuple[list[float], list[dict[str, dict[int, float]]], set[str]]:
-    req_by_sys: dict[str, tuple[tuple[int, int], ...]] = {}
+    req_by_sys: dict[str, tuple[tuple[int, int, int], ...]] = {}
     for sys_id, codes in sys_obs_types.items():
         index_map = {code: pos for pos, code in enumerate(codes)}
         req_by_sys[sys_id] = tuple(
-            (req_idx, index_map[name])
+            (req_idx, index_map[name], factors.get((sys_id, name), 1))
             for req_idx, name in enumerate(requested)
             if name in index_map
         )
     times: list[float] = []
     records: list[dict[str, dict[int, float]]] = []
     sv_set: set[str] = set()
-    idx = start_index
 
-    while idx < len(lines):
-        header = lines[idx]
+    for header in lines:
         if not header.strip():
-            idx += 1
             continue
-        idx += 1
-        if not header.startswith(">") or len(header) < 33:
+        if not header.startswith(">") or len(header) < 35:
             raise ValueError("Malformed RINEX 3/4 epoch header.")
         flag = int(header[31:32])
         count = int(header[32:35].strip())
         if flag == 6:
             raise ValueError("RINEX epoch flag 6 (cycle slip record) is not supported.")
         if flag in (2, 3, 4, 5):
-            if count < 0 or idx + count > len(lines):
-                raise ValueError("Truncated RINEX 3/4 special event block.")
-            idx += count
+            _skip_rinex_event(lines, flag, count)
             continue
         if flag not in (0, 1):
             raise ValueError(f"Unsupported RINEX 3/4 epoch flag {flag}.")
-        if count < 0 or idx + count > len(lines):
-            raise ValueError("Truncated RINEX 3/4 observation block.")
+        if count < 0:
+            raise ValueError("Invalid RINEX 3/4 satellite count.")
+        seconds_text = header[18:29]
+        if high_precision_epoch and (subseconds := header[57:62].strip()):
+            if (
+                len(subseconds) != 5
+                or not subseconds.isdigit()
+                or not re.fullmatch(r"\d{1,2}\.\d{7}", seconds_text.strip())
+            ):
+                raise ValueError("Invalid RINEX 4.02 additional epoch precision.")
+            seconds_text += subseconds
         epoch_sec = _rinex_epoch_seconds(
             int(header[2:6].strip()),
             int(header[7:9].strip()),
             int(header[10:12].strip()),
             int(header[13:15].strip()),
             int(header[16:18].strip()),
-            header[18:29],
+            seconds_text,
         )
         epoch_map: dict[str, dict[int, float]] = {}
         for _ in range(count):
-            obs_line = lines[idx]
-            idx += 1
+            obs_line = _next_rinex_record(lines, "RINEX 3/4 observation block")
             sv = _normalize_rinex_sv(obs_line[:3], None)
             if sv in epoch_map:
                 raise ValueError(f"Duplicate satellite {sv!r} within one RINEX epoch.")
@@ -547,15 +606,16 @@ def _parse_rinex_v3_body(
                 raise ValueError(
                     f"RINEX observation references undeclared constellation {sys_id!r}."
                 )
+            sv_set.add(sv)
+            _check_rinex_node_budget(len(times) + 1, len(sv_set), len(requested), limits)
             sv_obs: dict[int, float] = {}
-            for req_idx, obs_col in req_by_sys[sys_id]:
+            for req_idx, obs_col, scale in req_by_sys[sys_id]:
                 parsed = _parse_rinex_slot(
                     obs_line[3 + 16 * obs_col : 3 + 16 * obs_col + 14]
                 )
                 if parsed is not None:
-                    sv_obs[req_idx] = parsed
+                    sv_obs[req_idx] = parsed / scale
             epoch_map[sv] = sv_obs
-            sv_set.add(sv)
         times.append(epoch_sec)
         records.append(epoch_map)
         _check_rinex_node_budget(len(times), len(sv_set), len(requested), limits)
@@ -587,26 +647,31 @@ def read_rinex_observations(
         raise ValueError("RINEX observable names must be explicit, nonempty, and unique.")
     resource = read_bounded_resource(path, trusted_root=trusted_root, limits=limits)
     try:
-        text = resource.data.decode("ascii", errors="strict")
+        with TextIOWrapper(BytesIO(resource.data), encoding="ascii") as stream:
+            lines = (line.removesuffix("\n") for line in stream)
+            major, minor, default_sys, v2_types, sys_obs_types, factors = (
+                _parse_rinex_header(lines, limits, time_reference)
+            )
+            if major == 2:
+                if any(name not in v2_types for name in requested):
+                    raise ValueError("Requested RINEX observable is absent.")
+                epoch_times, epoch_records, sv_set = _parse_rinex_v2_body(
+                    lines, default_sys, v2_types, requested, limits
+                )
+            else:
+                declared = {code for codes in sys_obs_types.values() for code in codes}
+                if any(name not in declared for name in requested):
+                    raise ValueError("Requested RINEX observable is absent.")
+                epoch_times, epoch_records, sv_set = _parse_rinex_v3_body(
+                    lines,
+                    sys_obs_types,
+                    major == 4 and minor == 2,
+                    factors,
+                    requested,
+                    limits,
+                )
     except UnicodeDecodeError as error:
         raise ValueError("RINEX observation file must be strict ASCII.") from error
-    lines = text.splitlines()
-    major, default_sys, v2_types, sys_obs_types, body_start = _parse_rinex_header(
-        lines, limits
-    )
-    if major == 2:
-        if any(name not in v2_types for name in requested):
-            raise ValueError("Requested RINEX observable is absent.")
-        epoch_times, epoch_records, sv_set = _parse_rinex_v2_body(
-            lines, body_start, default_sys, v2_types, requested, limits
-        )
-    else:
-        declared = {code for codes in sys_obs_types.values() for code in codes}
-        if any(name not in declared for name in requested):
-            raise ValueError("Requested RINEX observable is absent.")
-        epoch_times, epoch_records, sv_set = _parse_rinex_v3_body(
-            lines, body_start, sys_obs_types, requested, limits
-        )
     if not epoch_times or not sv_set:
         raise ValueError("RINEX dataset lacks time or satellite observations.")
     satellites = tuple(sorted(sv_set))
@@ -647,6 +712,7 @@ def read_rinex_observations(
             "RINEX",
             qualifiers={
                 "profile": "selected-observables",
+                "revision": f"{major}.{minor:02d}",
                 "time_scale": time_reference.scale,
                 "observables": ",".join(requested),
             },

@@ -15,6 +15,7 @@ from .._fingerprint import canonical_fingerprint
 from .._precision import precision_itemsize
 from .._strict import StrictModule
 from ..ein import get_symbol
+from ..ein._contract import _flop_count, _planner_search_state_bound
 from ._topology import ContractionStructure
 
 
@@ -65,21 +66,20 @@ class ReverseScheduleEvidence(StrictModule):
 
 
 def planner_search_state_bound(operand_count: int, optimizer: str, /) -> int:
-    """Return a finite upper bound on pair candidates inspected by a planner."""
+    """Bound the number of scored native pair candidates before search."""
 
+    if isinstance(operand_count, bool) or not isinstance(operand_count, Integral):
+        raise TypeError("operand_count must be an integer.")
     count = int(operand_count)
     if count < 1:
         raise ValueError("operand_count must be positive.")
-    if optimizer not in ("greedy", "optimal"):
-        raise ValueError("optimizer must be 'greedy' or 'optimal'.")
-    if count <= 2:
-        return 0
-    if optimizer == "greedy":
-        return sum(size * (size - 1) // 2 for size in range(2, count + 1))
-    states = 1
-    for size in range(count, 1, -1):
-        states *= size * (size - 1) // 2
-    return states
+    match optimizer:
+        case "greedy":
+            return _planner_search_state_bound(count, "greedy")
+        case "optimal":
+            return _planner_search_state_bound(count, "optimal")
+        case _:
+            raise ValueError("optimizer must be 'greedy' or 'optimal'.")
 
 
 def _symbols(structure: ContractionStructure) -> dict[str, str]:
@@ -130,7 +130,12 @@ def build_contraction_schedule(
     total_flops = 0
     steps: list[ContractionScheduleStep] = []
 
-    for ordinal, positions in enumerate(path_):
+    # Empty unary paths represent an identity, or an implicit final trace,
+    # diagonal, reduction, or transpose if the axis order differs.
+    replay_path = path_
+    if not replay_path and len(live) == 1 and live[0][1] != structure.outputs:
+        replay_path = ((0,),)
+    for ordinal, positions in enumerate(replay_path):
         if max(positions) >= len(live):
             raise ValueError("A contraction path step indexes a retired SSA value.")
         selected = tuple(live[position] for position in positions)
@@ -179,8 +184,7 @@ def build_contraction_schedule(
             }
         )
         output_elements = _elements(output_labels, dimensions)
-        union_labels = tuple(dict.fromkeys(ordered_selected))
-        flops = _elements(union_labels, dimensions) * max(1, len(selected) - 1)
+        flops = _flop_count(ordered_selected, bool(contracted), len(selected), dimensions)
         allocation_peak = current_live + output_elements
         after = current_live - sum(live_sizes[value_id] for value_id, _ in selected)
         after += output_elements
@@ -189,8 +193,9 @@ def build_contraction_schedule(
             "inputs": tuple(value_id for value_id, _ in selected),
             "output": output_id,
             "equation": equation,
-            "output_labels": output_labels,
         }
+        if path_:
+            step_payload["output_labels"] = output_labels
         step = ContractionScheduleStep(
             ordinal,
             tuple(value_id for value_id, _ in selected),
@@ -220,55 +225,7 @@ def build_contraction_schedule(
 
     if len(live) != 1:
         raise ValueError("The contraction path did not reduce to one SSA value.")
-    final_id, final_labels = live[0]
-    if final_labels != structure.outputs:
-        ordinal = len(steps)
-        equation = (
-            "".join(symbols[label] for label in final_labels)
-            + "->"
-            + "".join(symbols[label] for label in structure.outputs)
-        )
-        output_id = canonical_fingerprint(
-            {
-                "kind": "contraction-ssa-value",
-                "structure": structure.structure_id,
-                "ordinal": ordinal,
-                "inputs": (final_id,),
-                "equation": equation,
-            }
-        )
-        output_elements = _elements(structure.outputs, dimensions)
-        union_labels = tuple(dict.fromkeys(final_labels))
-        flops = _elements(union_labels, dimensions)
-        allocation_peak = current_live + output_elements
-        step = ContractionScheduleStep(
-            ordinal,
-            (final_id,),
-            output_id,
-            equation,
-            structure.outputs,
-            tuple(label for label in union_labels if label not in structure.outputs),
-            (final_id,),
-            (output_id,),
-            output_elements,
-            flops,
-            current_live,
-            allocation_peak,
-            output_elements,
-            canonical_fingerprint(
-                {
-                    "kind": "contraction-ssa-step",
-                    "ordinal": ordinal,
-                    "inputs": (final_id,),
-                    "output": output_id,
-                    "equation": equation,
-                }
-            ),
-        )
-        steps.append(step)
-        total_flops += flops
-        peak_live = max(peak_live, allocation_peak)
-        final_id = output_id
+    final_id, _ = live[0]
 
     dtype_ = str(dtype)
     schedule_id = canonical_fingerprint(

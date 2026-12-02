@@ -9,11 +9,12 @@ import pytest
 import phydrax as phx
 
 
-def _complex_space(bandlimit: Any, spin: Any) -> Any:
+def _complex_space(bandlimit: int, spin: int) -> Any:
     return phx.discretization.SphericalSpectralPlan(
         bandlimit,
         spin=spin,
         reality=False,
+        execution="recursive" if abs(spin) <= 6 else "precomputed",
         precision=phx.discretization.SpectralPrecisionPolicy(jnp.complex128),
     ).prepare()
 
@@ -32,7 +33,7 @@ def _modal(space: Any) -> Any:
 
 
 @pytest.mark.parametrize("spin", [-2, -1, 1, 2])
-def test_spin_point_evaluation_matches_s2fft_reconstruction(spin: Any) -> None:
+def test_spin_point_evaluation_matches_grid_reconstruction(spin: int) -> None:
     space = _complex_space(5, spin)
     coefficients = _modal(space)
     theta, phi = jnp.meshgrid(
@@ -84,8 +85,20 @@ def test_spin_frame_rotation_and_framed_pole_are_explicit() -> None:
         space.evaluate(coefficients, north)
 
 
-def test_high_spin_stable_route_is_finite() -> None:
-    space = _complex_space(9, 8)
-    coefficients = _modal(space)
-    value = space.evaluate_angles(coefficients, 0.7, -0.2)
-    assert jnp.isfinite(value)
+@pytest.mark.parametrize("spin", [1, 8])
+def test_spin_polar_angle_jvp_preserves_endpoint_derivatives(spin: int) -> None:
+    space = _complex_space(spin + 2, spin)
+    center = space.layout.bandlimit - 1
+    modes = jnp.zeros((*space.coefficient_shape, 2), dtype=jnp.complex128)
+    modes = modes.at[spin, center - spin + 1, 0].set(1 - 0.5j)
+    modes = modes.at[spin, center + spin - 1, 1].set(-0.5 + 1j)
+    polar = jnp.asarray([0.0, np.pi])
+    phi = jnp.asarray([0.12, -0.35])
+
+    evaluate = jax.jit(lambda angles: space.evaluate_angles(modes, angles, phi))
+    _, tangent = jax.jvp(evaluate, (polar,), (jnp.ones_like(polar),))
+    step = jnp.asarray([1e-6, -1e-6])
+    numerical = (evaluate(polar + step) - evaluate(polar)) / step[:, None]
+    np.testing.assert_allclose(tangent, numerical, atol=4e-6, rtol=4e-6)
+    assert abs(tangent[0, 0]) > 0.1
+    assert abs(tangent[1, 1]) > 0.1

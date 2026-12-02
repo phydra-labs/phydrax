@@ -4,9 +4,6 @@
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
-import itertools
 import math
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -19,8 +16,10 @@ import numpy as np
 import numpy.typing as npt
 
 from .._fingerprint import canonical_fingerprint
-from ..typing import PyTree
+from .._jax_config import x64_enabled
+from ..typing import parse, PRNGKey, PyTree
 from ._accounting import (
+    _dp_accounting,
     account_mechanism_trace,
     AccountingMethod,
     MechanismTrace,
@@ -33,12 +32,6 @@ from ._training import (
     _NATIVE_PROVIDER_VERSION,
     PrivateTrainingPlan,
 )
-
-
-def _require_module(name: str, extra: str, /) -> Any:
-    if importlib.util.find_spec(name) is None:
-        raise ImportError(f"{name} requires phydrax[{extra}].")
-    return importlib.import_module(name)
 
 
 def _fresh_accountant(method: AccountingMethod, dp: Any, /) -> object:
@@ -86,13 +79,17 @@ def _poisson_batches(
         raise TypeError("start_step must be an integer.")
     if not 0 <= start_step <= iterations:
         raise ValueError("start_step lies outside the prepared training schedule.")
-    rng = np.random.default_rng(seed)
+    # PCG64 consumes exactly one 64-bit word per float64 uniform draw.
+    # Jump to the same batch a continuous execution would have produced.
+    generator = np.random.PCG64(seed)
+    generator.advance(start_step * num_examples)
+    rng = np.random.Generator(generator)
 
     def _stream() -> Iterator[npt.NDArray[np.intp]]:
-        for _ in range(iterations):
+        for _ in range(start_step, iterations):
             yield np.flatnonzero(rng.random(num_examples) < sampling_probability)
 
-    return itertools.islice(_stream(), start_step, None)
+    return _stream()
 
 
 def _clip_single_gradient(
@@ -109,6 +106,10 @@ def _clip_single_gradient(
         return raw_grad
     all_finite = jnp.asarray(True, dtype=jnp.bool_)
     for leaf in leaves:
+        if jnp.issubdtype(leaf.dtype, jnp.complexfloating):
+            raise TypeError(
+                "The private gradient mechanism requires real-valued parameters."
+            )
         all_finite = all_finite & jnp.all(jnp.isfinite(leaf))
     keep = (~is_padding) & (
         all_finite if nan_safe else jnp.asarray(True, dtype=jnp.bool_)
@@ -122,22 +123,25 @@ def _clip_single_gradient(
     for leaf in safe_leaves:
         if leaf.size > 0:
             max_abs = jnp.maximum(max_abs, jnp.max(jnp.abs(leaf)).astype(norm_dtype))
-    safe_scale = jnp.where(max_abs > zero, max_abs, one)
+    # A reciprocal of a large finite gradient can flush to zero. Normalize
+    # with two normal powers of two; never form the full norm or its reciprocal.
+    mantissa, exponent = jnp.frexp(max_abs)
+    first = exponent // 2
+    scale1 = jnp.ldexp(one, -first)
+    scale2 = jnp.ldexp(one, first - exponent)
+    scaled_leaves = [
+        jax.lax.optimization_barrier(leaf.astype(combined_dtype) * scale1) * scale2
+        for leaf in safe_leaves
+    ]
     scaled_sq = zero
-    for leaf in safe_leaves:
-        if leaf.size > 0:
-            scaled = jnp.abs(leaf).astype(norm_dtype) / safe_scale
-            scaled_sq = scaled_sq + jnp.sum(scaled * scaled)
-    global_norm = jnp.where(max_abs > zero, max_abs * jnp.sqrt(scaled_sq), zero)
-    tiny = jnp.asarray(np.finfo(norm_dtype).tiny, dtype=norm_dtype)
+    for scaled in scaled_leaves:
+        scaled_sq += jnp.sum(jnp.abs(scaled) ** 2, dtype=norm_dtype)
+    norm = jnp.sqrt(jnp.where(max_abs > zero, scaled_sq, one))
     clip_norm = jnp.asarray(l2_clip_norm, dtype=norm_dtype)
-    scale = jnp.where(
-        keep,
-        jnp.minimum(one, clip_norm / jnp.maximum(global_norm, tiny)),
-        zero,
-    )
+    needs_clip = max_abs > clip_norm * (mantissa / norm)
     clipped = [
-        (leaf * scale.astype(leaf.dtype)).astype(out_dtype) for leaf in safe_leaves
+        jnp.where(needs_clip, (scaled / norm) * clip_norm, leaf).astype(out_dtype)
+        for scaled, leaf in zip(scaled_leaves, safe_leaves, strict=True)
     ]
     return jax.tree_util.tree_unflatten(treedef, clipped)
 
@@ -290,8 +294,10 @@ def _clipped_grad(
         batch_leaves = jax.tree_util.tree_leaves(batch_args)
         if not batch_leaves:
             raise ValueError("Batch arguments must contain at least one array leaf.")
+        if batch_leaves[0].ndim < 1:
+            raise ValueError("All batch argument leaves must have a leading case axis.")
         batch_size = batch_leaves[0].shape[0]
-        for leaf in batch_leaves:
+        for leaf in batch_leaves[1:]:
             if leaf.ndim < 1 or leaf.shape[0] != batch_size:
                 raise ValueError(
                     "All batch argument leaves must share leading axis size."
@@ -310,7 +316,9 @@ def _clipped_grad(
                 lambda leaf: jnp.zeros(leaf.shape, dtype=out_dtype), args[argnums]
             )
         case_keys = (
-            None if prng_argnum is None else jr.split(args[prng_argnum], batch_size)
+            None
+            if prng_argnum is None
+            else jr.split(parse(args[prng_argnum], PRNGKey, "case key"), batch_size)
         )
 
         def single_example(
@@ -366,7 +374,7 @@ def _add_gaussian_noise(
     leaves, treedef = jax.tree_util.tree_flatten(clipped_gradient)
     if not leaves:
         return clipped_gradient
-    leaf_keys = jr.split(key, len(leaves))
+    leaf_keys = jr.split(parse(key, PRNGKey, "key"), len(leaves))
     scale = jnp.asarray(stddev, dtype=dtype)
     noisy = [
         jnp.asarray(leaf, dtype=dtype)
@@ -422,21 +430,30 @@ class _PreparedPrivateGradient:
 
     @property
     def _dtype(self) -> np.dtype[Any]:
-        return np.dtype(
-            np.float32 if self.training_plan.mechanism.dtype == "float32" else np.float64
-        )
+        return np.dtype(self.training_plan.mechanism.dtype)
 
     def batch_iterator(
         self, num_examples: int, /, *, start_step: int = 0
     ) -> Iterator[npt.NDArray[np.intp]]:
         mechanism = self.training_plan.mechanism
-        return _poisson_batches(
+        batches = _poisson_batches(
             num_examples,
             sampling_probability=mechanism.sampling_probability,
             iterations=mechanism.iterations,
             seed=self.sampler_seed,
             start_step=start_step,
         )
+        # Every case can be included. Refuse an unrepresentable worst-case sum
+        # before sampling, rather than condition failure on private gradients.
+        per_case_limit = float(np.finfo(self._dtype).max) / num_examples
+        if (
+            max(mechanism.clipping_norm, mechanism.clipping_norm / mechanism.normalize_by)
+            > per_case_limit
+        ):
+            raise ValueError(
+                "The private gradient sum exceeds the mechanism dtype capacity."
+            )
+        return batches
 
     def clipped_grad(
         self,
@@ -549,26 +566,26 @@ def _prepare_private_gradient(
     training_plan: PrivateTrainingPlan,
     /,
     *,
-    noise_key: jax.Array,
+    noise_key: PRNGKey,
     sampler_seed: int,
 ) -> _PreparedPrivateGradient:
     """Prepare native Poisson Gaussian DP-SGD with calibrated DP accounting."""
     if not isinstance(training_plan, PrivateTrainingPlan):
         raise TypeError("training_plan must be a PrivateTrainingPlan.")
     mechanism = training_plan.mechanism
+    if mechanism.dtype == "float64" and not x64_enabled():
+        raise ValueError("The float64 private gradient mechanism requires JAX x64.")
     if mechanism.budget.epsilon <= 0.0:
         raise ValueError("Finite-noise DP-SGD requires a positive epsilon budget.")
-    key_data = jax.random.key_data(noise_key)
-    if key_data.ndim != 1 or key_data.size == 0:
-        raise TypeError("noise_key must be one JAX PRNG key.")
-    if str(jax.random.key_impl(noise_key)) != "threefry2x32":
+    noise_key = parse(noise_key, PRNGKey, "noise_key")
+    if str(jr.key_impl(noise_key)) != "threefry2x32":
         raise ValueError(
             "The initial private provider supports only JAX threefry2x32 keys."
         )
     if type(sampler_seed) is not int or sampler_seed < 0:
         raise ValueError("sampler_seed must be a non-negative integer.")
 
-    dp = _require_module("dp_accounting", "privacy")
+    dp = _dp_accounting()
 
     def event_for_noise(noise_multiplier: float) -> object:
         return _dpsgd_event(
@@ -593,6 +610,19 @@ def _prepare_private_gradient(
         raise ValueError(
             "DP accountant did not produce a finite positive noise multiplier."
         )
+    # The accounted Gaussian mechanism must be executable in its declared dtype.
+    info = np.finfo(np.dtype(mechanism.dtype))
+    sensitivity = mechanism.clipping_norm / mechanism.normalize_by
+    for name, value in (
+        ("clipping_norm", mechanism.clipping_norm),
+        ("normalize_by", mechanism.normalize_by),
+        ("query_l2_sensitivity", sensitivity),
+        ("noise_stddev", sensitivity * noise_multiplier),
+    ):
+        if not float(info.tiny) <= value <= float(info.max):
+            raise ValueError(
+                f"{name} must be a positive normal finite {mechanism.dtype} value."
+            )
 
     per_step_event = dp.PoissonSampledDpEvent(
         mechanism.sampling_probability,

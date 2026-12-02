@@ -7,7 +7,7 @@ from __future__ import annotations
 import abc
 from collections.abc import Sequence
 from math import prod
-from typing import Protocol
+from typing import Protocol, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -839,10 +839,23 @@ class AbstractPreparedLocalDiscretization(AbstractPreparedDiscretization):
     """Prepared discretization capable of method-neutral local variational work."""
 
     support: eqx.AbstractVar[DiscreteSupport]
-    block_space: eqx.AbstractVar[object]
-    precision_policy: eqx.AbstractVar[LocalPrecisionPolicy]
+    if TYPE_CHECKING:
 
-    default_runtime: eqx.AbstractVar[object]
+        @property
+        def block_space(self) -> object: ...
+
+        @property
+        def precision_policy(self) -> LocalPrecisionPolicy: ...
+    else:
+        block_space: eqx.AbstractVar[object]
+        precision_policy: eqx.AbstractVar[LocalPrecisionPolicy]
+
+    if TYPE_CHECKING:
+
+        @property
+        def default_runtime(self) -> object: ...
+    else:
+        default_runtime: eqx.AbstractVar[object]
 
     @abc.abstractmethod
     def local_variational_capabilities(self, /) -> LocalVariationalCapabilities:

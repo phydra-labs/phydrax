@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 
@@ -34,7 +35,12 @@ class AbstractPreparedDiscretization(StrictModule, NonTrainableState):
     """Prepared finite support, spaces, measures, and method-specific state."""
 
     key: eqx.AbstractVar[DiscretizationKey]
-    support: eqx.AbstractVar[DiscreteSupport | None]
+    if TYPE_CHECKING:
+
+        @property
+        def support(self) -> DiscreteSupport | None: ...
+    else:
+        support: eqx.AbstractVar[DiscreteSupport | None]
     field_spaces: eqx.AbstractVar[tuple[DiscreteFieldSpace, ...]]
     measures: eqx.AbstractVar[tuple[DiscreteMeasure, ...]]
     capabilities: eqx.AbstractVar[tuple[DiscretizationCapability, ...]]

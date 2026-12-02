@@ -871,7 +871,7 @@ class _PreparedDeepONetPointContext(StrictModule):
 def _deeponet_contract(model: DeepONet) -> ConfiguredOperatorContract:
     from phydrax.nn.operator.catalog import operator_architecture_contract
 
-    contract = operator_architecture_contract(model.operator_architecture)
+    contract = operator_architecture_contract(model._declared_architecture())
     return replace(
         contract,
         capabilities=replace(
@@ -893,7 +893,7 @@ class DeepONet(AbstractOperatorModel):
     available without creating separate paper-specific model stacks.
     """
 
-    operator_architecture: ClassVar[str] = "DeepONet"
+    operator_architecture: ClassVar[str | None] = "DeepONet"
     _operator_contract_builder = staticmethod(_deeponet_contract)
 
     branch: AbstractArrayModel | None

@@ -13,6 +13,10 @@ import numpy as np
 import pytest
 from scipy.special import sph_harm_y
 
+from phydrax._model._structure import (
+    model_from_structure_recipe,
+    model_structure_recipe,
+)
 from phydrax._spectral._spherical import SphericalExecution
 from phydrax._spectral._spherical_kernels import (
     price_mcewen_slices,
@@ -222,7 +226,7 @@ def test_spherical_transform_gradients_match_directional_and_adjoint_oracles() -
                 cotangent = jr.normal(jr.key(35), output.shape)
                 if jnp.iscomplexobj(output):
                     cotangent = cotangent + 1j * jr.normal(jr.key(36), output.shape)
-                _, pullback = jax.vjp(transform, primal)
+                pullback = jax.linear_transpose(transform, primal)
                 # JAX complex cotangents use the real part of the bilinear pairing,
                 # not a Hermitian pairing. This also exercises real/complex interfaces.
                 np.testing.assert_allclose(
@@ -237,11 +241,11 @@ def test_recursive_numeric_preparation_derivatives_are_explicitly_rejected() -> 
     plan = SphericalHarmonicPlan(4)
     values = _real_bandlimited_field(plan)
     # ty: ignore[missing-union-attribute]
-    table = plan.transform.forward_precomputes[0]
+    table = plan.transform.forward_tables.log_seeds
 
     def alter_table(replacement: Any) -> Any:
         changed = eqx.tree_at(
-            lambda prepared: prepared.transform.forward_precomputes[0],
+            lambda prepared: prepared.transform.forward_tables.log_seeds,
             plan,
             replacement,
         )
@@ -251,6 +255,14 @@ def test_recursive_numeric_preparation_derivatives_are_explicitly_rejected() -> 
         jax.jvp(alter_table, (table,), (jnp.ones_like(table),))
     with pytest.raises(ValueError, match="fixed preparation state"):
         jax.grad(alter_table)(table)
+
+
+def test_spherical_artifact_refuses_incompatible_recurrence_tables() -> None:
+    recipe = model_structure_recipe(SphericalHarmonicPlan(3))
+    forward = recipe["fields"]["transform"]["fields"]["forward_tables"]
+    forward["items"].append(forward["items"][0])
+    with pytest.raises(ValueError, match="named-tuple fields are invalid"):
+        model_from_structure_recipe(recipe)
 
 
 @pytest.mark.parametrize("sampling", ["mw", "mwss", "dh", "gl"])
@@ -467,3 +479,37 @@ def test_spherical_transform_second_order_ad_and_precompute_limits() -> None:
             SphericalHarmonicPlan(8, execution=execution, max_precompute_bytes=0)
         with pytest.raises(ValueError, match="max_precompute_bytes"):
             SphericalHarmonicPlan(8, execution=execution, max_precompute_bytes=64)
+
+
+@pytest.mark.parametrize("execution", ["recursive", "precomputed"])
+def test_spherical_synthesis_ignores_poisoned_padded_modes(
+    execution: SphericalExecution,
+) -> None:
+    plan = SphericalHarmonicPlan(3, spin=1, reality=False, execution=execution)
+    degrees = jnp.arange(3)[:, None]
+    valid = (jnp.abs(jnp.arange(-2, 3)) <= degrees) & (degrees >= 1)
+    clean = jnp.zeros(plan.coefficient_shape, dtype=jnp.complex128).at[1, 2].set(1j)
+    poisoned = jnp.where(valid, clean, jnp.asarray(complex(np.nan, np.inf)))
+    np.testing.assert_allclose(
+        eqx.filter_jit(plan.synthesis)(poisoned), plan.synthesis(clean), atol=1e-13
+    )
+
+
+def test_spherical_recursive_spin_range_and_precompute_budget() -> None:
+    for spin in (-7, 7):
+        with pytest.raises(ValueError, match="use precomputed execution"):
+            SphericalHarmonicPlan(10, spin=spin, reality=False)
+
+    plan = SphericalHarmonicPlan(3, sampling="gl")
+    bounded = SphericalHarmonicPlan(
+        3, sampling="gl", max_precompute_bytes=plan.precompute_bytes
+    )
+    np.testing.assert_allclose(
+        bounded.analysis(jnp.ones(bounded.sample_shape))[0, 2],
+        np.sqrt(4 * np.pi),
+        atol=1e-13,
+    )
+    with pytest.raises(ValueError, match="max_precompute_bytes"):
+        SphericalHarmonicPlan(
+            3, sampling="gl", max_precompute_bytes=plan.precompute_bytes - 1
+        )

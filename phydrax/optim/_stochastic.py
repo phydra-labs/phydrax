@@ -104,7 +104,12 @@ class AbstractSamplingPolicy(StrictModule):
     """Explicit scenario sampling and refresh semantics."""
 
     policy_id: eqx.AbstractVar[str]
-    refresh: eqx.AbstractVar[str]
+    if TYPE_CHECKING:
+
+        @property
+        def refresh(self) -> str: ...
+    else:
+        refresh: eqx.AbstractVar[str]
 
     @abc.abstractmethod
     def sample(self, key: PRNGKey, iteration: int, /) -> SampleBatch:
@@ -124,7 +129,7 @@ class FixedSampling(AbstractSamplingPolicy):
         return "fixed-sampling"
 
     @property
-    def refresh(self) -> str:  # ty: ignore[incompatible-property-override]
+    def refresh(self) -> str:
         return "fixed"
 
     def sample(self, key: PRNGKey, iteration: int, /) -> SampleBatch:

@@ -7,6 +7,8 @@ from typing import Literal
 import jax.numpy as jnp
 from jax import Array
 
+from phydrax._model._array import ModelInputSize
+
 from ...._differentiation import DerivativeRegularity
 from ...._doc import DOC_KEY0
 from ..._base import _AbstractBaseModel, _AbstractStructuredInputModel
@@ -31,7 +33,7 @@ class MagnitudeDirectionModel(_AbstractStructuredInputModel):
     If `direction_model.out_size == "scalar"`, no normalization is applied.
     """
 
-    in_size: int | tuple[int, ...] | Literal["scalar"]
+    in_size: ModelInputSize
     out_size: int | tuple[int, ...] | Literal["scalar"]
     magnitude_model: _AbstractBaseModel
     direction_model: _AbstractBaseModel

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import sys
 import sysconfig
 from dataclasses import dataclass, replace
@@ -65,7 +66,6 @@ _RUNTIME_VERSIONS = (
     ("tcmlib", "1.3.0"),
 )
 _OWN_PLUGIN_DISTRIBUTIONS = frozenset({"jax-oneapi-plugin", "jax-oneapi-pjrt"})
-_OWN_ENTRY_POINTS = frozenset({"oneapi", "xla_oneapi", "sycl"})
 _CONFLICTING_DISTRIBUTION_PREFIXES = (
     "jax-cuda",
     "jax-rocm",
@@ -297,7 +297,7 @@ class OneapiEnvironmentReport:
 
 
 def _normalize_distribution_name(name: str, /) -> str:
-    return name.lower().replace("_", "-")
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def _is_conflicting_distribution(name: str, /) -> bool:
@@ -314,8 +314,7 @@ def _competing_plugins() -> tuple[str, ...]:
     for entry in metadata.entry_points(group="jax_plugins"):
         distribution = entry.dist
         if distribution is None:
-            if entry.name.lower() not in _OWN_ENTRY_POINTS:
-                names.add(f"unattributed:{entry.name}")
+            names.add(f"unattributed:{entry.name}")
             continue
         normalized = _normalize_distribution_name(distribution.name)
         if normalized not in _OWN_PLUGIN_DISTRIBUTIONS:

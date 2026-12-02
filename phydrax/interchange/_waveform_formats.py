@@ -5,11 +5,9 @@
 from __future__ import annotations
 
 import struct
-import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
-from io import BytesIO
 from pathlib import Path
 from typing import Any, cast, Literal
 
@@ -22,7 +20,7 @@ from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..series import SampledSeries, SeriesSupport
-from ..units import UnitDefinition
+from ..units import DEGREE, METER, UnitDefinition
 from ._geospatial import GeospatialContract
 from ._report import (
     AdapterCapability,
@@ -35,11 +33,13 @@ from ._time_reference import TimeReferenceContract
 
 
 _SAC_HEADER_BYTES = 632
+_SAC_V7_FOOTER_BYTES = 22 * 8
 _SAC_NVHDR_OFFSET = 304
 _SAC_UNDEF_INT = -12345
 _SAC_UNDEF_FLOAT = -12345.0
 _SAC_UNDEF_TEXT = "-12345"
 
+_STATIONXML_NAMESPACE = "http://www.fdsn.org/xml/station/1"
 _STATIONXML_REQUIRED_FIELDS = (
     "Latitude",
     "Longitude",
@@ -83,6 +83,9 @@ class StationChannelMetadata(StrictModule, NonTrainableState):
     position: tuple[float, float, float] = eqx.field(static=True)
     orientation: tuple[float, float, float] = eqx.field(static=True)
     sample_rate_hz: float = eqx.field(static=True)
+    depth_m: float = eqx.field(static=True)
+    start_date: str | None = eqx.field(static=True)
+    end_date: str | None = eqx.field(static=True)
     sensitivity: float | None = eqx.field(static=True)
     input_units: str | None = eqx.field(static=True)
     output_units: str | None = eqx.field(static=True)
@@ -139,6 +142,7 @@ def _qualified_trace(
             "resource": resource_id,
             "row": row,
             "codes": codes,
+            "time_contract": contract.time_id,
             "start_tai_seconds": start,
             "delta_seconds": delta,
             "count": samples.size,
@@ -308,9 +312,8 @@ def _sac_start_timestamp(
         and 0 <= nzmsec <= 999
     ):
         raise ValueError("SAC reference calendar time fields are invalid.")
-    if not np.isfinite(b_raw):
-        raise ValueError("SAC B offset must be finite.")
-    b_offset = 0.0 if b_raw == _SAC_UNDEF_FLOAT else b_raw
+    if not np.isfinite(b_raw) or b_raw == _SAC_UNDEF_FLOAT:
+        raise ValueError("SAC B offset must be defined and finite.")
     ref_dt = datetime(nzyear, 1, 1, tzinfo=timezone.utc) + timedelta(
         days=nzjday - 1,
         hours=nzhour,
@@ -318,7 +321,7 @@ def _sac_start_timestamp(
         seconds=nzsec,
         milliseconds=nzmsec,
     )
-    return ref_dt.timestamp() + b_offset
+    return ref_dt.timestamp() + b_raw
 
 
 def read_sac(
@@ -336,29 +339,34 @@ def read_sac(
         raise ValueError("SAC file is truncated before its 632-byte header.")
     nvhdr_le = struct.unpack_from("<i", data, _SAC_NVHDR_OFFSET)[0]
     nvhdr_be = struct.unpack_from(">i", data, _SAC_NVHDR_OFFSET)[0]
-    if nvhdr_le == 6:
-        endian = "<"
-    elif nvhdr_be == 6:
-        endian = ">"
+    if nvhdr_le in (6, 7):
+        endian, version = "<", nvhdr_le
+    elif nvhdr_be in (6, 7):
+        endian, version = ">", nvhdr_be
     else:
-        raise ValueError("SAC header version NVHDR must be 6.")
+        raise ValueError("SAC header version NVHDR must be 6 or 7.")
     floats = struct.unpack_from(f"{endian}70f", data, 0)
     ints = struct.unpack_from(f"{endian}40i", data, 280)
     if ints[15] != 1:
         raise ValueError("SAC file must be an evenly spaced time series (IFTYPE=1).")
-    if ints[35] == 0 or ints[35] == _SAC_UNDEF_INT:
-        raise ValueError("SAC file must be evenly spaced (LEVEN != 0).")
+    if ints[35] != 1:
+        raise ValueError("SAC file must be evenly spaced (LEVEN=1).")
     npts = ints[9]
     if npts == _SAC_UNDEF_INT or npts <= 0 or npts > limits.max_nodes:
         raise ValueError("Waveform trace count exceeds its decoded-sample limit.")
-    expected_bytes = _SAC_HEADER_BYTES + 4 * npts
+    footer_start = _SAC_HEADER_BYTES + 4 * npts
+    expected_bytes = footer_start + (_SAC_V7_FOOTER_BYTES if version == 7 else 0)
     if len(data) != expected_bytes:
-        raise ValueError("SAC payload byte length disagrees with header NPTS.")
-    delta = float(floats[0])
+        raise ValueError("SAC payload byte length disagrees with header NPTS or version.")
+    delta, b_offset = (
+        struct.unpack_from(f"{endian}2d", data, footer_start)
+        if version == 7
+        else (floats[0], floats[5])
+    )
     if not np.isfinite(delta) or delta == _SAC_UNDEF_FLOAT or delta <= 0.0:
         raise ValueError("Waveform sample interval must be positive and finite.")
     start_timestamp = _sac_start_timestamp(
-        ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], float(floats[5])
+        ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], b_offset
     )
     codes = (
         _decode_sac_text(data[608:616]),
@@ -371,7 +379,7 @@ def read_sac(
         dtype=np.dtype(f"{endian}f4"),
         count=npts,
         offset=_SAC_HEADER_BYTES,
-    ).astype(np.float64, copy=True)
+    ).astype(np.float32, copy=False)
     valid = np.ones(samples.shape, dtype=np.bool_)
     trace = _qualified_trace(
         samples,
@@ -385,52 +393,6 @@ def read_sac(
         0,
     )
     return _waveform_collection("sac", (trace,), resource)
-
-
-def _xml_local_name(tag: str, /) -> str:
-    return tag.rsplit("}", 1)[-1]
-
-
-def _preflight_stationxml(data: bytes, limits: ResourceLimits, /) -> None:
-    try:
-        data.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as error:
-        raise ValueError("StationXML document must be valid UTF-8.") from error
-    depth = 0
-    nodes = 0
-    attributes = 0
-    parser = expat.ParserCreate(namespace_separator="}")
-
-    def start_element(_name: str, values: dict[str, str]) -> None:
-        nonlocal depth, nodes, attributes
-        depth += 1
-        nodes += 1
-        attributes += len(values)
-        if (
-            depth > limits.max_depth
-            or nodes > limits.max_nodes
-            or attributes > limits.max_attributes
-        ):
-            raise ValueError("StationXML exceeds resource limits.")
-
-    def end_element(_name: str) -> None:
-        nonlocal depth
-        depth -= 1
-
-    def reject_declaration(*_args: object) -> None:
-        raise ValueError("StationXML DOCTYPE and ENTITY declarations are forbidden.")
-
-    parser.StartElementHandler = start_element
-    parser.EndElementHandler = end_element
-    parser.StartDoctypeDeclHandler = reject_declaration
-    parser.EntityDeclHandler = reject_declaration
-    parser.ExternalEntityRefHandler = lambda *_args: 0
-    try:
-        parser.Parse(data, True)
-    except ValueError:
-        raise
-    except expat.ExpatError as error:
-        raise ValueError("StationXML document is malformed.") from error
 
 
 def _parse_xml_float(text: str | None, field_name: str, /) -> float:
@@ -451,13 +413,15 @@ def _finalize_stationxml_channel(
     channel_code: str,
     fields: dict[str, float],
     has_sensitivity: bool,
+    start_date: str | None,
+    end_date: str | None,
     sensitivity: float | None,
     input_units: str | None,
     output_units: str | None,
     *,
     resource_sha256: str,
-    channel_count: int,
-    limits: ResourceLimits,
+    coordinate_id: str,
+    channel_index: int,
 ) -> StationChannelMetadata:
     missing = [name for name in _STATIONXML_REQUIRED_FIELDS if name not in fields]
     if missing:
@@ -466,6 +430,8 @@ def _finalize_stationxml_channel(
         )
     if has_sensitivity and sensitivity is None:
         raise ValueError("StationXML InstrumentSensitivity lacks Value.")
+    if not 0 <= fields["Azimuth"] < 360 or not -90 <= fields["Dip"] <= 90:
+        raise ValueError("StationXML channel azimuth or dip is outside its valid range.")
     azimuth = np.deg2rad(fields["Azimuth"])
     dip = np.deg2rad(fields["Dip"])
     orientation = (
@@ -477,11 +443,11 @@ def _finalize_stationxml_channel(
     position = (
         fields["Longitude"],
         fields["Latitude"],
-        fields["Elevation"] - fields["Depth"],
+        fields["Elevation"],
     )
     sample_rate = fields["SampleRate"]
     if (
-        any(not np.isfinite(value) for value in (*position, *orientation))
+        any(not np.isfinite(value) for value in (*position, fields["Depth"]))
         or not -180.0 <= position[0] <= 180.0
         or not -90.0 <= position[1] <= 90.0
         or not np.isfinite(sample_rate)
@@ -494,12 +460,15 @@ def _finalize_stationxml_channel(
         raise ValueError(
             "StationXML channel geometry, orientation, sample rate, or sensitivity is invalid."
         )
-    if channel_count > limits.max_nodes or 10 * channel_count > limits.max_attributes:
-        raise ValueError("StationXML channels exceed resource limits.")
     channel_id = canonical_fingerprint(
         {
             "kind": "stationxml-channel",
             "codes": values,
+            "channel_index": channel_index,
+            "start_date": start_date,
+            "end_date": end_date,
+            "coordinate_id": coordinate_id,
+            "depth_m": fields["Depth"],
             "position": position,
             "orientation": orientation,
             "sample_rate_hz": sample_rate,
@@ -514,6 +483,9 @@ def _finalize_stationxml_channel(
         position,
         orientation,
         sample_rate,
+        fields["Depth"],
+        start_date,
+        end_date,
         sensitivity,
         input_units,
         output_units,
@@ -521,8 +493,8 @@ def _finalize_stationxml_channel(
     )
 
 
-def _require_xml_attr(elem: ET.Element, attr_name: str, element_name: str, /) -> str:
-    value = elem.attrib.get(attr_name)
+def _require_xml_attr(attrs: dict[str, str], attr_name: str, element_name: str, /) -> str:
+    value = attrs.get(attr_name)
     if value is None:
         raise ValueError(f"StationXML {element_name} lacks {attr_name} attribute.")
     return value
@@ -534,6 +506,19 @@ _STATIONXML_SENS_PATH = (
     "Response",
     "InstrumentSensitivity",
 )
+_STATIONXML_SENS_FIELDS = (
+    (*_STATIONXML_SENS_PATH, "Value"),
+    (*_STATIONXML_SENS_PATH, "InputUnits", "Name"),
+    (*_STATIONXML_SENS_PATH, "OutputUnits", "Name"),
+)
+
+
+def _stationxml_scalar(path: tuple[str, ...], /) -> bool:
+    return path in _STATIONXML_SENS_FIELDS or (
+        len(path) == 5
+        and path[:4] == _STATIONXML_CHANNEL_PATH
+        and path[4] in _STATIONXML_REQUIRED_FIELDS
+    )
 
 
 class _StationXMLState:
@@ -541,20 +526,22 @@ class _StationXMLState:
         "channel_code",
         "channel_fields",
         "channels",
+        "coordinate_id",
+        "end_date",
         "has_sensitivity",
         "input_units",
-        "limits",
         "location_code",
         "network_code",
         "output_units",
         "resource_sha256",
         "sensitivity",
         "station_code",
+        "start_date",
     )
 
-    def __init__(self, resource_sha256: str, limits: ResourceLimits) -> None:
+    def __init__(self, resource_sha256: str, coordinate_id: str, /) -> None:
         self.resource_sha256 = resource_sha256
-        self.limits = limits
+        self.coordinate_id = coordinate_id
         self.channels: list[StationChannelMetadata] = []
         self.network_code: str | None = None
         self.station_code: str | None = None
@@ -565,26 +552,36 @@ class _StationXMLState:
         self.sensitivity: float | None = None
         self.input_units: str | None = None
         self.output_units: str | None = None
+        self.start_date: str | None = None
+        self.end_date: str | None = None
 
-    def handle_start(self, path_tuple: tuple[str, ...], elem: ET.Element) -> None:
+    def handle_start(self, path_tuple: tuple[str, ...], attrs: dict[str, str]) -> None:
         if len(path_tuple) == 1 and path_tuple[0] != "FDSNStationXML":
-            raise ValueError("StationXML root element must be FDSNStationXML.")
+            raise ValueError(
+                "StationXML root must be FDSNStationXML in the FDSN namespace."
+            )
         if path_tuple == ("FDSNStationXML", "Network"):
-            self.network_code = _require_xml_attr(elem, "code", "Network")
+            self.network_code = _require_xml_attr(attrs, "code", "Network")
         elif path_tuple == ("FDSNStationXML", "Network", "Station"):
-            self.station_code = _require_xml_attr(elem, "code", "Station")
+            self.station_code = _require_xml_attr(attrs, "code", "Station")
         elif path_tuple == _STATIONXML_CHANNEL_PATH:
-            self.channel_code = _require_xml_attr(elem, "code", "Channel")
-            self.location_code = elem.attrib.get("locationCode", "").strip()
+            self.channel_code = _require_xml_attr(attrs, "code", "Channel")
+            self.location_code = _require_xml_attr(
+                attrs, "locationCode", "Channel"
+            ).strip()
+            self.start_date = attrs.get("startDate")
+            self.end_date = attrs.get("endDate")
             self.channel_fields = {}
             self.has_sensitivity = False
             self.sensitivity = None
             self.input_units = None
             self.output_units = None
         elif path_tuple == _STATIONXML_SENS_PATH:
+            if self.has_sensitivity:
+                raise ValueError("Duplicate StationXML InstrumentSensitivity.")
             self.has_sensitivity = True
 
-    def handle_end(self, path_tuple: tuple[str, ...], elem: ET.Element) -> None:
+    def handle_end(self, path_tuple: tuple[str, ...], text: str | None) -> None:
         local = path_tuple[-1]
         if (
             len(path_tuple) == 5
@@ -593,13 +590,15 @@ class _StationXMLState:
         ):
             if local in self.channel_fields:
                 raise ValueError(f"Duplicate StationXML channel element {local!r}.")
-            self.channel_fields[local] = _parse_xml_float(elem.text, local)
-        elif path_tuple == (*_STATIONXML_SENS_PATH, "Value"):
-            self.sensitivity = _parse_xml_float(elem.text, "Value")
-        elif path_tuple == (*_STATIONXML_SENS_PATH, "InputUnits", "Name"):
-            self.input_units = None if elem.text is None else elem.text.strip()
-        elif path_tuple == (*_STATIONXML_SENS_PATH, "OutputUnits", "Name"):
-            self.output_units = None if elem.text is None else elem.text.strip()
+            self.channel_fields[local] = _parse_xml_float(text, local)
+        elif path_tuple == _STATIONXML_SENS_FIELDS[0]:
+            if self.sensitivity is not None:
+                raise ValueError("Duplicate StationXML InstrumentSensitivity Value.")
+            self.sensitivity = _parse_xml_float(text, "Value")
+        elif path_tuple == _STATIONXML_SENS_FIELDS[1]:
+            self.input_units = None if text is None else text.strip()
+        elif path_tuple == _STATIONXML_SENS_FIELDS[2]:
+            self.output_units = None if text is None else text.strip()
         elif path_tuple == _STATIONXML_CHANNEL_PATH:
             if (
                 self.network_code is None
@@ -615,33 +614,72 @@ class _StationXMLState:
                     self.channel_code,
                     self.channel_fields,
                     self.has_sensitivity,
+                    self.start_date,
+                    self.end_date,
                     self.sensitivity,
                     self.input_units,
                     self.output_units,
                     resource_sha256=self.resource_sha256,
-                    channel_count=len(self.channels) + 1,
-                    limits=self.limits,
+                    coordinate_id=self.coordinate_id,
+                    channel_index=len(self.channels),
                 )
             )
             self.channel_code = None
 
 
 def _stream_stationxml_channels(
-    data: bytes, resource_sha256: str, limits: ResourceLimits, /
+    data: bytes, resource_sha256: str, coordinate_id: str, limits: ResourceLimits, /
 ) -> list[StationChannelMetadata]:
-    state = _StationXMLState(resource_sha256, limits)
+    state = _StationXMLState(resource_sha256, coordinate_id)
     stack: list[str] = []
+    nodes = attributes = 0
+    text: list[str] | None = None
+    parser = expat.ParserCreate(encoding="UTF-8", namespace_separator="}")
+    parser.buffer_text = True
+    prefix = f"{_STATIONXML_NAMESPACE}}}"
+
+    def start(name: str, attrs: dict[str, str]) -> None:
+        nonlocal nodes, attributes, text
+        if text is not None:
+            raise ValueError("StationXML scalar elements cannot contain child elements.")
+        stack.append(name.removeprefix(prefix) if name.startswith(prefix) else "")
+        nodes += 1
+        attributes += len(attrs)
+        if (
+            len(stack) > limits.max_depth
+            or nodes > limits.max_nodes
+            or attributes > limits.max_attributes
+        ):
+            raise ValueError("StationXML exceeds resource limits.")
+        path = tuple(stack)
+        state.handle_start(path, attrs)
+        if _stationxml_scalar(path):
+            text = []
+
+    def characters(value: str) -> None:
+        if text is not None:
+            text.append(value)
+
+    def end(_name: str) -> None:
+        nonlocal text
+        state.handle_end(tuple(stack), None if text is None else "".join(text))
+        text = None
+        stack.pop()
+
+    def reject_declaration(*_args: object) -> None:
+        raise ValueError("StationXML DOCTYPE and ENTITY declarations are forbidden.")
+
+    parser.StartElementHandler = start
+    parser.CharacterDataHandler = characters
+    parser.EndElementHandler = end
+    parser.StartDoctypeDeclHandler = reject_declaration
+    parser.EntityDeclHandler = reject_declaration
     try:
-        for event, elem in ET.iterparse(BytesIO(data), events=("start", "end")):
-            if event == "start":
-                stack.append(_xml_local_name(elem.tag))
-                state.handle_start(tuple(stack), elem)
-            else:
-                state.handle_end(tuple(stack), elem)
-                elem.clear()
-                stack.pop()
-    except ET.ParseError as error:
-        raise ValueError("StationXML document is malformed.") from error
+        parser.Parse(data, True)
+    except expat.ExpatError as error:
+        raise ValueError(
+            "StationXML document is malformed or not valid UTF-8."
+        ) from error
     return state.channels
 
 
@@ -656,12 +694,19 @@ def read_stationxml(
     if (
         not isinstance(coordinates, GeospatialContract)
         or coordinates.horizontal_kind != "geographic"
+        or coordinates.horizontal_axes != ("longitude", "latitude")
+        or coordinates.horizontal_units != (DEGREE, DEGREE)
+        or coordinates.vertical_unit != METER
+        or coordinates.vertical_positive != "up"
+        or coordinates.vertical_kind == "depth"
     ):
-        raise ValueError("StationXML positions require an explicit geographic contract.")
+        raise ValueError(
+            "StationXML positions require an explicit geographic contract in ordered "
+            "longitude/latitude degrees and positive-up elevation meters."
+        )
     resource = read_bounded_resource(path, trusted_root=trusted_root, limits=limits)
-    _preflight_stationxml(resource.data, limits)
     channels = _stream_stationxml_channels(
-        resource.data, resource.manifest.content_sha256, limits
+        resource.data, resource.manifest.content_sha256, coordinates.coordinate_id, limits
     )
     if not channels:
         raise ValueError("StationXML contains no channels.")
@@ -681,7 +726,7 @@ def read_stationxml(
         target_id=identity,
         source_profile=AdapterFormatProfile("StationXML"),
         preserved_fields=(
-            "channel codes and positions",
+            "channel codes, epochs, sensor positions and depths",
             "component orientations",
             "sample rates",
             "instrument sensitivity summary",

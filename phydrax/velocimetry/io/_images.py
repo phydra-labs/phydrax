@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import io
 from collections.abc import Callable, Sequence
+from numbers import Integral
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +73,7 @@ class LazyImageSequence2D(StrictModule, NonTrainableState):
             raise ValueError("Lazy image times must be strictly increasing.")
         if geometry is not None and not isinstance(geometry, ImagePlaneSupport):
             raise TypeError("geometry must be ImagePlaneSupport or None.")
-        dtype_ = np.dtype(dtype)
+        dtype_ = np.dtype(dtype).newbyteorder("=")
         if not np.issubdtype(dtype_, np.floating):
             raise TypeError("Lazy image materialization requires a real floating dtype.")
         if loader is not None and (loader_id is None or not str(loader_id).strip()):
@@ -80,10 +81,16 @@ class LazyImageSequence2D(StrictModule, NonTrainableState):
         array_name_ = None if array_name is None else str(array_name).strip()
         if array_name is not None and not array_name_:
             raise ValueError("array_name must be non-empty or None.")
+        for name, value in (
+            ("maximum_file_bytes", maximum_file_bytes),
+            ("maximum_decoded_bytes", maximum_decoded_bytes),
+        ):
+            if isinstance(value, bool) or not isinstance(value, Integral):
+                raise TypeError(f"{name} must be an integer.")
+            if value <= 0:
+                raise ValueError(f"{name} must be positive.")
         maximum_file = int(maximum_file_bytes)
         maximum_decoded = int(maximum_decoded_bytes)
-        if maximum_file <= 0 or maximum_decoded <= 0:
-            raise ValueError("Image byte limits must be positive.")
         identifier = (
             canonical_fingerprint(
                 {
@@ -114,6 +121,11 @@ class LazyImageSequence2D(StrictModule, NonTrainableState):
 
     def read(self, index: int, /) -> np.ndarray:
         """Materialize one scalar image without loading neighboring frames."""
+        image = self._read_frame(index)
+        _require_finite_image(image, None)
+        return image
+
+    def _read_frame(self, index: int, /) -> np.ndarray:
         index_ = int(index)
         if index_ < 0 or index_ >= len(self.paths):
             raise IndexError("Lazy image index is outside sequence capacity.")
@@ -124,28 +136,35 @@ class LazyImageSequence2D(StrictModule, NonTrainableState):
                 array_name=self.array_name,
                 maximum_file_bytes=self.maximum_file_bytes,
                 maximum_decoded_bytes=self.maximum_decoded_bytes,
+                target_itemsize=self.dtype.itemsize,
             )
             if self.loader is None
             else self.loader(path)
         )
         image = np.asarray(value)
-        if image.ndim != 2:
+        if image.ndim != 2 or 0 in image.shape:
             raise AdapterError(
                 AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
-                "Image ingestion requires a scalar two-dimensional image; select "
-                "a channel explicitly in a custom loader.",
+                "Image ingestion requires a nonempty scalar two-dimensional image; "
+                "select a channel explicitly in a custom loader.",
             )
-        if np.iscomplexobj(image) or not np.all(np.isfinite(image)):
+        if image.dtype.kind not in "buif":
             raise AdapterError(
                 AdapterStatus.INCONSISTENT_SOURCE,
-                "Image values must be finite and real-valued.",
+                "Image values must be real numeric samples.",
             )
         if self.geometry is not None and tuple(image.shape) != self.geometry.image_shape:
             raise AdapterError(
                 AdapterStatus.INCONSISTENT_SOURCE,
                 "Image shape does not match the declared ImagePlaneSupport.",
             )
-        return image.astype(self.dtype, copy=False)
+        if image.size * self.dtype.itemsize > self.maximum_decoded_bytes:
+            raise AdapterError(
+                AdapterStatus.INCONSISTENT_SOURCE,
+                "Materialized image exceeds maximum_decoded_bytes.",
+            )
+        with np.errstate(over="ignore", invalid="ignore"):
+            return image.astype(self.dtype, copy=False)
 
     def pair(
         self,
@@ -158,8 +177,8 @@ class LazyImageSequence2D(StrictModule, NonTrainableState):
         second_index_ = int(second_index)
         if first_index_ >= second_index_:
             raise ValueError("Image pair indices must be strictly increasing.")
-        first = self.read(first_index_)
-        second = self.read(second_index_)
+        first = self._read_frame(first_index_)
+        second = self._read_frame(second_index_)
         if first.shape != second.shape:
             raise AdapterError(
                 AdapterStatus.INCONSISTENT_SOURCE,
@@ -170,6 +189,14 @@ class LazyImageSequence2D(StrictModule, NonTrainableState):
         )
         first_mask = self._read_mask(first_index_, first.shape)
         second_mask = self._read_mask(second_index_, second.shape)
+        _require_finite_image(first, first_mask)
+        _require_finite_image(second, second_mask)
+        delta_t = self.times[second_index_] - self.times[first_index_]
+        if not np.isfinite(delta_t):
+            raise AdapterError(
+                AdapterStatus.INCONSISTENT_SOURCE,
+                "Elapsed image pair time must be finite.",
+            )
         pair_id = canonical_fingerprint(
             {
                 "source_id": self.source_id,
@@ -183,7 +210,7 @@ class LazyImageSequence2D(StrictModule, NonTrainableState):
             geometry,
             first_mask=first_mask,
             second_mask=second_mask,
-            delta_t=self.times[second_index_] - self.times[first_index_],
+            delta_t=delta_t,
             pair_id=pair_id,
             provenance=(self.source_id,),
         )
@@ -213,31 +240,49 @@ class LazyImageSequence2D(StrictModule, NonTrainableState):
     def _read_mask(self, index: int, shape: tuple[int, ...], /) -> np.ndarray | None:
         if self.mask_loader is None:
             return None
-        mask = np.asarray(self.mask_loader(self.paths[index]), dtype=np.bool_)
+        mask = np.asarray(self.mask_loader(self.paths[index]))
         if mask.shape != shape:
             raise AdapterError(
                 AdapterStatus.INCONSISTENT_SOURCE,
                 "An image support mask has a shape inconsistent with its image.",
             )
-        return mask
+        if mask.dtype.kind not in "buif" or not np.all(np.isfinite(mask)):
+            raise AdapterError(
+                AdapterStatus.INCONSISTENT_SOURCE,
+                "Image support masks must contain finite real or boolean values.",
+            )
+        return mask.astype(np.bool_, copy=False)
 
 
-# Exact-endian NumPy dtypes and materialized bytes per pixel for scalar PIV Pillow modes.
-_PILLOW_SCALAR_MODES: dict[str, tuple[np.dtype[Any], np.dtype[Any], int]] = {
-    "1": (np.dtype(np.bool_), np.dtype(np.bool_), 1),
-    "L": (np.dtype(np.uint8), np.dtype(np.uint8), 1),
-    "F": (np.dtype("=f4"), np.dtype(np.float32), 4),
-    "I": (np.dtype("=i4"), np.dtype(np.int32), 4),
-    "I;16": (np.dtype("<u2"), np.dtype(np.uint16), 2),
-    "I;16L": (np.dtype("<u2"), np.dtype(np.uint16), 2),
-    "I;16B": (np.dtype(">u2"), np.dtype(np.uint16), 2),
-    "I;16N": (np.dtype("=u2"), np.dtype(np.uint16), 2),
-    "I;16S": (np.dtype("<i2"), np.dtype(np.int16), 2),
-    "I;16BS": (np.dtype(">i2"), np.dtype(np.int16), 2),
+def _require_finite_image(image: np.ndarray, valid: np.ndarray | None, /) -> None:
+    finite = np.isfinite(image)
+    if valid is not None:
+        finite |= ~valid
+    if not np.all(finite):
+        raise AdapterError(
+            AdapterStatus.INCONSISTENT_SOURCE,
+            "Image values must remain finite at valid pixels after dtype conversion.",
+        )
+
+
+# Pillow exposes scalar modes with an endian-aware NumPy array interface.
+_PILLOW_SCALAR_BYTES = {
+    "1": 1,
+    "L": 1,
+    "F": 4,
+    "I": 4,
+    "I;16": 2,
+    "I;16L": 2,
+    "I;16B": 2,
+    "I;16N": 2,
+    "I;16S": 2,
+    "I;16BS": 2,
 }
 
 
-def _decode_pillow_image(data: bytes, /, *, maximum_decoded_bytes: int) -> np.ndarray:
+def _decode_pillow_image(
+    data: bytes, /, *, maximum_decoded_bytes: int, target_itemsize: int
+) -> np.ndarray:
     if importlib.util.find_spec("PIL") is None:
         raise AdapterError(
             AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE,
@@ -255,20 +300,19 @@ def _decode_pillow_image(data: bytes, /, *, maximum_decoded_bytes: int) -> np.nd
     bomb_error = pil_image.DecompressionBombError
     try:
         with pil_image.open(io.BytesIO(data)) as image:
-            n_frames = int(getattr(image, "n_frames", 1))
-            if n_frames > 1:
+            if getattr(image, "is_animated", False):
                 raise AdapterError(
                     AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
                     "Multi-frame image containers are not supported; supply individual "
                     "scalar frames or a custom loader.",
                 )
             mode = str(image.mode)
-            mode_spec = _PILLOW_SCALAR_MODES.get(mode)
-            if mode_spec is None:
+            bytes_per_pixel = _PILLOW_SCALAR_BYTES.get(mode)
+            if bytes_per_pixel is None or "transparency" in image.info:
                 raise AdapterError(
                     AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
-                    f"Image ingestion requires a scalar single-channel image; got Pillow "
-                    f"mode {mode!r}. Select a channel explicitly in a custom loader.",
+                    f"mode {mode!r} without embedded transparency. Use a custom "
+                    "loader to select channels or resolve transparency explicitly.",
                 )
             width, height = int(image.size[0]), int(image.size[1])
             if width < 1 or height < 1:
@@ -276,26 +320,19 @@ def _decode_pillow_image(data: bytes, /, *, maximum_decoded_bytes: int) -> np.nd
                     AdapterStatus.INCONSISTENT_SOURCE,
                     "Image dimensions must be positive.",
                 )
-            file_dtype, native_dtype, bytes_per_pixel = mode_spec
-            expected_bytes = width * height * bytes_per_pixel
-            if expected_bytes > maximum_decoded_bytes:
+            if (
+                width * height * max(bytes_per_pixel, target_itemsize)
+                > maximum_decoded_bytes
+            ):
                 raise AdapterError(
                     AdapterStatus.INCONSISTENT_SOURCE,
                     "Decoded image exceeds maximum_decoded_bytes.",
                 )
-            if mode == "1":
-                value = np.array(image, dtype=np.bool_, copy=True)
-            else:
-                raw = image.tobytes()
-                if len(raw) != expected_bytes:
-                    raise AdapterError(
-                        AdapterStatus.INCONSISTENT_SOURCE,
-                        "Decoded Pillow buffer length disagrees with image dimensions.",
-                    )
-                value = (
-                    np.frombuffer(raw, dtype=file_dtype)
-                    .reshape((height, width))
-                    .astype(native_dtype, copy=True)
+            value = np.asarray(image)
+            if value.shape != (height, width) or value.itemsize != bytes_per_pixel:
+                raise AdapterError(
+                    AdapterStatus.INCONSISTENT_SOURCE,
+                    "Decoded Pillow array disagrees with the declared dimensions or mode.",
                 )
     except AdapterError:
         raise
@@ -309,11 +346,6 @@ def _decode_pillow_image(data: bytes, /, *, maximum_decoded_bytes: int) -> np.nd
             AdapterStatus.INCONSISTENT_SOURCE,
             "Image payload could not be decoded by Pillow.",
         ) from error
-    if value.nbytes > maximum_decoded_bytes:
-        raise AdapterError(
-            AdapterStatus.INCONSISTENT_SOURCE,
-            "Decoded image exceeds maximum_decoded_bytes.",
-        )
     return value
 
 
@@ -324,6 +356,7 @@ def _read_native_image(
     array_name: str | None,
     maximum_file_bytes: int,
     maximum_decoded_bytes: int,
+    target_itemsize: int,
 ) -> np.ndarray:
     source = path.expanduser().absolute()
     resource = read_bounded_resource(
@@ -363,7 +396,9 @@ def _read_native_image(
             )
         return decoded[array_name]
     return _decode_pillow_image(
-        resource.data, maximum_decoded_bytes=maximum_decoded_bytes
+        resource.data,
+        maximum_decoded_bytes=maximum_decoded_bytes,
+        target_itemsize=target_itemsize,
     )
 
 

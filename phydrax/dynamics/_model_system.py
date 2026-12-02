@@ -12,6 +12,7 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from .._model import AbstractArrayModel
+from .._model._array import model_value_shape, ModelInputSize
 from .._model._ports import (
     bind_model_ports,
     ModelPorts,
@@ -26,20 +27,12 @@ from ._layout import InputLayout, StateLayout
 from ._system import ContinuousSystem, DiscreteStepContext, DiscreteSystem
 
 
-def _value_shape(size: int | tuple[int, ...] | Literal["scalar"], /) -> tuple[int, ...]:
-    if size == "scalar":
-        return ()
-    if isinstance(size, int):
-        return (int(size),)
-    return tuple(size)
-
-
 def _structured_shapes(
-    size: int | tuple[int, ...] | Literal["scalar"], count: int, /
+    size: ModelInputSize, count: int, /
 ) -> tuple[tuple[int, ...], ...]:
     if not isinstance(size, tuple) or len(size) != count:
         raise ValueError(f"Structured models must declare exactly {count} input sizes.")
-    return tuple(_value_shape(value) for value in size)
+    return tuple(model_value_shape(value) for value in size)
 
 
 def _step_time_port(name: str, /) -> ValuePort:
@@ -116,10 +109,10 @@ class ContinuousModelVectorField(StrictModule):
     ) -> None:
         if input_layout is not None and not isinstance(input_layout, InputLayout):
             raise TypeError("input_layout must be an InputLayout or None.")
-        if _value_shape(model.out_size) != state_layout.shape:
+        if model_value_shape(model.out_size) != state_layout.shape:
             raise ValueError("model output shape must equal the state layout shape.")
         if input_layout is None:
-            if _value_shape(model.in_size) != state_layout.shape:
+            if model_value_shape(model.in_size) != state_layout.shape:
                 raise ValueError("model input shape must equal the state layout shape.")
         else:
             if model.input_binding().input_mode != "structured":
@@ -213,14 +206,14 @@ class DiscreteModelTransition(StrictModule):
         binding = model.input_binding()
         if binding.batch_mode != "pointwise":
             raise ValueError("Discrete model systems require a pointwise model binding.")
-        if _value_shape(model.out_size) != state_layout.shape:
+        if model_value_shape(model.out_size) != state_layout.shape:
             raise ValueError("model output shape must equal the state layout shape.")
         time_ports = _step_time_ports(input_mode)
         expected = (state_layout.shape,) + tuple(port.event_shape for port in time_ports)
         if input_layout is not None:
             expected = expected + (input_layout.shape,)
         if len(expected) == 1:
-            if _value_shape(model.in_size) != state_layout.shape:
+            if model_value_shape(model.in_size) != state_layout.shape:
                 raise ValueError("model input shape must equal the state layout shape.")
         else:
             if binding.input_mode != "structured":

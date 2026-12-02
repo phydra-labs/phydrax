@@ -72,8 +72,8 @@ class StructuredCochainResourcePolicy(StrictModule):
 class StructuredDifferentialOperator(AbstractLinearOperator):
     """Prepared cubical incidence action using tensor slices rather than routes."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     source_shapes: tuple[tuple[int, ...], ...] = eqx.field(static=True)
     target_shapes: tuple[tuple[int, ...], ...] = eqx.field(static=True)
     source_offsets: tuple[int, ...] = eqx.field(static=True)

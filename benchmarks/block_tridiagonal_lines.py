@@ -20,16 +20,16 @@ from typing import Any, get_args
 import jax
 import jax.numpy as jnp
 import numpy as np
-from _runtime import (
+from jax import Array
+
+import phydrax as phx
+from benchmarks._runtime import (
     capture_environment,
     compiler_evidence,
     logical_array_bytes,
     measure_lower_and_compile,
     measure_repeated,
 )
-from jax import Array
-
-import phydrax as phx
 
 
 la = phx.linalg

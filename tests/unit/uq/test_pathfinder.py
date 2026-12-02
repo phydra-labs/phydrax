@@ -115,3 +115,22 @@ def test_pathfinder_contracts() -> None:
         "epistemic",
         "observation",
     )
+
+
+def test_pathfinder_starting_at_mode_reports_no_optimization_steps() -> None:
+    problem = phx.uq.PosteriorProblem(
+        phx.uq.ParameterSpace(jnp.zeros(2), log_prior=lambda _: jnp.zeros(())),
+        lambda value: -0.5 * jnp.vdot(value, value),
+    )
+    result = phx.uq.fit_pathfinder(
+        problem, key=jr.key(42), max_steps=3, num_samples=12, num_elbo_samples=8
+    )
+
+    assert result.optimization_steps == 0
+    # The initial identity Gaussian is exactly the normalized target here.
+    assert jnp.allclose(
+        result.log_density - result.log_approximation_density, jnp.log(2.0 * jnp.pi)
+    )
+
+    with pytest.raises(ValueError, match="gradient_tolerance must be finite"):
+        phx.uq.fit_pathfinder(problem, key=jr.key(42), gradient_tolerance=float("nan"))

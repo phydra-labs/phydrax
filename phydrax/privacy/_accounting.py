@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import math
@@ -216,6 +217,11 @@ class PrivacyGuarantee:
 def _dp_accounting() -> Any:
     if importlib.util.find_spec("dp_accounting") is None:
         raise ImportError("Differential-privacy accounting requires phydrax[privacy].")
+    version = importlib.metadata.version("dp-accounting")
+    if version != "0.6.0":
+        raise ImportError(
+            f"Privacy accounting requires dp-accounting==0.6.0; found {version}."
+        )
     return importlib.import_module("dp_accounting")
 
 

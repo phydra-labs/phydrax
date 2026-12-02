@@ -41,14 +41,35 @@ finally:
 ```
 
 `add_text_sink()` provides a one-line human view. `add_json_sink()` emits canonical
-JSON Lines suitable for local indexing. Both attach handlers to the dedicated
-non-propagating `logging.getLogger("phydrax")` logger and return an integer
-handler ID that owns the sink. Removing that ID never removes an
-application-owned handler on any other logger.
+JSON Lines suitable for local indexing. Both use the dedicated non-propagating
+`logging.getLogger("phydrax")` logger and return an integer ID. Removing a sink
+never removes an application-owned handler, even on the same logger.
 
 Applications that attach their own standard-library `logging.Handler` to
 `logging.getLogger("phydrax")` only need to call
 `phx.config.configure(phx.config.LoggingConfig(enabled=True))`.
+This setting gates PhydraX events, not ordinary messages an application logs
+directly through the standard library.
+
+### Local files
+
+A file sink appends to its active file and creates missing parent directories
+when it first writes. Newly created files use private permissions; permissions
+on an existing file are not changed. Use one sink per local file and do not
+replace or externally rotate its active file while the sink is registered.
+
+- `rotation` accepts a positive byte count, a size such as `"10 MiB"`, an
+  interval such as `"1 day"`, or a UTC time of day such as `"00:00"`. Rotation
+  happens before writing a record that would cross the byte limit or after the
+  time deadline. A single record larger than the byte limit is kept intact.
+- A rotated file gets a unique sibling name. `retention` accepts an archive
+  count or a maximum age such as `"7 days"` and applies at rotation. `None`
+  keeps all; `0` discards rotated contents. Files from earlier registrations
+  are not pruned. If an archive cannot be pruned, further rotation pauses
+  until cleanup succeeds so files do not accumulate.
+- `compression` accepts `"gz"`, `"bz2"`, `"xz"`, or `"zip"`. With rotation,
+  it applies to rotated files and leaves the active file in place when the sink
+  is removed. Without rotation, it archives the active file on removal.
 
 ## Correlation context
 
@@ -252,7 +273,9 @@ console sink should normally be configured only on the primary process. Passing
 within one process; it is not a multihost collector and must not be used to make
 independent ranks write one file.
 
-Call `remove_sink()` before process shutdown so an enqueued file handler drains.
+Call `remove_sink()` before process shutdown. It waits for accepted queued
+records to finish writing before closing the file. Stream and callable writers
+must not emit PhydraX events or remove sinks from inside a write callback.
 PhydraX never configures a network sink; any remote sink is application-owned and
 outside the qualified local evidence boundary.
 

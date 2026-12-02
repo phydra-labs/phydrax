@@ -38,8 +38,8 @@ class TransformDiagonalLinearOperator(AbstractLinearOperator):
     transform: OrthogonalTransformKind = eqx.field(static=True)
     spectral_property: SpectralProperty = eqx.field(static=True)
     nonsingular: bool = eqx.field(static=True)
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,

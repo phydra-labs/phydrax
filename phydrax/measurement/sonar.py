@@ -203,19 +203,15 @@ _XTF_PACKET_MAGIC = 0xFACE
 _XTF_PACKET_PREFIX_BYTES = 14
 _XTF_PING_HEADER_BYTES = 256
 _XTF_PING_CHAN_HEADER_BYTES = 64
-_XTF_PING_HEADER_TYPES = (0, 2)
+_XTF_SONAR_PING = 0
+_XTF_FORMAT_SAMPLE_BYTES = {2: 4, 3: 2, 5: 4, 8: 1}
 
 
 def _read_exact(stream: BinaryIO, size: int, /) -> bytes:
-    chunks = bytearray()
-    remaining = size
-    while remaining > 0:
-        chunk = stream.read(remaining)
-        if not chunk:
-            raise ValueError("Unexpected end of XTF stream.")
-        chunks.extend(chunk)
-        remaining -= len(chunk)
-    return bytes(chunks)
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError("Unexpected end of XTF stream.")
+    return data
 
 
 def _xtf_channel_dtype(
@@ -224,43 +220,32 @@ def _xtf_channel_dtype(
     unipolar: int,
     /,
 ) -> np.dtype[Any]:
-    match sample_format:
-        case 0:
-            if bytes_per_sample == 1:
-                return np.dtype("u1" if unipolar else "i1")
-            if bytes_per_sample == 2:
-                return np.dtype("<u2" if unipolar else "<i2")
-            if bytes_per_sample == 4:
-                return np.dtype("<u4" if unipolar else "<i4")
+    if sample_format == 1:
+        raise ValueError("XTF SampleFormat=1 (IBM 32-bit float) is not supported.")
+    if sample_format == 0:
+        if bytes_per_sample not in (1, 2, 4):
             raise ValueError(f"Unsupported legacy XTF BytesPerSample={bytes_per_sample}.")
-        case 1:
-            raise ValueError("XTF SampleFormat=1 (IBM 32-bit float) is not supported.")
-        case 2:
-            if bytes_per_sample != 4:
-                raise ValueError(
-                    f"XTF SampleFormat=2 requires BytesPerSample=4, got {bytes_per_sample}."
-                )
-            return np.dtype("<i4")
-        case 3:
-            if bytes_per_sample != 2:
-                raise ValueError(
-                    f"XTF SampleFormat=3 requires BytesPerSample=2, got {bytes_per_sample}."
-                )
-            return np.dtype("<u2")
-        case 5:
-            if bytes_per_sample != 4:
-                raise ValueError(
-                    f"XTF SampleFormat=5 requires BytesPerSample=4, got {bytes_per_sample}."
-                )
-            return np.dtype("<f4")
-        case 8:
-            if bytes_per_sample != 1:
-                raise ValueError(
-                    f"XTF SampleFormat=8 requires BytesPerSample=1, got {bytes_per_sample}."
-                )
-            return np.dtype("u1")
-        case _:
+    else:
+        size = _XTF_FORMAT_SAMPLE_BYTES.get(sample_format)
+        if size is None:
             raise ValueError(f"Unsupported XTF SampleFormat={sample_format}.")
+        if bytes_per_sample != size:
+            raise ValueError(
+                f"XTF SampleFormat={sample_format} requires BytesPerSample={size}, got {bytes_per_sample}."
+            )
+    if sample_format == 5:
+        return np.dtype("<f4")
+    kind = "u" if unipolar else "i"
+    return np.dtype(f"<{kind}{bytes_per_sample}")
+
+
+@dataclass(frozen=True, slots=True)
+class _XtfChannelInfo:
+    channel_type: int
+    unipolar: int
+    bytes_per_sample: int
+    sample_format: int
+    legacy_samples: int
 
 
 def _parse_chaninfo_entries(
@@ -268,13 +253,18 @@ def _parse_chaninfo_entries(
     start_offset: int,
     entry_count: int,
     /,
-) -> list[tuple[int, int, int]]:
-    entries: list[tuple[int, int, int]] = []
+) -> list[_XtfChannelInfo]:
+    entries: list[_XtfChannelInfo] = []
     for index in range(entry_count):
         base = start_offset + index * _XTF_CHANINFO_BYTES
-        unipolar, bytes_per_sample = struct.unpack_from("<HH", block, base + 4)
-        sample_format = block[base + 74]
-        entries.append((unipolar, bytes_per_sample, sample_format))
+        unipolar, bytes_per_sample, legacy_samples = struct.unpack_from(
+            "<HHI", block, base + 4
+        )
+        entries.append(
+            _XtfChannelInfo(
+                block[base], unipolar, bytes_per_sample, block[base + 74], legacy_samples
+            )
+        )
     return entries
 
 
@@ -282,7 +272,7 @@ def _read_xtf_file_header(
     stream: BinaryIO,
     file_size: int,
     /,
-) -> tuple[list[tuple[int, int, int]], int]:
+) -> tuple[list[_XtfChannelInfo], int]:
     if file_size < _XTF_FILE_HEADER_BYTES:
         raise ValueError("XTF source is smaller than the 1024-byte file header.")
     stream.seek(0)
@@ -330,7 +320,7 @@ def _read_xtf_ping_packet(
     packet_offset: int,
     num_bytes: int,
     num_chans: int,
-    chan_infos: list[tuple[int, int, int]],
+    chan_infos: list[_XtfChannelInfo],
     channels: list[np.ndarray],
     max_width: int,
     maximum_channels: int,
@@ -339,7 +329,15 @@ def _read_xtf_ping_packet(
 ) -> int:
     if num_bytes < _XTF_PING_HEADER_BYTES:
         raise ValueError("XTF ping packet is smaller than the 256-byte ping header.")
+    if not 1 <= num_chans <= len(chan_infos):
+        raise ValueError("XTF sonar ping has an invalid channel count.")
+    next_count = len(channels) + num_chans
+    if next_count > maximum_channels:
+        raise MemoryError("XTF source exceeds maximum_channels.")
     inner = _XTF_PING_HEADER_BYTES
+    if inner + num_chans * _XTF_PING_CHAN_HEADER_BYTES > num_bytes:
+        raise ValueError("XTF ping channel headers exceed the packet boundary.")
+    seen: set[int] = set()
     stream.seek(packet_offset + inner)
     for _ in range(num_chans):
         if inner + _XTF_PING_CHAN_HEADER_BYTES > num_bytes:
@@ -351,13 +349,19 @@ def _read_xtf_ping_packet(
             raise ValueError(
                 f"XTF ping references channel {channel_number}, outside declared {len(chan_infos)}."
             )
-        unipolar, bytes_per_sample, sample_format = chan_infos[channel_number]
-        dtype = _xtf_channel_dtype(sample_format, bytes_per_sample, unipolar)
+        if channel_number in seen:
+            raise ValueError("XTF sonar ping lists a channel more than once.")
+        seen.add(channel_number)
+        info = chan_infos[channel_number]
+        if info.channel_type not in (0, 1, 2):
+            raise ValueError("XTF sonar ping references a non-sonar channel.")
+        dtype = _xtf_channel_dtype(
+            info.sample_format, info.bytes_per_sample, info.unipolar
+        )
+        if num_samples == 0:
+            num_samples = info.legacy_samples
         if num_samples < 1:
             raise ValueError("XTF sonar channels must be nonempty rank-one arrays.")
-        next_count = len(channels) + 1
-        if next_count > maximum_channels:
-            raise MemoryError("XTF source exceeds maximum_channels.")
         next_width = max(max_width, num_samples)
         if next_count * next_width > maximum_samples:
             raise MemoryError("XTF padded output exceeds maximum_samples.")
@@ -365,13 +369,12 @@ def _read_xtf_ping_packet(
         if inner + _XTF_PING_CHAN_HEADER_BYTES + data_bytes > num_bytes:
             raise ValueError("XTF channel sample payload exceeds packet boundary.")
         raw_samples = _read_exact(stream, data_bytes)
-        channels.append(
-            np.frombuffer(raw_samples, dtype=dtype, count=num_samples).astype(
-                np.float64, copy=True
-            )
-        )
+        channels.append(np.frombuffer(raw_samples, dtype=dtype, count=num_samples))
         max_width = next_width
         inner += _XTF_PING_CHAN_HEADER_BYTES + data_bytes
+    padding = num_bytes - inner
+    if padding and (padding > 63 or num_bytes % 64 or any(_read_exact(stream, padding))):
+        raise ValueError("XTF sonar ping has invalid record padding.")
     return max_width
 
 
@@ -405,7 +408,7 @@ def _read_xtf_channels(
             raise ValueError(
                 f"Invalid XTF NumBytesThisRecord={num_bytes} at offset {offset}."
             )
-        if header_type in _XTF_PING_HEADER_TYPES:
+        if header_type == _XTF_SONAR_PING:
             max_width = _read_xtf_ping_packet(
                 stream,
                 offset,
@@ -462,10 +465,18 @@ class XtfSideScanProvider:
             )
         if not channels:
             raise ValueError("XTF source contains no supported sonar channels.")
+        expected = (
+            acquisition.receiver_positions.shape[0],
+            acquisition.sample_axis.sample_count,
+        )
+        if (len(channels), width) != expected:
+            raise ValueError(f"XTF sonar waveform values must have shape {expected}.")
         values = np.zeros((len(channels), width), dtype=np.float64)
         valid = np.zeros_like(values, dtype=np.bool_)
         for index, channel in enumerate(channels):
-            values[index, : channel.size] = scale * channel
+            np.multiply(
+                channel, scale, dtype=np.float64, out=values[index, : channel.size]
+            )
             valid[index, : channel.size] = True
         support = IndexSampleSupport(
             values.shape,

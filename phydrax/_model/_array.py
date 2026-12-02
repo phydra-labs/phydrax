@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from typing import Any, Callable, ClassVar, Literal
+from collections.abc import Sequence
+from numbers import Integral
+from typing import Any, ClassVar, Literal, TYPE_CHECKING, TypeGuard
 
 import equinox as eqx
 import jax
@@ -95,6 +97,35 @@ def native_parameter_precision(tree: Any, /) -> ComponentPrecisionContract | Non
     return ComponentPrecisionContract.native(dtypes.pop()) if len(dtypes) == 1 else None
 
 
+type ModelValueSize = int | tuple[int, ...] | Literal["scalar"]
+# Structured bindings declare a per-port scalar, vector, or array shape.
+type ModelInputSize = int | Literal["scalar"] | tuple[ModelValueSize, ...]
+
+
+def _is_flat_shape(entries: tuple[ModelValueSize, ...], /) -> TypeGuard[tuple[int, ...]]:
+    return all(
+        isinstance(entry, Integral) and not isinstance(entry, bool) for entry in entries
+    )
+
+
+def model_value_shape(size: ModelInputSize | Sequence[int], /) -> tuple[int, ...]:
+    """Resolve one value port, refusing aggregate structured shape metadata."""
+    if isinstance(size, str):
+        if size != "scalar":
+            raise ValueError(f"Unknown scalar size {size!r}.")
+        return ()
+    if isinstance(size, int) and not isinstance(size, bool):
+        return (size,)
+    if isinstance(size, bool):
+        raise TypeError("A boolean is not a value size.")
+    shape = tuple(size)
+    if not _is_flat_shape(shape):
+        raise ValueError(
+            "One array value shape requires integer extents, not structured port sizes."
+        )
+    return shape
+
+
 class AbstractArrayModel(StrictModule, ModelEvaluator, ParameterOwner):
     """Callable array model with explicit input/output sizes and domain binding.
 
@@ -108,12 +139,18 @@ class AbstractArrayModel(StrictModule, ModelEvaluator, ParameterOwner):
     # Phydrax models are immutable and their leaves remain explicit PyTree state.
     __hash__ = object.__hash__
 
-    in_size: eqx.AbstractVar[int | tuple[int, ...] | Literal["scalar"]]
-    out_size: eqx.AbstractVar[int | tuple[int, ...] | Literal["scalar"]]
+    if TYPE_CHECKING:
+        # AbstractVar is readable but never assigned through this abstract owner.
+        @property
+        def in_size(self) -> ModelInputSize: ...
 
-    _input_binding: ClassVar[
-        ModelBinding | Callable[["AbstractArrayModel"], ModelBinding]
-    ] = ModelBinding.pointwise()
+        @property
+        def out_size(self) -> int | tuple[int, ...] | Literal["scalar"]: ...
+    else:
+        in_size: eqx.AbstractVar[ModelInputSize]
+        out_size: eqx.AbstractVar[int | tuple[int, ...] | Literal["scalar"]]
+
+    _input_binding: ClassVar[ModelBinding] = ModelBinding.pointwise()
 
     @abstractmethod
     def __call__(
@@ -127,8 +164,7 @@ class AbstractArrayModel(StrictModule, ModelEvaluator, ParameterOwner):
 
     def input_binding(self) -> ModelBinding:
         """Return the model's domain input packing and batch execution contract."""
-        binding = self._input_binding
-        return binding if isinstance(binding, ModelBinding) else binding(self)
+        return self._input_binding
 
     def model_execution_contract(self) -> ModelExecutionContract:
         """Return the model's intrinsic execution contract.

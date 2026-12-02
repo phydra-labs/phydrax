@@ -2,9 +2,9 @@
 
 `phydrax.privacy` is a research control plane for differential-privacy
 semantics, accounting, private operator training, and release evidence. It does
-not implement new privacy mathematics. Per-example clipping, Poisson batch
-selection, and Gaussian noise addition are implemented natively in pure JAX
-(`provider_id="phydrax-native"`), while privacy accounting uses
+not implement new privacy mathematics. An independently sampled host-side
+NumPy PCG64 batch stream feeds native JAX per-example clipping and Gaussian
+noise addition (`provider_id="phydrax-native"`), while privacy accounting uses
 [Google DP Accounting](https://github.com/google/differential-privacy/tree/main/python/dp_accounting).
 
 Install the audited DP accounting dependency with:
@@ -14,7 +14,7 @@ uv sync --extra privacy
 ```
 
 (Or `pip install "phydrax[privacy]"`.) The `privacy` extra installs
-`dp-accounting` cleanly without conflicting with any other Phydrax extra.
+the profiled `dp-accounting==0.6.0`. An unprofiled accountant is refused.
 
 ## Guarantee boundary
 

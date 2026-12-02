@@ -19,17 +19,13 @@ import phydrax.ein as ein
 from .._custom_root import custom_root
 from .._strict import StrictModule
 from ..linalg import (
-    ArraySpace,
     DifferentiationPolicy,
-    FunctionLinearOperator,
     LinearSolvePolicy,
-    LinearSystem,
     MINRES,
-    OperatorProperties,
-    solve as solve_linear,
     TolerancePolicy,
 )
 from ..optim import BFGS, minimize, OptimizationStatus, OptimizationTermination
+from ..optim._implicit import _implicit_tangent_solve
 from ..stochastic._state_space import (
     GaussianStatePrior,
     LinearGaussianObservationModel,
@@ -249,8 +245,7 @@ def _minimize(
     atol: float,
     max_steps: int,
 ) -> tuple[Array, Array, Array, Array, Array]:
-    initial_raw = jnp.asarray(initial)
-    initial_ = jnp.asarray(initial_raw, dtype=initial_raw.dtype)
+    initial_ = jnp.asarray(initial)
     stationarity = jax.grad(objective)
     method = BFGS(max_dimension=max(4096, initial_.size))
     termination = OptimizationTermination(
@@ -260,7 +255,6 @@ def _minimize(
         relative_step=0.0,
         maximum_steps=max_steps,
     )
-    space = ArraySpace(initial_.shape, dtype=initial_.dtype)
     linear_policy = LinearSolvePolicy(
         MINRES(),
         tolerance=TolerancePolicy(
@@ -287,44 +281,11 @@ def _minimize(
             converged,
         )
 
-    def tangent_solve(
-        linearized: Callable[[Array], Array], right_hand_side: Array
-    ) -> Array:
-        def solve_action(action: Callable[[Array], Array], rhs: Array) -> Array:
-            def typed_action(vector: Array) -> Array:
-                return jnp.asarray(action(vector), dtype=space.dtype)
-
-            operator = FunctionLinearOperator(
-                typed_action,
-                source=space,
-                target=space,
-                transpose_action=typed_action,
-                properties=OperatorProperties(
-                    self_adjoint=True,
-                    evidence={"self_adjoint": "asserted"},
-                ),
-                operator_id="bellman-implicit-hessian",
-                closure_convert=False,
-            )
-            solved = solve_linear(
-                LinearSystem(operator),
-                jnp.asarray(rhs, dtype=space.dtype),
-                policy=linear_policy,
-            )
-            return jnp.asarray(solved.value, dtype=rhs.dtype)
-
-        return jax.lax.custom_linear_solve(
-            linearized,
-            right_hand_side,
-            solve=solve_action,
-            symmetric=True,
-        )
-
     value, (iterations, converged) = custom_root(
         stationarity,
         initial_,
         primal_solve,
-        tangent_solve,
+        _implicit_tangent_solve(initial_, linear_policy),
         has_aux=True,
     )
     objective_value = jnp.asarray(objective(value)).reshape(())

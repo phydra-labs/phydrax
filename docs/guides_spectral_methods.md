@@ -300,6 +300,10 @@ owns the valid mask, conjugacy, degree groups, and logical mode identity. Invali
 capacity is masked before arithmetic and is not advertised as a modal field space.
 `layout_id`, `transform_id`, and `execution_id` respectively distinguish coefficient
 meaning, exact sampling realization, and recursive versus precomputed execution.
+Choose `execution="precomputed"` for `abs(spin) > 6`; the recursive transform
+is restricted to the numerically stable low-spin range.
+Recursive plans archived with the former S2FFT backend contain incompatible
+recurrence tables. Re-prepare the plan and export a new artifact before reuse.
 
 `SphericalSpectralDiscretization.evaluate_angles(coefficients, theta, phi, /,
 frame_angle=0)` evaluates in the longitude-labeled tangent frame
@@ -337,10 +341,8 @@ rejected rather than assigned a gauge.
 
 Coefficient AD is linear. Angles and frame angles, finite nonpolar Cartesian
 directions, and supplied frame coordinates are numerical differentiable
-arguments. The low-spin Price--McEwen recurrence and higher-spin Risbo
-recurrence are implementation regimes for the same spin-harmonic function,
-not distinct derivative definitions. Evaluation fuses basis contributions
-into the result without constructing an `(ell, m, direction)` table, and no
+arguments. Evaluation accumulates basis contributions directly into the
+result without building a table of every basis mode at every point. No
 public pairwise spin-harmonic or all-mode table API is introduced.
 
 ### Prepared solid-harmonic synthesis
@@ -420,17 +422,20 @@ an outer boundary condition.
 
 `FourierLaguerrePlan` composes this radial transform with the existing
 `SphericalHarmonicPlan` while preserving its orthonormal Condon--Shortley mode
-convention (`SphericalHarmonicPlan.normalization`). Sample and coefficient axes
-are respectively `(p, theta, phi)` and `(p, ell, m)`. The angular coefficient
-axes retain padded `(L, 2*L-1)` storage; invalid `|m| > ell` capacity remains
-inactive.
+convention. Sample and coefficient axes are respectively `(p, theta, phi)`
+and `(p, ell, m)`. The angular coefficient axes retain padded `(L, 2*L-1)`
+storage; invalid `|m| > ell` capacity remains inactive.
 
 `WignerTransformPlan` uses active ZYZ Euler angles and unnormalized Haar
 measure `sin(beta) d alpha d beta d gamma`, whose total mass is `8*pi**2`.
 Samples are stored as `(gamma, beta, alpha)` and coefficients as
-`(n, ell, m)`. Valid coefficients satisfy
-`ell >= max(abs(m), abs(n))`. `WignerLaguerrePlan` prefixes the same radial
-axis, producing `(p, n, ell, m)` coefficients.
+`(n, ell, m)`, with `ell >= max(abs(m), abs(n))`. With
+$D^\ell_{mn}(\alpha,\beta,\gamma)=e^{-i(m\alpha+n\gamma)}d^\ell_{mn}(\beta)$,
+analysis integrates $fD^\ell_{mn}$ against Haar measure. Synthesis sums the
+coefficients against $\overline{D^\ell_{mn}}$ with degree factor
+$(2\ell+1)/(8\pi^2)$. `WignerLaguerrePlan` prefixes the same radial axis,
+producing `(p, n, ell, m)` coefficients. Use precomputed execution for
+`directional_bandlimit > 7`.
 
 `DirectionalBallWaveletPlan` uses scales whose index increases with
 frequency: `kappa_j(t) = kappa(lambda**(-j) * t)`. Its directional detail

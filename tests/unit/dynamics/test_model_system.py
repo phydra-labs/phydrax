@@ -63,11 +63,7 @@ class _AxisStep(AbstractArrayModel):
 class _PortedIntervalStep(AbstractArrayModel):
     rate: jax.Array
     ports: ModelPorts
-    # Structured pointwise binding declares one size per input port, including
-    # `"scalar"` entries not expressible by `AbstractArrayModel.in_size`.
-    in_size: tuple[int, Literal["scalar"], Literal["scalar"]] = eqx.field(  # ty: ignore[incompatible-attribute-override]
-        static=True
-    )
+    in_size: tuple[int, Literal["scalar"], Literal["scalar"]] = eqx.field(static=True)
     out_size: int = eqx.field(static=True)
 
     _input_binding = ModelBinding.pointwise("structured")

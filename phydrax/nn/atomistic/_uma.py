@@ -1797,7 +1797,7 @@ class PreparedUMAMergedModel(AbstractPreparedAtomisticModel):
         return self.prepared_identity.fingerprint()
 
     @property
-    def model(self) -> UMAModel:  # ty: ignore[incompatible-property-override]
+    def model(self) -> UMAModel:
         """The exact raw model this realization merges."""
         return self.frozen_model.value
 

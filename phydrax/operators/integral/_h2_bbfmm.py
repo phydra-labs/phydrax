@@ -1126,7 +1126,7 @@ def _normalize_diagonal_shift(
 class NestedH2LinearOperator(AbstractLinearOperator):
     """Level-batched Chebyshev BBFMM / nested H²-matrix ``AbstractLinearOperator``."""
 
-    _fused_block_action_kind: ClassVar[Literal["fused"]] = "fused"
+    _fused_block_action_kind: ClassVar[str] = "fused"
 
     source_points: Array
     target_points: Array

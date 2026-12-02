@@ -8,6 +8,7 @@ import struct
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zipfile import ZipFile
 
 import h5py
 import numpy as np
@@ -23,7 +24,9 @@ from phydrax.interchange import (
     ElectricalTabularSurvey,
     GeospatialContract,
     LeapSecondTable,
+    QualifiedGeospatialGrid,
     read_cf_netcdf_grid,
+    read_consolidated_zip_zarr_grid,
     read_edi_impedance,
     read_electrical_survey_csv,
     read_emtf_xml_impedance,
@@ -39,7 +42,7 @@ from phydrax.interchange import (
     SEGYRev2IEEEProfile,
     TimeReferenceContract,
 )
-from phydrax.units import DEGREE, METER, PASCAL
+from phydrax.units import DEGREE, METER, PASCAL, RADIAN, UnitDefinition
 
 
 def _limits(max_bytes: Any = 10_000_000) -> Any:
@@ -55,13 +58,13 @@ def _local(registration: Any = "pixel") -> Any:
     )
 
 
-def _geographic() -> Any:
+def _geographic(*, angular_unit: UnitDefinition = DEGREE) -> Any:
     return GeospatialContract(
         phx.SpatialCoordinateContract(METER, reference_frame="earth"),
         horizontal_crs="EPSG:4326",
         horizontal_kind="geographic",
         horizontal_axes=("longitude", "latitude"),
-        horizontal_units=(DEGREE, DEGREE),
+        horizontal_units=(angular_unit, angular_unit),
         horizontal_datum="WGS84",
         epoch_required=False,
         vertical_kind="ellipsoidal_height",
@@ -296,8 +299,6 @@ def test_electrical_mt_gravity_and_geodetic_text_profiles(tmp_path: Any) -> None
 
 def test_geotiff_preserves_pixel_centers_and_enforces_cell_limit(tmp_path: Path) -> None:
     rasterio = pytest.importorskip("rasterio")
-    # ty: ignore[import-not-found]
-    from rasterio.transform import from_origin
 
     local = _local()
     geotiff = tmp_path / "grid.tif"
@@ -310,8 +311,10 @@ def test_geotiff_preserves_pixel_centers_and_enforces_cell_limit(tmp_path: Path)
         count=1,
         dtype="float64",
         crs="EPSG:32610",
-        transform=from_origin(0, 2, 1, 1),
+        transform=rasterio.transform.from_origin(0, 2, 1, 1),
     ) as dataset:
+        dataset.scales = (2.0,)
+        dataset.offsets = (5.0,)
         dataset.write(np.asarray([[1, 2, 3], [4, 5, 6]], dtype="float64"), 1)
     projected = GeospatialContract(
         local.spatial,
@@ -337,7 +340,7 @@ def test_geotiff_preserves_pixel_centers_and_enforces_cell_limit(tmp_path: Path)
         value_unit=METER,
         expected_crs="EPSG:32610",
     )
-    np.testing.assert_allclose(raster.values, [[1, 2, 3], [4, 5, 6]])
+    np.testing.assert_allclose(raster.values, [[7, 9, 11], [13, 15, 17]])
     np.testing.assert_allclose(raster.x, [0.5, 1.5, 2.5])
     np.testing.assert_allclose(raster.y, [1.5, 0.5])
     np.testing.assert_array_equal(raster.valid, np.ones((2, 3), dtype=bool))
@@ -506,6 +509,92 @@ def test_cf_netcdf_preserves_grid_coordinates_and_values(tmp_path: Path) -> None
         )
 
 
+def test_classic_cdf2_interleaved_grid_records_and_packed_range(tmp_path: Path) -> None:
+    source = tmp_path / "records.nc"
+    with netcdf_file(str(source), "w", version=2) as dataset:
+        dataset.createDimension("y", None)
+        dataset.createDimension("x", 3)
+        dataset.createVariable("x", "d", ("x",))[:] = np.asarray([0.0, 1.0, 2.0])
+        dataset.createVariable("y", "d", ("y",))[:] = np.asarray([5.0, 6.0])
+        dataset.createVariable("another_record", "b", ("y", "x"))[:] = np.asarray(
+            [[1, 2, 3], [4, 5, 6]], dtype=np.int8
+        )
+        z = dataset.createVariable("z", "h", ("y", "x"))
+        z[:] = np.asarray([[4, 5, 6], [7, 8, 9]], dtype=np.int16)
+        z.valid_range = np.asarray([4, 8], dtype=np.int16)
+        z.scale_factor = np.float64(0.5)
+
+    grid = read_cf_netcdf_grid(
+        source.name,
+        trusted_root=tmp_path,
+        limits=_limits(),
+        contract=_local(),
+        value_unit=METER,
+        variable="z",
+        x_name="x",
+        y_name="y",
+    )
+    np.testing.assert_allclose(grid.y, [5, 6])
+    np.testing.assert_allclose(grid.values, [[2, 2.5, 3], [3.5, 4, 0]])
+    np.testing.assert_array_equal(grid.valid, [[1, 1, 1], [1, 1, 0]])
+
+
+def test_consolidated_zip_zarr_grid_uses_packed_mask_before_scaling(
+    tmp_path: Path,
+) -> None:
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("zarr")
+    path = tmp_path / "grid.zarr.zip"
+    dataset = xr.Dataset(
+        {"z": (("y", "x"), np.asarray([[2, -31], [4, 8]], dtype=np.int16))},
+        coords={"x": [10.0, 20.0], "y": [1.0, 2.0]},
+    )
+    dataset["z"].attrs.update(_FillValue=np.int16(-31), scale_factor=0.5, add_offset=1.0)
+    directory = tmp_path / "grid.zarr"
+    dataset.to_zarr(directory, consolidated=True, zarr_format=2)
+    with ZipFile(path, mode="w") as store:
+        for member in sorted(directory.rglob("*")):
+            if member.is_file():
+                store.write(member, member.relative_to(directory).as_posix())
+
+    def read(limits: ResourceLimits) -> QualifiedGeospatialGrid:
+        return read_consolidated_zip_zarr_grid(
+            path.name,
+            trusted_root=tmp_path,
+            limits=limits,
+            contract=_local(),
+            value_unit=METER,
+            variable="z",
+            x_name="x",
+            y_name="y",
+        )
+
+    grid = read(_limits())
+    np.testing.assert_allclose(grid.values, [[2, 0], [3, 5]])
+    np.testing.assert_array_equal(grid.valid, [[True, False], [True, True]])
+    with pytest.raises(ValueError, match="resource limits"):
+        read(ResourceLimits(10_000_000, 8, 7, 100_000, 100))
+
+
+def test_cf_netcdf_rejects_hdf5_external_dataset_storage(tmp_path: Path) -> None:
+    path = tmp_path / "external.nc"
+    with h5py.File(path, "w") as dataset:
+        dataset.create_dataset(
+            "unselected", shape=(4,), dtype=np.int16, external=[("sidecar.bin", 0, 8)]
+        )
+    with pytest.raises(ValueError, match="external dataset storage"):
+        read_cf_netcdf_grid(
+            path.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            contract=_local(),
+            value_unit=METER,
+            variable="z",
+            x_name="x",
+            y_name="y",
+        )
+
+
 def _waveform_utc() -> TimeReferenceContract:
     leap_resource = bounded_resource_from_bytes(
         b"leap", limits=ResourceLimits(100, 1, 1, 1, 0)
@@ -657,6 +746,28 @@ def test_sac_preserves_waveform_identity_and_enforces_sample_limit(
         )
 
 
+@pytest.mark.parametrize("endian", ["<", ">"])
+def test_sac_v7_uses_footer_delta_and_start_offset(tmp_path: Path, endian: str) -> None:
+    source = tmp_path / "precise.sac"
+    header = _sac_bytes(np.asarray([4.0, 5.0]), endian=endian, nvhdr=7)
+    delta, offset = 0.02000000031, 1.00000011
+    source.write_bytes(
+        header + struct.pack(f"{endian}22d", delta, offset, *([-12345.0] * 20))
+    )
+    trace = read_sac(
+        source.name,
+        trusted_root=tmp_path,
+        limits=_limits(),
+        utc_time=_waveform_utc(),
+        sample_unit=PASCAL,
+    ).traces[0]
+    np.testing.assert_array_equal(trace.series.values, [4.0, 5.0])
+    np.testing.assert_allclose(
+        trace.series.support.broadcast_coordinates(), [0.0, delta], rtol=0, atol=1e-12
+    )
+    assert trace.start_tai_seconds == pytest.approx(10.0 + offset, abs=1e-10)
+
+
 def test_miniseed3_preserves_waveform_identity_and_time_support(tmp_path: Path) -> None:
     pymseed = pytest.importorskip("pymseed")
     mini = pymseed.MS3TraceList()
@@ -706,7 +817,7 @@ def test_stationxml_preserves_channel_orientation_and_position(tmp_path: Path) -
         "      <Latitude>45.0</Latitude>\n"
         "      <Longitude>-120.0</Longitude>\n"
         "      <Elevation>100.0</Elevation>\n"
-        '      <Channel code="BHZ" locationCode="">\n'
+        '      <Channel code="BHZ" locationCode="" startDate="2024-01-01T00:00:00Z">\n'
         "        <Latitude>45.0</Latitude>\n"
         "        <Longitude>-120.0</Longitude>\n"
         "        <Elevation>100.0</Elevation>\n"
@@ -716,6 +827,7 @@ def test_stationxml_preserves_channel_orientation_and_position(tmp_path: Path) -
         "        <SampleRate>10.0</SampleRate>\n"
         "      </Channel>\n"
         '      <Channel code="BHN" locationCode="00">\n'
+        '        <ext:Latitude xmlns:ext="urn:extension">78.0</ext:Latitude>\n'
         "        <Latitude>45.0</Latitude>\n"
         "        <Longitude>-120.0</Longitude>\n"
         "        <Elevation>100.0</Elevation>\n"
@@ -755,7 +867,10 @@ def test_stationxml_preserves_channel_orientation_and_position(tmp_path: Path) -
         "",
         "BHZ",
     )
-    np.testing.assert_allclose(ch0.position, [-120.0, 45.0, 99.0])
+    np.testing.assert_allclose(ch0.position, [-120.0, 45.0, 100.0])
+    assert ch0.depth_m == 1.0
+    assert ch0.start_date == "2024-01-01T00:00:00Z"
+    assert ch0.end_date is None
     assert ch0.sample_rate_hz == 10.0
     assert ch0.sensitivity is None
     assert ch0.input_units is None
@@ -768,7 +883,8 @@ def test_stationxml_preserves_channel_orientation_and_position(tmp_path: Path) -
         "00",
         "BHN",
     )
-    np.testing.assert_allclose(ch1.position, [-120.0, 45.0, 98.0])
+    np.testing.assert_allclose(ch1.position, [-120.0, 45.0, 100.0])
+    assert ch1.depth_m == 2.0
     assert ch1.sample_rate_hz == 20.0
     assert ch1.sensitivity == pytest.approx(1.25e9)
     assert ch1.input_units == "M/S"
@@ -795,6 +911,14 @@ def test_stationxml_preserves_channel_orientation_and_position(tmp_path: Path) -
             trusted_root=tmp_path,
             limits=ResourceLimits(10_000_000, 4, 100_000, 100_000, 100),
             coordinates=_geographic(),
+        )
+
+    with pytest.raises(ValueError, match="longitude/latitude degrees"):
+        read_stationxml(
+            stationxml.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            coordinates=_geographic(angular_unit=RADIAN),
         )
 
 
@@ -860,7 +984,7 @@ def test_las_curve_preserves_units_and_trajectory_identity(tmp_path: Path) -> No
         "~Version\nVERS. 3.0\nWRAP. NO\nDLM. COMMA\n"
         "~Well\nNULL. -999.25\n"
         "~Log_Definition\nDEPT.M : Depth\nRHOB.KG/M3 : Density\n"
-        "~Log_Data | Log_Definition\n0, 2000\n5, -999.25\n10, 2200\n",
+        "~Log_Data | Log_Definition\n10, 2200\n5, -999.25\n0, 2000\n",
         encoding="utf-8",
     )
     log3 = read_las_curve(
@@ -873,6 +997,7 @@ def test_las_curve_preserves_units_and_trajectory_identity(tmp_path: Path) -> No
         expected_index_unit_label="M",
     )
     np.testing.assert_allclose(log3.values, [2000.0, 0.0, 2200.0])
+    np.testing.assert_allclose(log3.measured_depth_m, [0.0, 5.0, 10.0])
     np.testing.assert_array_equal(
         log3.valid, np.asarray([True, False, True], dtype=np.bool_)
     )
@@ -1110,7 +1235,12 @@ def test_rinex_v3_v4_multiconstellation_and_refusals(tmp_path: Path) -> None:
         "C5Q",
         "L5Q",  # 14 codes -> wraps >13 onto continuation line
     ]
-    for version in ("3.04", "4.00"):
+    for version in ("3.04", "4.00", "4.02"):
+        epoch = "> 2024 01 01 00 00  0.0000000  0  2"
+        expected_tai = contract.epoch_tai_seconds
+        if version == "4.02":
+            epoch = "> 2024 01 01 00 00  0.0000001  0  2" + " " * 22 + "99999"
+            expected_tai += 0.000000199999
         lines = [
             _format_rinex_header_line(
                 f"     {version}           OBSERVATION DATA    M",
@@ -1128,10 +1258,15 @@ def test_rinex_v3_v4_multiconstellation_and_refusals(tmp_path: Path) -> None:
                 "E    2 C1C L1C",
                 "SYS / # / OBS TYPES",
             ),
+            _format_rinex_header_line("G   10   1 L5Q", "SYS / SCALE FACTOR"),
+            _format_rinex_header_line("E  100    ", "SYS / SCALE FACTOR"),
+            _format_rinex_header_line(
+                "  2024     1     1     0     0    0.0000000     GPS", "TIME OF FIRST OBS"
+            ),
             _format_rinex_header_line("", "END OF HEADER"),
-            "> 2024 01 01 00 00  0.0000000  0  2",
-            "G05" + f"{21_000_000.0:14.3f}  " + " " * (16 * 12) + f"{99_000.5:14.3f}  ",
-            "E01" + f"{22_000_000.0:14.3f}  " + f"{88_000.25:14.3f}  ",
+            epoch,
+            "G05" + f"{21_000_000.0:14.3f}  " + " " * (16 * 12) + f"{990_005.0:14.3f}  ",
+            "E01" + f"{2_200_000_000.0:14.3f}  " + f"{0.0:14.3f}  ",
         ]
         path = tmp_path / f"obs_{version.replace('.', '_')}.rnx"
         path.write_text("\n".join(lines) + "\n", encoding="ascii")
@@ -1140,14 +1275,15 @@ def test_rinex_v3_v4_multiconstellation_and_refusals(tmp_path: Path) -> None:
             trusted_root=tmp_path,
             limits=_limits(),
             time_reference=contract,
-            observables=("C1C", "L5Q"),
+            observables=("C1C", "L5Q", "L1C"),
         )
         assert obs.satellites == ("E01", "G05")
-        np.testing.assert_allclose(obs.times_tai_seconds, [contract.epoch_tai_seconds])
+        assert float(obs.times_tai_seconds[0]) == expected_tai
         # E01 has C1C, lacks L5Q
         assert bool(obs.valid[0, 0, 0])
         assert float(obs.values[0, 0, 0]) == pytest.approx(22_000_000.0)
         assert not bool(obs.valid[0, 0, 1])
+        assert not bool(obs.valid[0, 0, 2])  # RINEX permits 0.0 as a missing slot
         # G05 has C1C and 14th obs L5Q
         assert bool(obs.valid[0, 1, 0])
         assert float(obs.values[0, 1, 0]) == pytest.approx(21_000_000.0)

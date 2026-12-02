@@ -6,24 +6,24 @@
 from __future__ import annotations
 
 import gzip
+import io
 import math
 import struct
 import zlib
+from contextlib import nullcontext
 from dataclasses import dataclass
-from hashlib import new as new_digest
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
-from .._external_resource import read_bounded_resource, ResourceLimits
 from .._physical import SpatialCoordinateContract
 from .._publication import publish_bytes
 from ..measurement import AcquisitionIdentity, DerivationRecord, SampleTimeAxis
-from ..qualification import ReferenceArtifactManifest
+from ..qualification import open_reference_artifact, ReferenceArtifactManifest
 from ..typing import checked
-from ..units import METER, MICROMETER, MILLIMETER, MILLISECOND, SECOND
+from ..units import conversion_factor, METER, MICROMETER, MILLIMETER, MILLISECOND, SECOND
 from ._asset import ImageFieldSpec
 from ._core import (
     DeidentificationEvidence,
@@ -102,100 +102,45 @@ _MGH_DATATYPES: dict[int, tuple[np.dtype[Any], np.dtype[Any]]] = {
 }
 
 
-class _BoundedGzipReader:
-    """Two-stage bounded gzip reader supporting concatenated RFC 1952 members."""
+class _ImageStream(Protocol):
+    def read(self, size: int, /) -> bytes: ...
 
-    def __init__(self, payload: bytes, /) -> None:
-        self._view = memoryview(payload)
-        self._pos = 0
-        self._pending = b""
-        self._decompressor: Any = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        self._output = bytearray()
-        self._done = False
 
-    def _next_compressed_chunk(self) -> bytes:
-        if self._pending:
-            chunk = self._pending
-            self._pending = b""
-            return chunk
-        if self._pos >= len(self._view):
-            return b""
-        end = min(self._pos + _GZIP_CHUNK_BYTES, len(self._view))
-        chunk = bytes(self._view[self._pos : end])
-        self._pos = end
-        return chunk
+def _read_image_bytes(stream: _ImageStream, count: int, /) -> bytes:
+    data = stream.read(count)
+    if len(data) != count:
+        raise ValueError("Image payload is truncated relative to its header.")
+    return data
 
-    def _advance_member_if_eof(self) -> None:
-        if not self._decompressor.eof:
-            return
-        tail = self._decompressor.unused_data
-        while len(tail) < 2 and self._pos < len(self._view):
-            tail += bytes(self._view[self._pos : self._pos + 1])
-            self._pos += 1
-        if not tail and self._pos >= len(self._view):
-            self._done = True
-            return
-        if not tail.startswith(_GZIP_MAGIC):
-            raise ValueError("Trailing non-gzip data after gzip image stream.")
-        self._pending = tail
-        self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
 
-    def read_prefix(self, target_bytes: int, limit_bytes: int, /) -> bytes:
-        cap = min(target_bytes, limit_bytes + 1)
-        while not self._done and len(self._output) < cap:
-            chunk = self._next_compressed_chunk()
-            if not chunk:
-                if not self._decompressor.eof:
-                    raise ValueError("Truncated gzip-compressed image stream.")
-                self._done = True
-                break
-            remaining = cap - len(self._output)
-            try:
-                piece = self._decompressor.decompress(chunk, remaining)
-            except zlib.error as error:
-                raise ValueError("Corrupt gzip-compressed image stream.") from error
-            self._output.extend(piece)
-            if len(self._output) > limit_bytes:
-                raise MemoryError("Decompressed image exceeds maximum_decoded_bytes.")
-            if self._decompressor.unconsumed_tail:
-                self._pending = self._decompressor.unconsumed_tail + self._pending
-            self._advance_member_if_eof()
-        return bytes(self._output)
+def _read_voxels(
+    stream: _ImageStream, count: int, /, *, is_gzip: bool
+) -> bytes | bytearray:
+    if not is_gzip:
+        return _read_image_bytes(stream, count)
+    out = bytearray()
+    while len(out) < count:
+        out.extend(_read_image_bytes(stream, min(count - len(out), _GZIP_CHUNK_BYTES)))
+    return out
 
-    def read_all(self, limit_bytes: int, /) -> bytes:
-        if len(self._output) > limit_bytes:
+
+def _skip_image_bytes(stream: _ImageStream, count: int, /) -> None:
+    while count:
+        chunk = min(count, _GZIP_CHUNK_BYTES)
+        _read_image_bytes(stream, chunk)
+        count -= chunk
+
+
+def _verify_gzip_length(stream: _ImageStream, remaining: int, /) -> None:
+    # Read to EOF to validate all members and the trailer without retaining them.
+    while chunk := stream.read(min(remaining + 1, _GZIP_CHUNK_BYTES)):
+        remaining -= len(chunk)
+        if remaining < 0:
             raise MemoryError("Decompressed image exceeds maximum_decoded_bytes.")
-        while not self._done:
-            chunk = self._next_compressed_chunk()
-            if not chunk:
-                try:
-                    flushed = self._decompressor.flush()
-                except zlib.error as error:
-                    raise ValueError("Corrupt gzip-compressed image stream.") from error
-                self._output.extend(flushed)
-                if len(self._output) > limit_bytes:
-                    raise MemoryError("Decompressed image exceeds maximum_decoded_bytes.")
-                if not self._decompressor.eof:
-                    raise ValueError("Truncated gzip-compressed image stream.")
-                self._done = True
-                break
-            allowance = limit_bytes - len(self._output) + 1
-            try:
-                piece = self._decompressor.decompress(chunk, allowance)
-            except zlib.error as error:
-                raise ValueError("Corrupt gzip-compressed image stream.") from error
-            self._output.extend(piece)
-            if len(self._output) > limit_bytes:
-                raise MemoryError("Decompressed image exceeds maximum_decoded_bytes.")
-            if self._decompressor.unconsumed_tail:
-                self._pending = self._decompressor.unconsumed_tail + self._pending
-            self._advance_member_if_eof()
-        return bytes(self._output)
 
 
 @dataclass(frozen=True, slots=True)
 class _ParsedNiftiHeader:
-    endian: Literal["<", ">"]
     header_size: int
     shape: tuple[int, ...]
     file_dtype: np.dtype[Any]
@@ -206,6 +151,7 @@ class _ParsedNiftiHeader:
     scl_inter: float
     spatial_unit: str
     temporal_unit: str
+    time_offset: float
     qform_code: int
     sform_code: int
     quatern_bcd: tuple[float, float, float]
@@ -230,7 +176,6 @@ class _ParsedMghHeader:
     spacing: tuple[float, float, float]
     affine: np.ndarray
     voxel_count: int
-    voxel_nbytes: int
     expected_bytes: int
 
 
@@ -241,6 +186,8 @@ class _DecodedImageVolume:
     sform: np.ndarray | None
     spatial_unit: str
     temporal_unit: str
+    time_offset: float | None
+    time_rtol: float
     zooms: tuple[float, ...]
     provider: str
 
@@ -296,7 +243,7 @@ def _parse_nifti1_header(
     vox_offset_raw, scl_slope, scl_inter = struct.unpack_from(endian + "3f", header, 108)
     if (
         not math.isfinite(vox_offset_raw)
-        or vox_offset_raw < _NIFTI1_HEADER_BYTES
+        or vox_offset_raw < _NIFTI1_HEADER_BYTES + 4
         or vox_offset_raw != math.floor(vox_offset_raw)
     ):
         raise ValueError(f"Invalid NIfTI-1 vox_offset={vox_offset_raw!r}.")
@@ -309,7 +256,6 @@ def _parse_nifti1_header(
     voxel_count = math.prod(shape)
     expected_bytes = vox_offset + voxel_count * file_dtype.itemsize
     return _ParsedNiftiHeader(
-        endian=endian,
         header_size=_NIFTI1_HEADER_BYTES,
         shape=shape,
         file_dtype=file_dtype,
@@ -320,6 +266,7 @@ def _parse_nifti1_header(
         scl_inter=scl_inter,
         spatial_unit=spatial_unit,
         temporal_unit=temporal_unit,
+        time_offset=struct.unpack_from(endian + "f", header, 136)[0],
         qform_code=qform_code,
         sform_code=sform_code,
         quatern_bcd=(qb, qc, qd),
@@ -333,8 +280,6 @@ def _parse_nifti1_header(
 def _parse_nifti2_header(
     header: bytes, endian: Literal["<", ">"], /
 ) -> _ParsedNiftiHeader:
-    if len(header) < _NIFTI2_HEADER_BYTES:
-        raise ValueError("NIfTI-2 header is truncated.")
     magic = header[4:12]
     if magic == _NIFTI2_SPLIT_MAGIC:
         raise ValueError(
@@ -348,7 +293,7 @@ def _parse_nifti2_header(
     shape = _validate_nifti_dims(dims)
     pixdim = struct.unpack_from(endian + "8d", header, 104)
     vox_offset = struct.unpack_from(endian + "q", header, 168)[0]
-    if vox_offset < _NIFTI2_HEADER_BYTES:
+    if vox_offset < _NIFTI2_HEADER_BYTES + 4:
         raise ValueError(f"Invalid NIfTI-2 vox_offset={vox_offset}.")
     scl_slope, scl_inter = struct.unpack_from(endian + "2d", header, 176)
     qform_code, sform_code = struct.unpack_from(endian + "2i", header, 344)
@@ -360,7 +305,6 @@ def _parse_nifti2_header(
     voxel_count = math.prod(shape)
     expected_bytes = vox_offset + voxel_count * file_dtype.itemsize
     return _ParsedNiftiHeader(
-        endian=endian,
         header_size=_NIFTI2_HEADER_BYTES,
         shape=shape,
         file_dtype=file_dtype,
@@ -371,6 +315,7 @@ def _parse_nifti2_header(
         scl_inter=scl_inter,
         spatial_unit=spatial_unit,
         temporal_unit=temporal_unit,
+        time_offset=struct.unpack_from(endian + "d", header, 216)[0],
         qform_code=qform_code,
         sform_code=sform_code,
         quatern_bcd=(qb, qc, qd),
@@ -381,36 +326,44 @@ def _parse_nifti2_header(
     )
 
 
-def _parse_nifti_header(prefix: bytes, /) -> _ParsedNiftiHeader:
-    if len(prefix) < _NIFTI1_HEADER_BYTES:
-        raise ValueError("NIfTI source is smaller than the 348-byte NIfTI-1 header.")
-    le_size = struct.unpack_from("<i", prefix, 0)[0]
-    be_size = struct.unpack_from(">i", prefix, 0)[0]
+def _read_nifti_header(stream: _ImageStream, /) -> _ParsedNiftiHeader:
+    prefix = _read_image_bytes(stream, _NIFTI1_HEADER_BYTES)
+    le_size = struct.unpack_from("<i", prefix)[0]
+    be_size = struct.unpack_from(">i", prefix)[0]
     if le_size == _NIFTI1_HEADER_BYTES:
         return _parse_nifti1_header(prefix, "<")
     if be_size == _NIFTI1_HEADER_BYTES:
         return _parse_nifti1_header(prefix, ">")
-    if le_size == _NIFTI2_HEADER_BYTES:
-        return _parse_nifti2_header(prefix, "<")
-    if be_size == _NIFTI2_HEADER_BYTES:
-        return _parse_nifti2_header(prefix, ">")
+    if _NIFTI2_HEADER_BYTES in (le_size, be_size):
+        raw = prefix + _read_image_bytes(
+            stream, _NIFTI2_HEADER_BYTES - _NIFTI1_HEADER_BYTES
+        )
+        return _parse_nifti2_header(raw, "<" if le_size == _NIFTI2_HEADER_BYTES else ">")
     raise ValueError(
         f"Unrecognized NIfTI sizeof_hdr ({le_size} little-endian / {be_size} big-endian)."
     )
 
 
-def _qform_from_header(header: _ParsedNiftiHeader, /) -> np.ndarray | None:
-    if header.qform_code == 0:
-        return None
+def _qform_from_header(header: _ParsedNiftiHeader, /) -> np.ndarray:
     if header.qform_code < 0:
         raise ValueError(f"Invalid negative NIfTI qform_code={header.qform_code}.")
     b, c, d = header.quatern_bcd
     if not (math.isfinite(b) and math.isfinite(c) and math.isfinite(d)):
         raise ValueError("NIfTI qform quaternion contains non-finite values.")
     a_sq = 1.0 - (b * b + c * c + d * d)
-    if a_sq < -1.0e-5:
+    epsilon = (
+        float(np.finfo(np.float32).eps)
+        if header.header_size == _NIFTI1_HEADER_BYTES
+        else float(np.finfo(np.float64).eps)
+    )
+    if a_sq < -4.0 * epsilon:
         raise ValueError("NIfTI qform quaternion has squared norm exceeding 1.")
-    a = math.sqrt(max(0.0, a_sq))
+    if a_sq < epsilon:
+        norm = math.sqrt(1.0 - a_sq)
+        b, c, d = b / norm, c / norm, d / norm
+        a = 0.0
+    else:
+        a = math.sqrt(a_sq)
     rotation = np.array(
         [
             [
@@ -431,22 +384,23 @@ def _qform_from_header(header: _ParsedNiftiHeader, /) -> np.ndarray | None:
         ],
         dtype=np.float64,
     )
-    qfac = -1.0 if header.pixdim[0] < 0.0 else 1.0
-    scales = np.array(
-        [header.pixdim[1], header.pixdim[2], header.pixdim[3] * qfac],
-        dtype=np.float64,
-    )
+    spacing = np.asarray(header.pixdim[1:4])
+    if not np.all(np.isfinite(spacing)) or np.any(spacing <= 0.0):
+        raise ValueError("NIfTI qform requires finite, positive spatial voxel sizes.")
+    qfac = header.pixdim[0]
+    if not math.isfinite(qfac):
+        raise ValueError("NIfTI qform qfac must be finite.")
+    if qfac < 0.0:
+        spacing[2] *= -1.0
     matrix = np.eye(4, dtype=np.float64)
-    matrix[:3, :3] = rotation * scales[None, :]
+    matrix[:3, :3] = rotation * spacing
     matrix[:3, 3] = np.array(header.qoffset, dtype=np.float64)
     if not np.all(np.isfinite(matrix)):
         raise ValueError("qform is not a finite homogeneous affine.")
     return matrix
 
 
-def _sform_from_header(header: _ParsedNiftiHeader, /) -> np.ndarray | None:
-    if header.sform_code == 0:
-        return None
+def _sform_from_header(header: _ParsedNiftiHeader, /) -> np.ndarray:
     if header.sform_code < 0:
         raise ValueError(f"Invalid negative NIfTI sform_code={header.sform_code}.")
     matrix = np.eye(4, dtype=np.float64)
@@ -458,67 +412,70 @@ def _sform_from_header(header: _ParsedNiftiHeader, /) -> np.ndarray | None:
     return matrix
 
 
-def _apply_nifti_scaling(values: np.ndarray, slope: float, inter: float, /) -> np.ndarray:
+def _nifti_value_dtype(header: _ParsedNiftiHeader, /) -> np.dtype[Any]:
+    slope, inter = header.scl_slope, header.scl_inter
     if not math.isfinite(slope) or slope == 0.0:
-        return values
+        return header.native_dtype
     if not math.isfinite(inter):
         raise ValueError("NIfTI scl_inter must be finite when scl_slope is active.")
     if slope == 1.0 and inter == 0.0:
-        return values
-    if np.issubdtype(values.dtype, np.complexfloating):
-        return values.astype(np.complex128) * slope + inter
-    return values.astype(np.float64) * slope + inter
+        return header.native_dtype
+    return np.dtype(
+        np.complex128
+        if np.issubdtype(header.native_dtype, np.complexfloating)
+        else np.float64
+    )
 
 
 def _decode_nifti_payload(
-    payload: bytes,
+    stream: _ImageStream,
     /,
     *,
     maximum_decoded_bytes: int,
-    require_gzip: bool,
+    source_size: int,
+    is_gzip: bool,
 ) -> _DecodedImageVolume:
-    is_gzip = payload[:2] == _GZIP_MAGIC
-    if require_gzip and not is_gzip:
-        raise ValueError("Compressed NIfTI file lacks gzip header.")
-    if is_gzip:
-        reader = _BoundedGzipReader(payload)
-        prefix = reader.read_prefix(_NIFTI2_HEADER_BYTES, maximum_decoded_bytes)
-        header = _parse_nifti_header(prefix)
-        if header.expected_bytes > maximum_decoded_bytes:
-            raise MemoryError("Decompressed NIfTI image exceeds maximum_decoded_bytes.")
-        raw = reader.read_all(maximum_decoded_bytes)
-    else:
-        header = _parse_nifti_header(payload[:_NIFTI2_HEADER_BYTES])
-        if header.expected_bytes > maximum_decoded_bytes:
-            raise MemoryError("NIfTI image exceeds maximum_decoded_bytes.")
-        raw = payload
-    if len(raw) < header.expected_bytes:
+    header = _read_nifti_header(stream)
+    value_dtype = _nifti_value_dtype(header)
+    if (
+        header.expected_bytes > maximum_decoded_bytes
+        or header.voxel_count * value_dtype.itemsize > maximum_decoded_bytes
+    ):
+        raise MemoryError("NIfTI image exceeds maximum_decoded_bytes.")
+    if not is_gzip and header.expected_bytes > source_size:
         raise ValueError(
             "NIfTI voxel payload is truncated relative to header dimensions."
         )
-    values = (
-        np.frombuffer(
-            raw,
-            dtype=header.file_dtype,
-            count=header.voxel_count,
-            offset=header.vox_offset,
-        )
-        .reshape(header.shape, order="F")
-        .astype(header.native_dtype, copy=True)
+    if len(header.shape) < 3:
+        raise ValueError("Medical image values require at least three spatial axes.")
+    _skip_image_bytes(stream, header.vox_offset - header.header_size)
+    voxels = _read_voxels(
+        stream, header.voxel_count * header.file_dtype.itemsize, is_gzip=is_gzip
     )
-    values = _apply_nifti_scaling(values, header.scl_slope, header.scl_inter)
-    qform = _qform_from_header(header)
-    sform = _sform_from_header(header)
+    if is_gzip:
+        _verify_gzip_length(stream, maximum_decoded_bytes - header.expected_bytes)
+    values = np.frombuffer(voxels, dtype=header.file_dtype).reshape(
+        header.shape, order="F"
+    )
+    slope, inter = header.scl_slope, header.scl_inter
+    scaled = math.isfinite(slope) and slope != 0.0 and (slope != 1.0 or inter != 0.0)
+    values = values.astype(value_dtype, copy=scaled)
+    if scaled:
+        with np.errstate(over="ignore", invalid="ignore"):
+            np.multiply(values, slope, out=values)
+            np.add(values, inter, out=values)
+    qform = _qform_from_header(header) if header.qform_code else None
+    sform = _sform_from_header(header) if header.sform_code else None
     if qform is None and sform is None:
-        fallback = np.diag(
-            np.array(
-                [header.pixdim[1], header.pixdim[2], header.pixdim[3], 1.0],
-                dtype=np.float64,
+        spacing = np.asarray(header.pixdim[1:4])
+        if not np.all(np.isfinite(spacing)) or np.any(spacing <= 0.0):
+            raise ValueError(
+                "NIfTI fallback affine requires positive finite voxel sizes."
             )
-        )
-        if not np.all(np.isfinite(fallback)):
-            raise ValueError("Image has no valid qform, sform, or fallback affine.")
-        qform = fallback
+        # Preserve the centered LAS fallback used by the previous reader.
+        spacing[0] *= -1.0
+        qform = np.diag((*spacing, 1.0))
+        qform[:3, 3] = -spacing * ((np.asarray(header.shape[:3]) - 1.0) / 2.0)
     zooms = tuple(float(value) for value in header.pixdim[1 : len(header.shape) + 1])
     return _DecodedImageVolume(
         values=values,
@@ -527,13 +484,15 @@ def _decode_nifti_payload(
         spatial_unit=header.spatial_unit,
         temporal_unit=header.temporal_unit,
         zooms=zooms,
+        time_offset=header.time_offset,
+        time_rtol=float(np.finfo(np.float32).eps)
+        if header.header_size == _NIFTI1_HEADER_BYTES
+        else 1.0e-8,
         provider="native-nifti",
     )
 
 
 def _parse_mgh_header(header: bytes, /) -> _ParsedMghHeader:
-    if len(header) < _MGH_HEADER_BYTES:
-        raise ValueError("MGH source is smaller than the 284-byte MGH header.")
     version, width, height, depth, nframes, mgh_type, _dof = struct.unpack_from(
         ">7i", header, 0
     )
@@ -586,56 +545,49 @@ def _parse_mgh_header(header: bytes, /) -> _ParsedMghHeader:
         spacing=(float(spacing_arr[0]), float(spacing_arr[1]), float(spacing_arr[2])),
         affine=affine,
         voxel_count=voxel_count,
-        voxel_nbytes=voxel_nbytes,
         expected_bytes=expected_bytes,
     )
 
 
 def _decode_mgh_payload(
-    payload: bytes,
+    stream: _ImageStream,
     /,
     *,
     maximum_decoded_bytes: int,
-    require_gzip: bool,
+    source_size: int,
+    is_gzip: bool,
     has_time_axis: bool,
 ) -> _DecodedImageVolume:
-    is_gzip = payload[:2] == _GZIP_MAGIC
-    if require_gzip and not is_gzip:
-        raise ValueError("Compressed MGZ file lacks gzip header.")
-    if is_gzip:
-        reader = _BoundedGzipReader(payload)
-        prefix = reader.read_prefix(_MGH_HEADER_BYTES, maximum_decoded_bytes)
-        header = _parse_mgh_header(prefix)
-        if header.expected_bytes > maximum_decoded_bytes:
-            raise MemoryError("Decompressed MGZ image exceeds maximum_decoded_bytes.")
-        raw = reader.read_all(maximum_decoded_bytes)
-    else:
-        header = _parse_mgh_header(payload[:_MGH_HEADER_BYTES])
-        if header.expected_bytes > maximum_decoded_bytes:
-            raise MemoryError("MGH image exceeds maximum_decoded_bytes.")
-        raw = payload
-    if len(raw) < header.expected_bytes:
+    header = _parse_mgh_header(_read_image_bytes(stream, _MGH_HEADER_BYTES))
+    if header.expected_bytes > maximum_decoded_bytes:
+        raise MemoryError("MGH image exceeds maximum_decoded_bytes.")
+    if not is_gzip and header.expected_bytes > source_size:
         raise ValueError("MGH voxel payload is truncated relative to header dimensions.")
+    voxels = _read_voxels(
+        stream, header.voxel_count * header.file_dtype.itemsize, is_gzip=is_gzip
+    )
+    remaining = maximum_decoded_bytes - header.expected_bytes
+    footer = stream.read(min(4, remaining + 1))
+    if len(footer) > remaining:
+        raise MemoryError("MGH image exceeds maximum_decoded_bytes.")
+    if is_gzip:
+        _verify_gzip_length(stream, remaining - len(footer))
+    if 0 < len(footer) < 4:
+        raise ValueError("MGH timing footer is truncated.")
     shape: tuple[int, ...] = (
         (header.width, header.height, header.depth)
         if header.nframes == 1 and not has_time_axis
         else (header.width, header.height, header.depth, header.nframes)
     )
     values = (
-        np.frombuffer(
-            raw,
-            dtype=header.file_dtype,
-            count=header.voxel_count,
-            offset=_MGH_HEADER_BYTES,
-        )
+        np.frombuffer(voxels, dtype=header.file_dtype)
         .reshape(shape, order="F")
-        .astype(header.native_dtype, copy=True)
+        .astype(header.native_dtype, copy=False)
     )
     temporal_unit = "unknown"
     zooms: tuple[float, ...] = header.spacing
-    footer_offset = header.expected_bytes
-    if len(raw) >= footer_offset + 4:
-        tr_ms = float(struct.unpack_from(">f", raw, footer_offset)[0])
+    if footer:
+        tr_ms = float(struct.unpack(">f", footer)[0])
         if math.isfinite(tr_ms) and tr_ms > 0.0:
             temporal_unit = "msec"
             zooms = header.spacing + (tr_ms,)
@@ -646,6 +598,8 @@ def _decode_mgh_payload(
         spatial_unit="mm",
         temporal_unit=temporal_unit,
         zooms=zooms,
+        time_offset=None,
+        time_rtol=float(np.finfo(np.float32).eps),
         provider="native-mgz",
     )
 
@@ -725,6 +679,7 @@ def _encode_nifti1_bytes(
     spatial_code: int,
     temporal_code: int,
     temporal_interval: float | None,
+    temporal_offset: float,
 ) -> bytes:
     if values.ndim < 1 or values.ndim > 7:
         raise ValueError(f"NIfTI-1 supports 1D to 7D arrays; got {values.ndim}D.")
@@ -750,6 +705,7 @@ def _encode_nifti1_bytes(
     struct.pack_into("<8h", header, 40, *dims)
     struct.pack_into("<2h", header, 70, datatype_code, bitpix)
     struct.pack_into("<8f", header, 76, *pixdim)
+    struct.pack_into("<f", header, 136, temporal_offset)
     struct.pack_into("<3f", header, 108, float(_NIFTI1_HEADER_BYTES + 4), 1.0, 0.0)
     header[123] = spatial_code | temporal_code
     struct.pack_into("<2h", header, 252, qform_code, 1)
@@ -772,6 +728,17 @@ def _encode_nifti1_bytes(
         *(float(v) for v in affine_matrix[2]),
     )
     header[344:348] = _NIFTI1_MAGIC
+    if qform_code:
+        # The NIfTI-1 float32 quaternion can lose the small scalar part near a
+        # half turn. Emit only the sform if the encoded forms would disagree.
+        decoded = _parse_nifti1_header(bytes(header), "<")
+        if not np.allclose(
+            _qform_from_header(decoded),
+            _sform_from_header(decoded),
+            atol=1.0e-5,
+            rtol=0.0,
+        ):
+            struct.pack_into("<h", header, 252, 0)
     voxels = np.asfortranarray(values).astype(file_dtype, copy=False).tobytes(order="F")
     return bytes(header) + voxels
 
@@ -791,22 +758,14 @@ def _require_use(reference: ReferenceArtifactManifest, intended_use: str, /) -> 
     reference.require_rights(**requested[intended_use])
 
 
-def _verify_reference(
-    payload: bytes,
-    reference: ReferenceArtifactManifest,
-    /,
-) -> None:
-    if len(payload) != reference.size_bytes:
-        raise ValueError("Image source size does not match its reference manifest.")
-    digest = new_digest(reference.checksum_algorithm, payload).hexdigest()
-    if digest != reference.checksum:
-        raise ValueError("Image source checksum does not match its reference manifest.")
-
-
 def _collect_nifti_export_losses(asset: MedicalImageAsset, /) -> tuple[str, ...]:
     losses = ["references", "derivation", "deidentification"]
     if not np.all(asset.valid_mask):
         losses.append("valid_mask")
+    if asset.time_axis is not None and (
+        asset.time_axis.basis.value != "relative" or asset.time_axis.origin is not None
+    ):
+        losses.append("time_axis.origin")
     if asset.uncertainty is not None:
         losses.append("uncertainty")
     if asset.quality_flags:
@@ -820,22 +779,23 @@ def _collect_nifti_export_losses(asset: MedicalImageAsset, /) -> tuple[str, ...]
 
 def _resolve_nifti_export_timing(
     asset: MedicalImageAsset, values: np.ndarray, /
-) -> tuple[int, float | None]:
+) -> tuple[int, float | None, float]:
     if asset.time_axis is None:
-        return 0, None
+        return 0, None, 0.0
     if not asset.time_axis.is_uniform:
         raise ValueError("NIfTI export requires a uniform image time axis.")
     resolved_time = _TEMPORAL_UNIT_ENCODE.get(asset.time_axis.time_unit.unit_id)
     if resolved_time is None:
         raise ValueError("NIfTI export supports second or millisecond time axes.")
+    start = float(asset.time_axis.sample_times[0])
     if asset.time_axis.sample_count <= 1:
-        return resolved_time, None
+        return resolved_time, None, start
     interval = asset.time_axis.interval_in(asset.time_axis.time_unit)
     if interval is None:
         raise RuntimeError("Uniform time axis has no interval.")
     if values.ndim < 4:
         raise ValueError("Timed NIfTI values require a fourth sample axis.")
-    return resolved_time, float(interval)
+    return resolved_time, float(interval), start
 
 
 @dataclass(frozen=True, slots=True)
@@ -877,33 +837,48 @@ class NiftiImageProvider:
             raise ValueError("maximum_decoded_bytes must be positive.")
         _require_use(reference, intended_use)
         source = Path(path).expanduser().absolute()
-        root = source.parent if trusted_root is None else Path(trusted_root)
-        resource = read_bounded_resource(
-            source,
-            trusted_root=root,
-            limits=ResourceLimits(reference.size_bytes, 64, 1, 0, 0),
-        )
-        _verify_reference(resource.data, reference)
         lower_name = source.name.lower()
-        decoded_limit = int(maximum_decoded_bytes)
-        if lower_name.endswith(".nii.gz") or lower_name.endswith(".nii"):
-            decoded = _decode_nifti_payload(
-                resource.data,
-                maximum_decoded_bytes=decoded_limit,
-                require_gzip=lower_name.endswith(".nii.gz"),
-            )
-        elif lower_name.endswith(".mgz") or lower_name.endswith(".mgh"):
-            decoded = _decode_mgh_payload(
-                resource.data,
-                maximum_decoded_bytes=decoded_limit,
-                require_gzip=lower_name.endswith(".mgz"),
-                has_time_axis=time_axis is not None,
-            )
-        else:
+        is_nifti = lower_name.endswith((".nii", ".nii.gz"))
+        if not is_nifti and not lower_name.endswith((".mgh", ".mgz")):
             raise ValueError(
                 f"Unsupported medical image suffix for {source.name!r}; "
                 "expected .nii, .nii.gz, .mgh, or .mgz."
             )
+        is_gzip = lower_name.endswith((".nii.gz", ".mgz"))
+        decoded_limit = int(maximum_decoded_bytes)
+        if not is_gzip and reference.size_bytes > decoded_limit:
+            raise MemoryError("Image source exceeds maximum_decoded_bytes.")
+        with open_reference_artifact(
+            source, reference, trusted_root=trusted_root
+        ) as resource:
+            if is_gzip:
+                if resource.stream.read(2) != _GZIP_MAGIC:
+                    raise ValueError("Compressed medical image lacks a gzip header.")
+                resource.stream.seek(0)
+            reader = (
+                gzip.GzipFile(fileobj=resource.stream, mode="rb")
+                if is_gzip
+                else nullcontext(resource.stream)
+            )
+            try:
+                with reader as stream:
+                    if is_nifti:
+                        decoded = _decode_nifti_payload(
+                            stream,
+                            maximum_decoded_bytes=decoded_limit,
+                            source_size=reference.size_bytes,
+                            is_gzip=is_gzip,
+                        )
+                    else:
+                        decoded = _decode_mgh_payload(
+                            stream,
+                            maximum_decoded_bytes=decoded_limit,
+                            source_size=reference.size_bytes,
+                            is_gzip=is_gzip,
+                            has_time_axis=time_axis is not None,
+                        )
+            except (EOFError, gzip.BadGzipFile, zlib.error) as error:
+                raise ValueError("Invalid or truncated gzip image stream.") from error
         if decoded.spatial_unit not in _LENGTH_UNITS:
             raise ValueError(f"Unsupported image spatial unit {decoded.spatial_unit!r}.")
         contract = SpatialCoordinateContract(
@@ -920,21 +895,37 @@ class NiftiImageProvider:
             voxel_reference=VoxelReference.CENTER,
             conflict_tolerance=conflict_tolerance,
         )
-        if time_axis is not None and time_axis.sample_count > 1:
+        if time_axis is not None and (
+            time_axis.sample_count > 1
+            or (decoded.time_offset is not None and decoded.temporal_unit in _TIME_UNITS)
+        ):
             if decoded.temporal_unit not in _TIME_UNITS:
                 raise ValueError(
                     f"Unsupported image temporal unit {decoded.temporal_unit!r}."
                 )
             header_time_unit = _TIME_UNITS[decoded.temporal_unit]
-            interval = time_axis.interval_in(header_time_unit)
-            if (
-                interval is None
-                or len(decoded.zooms) < 4
-                or not np.isclose(decoded.zooms[3], interval, rtol=1.0e-8, atol=0.0)
-            ):
-                raise ValueError(
-                    "Image header timing and supplied SampleTimeAxis disagree."
+            if time_axis.sample_count > 1:
+                interval = time_axis.interval_in(header_time_unit)
+                if (
+                    interval is None
+                    or len(decoded.zooms) < 4
+                    or not np.isclose(
+                        decoded.zooms[3], interval, rtol=decoded.time_rtol, atol=0.0
+                    )
+                ):
+                    raise ValueError(
+                        "Image header timing and supplied SampleTimeAxis disagree."
+                    )
+            if decoded.time_offset is not None:
+                start = float(time_axis.sample_times[0]) * float(
+                    conversion_factor(time_axis.time_unit, header_time_unit)
                 )
+                if not np.isclose(
+                    decoded.time_offset, start, rtol=decoded.time_rtol, atol=0.0
+                ):
+                    raise ValueError(
+                        "NIfTI time offset and supplied SampleTimeAxis disagree."
+                    )
         return MedicalImageAsset(
             asset_id,
             modality,
@@ -985,7 +976,9 @@ class NiftiImageProvider:
                 "NIfTI export supports meter, millimeter, or micrometer length units."
             )
         values = np.asarray(asset.values)
-        temporal_code, temporal_interval = _resolve_nifti_export_timing(asset, values)
+        temporal_code, temporal_interval, temporal_offset = _resolve_nifti_export_timing(
+            asset, values
+        )
         affine_matrix = np.asarray(affine.matrix, dtype=np.float64)
         raw_bytes = _encode_nifti1_bytes(
             values,
@@ -993,15 +986,15 @@ class NiftiImageProvider:
             spatial_code=spatial_code,
             temporal_code=temporal_code,
             temporal_interval=temporal_interval,
+            temporal_offset=temporal_offset,
         )
-        compressed = target.name.endswith(".nii.gz")
-        payload = gzip.compress(raw_bytes, mtime=0) if compressed else raw_bytes
         restored = _decode_nifti_payload(
-            payload,
-            maximum_decoded_bytes=max(len(raw_bytes), int(maximum_file_bytes)),
-            require_gzip=compressed,
+            io.BytesIO(raw_bytes),
+            maximum_decoded_bytes=len(raw_bytes),
+            source_size=len(raw_bytes),
+            is_gzip=False,
         )
-        if not np.array_equal(restored.values, values):
+        if not np.array_equal(restored.values, values, equal_nan=True):
             raise RuntimeError("NIfTI export did not preserve image values.")
         restored_affine = ImageIndexAffine.from_qform_sform(
             qform=restored.qform,
@@ -1013,6 +1006,11 @@ class NiftiImageProvider:
         )
         if not np.allclose(restored_affine.matrix, affine_matrix):
             raise RuntimeError("NIfTI export did not preserve the spatial affine.")
+        payload = (
+            gzip.compress(raw_bytes, mtime=0)
+            if target.name.endswith(".nii.gz")
+            else raw_bytes
+        )
         publish_bytes(
             target,
             payload,

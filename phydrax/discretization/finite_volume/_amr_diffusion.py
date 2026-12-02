@@ -504,8 +504,8 @@ class PreparedCompositeAMRDiffusion(AbstractLinearOperator):
     deliberately absent from this linear operator.
     """
 
-    source: PyTreeSpace
-    target: PyTreeSpace
+    source: PyTreeSpace  # ty: ignore[incompatible-mutable-override]
+    target: PyTreeSpace  # ty: ignore[incompatible-mutable-override]
     plan: CompositeAMRDiffusionPlan
     coefficient: tuple[Array, ...]
     edge_weights: Array

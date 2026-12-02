@@ -1198,56 +1198,30 @@ def test_uncompressed_decoded_chunk_and_read_decode_limits(tmp_path: Path) -> No
     assert touched.value.reason == "limit"
 
 
-def test_native_zarr_v3_metadata_emits_canonical_codecs_and_fill_values(
-    tmp_path: Path,
+@pytest.mark.parametrize(("compression", "level"), [("none", None), ("zstd", 3)])
+def test_native_shard_opens_in_external_zarr_v3(
+    tmp_path: Path, compression: AtomisticStoreCompression, level: int | None
 ) -> None:
+    zarr = pytest.importorskip("zarr")
+    if compression == "zstd" and not _zstd_available():
+        pytest.skip("requires Python 3.14+ compression.zstd or backports.zstd")
     source = _source()
     root = tmp_path / "store"
-    writer = _writer(root, records_per_shard=3, compression="none")
+    writer = _writer(
+        root, records_per_shard=3, compression=compression, compression_level=level
+    )
     created = writer.create(source.schema, name="fixture-store")
     appended = writer.append(created, source)
     shard_dir = root / "shards" / appended.shards[0].shard_id
-
-    root_meta = json.loads((shard_dir / "zarr.json").read_text(encoding="utf-8"))
-    assert root_meta == {
-        "zarr_format": 3,
-        "node_type": "group",
-        "attributes": {
-            "phydrax_atomistic_structure_shard": {"schema_id": source.schema.schema_id}
-        },
-    }
-
-    charge_meta = json.loads(
-        (shard_dir / "value.charge" / "zarr.json").read_text(encoding="utf-8")
+    group = zarr.open_group(shard_dir, mode="r", zarr_format=3)
+    expected = source.read([0, 1, 2])
+    for name in ("charge", "positions", "polarizability"):
+        array = group[f"value.{name}"]
+        assert array.dtype == expected.values[name].dtype
+        np.testing.assert_array_equal(array[:], expected.values[name])
+    np.testing.assert_array_equal(
+        group["available.energy"][:], expected.available["energy"]
     )
-    assert charge_meta["data_type"] == "int8"
-    assert charge_meta["fill_value"] == 0
-    assert charge_meta["codecs"] == [{"name": "bytes", "configuration": {}}]
-
-    avail_meta = json.loads(
-        (shard_dir / "available.energy" / "zarr.json").read_text(encoding="utf-8")
-    )
-    assert avail_meta["data_type"] == "bool"
-    assert avail_meta["fill_value"] is False
-    assert avail_meta["codecs"] == [{"name": "bytes", "configuration": {}}]
-
-    pol_meta = json.loads(
-        (shard_dir / "value.polarizability" / "zarr.json").read_text(encoding="utf-8")
-    )
-    assert pol_meta["data_type"] == "complex128"
-    assert pol_meta["fill_value"] == [0.0, 0.0]
-    assert pol_meta["codecs"] == [
-        {"name": "bytes", "configuration": {"endian": "little"}}
-    ]
-
-    pos_meta = json.loads(
-        (shard_dir / "value.positions" / "zarr.json").read_text(encoding="utf-8")
-    )
-    assert pos_meta["data_type"] == "float64"
-    assert pos_meta["fill_value"] == 0.0
-    assert pos_meta["codecs"] == [
-        {"name": "bytes", "configuration": {"endian": "little"}}
-    ]
 
 
 def test_zstd_missing_dependency_reports_atomistic_extra(

@@ -13,6 +13,7 @@ import jax.random as jr
 from jax import Array
 
 import phydrax.ein as ein
+from phydrax._model._array import ModelInputSize
 
 from ..._differentiation import (
     DerivativeContract,
@@ -682,7 +683,7 @@ def _self_training_targets(batch: MLBatch) -> tuple[Array, Array]:
 
 class SoftSelfTrainingModel(AbstractFittedModel):
     model: AbstractArrayModel
-    in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    in_size: ModelInputSize = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
     _input_binding = ModelBinding.pointwise()
 
@@ -700,7 +701,7 @@ class SoftSelfTrainingModel(AbstractFittedModel):
 
 class HardSelfTrainingModel(AbstractFittedModel):
     model: AbstractArrayModel
-    in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    in_size: ModelInputSize = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
     _input_binding = ModelBinding.pointwise()
 
@@ -927,7 +928,7 @@ class SoftOneClassCompositionModel(AbstractFittedModel):
     predictor: AbstractArrayModel
     threshold: Array
     temperature: Array
-    in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    in_size: ModelInputSize = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
     _input_binding = ModelBinding.pointwise()
 
@@ -983,7 +984,7 @@ class HardOneClassCompositionModel(AbstractFittedModel):
     detector: AbstractArrayModel
     predictor: AbstractArrayModel
     threshold: Array = fixed_field()
-    in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    in_size: ModelInputSize = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
     _input_binding = ModelBinding.pointwise()
 

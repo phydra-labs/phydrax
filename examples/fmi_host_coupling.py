@@ -6,12 +6,13 @@
 
 The FMU is Phydrax's original thermal-zone specimen
 (`tests/interchange/data/thermal_zone.{c,xml}`), compiled here with the local C
-compiler and loaded through Phydrax's native FMI 2.0 ctypes loader: one lumped capacity `C1 dT1/dt = G (T_b - T1)`
-with its boundary temperature held over each communication step and integrated
-exactly. The native participant is a node of capacity `C2` advanced by SSPRK(3,3)
-substeps. The node temperature is held as the FMU boundary temperature; the FMU's
-cumulative conducted heat (J) is the node's whole-window heat loss, exchanged as
-an extensive, ledger-certified amount.
+compiler and loaded through Phydrax's native FMI 2.0 ctypes loader: one lumped
+capacity `C1 dT1/dt = G (T_b - T1)` with its boundary temperature held over each
+communication step and integrated exactly. The native participant is a node of
+capacity `C2` advanced by SSPRK(3,3) substeps. The node temperature is held as
+the FMU boundary temperature; the FMU's cumulative conducted heat (J) is the
+node's whole-window heat loss, exchanged as an extensive, ledger-certified
+amount.
 
 Both routes run through `prepare_host_coupling`: an explicit zone-first sweep and
 an implicit damped fixed-point window whose every iterate restores the FMU's
@@ -22,7 +23,6 @@ the FMI evidence is inconclusive and exits without running.
 
 import hashlib
 import math
-import platform
 import shutil
 import subprocess
 import sys
@@ -41,6 +41,7 @@ from phydrax.interchange.fmi import (
     FMICouplingParticipant,
     FMIVariableBinding,
 )
+from phydrax.interchange.fmi._ctypes_loader import fmi_host_platform
 
 
 cpl = phx.solver.coupling
@@ -73,18 +74,6 @@ def toolchain_absence() -> str | None:
     return None
 
 
-def _fmi_host_platform() -> str:
-    arch = platform.machine().lower()
-    if arch in ("arm64", "aarch64"):
-        arch_tag = "aarch64"
-    elif arch in ("amd64", "x86_64"):
-        arch_tag = "x86_64"
-    else:
-        arch_tag = arch
-    os_tag = "darwin" if sys.platform == "darwin" else "linux"
-    return f"{arch_tag}-{os_tag}"
-
-
 def build_fmu(root: Path, /) -> tuple[Path, str]:
     """Compile the specimen and package it with its model description."""
     extension = ".dylib" if sys.platform == "darwin" else ".so"
@@ -104,7 +93,7 @@ def build_fmu(root: Path, /) -> tuple[Path, str]:
         timeout=60,
         capture_output=True,
     )
-    fmi_platform = _fmi_host_platform()
+    fmi_platform = fmi_host_platform()
     archive = root / "thermal_zone.fmu"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
         output.write(SPECIMEN / "thermal_zone.xml", "modelDescription.xml")

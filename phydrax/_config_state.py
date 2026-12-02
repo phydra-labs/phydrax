@@ -313,12 +313,8 @@ def _configure_runtime(settings: RuntimeConfig, /) -> None:
 
 
 def _configure_logging(settings: LoggingConfig, /) -> None:
-    # The logging transport imports this owner; it is loaded only when applied.
-    from . import logging as phydrax_logging
-
     with _LOCK:
         _STATE.logging_enabled = settings.enabled
-        phydrax_logging._synchronize_emission()
 
 
 def configure(settings: RuntimeConfig | LoggingConfig | ProviderConfig, /) -> None:

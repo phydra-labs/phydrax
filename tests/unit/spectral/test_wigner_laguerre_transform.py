@@ -7,8 +7,10 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
+import numpy as np
 import pytest
 
+from phydrax._spectral._spherical_kernels import SphericalSampling
 from phydrax.discretization import (
     RadialLaguerrePlan,
     SphericalHarmonicPlan,
@@ -175,3 +177,66 @@ def test_wigner_transform_refuses_invalid_shape_and_mask() -> None:
     assert jnp.allclose(
         precomputed.synthesis(precomputed_coefficients), values, rtol=1e-10, atol=1e-10
     )
+
+
+@pytest.mark.parametrize("sampling", ["mwss", "gl"])
+def test_wigner_analysis_and_synthesis_match_degree_one_oracle(
+    sampling: SphericalSampling,
+) -> None:
+    for execution in ("recursive", "precomputed"):
+        plan = WignerTransformPlan(
+            4, 2, sampling=sampling, lower_bandlimit=1, execution=execution
+        )
+        # D^1_{1,-1} with positive Fourier phases, raw Haar norm 8*pi**2/3.
+        beta = plan.beta[None, :, None]
+        angles = plan.alpha[None, None, :] - plan.gamma[:, None, None]
+        basis = jnp.sin(beta / 2) ** 2 * jnp.exp(1j * angles)
+        values = (0.25 + 0.75j) * basis
+        coefficients = jnp.zeros(plan.coefficient_shape, dtype=values.dtype)
+        coefficients = coefficients.at[0, 1, 4].set((0.25 + 0.75j) * (8 * np.pi**2 / 3))
+        np.testing.assert_allclose(plan.analysis(values), coefficients, atol=2e-11)
+        np.testing.assert_allclose(plan.synthesis(coefficients), values, atol=2e-12)
+
+
+def test_wigner_recursive_transpose_pairs_batched_complex_inputs() -> None:
+    plan = WignerTransformPlan(4, 3, sampling="mwss", lower_bandlimit=2)
+    dense = WignerTransformPlan(
+        4, 3, sampling="mwss", lower_bandlimit=2, execution="precomputed"
+    )
+    for method, shape in (
+        ("analysis", plan.sample_shape),
+        ("synthesis", plan.coefficient_shape),
+    ):
+        operation = getattr(plan, method)
+        dense_operation = getattr(dense, method)
+        data_shape = (2, *shape, 2)
+        data = jr.normal(jr.key(440), data_shape, dtype=jnp.complex128)
+        tangent = jr.normal(jr.key(441), data_shape, dtype=jnp.complex128)
+        output, delta = jax.jit(lambda x, dx: jax.jvp(operation, (x,), (dx,)))(
+            data, tangent
+        )
+        cotangent = jr.normal(jr.key(442), output.shape, dtype=jnp.complex128)
+        (adjoint,) = jax.jit(jax.linear_transpose(operation, data))(cotangent)
+        np.testing.assert_allclose(delta, dense_operation(tangent), atol=2e-11)
+        np.testing.assert_allclose(
+            jnp.sum(delta * cotangent), jnp.sum(tangent * adjoint), atol=2e-11
+        )
+
+
+def test_wigner_recursive_budget_tracks_retained_truncated_tables() -> None:
+    plan = WignerTransformPlan(3, 2, lower_bandlimit=2, sampling="gl")
+    bounded = WignerTransformPlan(
+        3, 2, lower_bandlimit=2, sampling="gl", max_precompute_bytes=plan.precompute_bytes
+    )
+    coefficients = jnp.zeros(bounded.coefficient_shape).at[2, 2, 1].set(-0.7)
+    np.testing.assert_allclose(
+        bounded.analysis(bounded.synthesis(coefficients)), coefficients, atol=2e-12
+    )
+    with pytest.raises(ValueError, match="max_precompute_bytes"):
+        WignerTransformPlan(
+            3,
+            2,
+            lower_bandlimit=2,
+            sampling="gl",
+            max_precompute_bytes=plan.precompute_bytes - 1,
+        )

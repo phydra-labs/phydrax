@@ -471,8 +471,8 @@ def sample_flow_nuts(
     if not jnp.isfinite(initial_step) or initial_step <= 0.0:
         raise ValueError("initial_step_size must be positive and finite.")
     doublings = int(max_num_doublings)
-    if doublings <= 0:
-        raise ValueError("max_num_doublings must be positive.")
+    if not 1 <= doublings <= 31:
+        raise ValueError("max_num_doublings must be in [1, 31].")
     method = _validate_chain_method(chain_method)
     if resume_from is not None and initial_positions is not None:
         raise ValueError("initial_positions cannot be supplied when resuming flow NUTS.")

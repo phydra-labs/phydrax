@@ -11,6 +11,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
+from phydrax._model._array import ModelInputSize
+
 from ..._differentiation import (
     DerivativeContract,
     DerivativeSurface,
@@ -243,13 +245,13 @@ class FittedTransformedTargetRegressor(AbstractFittedModel):
     regressor: AbstractArrayModel
     transformer: AbstractArrayModel
     provenance: CompositionProvenance
-    feature_schema: FeatureSchema
+    feature_schema: FeatureSchema  # ty: ignore[incompatible-mutable-override]
     transform_input_schema: FeatureSchema
     transform_output_schema: FeatureSchema
-    target_schema: TargetSchema
+    target_schema: TargetSchema  # ty: ignore[incompatible-mutable-override]
     target_shape: tuple[int, ...] = eqx.field(static=True)
     derivative_contract: DerivativeContract
-    in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    in_size: ModelInputSize = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
     _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[incompatible-attribute-override]
 

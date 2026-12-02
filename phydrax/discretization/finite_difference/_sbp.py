@@ -343,8 +343,8 @@ class SBPDerivativePlan(StrictModule, NonTrainableState):
 class CompatibleSBPSecondDerivative(AbstractLinearOperator):
     """Matrix-free compatible second derivative using the first-derivative norm."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
 
     first_operator: PreparedStencilOperator
     norm_weights: Array

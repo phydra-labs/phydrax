@@ -81,7 +81,7 @@ class AlgebraCoordinatePlan(StrictModule, NonTrainableState):
 
 
 class PreparedAlgebraCoordinates(AbstractRealCoordinateMap, NonTrainableState):
-    coordinate_space: AlgebraArraySpace
+    coordinate_space: AlgebraArraySpace  # ty: ignore[incompatible-mutable-override]
     plan: AlgebraCoordinatePlan
     base_shape: tuple[int, ...] = eqx.field(static=True)
     public_shape: tuple[int, ...] = eqx.field(static=True)

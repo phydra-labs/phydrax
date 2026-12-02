@@ -425,6 +425,8 @@ def build_causal_hmc_kernel(
         num_integration_steps: int,
     ) -> tuple[HMCState, CausalHMCInfo]:
         inverse_mass = jnp.asarray(inverse_mass_matrix)
+        if jnp.iscomplexobj(inverse_mass):
+            raise TypeError("Causal HMC inverse mass must be real.")
         if inverse_mass.ndim not in (1, 2):
             raise ValueError(
                 "Causal HMC inverse mass must be diagonal or a square dense matrix."
@@ -445,9 +447,17 @@ def build_causal_hmc_kernel(
             factor = jnp.linalg.cholesky(inverse_mass)
             inverse_mass = eqx.error_if(
                 inverse_mass,
-                jnp.any(~jnp.isfinite(factor))
-                | jnp.any(jnp.real(jnp.diag(factor)) <= 0.0),
-                "Dense causal HMC inverse mass must be positive definite.",
+                ~jnp.allclose(inverse_mass, inverse_mass.T)
+                | jnp.any(~jnp.isfinite(factor))
+                | jnp.any(jnp.diag(factor) <= 0.0),
+                "Dense causal HMC inverse mass must be symmetric and positive definite.",
+            )
+            inverse_mass = 0.5 * (inverse_mass + inverse_mass.T)
+        else:
+            inverse_mass = eqx.error_if(
+                inverse_mass,
+                jnp.any(~jnp.isfinite(inverse_mass) | (inverse_mass <= 0.0)),
+                "Diagonal causal HMC inverse mass must be finite and strictly positive.",
             )
         steps = int(num_integration_steps)
         if steps < 1:
@@ -496,10 +506,10 @@ def build_causal_hmc_kernel(
         initial_energy = energy_fn(initial_integrator_state)
         new_energy = energy_fn(end_state)
         delta_energy = safe_energy_diff(initial_energy, new_energy)
-        is_divergent: Array = jnp.asarray(-delta_energy > threshold)
+        is_divergent = jnp.abs(delta_energy) > threshold
         sampled, acceptance_info = static_binomial_sampling(
             key_integrator,
-            delta_energy,
+            jnp.where(is_divergent, -jnp.inf, delta_energy),
             initial_integrator_state,
             end_state,
         )

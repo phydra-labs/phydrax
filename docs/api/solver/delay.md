@@ -373,6 +373,12 @@ mesh to physical time. Callbacks then receive
 the inferred `parameters` and `period`. With no inferred quantities, callbacks receive
 the original `args` unchanged.
 
+With `method="auto"`, square systems require a root while overdetermined systems
+seek a least-squares stationary point. A small least-squares gradient alone is
+not a root certificate. If `throw=False`, a failed solve returns its diagnostic
+state, but it cannot supply implicit derivatives. The plan's `adjoint` policies
+can configure the tangent and transpose solves for either method.
+
 ## Capability matrix
 
 | Equation class | Execution | Required numerical contract |

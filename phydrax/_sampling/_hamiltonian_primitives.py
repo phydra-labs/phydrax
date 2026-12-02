@@ -1,11 +1,16 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# Portions adapted and modified from BlackJAX 1.7.1, Apache License 2.0.
+# Copyright 2020- The Blackjax Authors.
+# The iterative U-turn checkpointing also retains the NumPyro attribution below.
+#
 
 """Native JAX Hamiltonian Monte Carlo, NUTS, and Stan window adaptation primitives."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple, TypeAlias, TypeVar
 
@@ -280,19 +285,19 @@ def velocity_verlet(
     def one_step(state: IntegratorState, step_size: ArrayLike) -> IntegratorState:
         position, momentum, _, logdensity_grad = state
         half_momentum = jax.tree_util.tree_map(
-            lambda p, g: p + 0.5 * step_size * g,
+            lambda p, g: p + jnp.asarray(step_size, dtype=p.dtype) * (0.5 * g),
             momentum,
             logdensity_grad,
         )
         velocity = grad_kinetic(half_momentum)
         next_position = jax.tree_util.tree_map(
-            lambda q, v: q + step_size * v,
+            lambda q, v: q + jnp.asarray(step_size, dtype=q.dtype) * v,
             position,
             velocity,
         )
         next_logdensity, next_logdensity_grad = value_and_grad_logdensity(next_position)
         next_momentum = jax.tree_util.tree_map(
-            lambda p, g: p + 0.5 * step_size * g,
+            lambda p, g: p + jnp.asarray(step_size, dtype=p.dtype) * (0.5 * g),
             half_momentum,
             next_logdensity_grad,
         )
@@ -329,9 +334,9 @@ def flip_momentum(state: IntegratorState) -> IntegratorState:
 
 
 def safe_energy_diff(initial_energy: ArrayLike, new_energy: ArrayLike) -> Array:
-    """Compute ``H0 - H1``, mapping NaN energy differences to ``-inf``."""
+    """Return ``H0 - H1`` or ``-inf`` if either energy or the difference is invalid."""
     delta = jnp.asarray(initial_energy) - jnp.asarray(new_energy)
-    return jnp.where(jnp.isnan(delta), jnp.asarray(-jnp.inf, dtype=delta.dtype), delta)
+    return jnp.where(jnp.isfinite(delta), delta, jnp.full_like(delta, -jnp.inf))
 
 
 def proposal_generator(
@@ -465,6 +470,21 @@ def merge_trajectories(
     )
 
 
+# Copyright Contributors to the Pyro project.
+# Copyright Contributors to the Numpyro project.
+# Copyright 2020- The Blackjax Authors
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+# ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+# LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+# CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+# SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+# INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+# CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+# ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+# POSSIBILITY OF SUCH DAMAGE.
 def iterative_uturn_numpyro(
     is_turning: _CheckTurningFn,
 ) -> tuple[
@@ -597,9 +617,12 @@ def build_hmc_kernel(
         initial_energy = energy_fn(initial_state)
         new_energy = energy_fn(end_state)
         delta_energy = safe_energy_diff(initial_energy, new_energy)
-        is_diverging = jnp.asarray(-delta_energy > threshold, dtype=jnp.bool_)
+        is_diverging = jnp.abs(delta_energy) > threshold
         sampled, (is_accepted, acceptance_rate, _) = static_binomial_sampling(
-            key_accept, delta_energy, initial_state, end_state
+            key_accept,
+            jnp.where(is_diverging, -jnp.inf, delta_energy),
+            initial_state,
+            end_state,
         )
         next_state = HMCState(
             sampled.position,
@@ -629,6 +652,8 @@ def iterative_nuts_proposal(
 ) -> Callable[[PRNGKey, IntegratorState, ArrayLike], tuple[IntegratorState, NUTSInfo]]:
     """Build an iterative multinomial NUTS trajectory proposal generator."""
     max_expansions = int(max_num_expansions)
+    if not 1 <= max_expansions <= 31:
+        raise ValueError("max_num_expansions must be in [1, 31].")
     threshold = float(divergence_threshold)
     new_termination_state, update_termination_state, is_criterion_met = (
         iterative_uturn_numpyro(uturn_check_fn)
@@ -947,6 +972,10 @@ def build_schedule(
         init_buf = int(initial_buffer_size)
         final_buf = int(final_buffer_size)
         first_win = int(first_window_size)
+        if init_buf < 0 or final_buf < 0 or first_win <= 0:
+            raise ValueError(
+                "Warmup buffers must be non-negative and the first window positive."
+            )
         if init_buf + first_win + final_buf > steps:
             init_buf = int(0.15 * steps)
             final_buf = int(0.10 * steps)
@@ -1001,10 +1030,10 @@ def dual_averaging(
         eps0 = jnp.asarray(initial_step_size, dtype=dtype)
         return DualAveragingState(
             log_step_size=jnp.log(eps0),
-            log_step_size_avg=jnp.zeros((), dtype=dtype),
+            log_step_size_avg=jnp.log(eps0),
             step=jnp.asarray(1, dtype=jnp.int32),
             avg_error=jnp.zeros((), dtype=dtype),
-            mu=jnp.log(jnp.asarray(10.0, dtype=dtype) * eps0),
+            mu=jnp.log(eps0) + jnp.asarray(math.log(10.0), dtype=dtype),
         )
 
     def update(
@@ -1068,7 +1097,7 @@ def _welford_update(
     next_m2 = (
         state.m2 + delta * updated_delta
         if is_diagonal
-        else state.m2 + jnp.outer(updated_delta, delta)
+        else state.m2 + jnp.outer(delta, delta) * (1.0 - 1.0 / count_f)
     )
     return WelfordState(mean=next_mean, m2=next_m2, sample_size=next_count)
 
@@ -1269,9 +1298,9 @@ def window_adaptation(
         final_step_size = da_final(final_adapt_state.ss_state)
         final_imm = final_adapt_state.imm_state.inverse_mass_matrix
         parameters = {
+            **extra_parameters,
             "step_size": final_step_size,
             "inverse_mass_matrix": final_imm,
-            **extra_parameters,
         }
         return AdaptationResults(final_chain_state, parameters), final_adapt_state
 

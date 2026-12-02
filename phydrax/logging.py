@@ -14,7 +14,6 @@ import atexit
 import bz2
 import gzip
 import heapq
-import io
 import json
 import logging
 import logging.handlers
@@ -23,17 +22,23 @@ import os
 import queue
 import re
 import shutil
+import stat
 import sys
 import threading
 import zipfile
+from collections import deque
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, field
 from datetime import datetime, time as dt_time, UTC
+from time import monotonic_ns, time, time_ns
 from types import MappingProxyType
-from typing import assert_never, IO, Literal, Protocol, runtime_checkable
+from typing import assert_never, BinaryIO, IO, Literal, Protocol, runtime_checkable
+from uuid import uuid4
 
+from . import _host_io
 from ._config_state import logging_enabled
 from ._privacy import JSONValue, REDACTED, SecretRedactor
 
@@ -98,31 +103,32 @@ _SIZE_UNITS: Mapping[str, int] = MappingProxyType(
         "TIB": 1024**4,
     }
 )
-_DURATION_UNITS: Mapping[str, tuple[str, int]] = MappingProxyType(
+_SECONDS_PER_DAY = 86_400
+_DURATION_UNITS: Mapping[str, int] = MappingProxyType(
     {
-        "s": ("S", 1),
-        "sec": ("S", 1),
-        "secs": ("S", 1),
-        "second": ("S", 1),
-        "seconds": ("S", 1),
-        "m": ("M", 1),
-        "min": ("M", 1),
-        "mins": ("M", 1),
-        "minute": ("M", 1),
-        "minutes": ("M", 1),
-        "h": ("H", 1),
-        "hr": ("H", 1),
-        "hrs": ("H", 1),
-        "hour": ("H", 1),
-        "hours": ("H", 1),
-        "d": ("D", 1),
-        "day": ("D", 1),
-        "days": ("D", 1),
-        "w": ("D", 7),
-        "wk": ("D", 7),
-        "wks": ("D", 7),
-        "week": ("D", 7),
-        "weeks": ("D", 7),
+        "s": 1,
+        "sec": 1,
+        "secs": 1,
+        "second": 1,
+        "seconds": 1,
+        "m": 60,
+        "min": 60,
+        "mins": 60,
+        "minute": 60,
+        "minutes": 60,
+        "h": 3600,
+        "hr": 3600,
+        "hrs": 3600,
+        "hour": 3600,
+        "hours": 3600,
+        "d": _SECONDS_PER_DAY,
+        "day": _SECONDS_PER_DAY,
+        "days": _SECONDS_PER_DAY,
+        "w": 7 * _SECONDS_PER_DAY,
+        "wk": 7 * _SECONDS_PER_DAY,
+        "wks": 7 * _SECONDS_PER_DAY,
+        "week": 7 * _SECONDS_PER_DAY,
+        "weeks": 7 * _SECONDS_PER_DAY,
     }
 )
 
@@ -130,6 +136,7 @@ _CONTEXT: ContextVar[Mapping[str, object]] = ContextVar(
     "phydrax_logging_context", default=MappingProxyType({})
 )
 _REDACTOR = SecretRedactor()
+_WRITING_SINK = threading.local()
 
 
 @runtime_checkable
@@ -160,21 +167,53 @@ class _SizeRotation:
 
 @dataclass(frozen=True, slots=True)
 class _TimeRotation:
-    when: str
     interval: int
-    at_time: dt_time | None
+    at_second: int | None = None
+
+    def next_after(self, timestamp: float, /) -> float:
+        if self.at_second is None:
+            return timestamp + self.interval
+        deadline = (timestamp // self.interval) * self.interval + self.at_second
+        return deadline if deadline > timestamp else deadline + self.interval
 
 
 @dataclass(frozen=True, slots=True)
+class _AgeRetention:
+    max_age_ns: int
+
+
+@dataclass(slots=True)
 class _RegisteredSink:
     logger_handler: logging.Handler
     target_handler: logging.Handler
     listener: logging.handlers.QueueListener | None
+    path_key: str | None
+    accepting: bool = True
+    lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def handle(self, record: logging.LogRecord, /) -> None:
+        with self.lock:
+            if self.accepting and record.levelno >= self.logger_handler.level:
+                self.logger_handler.handle(record)
+
+    def close(self) -> None:
+        # Serialize with submissions, not with the listener's user callbacks.
+        with self.lock:
+            self.accepting = False
+        if self.listener is not None:
+            self.listener.stop()
+            self.logger_handler.close()
+        self.target_handler.close()
 
 
-class _PhydraxEventFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        return isinstance(record.__dict__.get("_phydrax_event"), _PhydraxEvent)
+class _SinkDispatcher(logging.Handler):
+    def handle(self, record: logging.LogRecord) -> bool:
+        if not isinstance(record.__dict__.get("_phydrax_event"), _PhydraxEvent):
+            return False
+        # The immutable snapshot keeps one sink's removal from skipping another.
+        for sink in _CURRENT_SINKS:
+            sink.handle(record)
+        return True
 
 
 class _PhydraxFormatter(logging.Formatter):
@@ -188,194 +227,271 @@ class _PhydraxFormatter(logging.Formatter):
 
 class _PhydraxQueueHandler(logging.handlers.QueueHandler):
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
-        return record
+        # Application logging handlers can mutate the original record.
+        return copy(record)
 
     def handleError(self, record: logging.LogRecord) -> None:
         return None
 
 
-class _StreamSinkHandler(logging.Handler):
-    def __init__(self, stream: _WritableTextStream, /) -> None:
-        super().__init__()
-        self._stream = stream
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            rendered = self.format(record)
-            self._stream.write(f"{rendered}\n")
-            self.flush()
-        except Exception:
-            self.handleError(record)
-
-    def flush(self) -> None:
-        if isinstance(self._stream, _FlushableStream):
-            try:
-                self._stream.flush()
-            except Exception:
-                return
-
-    def handleError(self, record: logging.LogRecord) -> None:
-        return None
-
-
-class _CallableSinkHandler(logging.Handler):
-    def __init__(self, sink: Callable[[str], None], /) -> None:
-        super().__init__()
-        self._sink = sink
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            rendered = self.format(record)
-            self._sink(f"{rendered}\n")
-        except Exception:
-            self.handleError(record)
-
-    def handleError(self, record: logging.LogRecord) -> None:
-        return None
-
-
-class _OwnerOnlyFileHandler(logging.FileHandler):
-    def __init__(self, filename: str, /) -> None:
-        super().__init__(filename, mode="a", encoding="utf-8", delay=True)
-
-    def _open(self) -> io.TextIOWrapper:
-        return open(
-            self.baseFilename,
-            "a",
-            encoding=self.encoding,
-            errors=self.errors,
-            opener=_owner_only_opener,
-        )
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            super().emit(record)
-        except Exception:
-            self.handleError(record)
-
-    def handleError(self, record: logging.LogRecord) -> None:
-        return None
-
-
-class _OwnerOnlyRotatingFileHandler(logging.handlers.RotatingFileHandler):
+class _OutputSinkHandler(logging.Handler):
     def __init__(
         self,
-        filename: str,
+        write: Callable[[str], object],
         /,
         *,
-        max_bytes: int,
-        retention: int | None,
+        flush: Callable[[], object] | None = None,
     ) -> None:
-        self._retain_all = retention is None
-        backup_count = 0 if retention is None else retention
-        super().__init__(
-            filename,
-            mode="a",
-            maxBytes=max_bytes,
-            backupCount=backup_count,
-            encoding="utf-8",
-            delay=True,
-        )
+        super().__init__()
+        self._write = write
+        self._flush = flush
 
-    def _open(self) -> io.TextIOWrapper:
-        return open(
-            self.baseFilename,
-            "a",
-            encoding=self.encoding,
-            errors=self.errors,
-            opener=_owner_only_opener,
-        )
-
-    def doRollover(self) -> None:
-        if self.stream is not None:
-            self.stream.close()
-            self.stream = None
-        if self._retain_all:
-            highest = 0
-            while os.path.exists(
-                self.rotation_filename(f"{self.baseFilename}.{highest + 1}")
-            ):
-                highest += 1
-            for index in range(highest, 0, -1):
-                source = self.rotation_filename(f"{self.baseFilename}.{index}")
-                destination = self.rotation_filename(f"{self.baseFilename}.{index + 1}")
-                if os.path.exists(destination):
-                    os.remove(destination)
-                os.rename(source, destination)
-            first = self.rotation_filename(f"{self.baseFilename}.1")
-            if os.path.exists(first):
-                os.remove(first)
-            self.rotate(self.baseFilename, first)
-        elif self.backupCount > 0:
-            super().doRollover()
+    def emit(self, record: logging.LogRecord) -> None:
+        previous = getattr(_WRITING_SINK, "active", False)
+        _WRITING_SINK.active = True
+        try:
+            self._write(f"{self.format(record)}\n")
+            if self._flush is not None:
+                self._flush()
+        except Exception:
+            # User-supplied writers are optional observation endpoints.
             return
-        elif os.path.exists(self.baseFilename):
-            os.remove(self.baseFilename)
-        if not self.delay:
-            self.stream = self._open()
-
-    def handleError(self, record: logging.LogRecord) -> None:
-        return None
+        finally:
+            _WRITING_SINK.active = previous
 
 
-class _OwnerOnlyTimedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
+class _FileSinkHandler(logging.Handler):
     def __init__(
         self,
-        filename: str,
+        path: str,
         /,
         *,
-        rotation: _TimeRotation,
-        retention: int | None,
+        rotation: _SizeRotation | _TimeRotation | None,
+        retention: int | _AgeRetention | None,
+        compression: _CompressionFormat | None,
     ) -> None:
-        self._drop_rotated = retention == 0
-        backup_count = 0 if retention is None else retention
-        super().__init__(
-            filename,
-            when=rotation.when,
-            interval=rotation.interval,
-            backupCount=backup_count,
-            encoding="utf-8",
-            delay=True,
-            utc=True,
-            atTime=rotation.at_time,
+        super().__init__()
+        self._path = path
+        self._rotation = rotation
+        self._retention = retention
+        self._compression = compression
+        self._parent: int | None = None
+        self._name = ""
+        self._new_active = False
+        self._stream: BinaryIO | None = None
+        self._deadline = 0.0
+        self._archives: deque[tuple[str, os.stat_result, int]] = deque()
+
+    def _open(self) -> BinaryIO:
+        parent = self._parent
+        if parent is None:
+            parent, self._name = _host_io.open_parent_descriptor(self._path, create=True)
+            self._parent = parent
+        descriptor = _host_io.open_file_at(
+            parent, self._name, write=True, create=True, exclusive=self._new_active
         )
+        try:
+            status = os.fstat(descriptor)
+            if status.st_nlink != 1:
+                raise OSError("Active log file must not have additional hard links.")
+            if isinstance(self._rotation, _TimeRotation):
+                start = status.st_mtime if status.st_size else time()
+                self._deadline = self._rotation.next_after(start)
+            stream = os.fdopen(descriptor, "a+b")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        self._stream = stream
+        return stream
 
-    def _open(self) -> io.TextIOWrapper:
-        return open(
-            self.baseFilename,
-            "a",
-            encoding=self.encoding,
-            errors=self.errors,
-            opener=_owner_only_opener,
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            line = f"{self.format(record)}\n".encode("utf-8", errors="backslashreplace")
+            stream = self._stream if self._stream is not None else self._open()
+            rotation = self._rotation
+            if (
+                rotation is not None
+                and (size := stream.tell())
+                and (
+                    (
+                        isinstance(rotation, _SizeRotation)
+                        and size + len(line) > rotation.max_bytes
+                    )
+                    or (isinstance(rotation, _TimeRotation) and time() >= self._deadline)
+                )
+            ):
+                try:
+                    self._rollover(stream)
+                except OSError:
+                    # A failed rollover must leave the current log available.
+                    stream.seek(0, os.SEEK_END)
+                else:
+                    self._stream = None
+                    self._new_active = True
+                    stream.close()
+                    stream = self._open()
+            stream.write(line)
+            stream.flush()
+        except Exception:
+            # Never send sink errors or their potentially sensitive data to stderr.
+            return
+
+    def _rollover(self, stream: BinaryIO, /) -> None:
+        parent = self._parent
+        assert parent is not None
+        status = os.fstat(stream.fileno())
+        if not _same_log_file(parent, self._name, status):
+            raise OSError("Active log file no longer names the opened file.")
+        retention = self._retention
+        if retention == 0:
+            _host_io.unlink_at(parent, self._name)
+            return
+
+        now_ns = 0
+        if retention is not None:
+            if isinstance(retention, _AgeRetention):
+                now_ns = monotonic_ns()
+            if not self._prune_archives(parent, retention, now_ns):
+                # Do not create more archives when a retention pass is blocked.
+                raise OSError("Could not prune expired log archives.")
+
+        # Exclusive publication plus unique names avoids adopting any siblings.
+        name = f"{self._name}.{time_ns()}.{uuid4().hex}"
+        if self._compression is None:
+            _host_io.rename_at(parent, self._name, name, replace=False)
+        else:
+            name = f"{name}.{self._compression}"
+            status = self._compress(parent, name, stream, status, self._compression)
+
+        if retention is not None:
+            self._archives.append((name, status, now_ns))
+            if isinstance(retention, int):
+                self._prune_archives(parent, retention, now_ns)
+
+    def _prune_archives(
+        self, parent: int, retention: int | _AgeRetention, now_ns: int, /
+    ) -> bool:
+        while self._archives:
+            oldest, expected, created_at = self._archives[0]
+            if isinstance(retention, _AgeRetention):
+                if now_ns - created_at < retention.max_age_ns:
+                    break
+            elif len(self._archives) <= retention:
+                break
+            try:
+                _discard_log_file(parent, oldest, expected)
+            except OSError:
+                return False
+            self._archives.popleft()
+        return True
+
+    def _compress(
+        self,
+        parent: int,
+        name: str,
+        source: BinaryIO,
+        source_status: os.stat_result,
+        fmt: _CompressionFormat,
+        /,
+    ) -> os.stat_result:
+        temporary = f"{name}.partial"
+        descriptor = _host_io.open_file_at(
+            parent, temporary, write=True, create=True, exclusive=True
         )
+        created = os.fstat(descriptor)
+        try:
+            with os.fdopen(descriptor, "wb") as destination:
+                source.seek(0)
+                _compress_stream(source, destination, fmt, member=self._name)
+            status = _host_io.stat_at(parent, temporary)
+            if not os.path.samestat(status, created):
+                raise OSError("Temporary log archive was replaced.")
+            _host_io.rename_at(parent, temporary, name, replace=False)
+            temporary = name
+            if not _same_log_file(parent, self._name, source_status):
+                raise OSError("Active log file changed during compression.")
+            _host_io.unlink_at(parent, self._name)
+        except Exception as error:
+            _discard_log_file(parent, temporary, created, check_contents=False)
+            raise OSError("Log archive compression or publication failed.") from error
+        return status
 
-    def doRollover(self) -> None:
-        super().doRollover()
-        if self._drop_rotated:
-            for path in self.getFilesToDelete():
-                if os.path.exists(path):
-                    os.remove(path)
+    def close(self) -> None:
+        self.acquire()
+        try:
+            self._close_file()
+        finally:
+            self.release()
 
-    def handleError(self, record: logging.LogRecord) -> None:
-        return None
+    def _close_file(self) -> None:
+        try:
+            if self._stream is not None:
+                stream, self._stream = self._stream, None
+                with stream:
+                    if (
+                        self._rotation is None
+                        and self._compression is not None
+                        and stream.tell()
+                    ):
+                        self._rollover(stream)
+        except OSError:
+            pass
+        finally:
+            try:
+                if self._parent is not None:
+                    parent, self._parent = self._parent, None
+                    os.close(parent)
+            finally:
+                super().close()
 
 
-_EVENT_FILTER = _PhydraxEventFilter()
+def _same_log_file(
+    parent: int,
+    name: str,
+    expected: os.stat_result,
+    /,
+    *,
+    check_contents: bool = True,
+) -> bool:
+    try:
+        current = _host_io.stat_at(parent, name)
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISREG(current.st_mode)
+        and current.st_nlink == 1
+        and os.path.samestat(current, expected)
+        and (
+            not check_contents
+            or (current.st_size, current.st_mtime_ns)
+            == (expected.st_size, expected.st_mtime_ns)
+        )
+    )
+
+
+def _discard_log_file(
+    parent: int,
+    name: str,
+    expected: os.stat_result,
+    /,
+    *,
+    check_contents: bool = True,
+) -> None:
+    if _same_log_file(parent, name, expected, check_contents=check_contents):
+        _host_io.unlink_at(parent, name)
+
+
 _LOCK = threading.RLock()
 _SINKS: dict[int, _RegisteredSink] = {}
+_CURRENT_SINKS: tuple[_RegisteredSink, ...] = ()
+_FILE_PATHS: set[str] = set()
 _NEXT_HANDLER_ID = 1
 
 _LOGGER = logging.getLogger("phydrax")
 _LOGGER.propagate = False
 _LOGGER.setLevel(1)
-if not _LOGGER.handlers:
-    _LOGGER.addHandler(logging.NullHandler())
-
-
-def _synchronize_emission() -> None:
-    """Make the dedicated PhydraX logger follow the configured emission flag."""
-
-    _LOGGER.disabled = not logging_enabled()
+_DISPATCHER = _SinkDispatcher()
+_LOGGER.addHandler(_DISPATCHER)
 
 
 @contextmanager
@@ -397,7 +513,7 @@ def context(**values: object) -> Generator[None, None, None]:
 def emit(level: LogLevel, event: str, message: str, /, **fields: object) -> None:
     """Emit one canonical PhydraX event when logging is enabled."""
 
-    if not logging_enabled():
+    if not logging_enabled() or getattr(_WRITING_SINK, "active", False):
         return
     level_no = _resolve_level(level, allow_zero=False)
     if not _EVENT_NAME.fullmatch(event):
@@ -407,14 +523,21 @@ def emit(level: LogLevel, event: str, message: str, /, **fields: object) -> None
             raise ValueError(f"Invalid logging field name: {name!r}.")
     if not isinstance(message, str) or not message:
         raise ValueError("Logging event messages must be nonempty strings.")
+    if not _LOGGER.isEnabledFor(level_no):
+        return
     component = _caller_component(2)
-    payload = _build_event(event, message, fields, component=component)
-    _LOGGER.log(
-        level_no,
-        payload.message,
-        extra={"_phydrax_event": payload},
-        stacklevel=2,
-    )
+    try:
+        payload = _build_event(event, message, fields, component=component)
+        _LOGGER.log(
+            level_no,
+            payload.message,
+            extra={"_phydrax_event": payload},
+            stacklevel=2,
+        )
+    except Exception:
+        # Custom Mapping values, record factories and application handlers are
+        # outside the scientific operation's failure boundary.
+        return
 
 
 def add_text_sink(
@@ -466,18 +589,26 @@ def add_json_sink(
 def remove_sink(handler_id: int, /) -> None:
     """Remove exactly one previously returned sink handler."""
 
+    global _CURRENT_SINKS
     if isinstance(handler_id, bool) or not isinstance(handler_id, int):
         raise TypeError("Logging handler_id must be an integer.")
+    if getattr(_WRITING_SINK, "active", False):
+        raise RuntimeError("Logging sinks cannot remove sinks from a sink callback.")
     with _LOCK:
         entry = _SINKS.pop(handler_id, None)
         if entry is None:
             raise ValueError(f"There is no existing logging sink with id {handler_id}.")
-        _LOGGER.removeHandler(entry.logger_handler)
-    if entry.listener is not None:
-        entry.listener.stop()
-        entry.logger_handler.close()
-    entry.target_handler.flush()
-    entry.target_handler.close()
+        _CURRENT_SINKS = tuple(_SINKS.values())
+    _close_sink(entry)
+
+
+def _close_sink(entry: _RegisteredSink, /) -> None:
+    try:
+        entry.close()
+    finally:
+        if entry.path_key is not None:
+            with _LOCK:
+                _FILE_PATHS.discard(entry.path_key)
 
 
 def _resolve_level(level: LogLevel, /, *, allow_zero: bool) -> int:
@@ -527,28 +658,39 @@ def _parse_rotation(rotation: str | int, /) -> _SizeRotation | _TimeRotation:
         minute = int(clock_match.group(2))
         second = 0 if clock_match.group(3) is None else int(clock_match.group(3))
         at_time = dt_time(hour, minute, second)
-        return _TimeRotation(when="midnight", interval=1, at_time=at_time)
-    duration_match = _DURATION_ROTATION.fullmatch(spec)
-    if duration_match is not None:
-        count = int(duration_match.group(1))
-        if count <= 0:
-            raise ValueError("Time rotation interval must be positive.")
-        when, multiplier = _DURATION_UNITS[duration_match.group(2).lower()]
-        return _TimeRotation(when=when, interval=count * multiplier, at_time=None)
+        at_second = at_time.hour * 3600 + at_time.minute * 60 + at_time.second
+        return _TimeRotation(interval=_SECONDS_PER_DAY, at_second=at_second)
+    interval = _duration_seconds(spec)
+    if interval is not None:
+        return _TimeRotation(interval=interval)
     raise ValueError(f"Unsupported rotation specification: {rotation!r}.")
 
 
-def _parse_retention(retention: str | int | None, /) -> int | None:
+def _duration_seconds(spec: str, /) -> int | None:
+    match = _DURATION_ROTATION.fullmatch(spec)
+    if match is None:
+        return None
+    count = int(match.group(1))
+    if count <= 0:
+        raise ValueError("Time intervals must be positive.")
+    return count * _DURATION_UNITS[match.group(2).lower()]
+
+
+def _parse_retention(retention: str | int | None, /) -> int | _AgeRetention | None:
     if retention is None:
         return None
-    if isinstance(retention, bool) or not isinstance(retention, int):
-        raise ValueError(
-            f"Unsupported retention specification: {retention!r}. "
-            "Retention must be a nonnegative integer."
-        )
-    if retention < 0:
-        raise ValueError("Retention count must be nonnegative.")
-    return retention
+    if isinstance(retention, int) and not isinstance(retention, bool):
+        if retention < 0:
+            raise ValueError("Retention count must be nonnegative.")
+        return retention
+    if isinstance(retention, str):
+        seconds = _duration_seconds(retention.strip())
+        if seconds is not None:
+            return _AgeRetention(max_age_ns=seconds * 10**9)
+    raise ValueError(
+        f"Unsupported retention specification: {retention!r}. "
+        "Retention must be a nonnegative count or a positive duration."
+    )
 
 
 def _parse_compression(compression: str | None, /) -> _CompressionFormat | None:
@@ -568,88 +710,34 @@ def _parse_compression(compression: str | None, /) -> _CompressionFormat | None:
     raise ValueError(f"Unsupported compression format: {compression!r}.")
 
 
-def _compress_file(source: str, dest: str, fmt: _CompressionFormat, /) -> None:
-    if not os.path.exists(source):
-        return
-    match fmt:
-        case "gz":
-            with (
-                open(source, "rb") as src,
-                open(dest, "wb", opener=_owner_only_opener) as raw_dst,
-                gzip.GzipFile(filename="", mode="wb", fileobj=raw_dst) as dst,
-            ):
-                shutil.copyfileobj(src, dst)
-        case "bz2":
-            with (
-                open(source, "rb") as src,
-                open(dest, "wb", opener=_owner_only_opener) as raw_dst,
-                bz2.BZ2File(raw_dst, mode="wb") as dst,
-            ):
-                shutil.copyfileobj(src, dst)
-        case "xz":
-            with (
-                open(source, "rb") as src,
-                open(dest, "wb", opener=_owner_only_opener) as raw_dst,
-                lzma.LZMAFile(raw_dst, mode="wb") as dst,
-            ):
-                shutil.copyfileobj(src, dst)
-        case "zip":
-            with (
-                open(dest, "wb", opener=_owner_only_opener) as raw_dst,
-                zipfile.ZipFile(
-                    raw_dst, mode="w", compression=zipfile.ZIP_DEFLATED
-                ) as archive,
-            ):
-                archive.write(source, arcname=os.path.basename(source))
-        case _:
-            assert_never(fmt)
-    os.remove(source)
-
-
-def _configure_compression(
-    handler: logging.handlers.BaseRotatingHandler,
+def _compress_stream(
+    source: BinaryIO,
+    destination: BinaryIO,
     fmt: _CompressionFormat,
     /,
-) -> None:
-    def namer(default_name: str) -> str:
-        return f"{default_name}.{fmt}"
-
-    def rotator(source: str, dest: str) -> None:
-        _compress_file(source, dest, fmt)
-
-    handler.namer = namer
-    handler.rotator = rotator
-
-
-def _build_file_handler(
-    path: str,
-    /,
     *,
-    rotation: str | int | None,
-    retention: str | int | None,
-    compression: str | None,
-) -> logging.Handler:
-    parsed_retention = _parse_retention(retention)
-    parsed_compression = _parse_compression(compression)
-    if rotation is None:
-        return _OwnerOnlyFileHandler(path)
-    parsed_rotation = _parse_rotation(rotation)
-    handler: logging.handlers.BaseRotatingHandler
-    if isinstance(parsed_rotation, _SizeRotation):
-        handler = _OwnerOnlyRotatingFileHandler(
-            path,
-            max_bytes=parsed_rotation.max_bytes,
-            retention=parsed_retention,
-        )
-    else:
-        handler = _OwnerOnlyTimedRotatingFileHandler(
-            path,
-            rotation=parsed_rotation,
-            retention=parsed_retention,
-        )
-    if parsed_compression is not None:
-        _configure_compression(handler, parsed_compression)
-    return handler
+    member: str,
+) -> None:
+    match fmt:
+        case "gz":
+            with gzip.GzipFile(filename="", mode="wb", fileobj=destination) as output:
+                shutil.copyfileobj(source, output)
+        case "bz2":
+            with bz2.BZ2File(destination, mode="wb") as output:
+                shutil.copyfileobj(source, output)
+        case "xz":
+            with lzma.LZMAFile(destination, mode="wb") as output:
+                shutil.copyfileobj(source, output)
+        case "zip":
+            with (
+                zipfile.ZipFile(
+                    destination, mode="w", compression=zipfile.ZIP_DEFLATED
+                ) as archive,
+                archive.open(member, mode="w", force_zip64=True) as output,
+            ):
+                shutil.copyfileobj(source, output)
+        case _:
+            assert_never(fmt)
 
 
 def _build_sink_handler(
@@ -659,25 +747,31 @@ def _build_sink_handler(
     rotation: str | int | None,
     retention: str | int | None,
     compression: str | None,
-) -> logging.Handler:
+) -> tuple[logging.Handler, str | None]:
     if isinstance(sink, (str, os.PathLike)):
         path = os.fspath(sink)
         if not isinstance(path, str):
             raise TypeError("Filesystem logging sinks require string paths.")
-        return _build_file_handler(
+        if not path or _host_io.remote_location(path):
+            raise ValueError("Filesystem logging sinks require a local file path.")
+        path = os.path.abspath(path)
+        if rotation is None and retention is not None:
+            raise ValueError("Retention rules require file rotation.")
+        return _FileSinkHandler(
             path,
-            rotation=rotation,
-            retention=retention,
-            compression=compression,
-        )
+            rotation=_parse_rotation(rotation) if rotation is not None else None,
+            retention=_parse_retention(retention),
+            compression=_parse_compression(compression),
+        ), os.path.normcase(path)
     if any(value is not None for value in (rotation, retention, compression)):
         raise ValueError(
             "Rotation, retention, and compression require a filesystem sink."
         )
     if isinstance(sink, _WritableTextStream):
-        return _StreamSinkHandler(sink)
+        flush = sink.flush if isinstance(sink, _FlushableStream) else None
+        return _OutputSinkHandler(sink.write, flush=flush), None
     if callable(sink):
-        return _CallableSinkHandler(sink)
+        return _OutputSinkHandler(sink), None
     raise TypeError(
         "Logging sink must be a filesystem path, writable text stream, or callable."
     )
@@ -694,11 +788,11 @@ def _add_sink(
     retention: str | int | None,
     compression: str | None,
 ) -> int:
-    global _NEXT_HANDLER_ID
+    global _CURRENT_SINKS, _NEXT_HANDLER_ID
     if not isinstance(enqueue, bool):
         raise TypeError("enqueue must be a boolean.")
     level_no = _resolve_level(level, allow_zero=True)
-    target_handler = _build_sink_handler(
+    target_handler, path_key = _build_sink_handler(
         sink,
         rotation=rotation,
         retention=retention,
@@ -706,31 +800,28 @@ def _add_sink(
     )
     target_handler.setLevel(level_no)
     target_handler.setFormatter(formatter)
-    target_handler.addFilter(_EVENT_FILTER)
-    listener: logging.handlers.QueueListener | None = None
-    if enqueue:
-        event_queue: queue.SimpleQueue[logging.LogRecord | None] = queue.SimpleQueue()
-        logger_handler: logging.Handler = _PhydraxQueueHandler(event_queue)
-        logger_handler.setLevel(level_no)
-        logger_handler.addFilter(_EVENT_FILTER)
-        listener = logging.handlers.QueueListener(
-            event_queue, target_handler, respect_handler_level=True
-        )
-        listener.start()
-    else:
-        logger_handler = target_handler
     with _LOCK:
+        if path_key is not None and path_key in _FILE_PATHS:
+            raise ValueError("This path already has a registered logging sink.")
+        listener: logging.handlers.QueueListener | None = None
+        if enqueue:
+            event_queue: queue.SimpleQueue[logging.LogRecord | None] = queue.SimpleQueue()
+            logger_handler: logging.Handler = _PhydraxQueueHandler(event_queue)
+            logger_handler.setLevel(level_no)
+            listener = logging.handlers.QueueListener(event_queue, target_handler)
+            listener.start()
+        else:
+            logger_handler = target_handler
+        _LOGGER.addHandler(_DISPATCHER)
         handler_id = _NEXT_HANDLER_ID
         _NEXT_HANDLER_ID += 1
-        _LOGGER.addHandler(logger_handler)
-        _SINKS[handler_id] = _RegisteredSink(logger_handler, target_handler, listener)
+        _SINKS[handler_id] = _RegisteredSink(
+            logger_handler, target_handler, listener, path_key
+        )
+        _CURRENT_SINKS = tuple(_SINKS.values())
+        if path_key is not None:
+            _FILE_PATHS.add(path_key)
         return handler_id
-
-
-def _owner_only_opener(path: str, flags: int) -> int:
-    if sys.platform != "win32":
-        flags |= os.O_NOFOLLOW
-    return os.open(path, flags, 0o600)
 
 
 def _caller_component(depth: int = 2, /) -> str:
@@ -960,22 +1051,17 @@ def _canonical_json(value: object, /) -> str:
     )
 
 
-def _stop_registered_listeners() -> None:
+def _stop_registered_sinks() -> None:
+    global _CURRENT_SINKS
     with _LOCK:
-        entries = list(_SINKS.values())
+        entries = _CURRENT_SINKS
+        _CURRENT_SINKS = ()
         _SINKS.clear()
-        for entry in entries:
-            _LOGGER.removeHandler(entry.logger_handler)
     for entry in entries:
-        if entry.listener is not None:
-            entry.listener.stop()
-            entry.logger_handler.close()
-        entry.target_handler.flush()
-        entry.target_handler.close()
+        _close_sink(entry)
 
 
-atexit.register(_stop_registered_listeners)
-_synchronize_emission()
+atexit.register(_stop_registered_sinks)
 
 
 __all__ = [

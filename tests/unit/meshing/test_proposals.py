@@ -1,6 +1,6 @@
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -520,7 +520,6 @@ def test_learned_marking_proposer_tracks_evaluation_identity_and_enforces_safety
         ),
     )
     proposer = LearnedMeshProposer(
-        # ty: ignore[invalid-argument-type, missing-argument]
         _Score((9.0, 1.0, 3.0, 2.0)),
         kind="marking",
         proposer_id="learned-marker",
@@ -565,7 +564,6 @@ def test_learned_marking_proposer_tracks_evaluation_identity_and_enforces_safety
     assert contract.authority is phx.ComponentAuthority.DECISION
 
     nonfinite = LearnedMeshProposer(
-        # ty: ignore[invalid-argument-type, missing-argument]
         _Score((np.nan, 0.0, 0.0, 0.0)),
         kind="marking",
         proposer_id="nan",
@@ -583,7 +581,6 @@ def test_learned_size_proposer_projects_sizes_within_safety_bounds() -> None:
         feature_ids=tuple(f"vertex-indicator:{index}" for index in range(5)),
     )
     proposer = LearnedMeshProposer(
-        # ty: ignore[invalid-argument-type, missing-argument]
         _Score((-5.0, 2.0, 0.2, 50.0, 1.0)),
         kind="size",
         proposer_id="sizer",
@@ -601,7 +598,6 @@ def test_learned_size_proposer_projects_sizes_within_safety_bounds() -> None:
 
 def test_learned_metric_proposer_requires_spatial_dimension() -> None:
     with pytest.raises(ValueError, match="spatial_dimension"):
-        # ty: ignore[invalid-argument-type, missing-argument]
         LearnedMeshProposer(_Score((1.0,)), kind="metric", proposer_id="metric")
 
 
@@ -670,7 +666,8 @@ class _AbstractScore(phx.AbstractArrayModel):
 
 
 class _Score(_AbstractScore):
-    pass
+    if TYPE_CHECKING:
+        __init__ = _AbstractScore.__init__
 
 
 class _CoordinateScore(phx.AbstractArrayModel):
@@ -734,7 +731,6 @@ def test_learned_marker_trains_against_dual_weighted_residual_targets() -> None:
     ).absolute
     features = jnp.concatenate((residual, correction), axis=1)
     proposer = LearnedMeshProposer(
-        # ty: ignore[invalid-argument-type, missing-argument]
         _Score(jnp.zeros(4)),
         kind="marking",
         proposer_id="dwr-marker",
@@ -779,7 +775,6 @@ def test_learned_features_cannot_be_reused_after_source_geometry_changes() -> No
     )
     moved = phx.meshing.certify_cell_mesh(moved_mesh, source.coordinate_contract)
     proposer = LearnedMeshProposer(
-        # ty: ignore[invalid-argument-type, missing-argument]
         _Score(np.ones(5)),
         kind="size",
         proposer_id="source-bound-size-model",

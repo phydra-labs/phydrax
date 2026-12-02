@@ -20,11 +20,13 @@ from ._spherical import SphericalExecution
 from ._spherical_kernels import (
     flmn_shape,
     generate_wigner_precomputes,
+    MAX_RECURSIVE_SPIN,
     ntheta,
     phis_equiang,
     precomputed_wigner_forward,
     precomputed_wigner_inverse,
     quad_weights,
+    recursive_precompute_bytes,
     recursive_wigner_forward,
     recursive_wigner_inverse,
     so3_f_shape,
@@ -70,7 +72,12 @@ class _RecursiveWignerExecution(StrictModule, NonTrainableState):
         lower_bandlimit: int,
         max_precompute_bytes: int,
     ) -> None:
-        estimate = 512 * directional_bandlimit * bandlimit**2
+        estimate = recursive_precompute_bytes(
+            bandlimit,
+            sampling,
+            directional_orders=2 * directional_bandlimit - 1,
+            lower_bandlimit=lower_bandlimit,
+        )
         limit = _validate_limit(max_precompute_bytes, estimate, "recursive")
         forward = generate_wigner_precomputes(
             bandlimit,
@@ -277,13 +284,33 @@ class WignerTransformPlan(StrictModule, NonTrainableState):
         selected_execution = parse(
             selected_execution, SphericalExecution, "selected_execution"
         )
-        if selected_execution == "recursive" and selected_directional >= 8:
+        if (
+            selected_execution == "recursive"
+            and selected_directional - 1 > MAX_RECURSIVE_SPIN
+        ):
             raise ValueError(
-                "recursive Wigner execution is certified only for directional_bandlimit < 8; use precomputed execution."
+                f"recursive Wigner execution is certified only for directional_bandlimit "
+                f"<= {MAX_RECURSIVE_SPIN + 1}; use precomputed execution."
             )
         sampling_value = selected_sampling
         execution_value = selected_execution
 
+        if execution_value == "recursive":
+            transform: _RecursiveWignerExecution | _PrecomputedWignerExecution
+            transform = _RecursiveWignerExecution(
+                bandlimit=selected_bandlimit,
+                directional_bandlimit=selected_directional,
+                sampling=sampling_value,
+                lower_bandlimit=selected_lower,
+                max_precompute_bytes=max_precompute_bytes,
+            )
+        else:
+            transform = _PrecomputedWignerExecution(
+                bandlimit=selected_bandlimit,
+                directional_bandlimit=selected_directional,
+                sampling=sampling_value,
+                max_precompute_bytes=max_precompute_bytes,
+            )
         alpha = np.asarray(
             phis_equiang(selected_bandlimit, sampling_value), dtype=np.float64
         )
@@ -304,23 +331,6 @@ class WignerTransformPlan(StrictModule, NonTrainableState):
         )
         alpha_weight = 2.0 * np.pi / alpha.size
         gamma_weight = 2.0 * np.pi / gamma.size
-
-        if execution_value == "recursive":
-            transform: _RecursiveWignerExecution | _PrecomputedWignerExecution
-            transform = _RecursiveWignerExecution(
-                bandlimit=selected_bandlimit,
-                directional_bandlimit=selected_directional,
-                sampling=sampling_value,
-                lower_bandlimit=selected_lower,
-                max_precompute_bytes=max_precompute_bytes,
-            )
-        else:
-            transform = _PrecomputedWignerExecution(
-                bandlimit=selected_bandlimit,
-                directional_bandlimit=selected_directional,
-                sampling=sampling_value,
-                max_precompute_bytes=max_precompute_bytes,
-            )
 
         sample_shape = so3_f_shape(
             selected_bandlimit,

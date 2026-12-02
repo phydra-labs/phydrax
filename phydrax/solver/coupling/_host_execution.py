@@ -16,8 +16,8 @@ around each window.
 An implicit window re-executes every host participant from its accepted
 checkpoint and therefore requires a real save/restore of its complete state. A
 host participant without it is admitted only on a declared explicit route; a
-rejected explicit window then cannot be rolled back, is reported as
-unrecoverable, and the orchestrator refuses to continue from it.
+rejected window is unrecoverable if a non-restorable participant cannot resume
+from the accepted checkpoint, and the orchestrator refuses to continue.
 
 Host coupling forms no derivatives. A forward co-simulation has no adjoint, and a
 staged `ExternalAdjointAction` is never chained through host windows implicitly.
@@ -173,6 +173,10 @@ class AbstractHostCouplingParticipant(AbstractCouplingSubsystem):
         """Current live communication point of the host process."""
         raise NotImplementedError
 
+    def at_communication_point(self, time: float, /) -> bool:
+        """Whether the live process can run a window from this accepted time."""
+        return math.isclose(self.communication_time(), time, rel_tol=1e-12, abs_tol=1e-12)
+
     @abc.abstractmethod
     def initial_outputs(self) -> tuple[Any, ...]:
         """Output-port values at the live communication point.
@@ -310,8 +314,8 @@ class HostCouplingWindowResult(StrictModule):
 
     `commit` is `"accepted"` when the candidate became the accepted state,
     `"rejected"` when every host process is back at (or never left) the accepted
-    checkpoint, and `"unrecoverable"` when a rejected window advanced a host
-    participant that has no state restore; that coupling cannot continue.
+    checkpoint and can resume there, and `"unrecoverable"` when a host participant
+    without state restore cannot resume from the checkpoint.
     `host_evaluations` counts executions of the host participant set and
     `restores` every restore of their checkpoints.
     """
@@ -470,11 +474,11 @@ def _host_markers(
 ) -> dict[str, HostParticipantState]:
     markers: dict[str, HostParticipantState] = {}
     for participant in host:
-        live = participant.communication_time()
-        if not math.isclose(live, t0, rel_tol=1e-12, abs_tol=1e-12):
+        if not participant.at_communication_point(t0):
+            live = participant.communication_time()
             raise ValueError(
-                f"Host participant {participant.subsystem_id!r} is at communication "
-                f"point {live!r}, not the coupling start {t0!r}."
+                f"Host participant {participant.subsystem_id!r} is not ready at coupling "
+                f"start {t0!r}; its live communication point is {live!r}."
             )
         markers[participant.subsystem_id] = HostParticipantState(
             jnp.asarray(t0), jnp.asarray(0, dtype=jnp.int32)
@@ -774,11 +778,11 @@ def _require_live(prepared: PreparedHostCoupling, state: CouplingState, /) -> No
                 f"Host participant {participant.subsystem_id!r} state must be "
                 "HostParticipantState."
             )
-        live = participant.communication_time()
         if not (
-            math.isclose(live, accepted, rel_tol=1e-12, abs_tol=1e-12)
+            participant.at_communication_point(accepted)
             and math.isclose(float(marker.time), accepted, rel_tol=1e-12, abs_tol=1e-12)
         ):
+            live = participant.communication_time()
             raise ValueError(
                 f"Host participant {participant.subsystem_id!r} is at communication "
                 f"point {live!r} but the accepted coupling state is at {accepted!r}; "
@@ -1060,9 +1064,8 @@ def _commit(
     """Keep an accepted host state, or return every host process to its checkpoint.
 
     Restorable participants are restored individually. A participant without
-    restore keeps a rejected window recoverable only if it never left the
-    accepted communication point, which by the host participant contract
-    identifies the accepted state.
+    restore keeps a rejected window recoverable only if it is still able to
+    start at the accepted communication point.
     """
     if bool(result.successful):
         _raise_failures(_rollback(captured, restore=False))
@@ -1070,9 +1073,7 @@ def _commit(
     _raise_failures(_rollback(captured, restore=True))
     accepted = float(state.time)
     unmoved = all(
-        math.isclose(
-            participant.communication_time(), accepted, rel_tol=1e-12, abs_tol=1e-12
-        )
+        participant.at_communication_point(accepted)
         for participant in prepared.host_participants
         if participant.rollback != "restore"
     )

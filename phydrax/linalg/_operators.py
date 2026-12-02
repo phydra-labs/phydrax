@@ -1319,8 +1319,8 @@ class BlockLinearOperator(AbstractLinearOperator):
     """Explicit block operator without flattening block vectors during application."""
 
     blocks: tuple[tuple[AbstractLinearOperator | None, ...], ...]
-    source: BlockSpace
-    target: BlockSpace
+    source: BlockSpace  # ty: ignore[incompatible-mutable-override]
+    target: BlockSpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,

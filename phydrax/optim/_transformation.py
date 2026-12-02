@@ -215,6 +215,16 @@ def is_extra_args_transformation(obj: object, /) -> bool:
     )
 
 
+def _objective_gradient_argument(
+    transformation: GradientTransformationLike, gradient: Updates, /
+) -> Updates:
+    # Optax line searches conjugate the raw JAX derivative internally when
+    # computing a real directional slope; native searches take a Euclidean gradient.
+    if isinstance(transformation, GradientTransformation):
+        return gradient
+    return jax.tree.map(jnp.conj, gradient)
+
+
 def require_gradient_transformation(obj: object, /, *, name: str = "optimizer") -> Any:
     """Validate that ``obj`` is a native or loaded Optax gradient transformation."""
     if not is_gradient_transformation(obj):
@@ -250,17 +260,18 @@ def has_line_search_state(
 
 
 def line_search_accepted(optimizer_state: OptState, /) -> Array:
-    """Return whether every line-search state found a finite positive learning rate."""
+    """Return whether every line search accepted its step or stationary no-op."""
     state_types = line_search_state_types()
     accepted = jnp.asarray(True, dtype=jnp.bool_)
     for state in jax.tree_util.tree_leaves(
         optimizer_state,
         is_leaf=lambda value: isinstance(value, state_types),
     ):
-        if isinstance(state, (BacktrackingLineSearchState, ZoomLineSearchState)):
-            rate = jnp.asarray(state.learning_rate)
-            zero = jnp.zeros((), dtype=rate.dtype)
-            accepted = accepted & jnp.all(jnp.isfinite(rate) & (rate > zero))
+        if isinstance(state, ZoomLineSearchState):
+            rate = state.learning_rate
+            accepted = accepted & jnp.all(
+                state.accepted & jnp.isfinite(rate) & (rate >= 0)
+            )
         elif isinstance(state, state_types):
             # Optax line-search NamedTuples carry ``learning_rate`` on the validated type.
             rate = jnp.asarray(cast(Any, state).learning_rate)
@@ -281,6 +292,8 @@ def _require_finite_real(value: float, name: str, /) -> float:
     return scalar
 
 
+# Adapted from Optax 0.2.9, optax/_src/numerics.py.
+# Copyright 2021 DeepMind Technologies Limited. Apache-2.0; see LICENSES/OPTAX-APACHE-2.0.txt.
 def safe_increment(count: ArrayLike) -> Array:
     """Increment a scalar counter by 1 without overflowing its dtype."""
     value = jnp.asarray(count)
@@ -299,14 +312,11 @@ def safe_increment(count: ArrayLike) -> Array:
 
 def safe_int32_increment(count: ArrayLike) -> Array:
     """Increment an ``int32`` counter by 1 without overflowing."""
-    value = jnp.asarray(count, dtype=jnp.int32)
-    maximum = jnp.asarray(jnp.iinfo(jnp.int32).max, dtype=jnp.int32)
-    one = jnp.asarray(1, dtype=jnp.int32)
-    return jnp.where(value < maximum, value + one, maximum)
+    return safe_increment(jnp.asarray(count, dtype=jnp.int32))
 
 
 def apply_updates(params: Params, updates: Updates) -> Params:
-    """Add ``updates`` to ``params`` leafwise, preserving each parameter leaf dtype."""
+    """Add ``updates`` at promoted precision, then restore each parameter dtype."""
 
     def _add(parameter: Any, update: Any) -> Any:
         if parameter is None:
@@ -314,26 +324,28 @@ def apply_updates(params: Params, updates: Updates) -> Params:
         if update is None:
             return parameter
         parameter_ = jnp.asarray(parameter)
-        update_ = jnp.asarray(update, dtype=parameter_.dtype)
-        return (parameter_ + update_).astype(parameter_.dtype)
+        return jnp.add(parameter_, update).astype(parameter_.dtype)
 
     return jax.tree.map(_add, params, updates, is_leaf=lambda value: value is None)
 
 
-def _global_l2_norm(tree: PyTree[Array], /) -> Array:
-    leaves = jax.tree.leaves(tree)
-    real_dtypes = [jnp.real(jnp.asarray(leaf)).dtype for leaf in leaves]
-    accum_dtype = jnp.result_type(jnp.float32, *real_dtypes)
-    total = jnp.zeros((), dtype=accum_dtype)
-    for leaf in leaves:
-        array = jnp.asarray(leaf)
-        real = jnp.real(array).astype(accum_dtype)
-        squared = jnp.sum(real * real)
-        if jnp.issubdtype(array.dtype, jnp.complexfloating):
-            imag = jnp.imag(array).astype(accum_dtype)
-            squared = squared + jnp.sum(imag * imag)
-        total = total + squared
-    return jnp.sqrt(total)
+def _component_max(leaf: Array, dtype: DTypeLike, /) -> Array:
+    real = jnp.real(leaf).astype(dtype)
+    zero = jnp.zeros((), dtype=dtype)
+    maximum = jnp.max(jnp.abs(real), initial=zero)
+    if jnp.iscomplexobj(leaf):
+        imag = jnp.imag(leaf).astype(dtype)
+        maximum = jnp.maximum(maximum, jnp.max(jnp.abs(imag), initial=zero))
+    return maximum
+
+
+def _normalized_square(leaf: Array, divisor: Array, /) -> Array:
+    real = jnp.real(leaf).astype(divisor.dtype) / divisor
+    squared = jnp.sum(real * real)
+    if jnp.iscomplexobj(leaf):
+        imag = jnp.imag(leaf).astype(divisor.dtype) / divisor
+        squared = squared + jnp.sum(imag * imag)
+    return squared
 
 
 # --------------------------------------------------------------- combinators
@@ -438,8 +450,18 @@ def chain(*transforms: GradientTransformationLike) -> GradientTransformation:
                 validated, extra_flags, state, strict=True
             ):
                 if accepts_extra:
+                    transform_args = extra_args
+                    if "grad" in extra_args and not isinstance(
+                        transform, GradientTransformation
+                    ):
+                        transform_args = {
+                            **extra_args,
+                            "grad": _objective_gradient_argument(
+                                transform, extra_args["grad"]
+                            ),
+                        }
                     current, next_inner = transform.update(
-                        current, inner_state, params, **extra_args
+                        current, inner_state, params, **transform_args
                     )
                 else:
                     current, next_inner = transform.update(current, inner_state, params)
@@ -466,7 +488,7 @@ def chain(*transforms: GradientTransformationLike) -> GradientTransformation:
 
 
 def clip_by_global_norm(max_norm: float) -> GradientTransformation:
-    """Scale updates down so their global Euclidean norm never exceeds ``max_norm``."""
+    """Clip the global Euclidean norm of finite updates, preserving leaf dtypes."""
     limit = _require_finite_real(max_norm, "max_norm")
     if limit < 0.0:
         raise ValueError("max_norm must be finite and nonnegative.")
@@ -479,19 +501,34 @@ def clip_by_global_norm(max_norm: float) -> GradientTransformation:
         updates: Updates, state: OptState, params: Params | None = None
     ) -> tuple[Updates, EmptyState]:
         del state, params
-        if not jax.tree.leaves(updates):
+        leaves = jax.tree.leaves(updates)
+        if not leaves:
             return updates, EmptyState()
-        norm = _global_l2_norm(updates)
-        dtype = norm.dtype
+        dtype = jnp.result_type(jnp.float32, *(jnp.real(leaf).dtype for leaf in leaves))
+        zero = jnp.zeros((), dtype=dtype)
+        one = jnp.ones((), dtype=dtype)
         bound = jnp.asarray(limit, dtype=dtype)
-        one = jnp.asarray(1.0, dtype=dtype)
-        exceeded = norm > bound
-        safe_norm = jnp.where(exceeded, norm, one)
-        factor = jnp.where(exceeded, bound / safe_norm, one)
+        maximum = zero
+        for leaf in leaves:
+            maximum = jnp.maximum(maximum, _component_max(leaf, dtype))
+        maximum = jax.lax.stop_gradient(maximum)
+        usable = jnp.isfinite(maximum) & (maximum > zero)
+        divisor = jnp.where(usable, maximum, one)
+        squared = sum((_normalized_square(leaf, divisor) for leaf in leaves), zero)
+        magnitude = jnp.sqrt(jnp.where(usable, squared, one))
+        # Compare before forming the norm or a potentially unrepresentable clip factor.
+        clipped_scale = bound / magnitude
+        exceeded = usable & (maximum > clipped_scale)
 
-        def _clip(leaf: Any) -> Array:
-            array = jnp.asarray(leaf)
-            return array * jnp.asarray(factor, dtype=array.dtype)
+        def _clip(leaf: Array) -> Array:
+            def rescale(component: Array) -> Array:
+                scaled = (component.astype(dtype) / divisor) * clipped_scale
+                return jnp.where(exceeded, scaled.astype(component.dtype), component)
+
+            real = rescale(jnp.real(leaf))
+            if jnp.iscomplexobj(leaf):
+                return jax.lax.complex(real, rescale(jnp.imag(leaf)))
+            return real
 
         return jax.tree.map(_clip, updates), EmptyState()
 
@@ -721,7 +758,10 @@ def _rprop_real_leaf(
 ) -> tuple[Array, Array, Array]:
     dtype = gradient.dtype
     zero = jnp.zeros((), dtype=dtype)
-    product = gradient * prev_gradient
+    sign = jnp.sign(gradient)
+    previous_sign = jnp.sign(prev_gradient)
+    same = (sign != zero) & (sign == previous_sign)
+    reversed_ = (sign != zero) & (sign == -previous_sign)
     increased = jnp.minimum(
         step_size * jnp.asarray(eta_plus, dtype=dtype),
         jnp.asarray(max_step_size, dtype=dtype),
@@ -730,12 +770,8 @@ def _rprop_real_leaf(
         step_size * jnp.asarray(eta_minus, dtype=dtype),
         jnp.asarray(min_step_size, dtype=dtype),
     )
-    next_step = jnp.where(
-        product > zero,
-        increased,
-        jnp.where(product < zero, decreased, step_size),
-    )
-    effective_gradient = jnp.where(product < zero, jnp.zeros_like(gradient), gradient)
+    next_step = jnp.where(same, increased, jnp.where(reversed_, decreased, step_size))
+    effective_gradient = jnp.where(reversed_, jnp.zeros_like(gradient), gradient)
     update = -next_step * jnp.sign(effective_gradient)
     return update, next_step, effective_gradient
 
@@ -748,7 +784,11 @@ def rprop(
     min_step_size: float = 1.0e-6,
     max_step_size: float = 50.0,
 ) -> GradientTransformation:
-    """Canonical resilient backpropagation (iRprop-) transformation."""
+    """Resilient backpropagation (iRprop-) with bounded coordinate steps.
+
+    A positive initial learning rate is clipped to the step-size bounds.
+    A zero learning rate disables parameter updates.
+    """
     lr = _require_finite_real(learning_rate, "learning_rate")
     minus = _require_finite_real(eta_minus, "eta_minus")
     plus = _require_finite_real(eta_plus, "eta_plus")
@@ -764,12 +804,15 @@ def rprop(
         raise ValueError(
             "rprop step-size bounds must satisfy 0 < min_step_size <= max_step_size."
         )
+    if lr == 0.0:
+        min_step = 0.0
+    initial_step = min(max(lr, min_step), max_step)
 
     def _init_step(parameter: Any) -> Array:
         array = jnp.asarray(parameter)
         if jnp.issubdtype(array.dtype, jnp.complexfloating):
-            return jnp.full_like(array, complex(lr, lr))
-        return jnp.full_like(array, jnp.asarray(lr, dtype=array.dtype))
+            return jnp.full_like(array, complex(initial_step, initial_step))
+        return jnp.full_like(array, jnp.asarray(initial_step, dtype=array.dtype))
 
     def init_fn(params: Params) -> RpropState:
         return RpropState(
@@ -846,7 +889,12 @@ def lbfgs(
     line_search: StrongWolfeLineSearch | None = None,
     use_line_search: bool = True,
 ) -> GradientTransformationExtraArgs:
-    """Native L-BFGS transformation backed by Phydrax secant history and Strong-Wolfe."""
+    """Native L-BFGS for Euclidean gradients and a real scalar objective.
+
+    For complex parameters pass the conjugate of JAX's gradient, as for other
+    Euclidean descent transformations. A supplied ``grad`` extra argument is
+    the objective gradient before any earlier transformations in a chain.
+    """
     if isinstance(memory_size, bool) or not isinstance(memory_size, int):
         raise TypeError("memory_size must be an int.")
     if memory_size < 1:
@@ -884,10 +932,11 @@ def lbfgs(
         )
         history = initial_lbfgs_history(params, memory_size, layout, scalar_dtype)
         zeros_tree = jax.tree.map(lambda leaf: jnp.zeros_like(jnp.asarray(leaf)), params)
+        line_dtype = jnp.result_type(jnp.float64, scalar_dtype)
         ls_state = (
             ZoomLineSearchState(
-                learning_rate=jnp.asarray(policy.initial_rate, dtype=scalar_dtype),
-                value=jnp.asarray(jnp.inf, dtype=scalar_dtype),
+                learning_rate=jnp.asarray(policy.initial_rate, dtype=line_dtype),
+                value=jnp.asarray(jnp.inf, dtype=line_dtype),
                 grad=zeros_tree,
                 evaluations=jnp.asarray(0, dtype=jnp.int32),
                 accepted=jnp.asarray(False, dtype=jnp.bool_),
@@ -913,8 +962,9 @@ def lbfgs(
             raise TypeError("lbfgs updates require an LBFGSState.")
         if params is None:
             raise ValueError("lbfgs updates require current params.")
+        gradient = extra_args.get("grad", updates) if use_line_search else updates
         step = jax.tree.map(jnp.subtract, params, state.prev_params)
-        grad_change = jax.tree.map(jnp.subtract, updates, state.prev_grad)
+        grad_change = jax.tree.map(jnp.subtract, gradient, state.prev_grad)
         curvature, step_sq, change_sq = lbfgs_pair_curvature(step, grad_change, layout)
         has_previous = state.count > jnp.zeros((), dtype=state.count.dtype)
         admitted = has_previous & admit_lbfgs_pair(curvature, step_sq, change_sq, tol)
@@ -922,10 +972,10 @@ def lbfgs(
             state.history, step, grad_change, curvature, change_sq, admitted, layout
         )
         direction = lbfgs_direction(updates, history, layout)
-        directional = tree_inner(updates, direction)
+        directional = tree_inner(gradient, direction)
         zero = jnp.zeros((), dtype=directional.dtype)
         not_descent = ~(jnp.isfinite(directional) & (directional < zero))
-        direction = tree_where(not_descent, tree_negative(updates), direction)
+        direction = tree_where(not_descent, tree_negative(gradient), direction)
 
         if not use_line_search:
             step_updates = jax.tree.map(
@@ -947,11 +997,26 @@ def lbfgs(
             raise ValueError(
                 "lbfgs with line search requires value and callable value_fn extra args."
             )
+        if state.line_search is None:
+            raise TypeError("lbfgs with line search requires line-search state.")
+        value_ = jnp.asarray(value, dtype=state.line_search.value.dtype)
+        finite_value = jnp.isfinite(value_)
+        stationary = jnp.asarray(True)
+        for leaf in jax.tree.leaves(gradient):
+            stationary = stationary & jnp.all(leaf == 0)
+        value_and_grad = jax.value_and_grad(
+            lambda candidate: jnp.asarray(value_fn(candidate), dtype=value_.dtype)
+        )
+
+        def evaluate(candidate: Params) -> tuple[Array, Updates]:
+            candidate_value, candidate_gradient = value_and_grad(candidate)
+            return candidate_value, jax.tree.map(jnp.conj, candidate_gradient)
+
         ls_result = strong_wolfe_line_search(
-            jax.value_and_grad(value_fn),
+            evaluate,
             params,
-            jnp.asarray(value),
-            updates,
+            jnp.where(finite_value, value_, jnp.zeros_like(value_)),
+            gradient,
             direction,
             step=lambda base, tangent, rate: jax.tree.map(
                 lambda p, d: p + jnp.asarray(rate, dtype=p.dtype) * d,
@@ -960,23 +1025,30 @@ def lbfgs(
             ),
             contains=tree_allfinite,
             policy=policy,
+            maximum_evaluations=jnp.where(
+                finite_value & ~stationary, policy.maximum_steps, 0
+            ),
         )
         step_updates = jax.tree.map(
-            lambda leaf: jnp.asarray(ls_result.rate, dtype=leaf.dtype) * leaf,
+            lambda leaf: jnp.where(
+                ls_result.accepted,
+                jnp.asarray(ls_result.rate, dtype=leaf.dtype) * leaf,
+                jnp.zeros_like(leaf),
+            ),
             direction,
         )
         ls_state = ZoomLineSearchState(
-            learning_rate=ls_result.rate,
-            value=ls_result.value,
+            learning_rate=ls_result.rate.astype(state.line_search.learning_rate.dtype),
+            value=jnp.where(ls_result.accepted, ls_result.value, value_),
             grad=ls_result.gradient,
             evaluations=ls_result.evaluations,
-            accepted=ls_result.accepted,
+            accepted=ls_result.accepted | (finite_value & stationary),
         )
         next_state = LBFGSState(
             count=safe_increment(state.count),
             history=history,
             prev_params=params,
-            prev_grad=updates,
+            prev_grad=gradient,
             line_search=ls_state,
         )
         return step_updates, next_state

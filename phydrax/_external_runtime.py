@@ -946,6 +946,7 @@ class _HostWorker:
 
     timeout: float
     max_bytes: int
+    _kind: str
     closed: bool
     calls: list[dict[str, Any]]
     _temporary: tempfile.TemporaryDirectory[str]
@@ -974,6 +975,7 @@ class _HostWorker:
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("max_bytes must be a positive integer.")
         self.max_bytes = max_bytes
+        self._kind = kind
         self.closed = False
         self.calls: list[dict[str, Any]] = []
         self._temporary = tempfile.TemporaryDirectory(prefix=f"phydrax-{kind}-")
@@ -1041,6 +1043,7 @@ class _HostWorker:
             "network_access": True,
             "enforcement": "trusted-local-direct-process",
         }
+        recoverable = False
         try:
             _send_packet(connection, request, self.max_bytes)
             if os.fstat(logs.fileno()).st_size > self.max_bytes:
@@ -1067,16 +1070,29 @@ class _HostWorker:
                         include_size=True,
                     )
                     break
-            if response["ok"] and response_bytes > self.max_bytes:
+            if response["ok"] is True and (
+                response_bytes > self.max_bytes or response.keys() != {"ok", "value"}
+            ):
                 raise ValueError(
-                    "External runtime response exceeds the configured byte limit."
+                    "External runtime returned an invalid or oversized success response."
                 )
-            if not response["ok"]:
-                raise ExternalRuntimeError(response["error"], evidence=response)
             if os.fstat(logs.fileno()).st_size > self.max_bytes:
                 raise ValueError(
                     "External runtime logs exceed the configured byte limit."
                 )
+            if response["ok"] is not True:
+                if response["ok"] is not False or not isinstance(response["error"], str):
+                    raise ValueError(
+                        "External runtime returned an invalid error response."
+                    )
+                recoverable = (
+                    self._kind == "fmi"
+                    and operation not in ("open", "close")
+                    and response_bytes <= _ERROR_PACKET_BYTES
+                    and response.keys() == {"ok", "error", "recoverable"}
+                    and response["recoverable"] is True
+                )
+                raise ExternalRuntimeError(response["error"], evidence=response)
             evidence.update(
                 status="complete",
                 elapsed_seconds=time.monotonic() - started,
@@ -1094,8 +1110,9 @@ class _HostWorker:
             logs.seek(0)
             evidence["log"] = logs.read(self.max_bytes).decode("utf-8", errors="replace")
             self.calls.append(evidence)
-            self.abort()
-            evidence["returncode"] = process.returncode
+            if not recoverable:
+                self.abort()
+                evidence["returncode"] = process.returncode
             if not isinstance(failure, Exception):
                 raise
             raise ExternalRuntimeError(str(failure), evidence=evidence) from failure

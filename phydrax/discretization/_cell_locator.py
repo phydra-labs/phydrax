@@ -9,7 +9,7 @@ from __future__ import annotations
 import abc
 from enum import IntEnum
 from fractions import Fraction
-from typing import final, Literal, Protocol, TypeAlias
+from typing import final, Literal, Protocol, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 from jax import Array
@@ -159,7 +159,12 @@ class LocatedCellMap(Protocol):
 class AbstractCellLocator(StrictModule):
     """Inverse map of a prepared block with complete candidate reporting."""
 
-    cell_map: eqx.AbstractVar[LocatedCellMap]
+    if TYPE_CHECKING:
+
+        @property
+        def cell_map(self) -> LocatedCellMap: ...
+    else:
+        cell_map: eqx.AbstractVar[LocatedCellMap]
     coordinates: eqx.AbstractVar[Array]
     locator_id: eqx.AbstractVar[str]
 

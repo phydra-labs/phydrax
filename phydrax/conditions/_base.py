@@ -73,7 +73,12 @@ class AbstractCondition(StrictModule):
     """Declarative scientific condition independent of numerical realization."""
 
     fields: eqx.AbstractVar[tuple[str, ...]]
-    on: eqx.AbstractVar[ConditionSupport]
+    if TYPE_CHECKING:
+
+        @property
+        def on(self) -> ConditionSupport: ...
+    else:
+        on: eqx.AbstractVar[ConditionSupport]
     label: eqx.AbstractVar[str | None]
 
     def as_condition(

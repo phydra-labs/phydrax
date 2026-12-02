@@ -408,7 +408,10 @@ def _crc32c_ref(data: bytes) -> int:
 
 def _pack_lsb_bits(values: np.ndarray, bit_width: int) -> bytes:
     total_bits = len(values) * bit_width
-    out = bytearray((total_bits + 7) // 8)
+    register_bits = max(8, 1 << (bit_width - 1).bit_length())
+    out = bytearray(
+        (total_bits + register_bits - 1) // register_bits * (register_bits // 8)
+    )
     bit_pos = 0
     for val in values.tolist():
         int_val = int(val)
@@ -438,6 +441,7 @@ def _build_e57_bytes(
     record_count: int,
     packets: list[bytes],
     guid: str = "scan-0001",
+    second_scan_guid: str | None = None,
     rotation_wxyz: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0),
     translation_xyz: tuple[float, float, float] = (1.0, 0.0, 0.0),
     codecs_xml: str = "",
@@ -449,13 +453,18 @@ def _build_e57_bytes(
     section_len = 32 + len(section_body)
     section_header = struct.pack("<B7xQQQ", 1, section_len, 80, 0)
     section_bytes = section_header + section_body
+    second_scan_offset = 48 + section_len
+    second_page, second_in_page = divmod(second_scan_offset, logical_page)
+    second_scan_physical = second_page * page_size + second_in_page
+    if second_scan_guid is not None:
+        data_page, data_in_page = divmod(second_scan_offset + 32, logical_page)
+        data_offset = data_page * page_size + data_in_page
+        section_bytes += (
+            struct.pack("<B7xQQQ", 1, section_len, data_offset, 0) + section_body
+        )
     w, rx, ry, rz = rotation_wxyz
     tx, ty, tz = translation_xyz
-    xml_text = (
-        f'<?xml version="1.0" encoding="UTF-8"?>\n{xml_prefix}'
-        '<e57Root type="Structure" xmlns="http://www.astm.org/COMMIT/E57/2010-e57-v1.0">\n'
-        '  <formatName type="String">ASTM E57 3D Imaging Data File</formatName>\n'
-        '  <data3D type="Vector">\n'
+    scan_xml = (
         '    <vectorChild type="Structure">\n'
         f'      <guid type="String">{guid}</guid>\n'
         '      <pose type="Structure">\n'
@@ -472,6 +481,18 @@ def _build_e57_bytes(
         f"        {codecs_xml}\n"
         "      </points>\n"
         "    </vectorChild>\n"
+    )
+    scans = scan_xml
+    if second_scan_guid is not None:
+        scans += scan_xml.replace(f">{guid}<", f">{second_scan_guid}<").replace(
+            'fileOffset="48"', f'fileOffset="{second_scan_physical}"'
+        )
+    xml_text = (
+        f'<?xml version="1.0" encoding="UTF-8"?>\n{xml_prefix}'
+        '<e57Root type="Structure" xmlns="http://www.astm.org/COMMIT/E57/2010-e57-v1.0">\n'
+        '  <formatName type="String">ASTM E57 3D Imaging Data File</formatName>\n'
+        '  <data3D type="Vector">\n'
+        f"{scans}"
         "  </data3D>\n"
         "</e57Root>\n"
     )
@@ -501,6 +522,84 @@ def _build_e57_bytes(
         physical.extend(chunk)
         physical.extend(struct.pack(">I", _crc32c_ref(chunk)))
     return bytes(physical)
+
+
+def test_e57_preserves_units_and_independent_masks_with_collection_limit(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "multi.e57"
+    prototype = (
+        '<cartesianX type="ScaledInteger" minimum="0" maximum="131071" scale="0.5"/>'
+        '<cartesianY type="Float"/><cartesianZ type="Float"/>'
+        '<intensity type="Float" precision="single"/>'
+        '<cartesianInvalidState type="Integer" minimum="0" maximum="1"/>'
+        '<isIntensityInvalid type="Integer" minimum="0" maximum="1"/>'
+        '<colorRed type="Integer" minimum="0" maximum="255"/>'
+        '<colorGreen type="Integer" minimum="0" maximum="255"/>'
+        '<colorBlue type="Integer" minimum="0" maximum="255"/>'
+        '<isColorInvalid type="Integer" minimum="0" maximum="1"/>'
+    )
+    packet = _e57_data_packet(
+        [
+            _pack_lsb_bits(np.asarray((2, 4, 6), dtype=np.uint64), 17),
+            struct.pack("<3d", 4.0, 5.0, 6.0),
+            struct.pack("<3d", 7.0, 8.0, 9.0),
+            struct.pack("<3f", 1.5, np.nan, 3.5),
+            b"\x04",
+            b"\x02",
+            bytes((1, 2, 3)),
+            bytes((4, 5, 6)),
+            bytes((7, 8, 9)),
+            b"\x01",
+        ]
+    )
+    source.write_bytes(
+        _build_e57_bytes(
+            prototype_xml=prototype,
+            record_count=3,
+            packets=[packet],
+            second_scan_guid="scan-0002",
+        )
+    )
+    reference = _file_manifest(
+        source,
+        "e57-multi",
+        nondimensionalization={"length": 1.0},
+        uncertainty={"position": 0.0},
+    )
+    contract = phx.SpatialCoordinateContract(
+        phx.units.MILLIMETER, coordinate_system="cartesian", reference_frame="scanner"
+    )
+    provider = phx.sensing.E57Provider()
+    with pytest.raises(MemoryError, match="maximum_total_points"):
+        provider.read(
+            source,
+            reference,
+            contract,
+            campaign_id="e57-multi",
+            maximum_points_per_scan=3,
+            maximum_total_points=5,
+        )
+    result = provider.read(
+        source,
+        reference,
+        contract,
+        campaign_id="e57-multi",
+        maximum_points_per_scan=3,
+        maximum_total_points=6,
+    )
+    assert tuple(scan.scan_guid for scan in result.scans) == ("scan-0001", "scan-0002")
+    for scan in result.scans:
+        np.testing.assert_array_equal(
+            scan.points.support.active_mask, (True, True, False)
+        )
+        np.testing.assert_allclose(scan.points.support.points[0], (1000, 4000, 7000))
+        np.testing.assert_allclose(scan.sensor_to_collection.translation, (1000, 0, 0))
+        intensity, color = scan.points.attributes
+        np.testing.assert_array_equal(intensity.valid_mask, (True, False, False))
+        np.testing.assert_array_equal(color.valid_mask, (False, True, False))
+        assert np.isnan(intensity.values[1])
+        np.testing.assert_array_equal(color.values[1], (2, 5, 8))
 
 
 def test_actual_e57_and_cfradial_adapters_are_bounded(tmp_path: Path) -> None:
@@ -766,20 +865,27 @@ def test_actual_e57_and_cfradial_adapters_are_bounded(tmp_path: Path) -> None:
     radar_nc4 = tmp_path / "radar_v4.nc"
     with h5py.File(radar_nc4, "w") as h5:
         h5.attrs["instrument_name"] = "synthetic-radar"
+        ray = h5.create_dataset("ray", data=[0, 1])
+        ray.make_scale("ray")
         h5.attrs["coordinate_frame"] = "synthetic-radar"
         d_az = h5.create_dataset("azimuth", data=np.asarray((0.0, 1.0), dtype=np.float64))
+        d_az.dims[0].attach_scale(ray)
         d_az.attrs["units"] = "rad"
         d_el = h5.create_dataset(
             "elevation", data=np.asarray((0.1, 0.1), dtype=np.float64)
         )
+        d_el.dims[0].attach_scale(ray)
         d_el.attrs["units"] = "rad"
         d_rg = h5.create_dataset(
             "range", data=np.asarray((100.0, 200.0), dtype=np.float64)
         )
+        d_rg.make_scale("range")
         d_rg.attrs["units"] = "m"
         d_rf = h5.create_dataset(
             "reflectivity", data=np.asarray(((1.0, 2.0), (3.0, 4.0)), dtype=np.float64)
         )
+        d_rf.dims[0].attach_scale(ray)
+        d_rf.dims[1].attach_scale(d_rg)
         d_rf.attrs["units"] = "1"
     radar_nc4_res = phx.sensing.CfRadialProvider().read(
         radar_nc4,
@@ -941,6 +1047,8 @@ def test_actual_rosbag_laser_scan_and_rgb_image_admission(tmp_path: Any) -> None
 def _build_xtf_bytes(
     chan_specs: list[tuple[int, int, int]],
     packets: list[bytes],
+    *,
+    legacy_samples: int = 0,
 ) -> bytes:
     total_chans = len(chan_specs)
     extra_blocks = max(0, (total_chans - 6 + 7) // 8)
@@ -951,6 +1059,7 @@ def _build_xtf_bytes(
         base = 256 + index * 128 if index < 6 else 1024 + (index - 6) * 128
         header[base] = 1
         struct.pack_into("<HH", header, base + 4, unipolar, bytes_per_sample)
+        struct.pack_into("<I", header, base + 8, legacy_samples)
         header[base + 74] = sample_format
     return bytes(header) + b"".join(packets)
 
@@ -958,7 +1067,6 @@ def _build_xtf_bytes(
 def _xtf_ping_packet(
     channel_payloads: list[tuple[int, bytes, int]],
     *,
-    header_type: int = 0,
     align_64: bool = False,
 ) -> bytes:
     body = bytearray(256)
@@ -976,7 +1084,7 @@ def _xtf_ping_packet(
         body,
         0,
         0xFACE,
-        header_type,
+        0,
         0,
         len(channel_payloads),
         0,
@@ -990,6 +1098,14 @@ def _xtf_note_packet(note_bytes: int = 64) -> bytes:
     pkt = bytearray(note_bytes)
     struct.pack_into("<HBBHHHI", pkt, 0, 0xFACE, 1, 0, 0, 0, 0, note_bytes)
     return bytes(pkt)
+
+
+def _xtf_bathymetry_packet() -> bytes:
+    packet = bytearray(320)
+    struct.pack_into("<HBBHHHI", packet, 0, 0xFACE, 2, 0, 1, 0, 0, len(packet))
+    # A bathymetry packet carries an opaque vendor payload, not ping-channel headers.
+    packet[256:264] = struct.pack("<2f", 3.5, 8.0)
+    return bytes(packet)
 
 
 def test_actual_xtf_side_scan_admission(tmp_path: Path) -> None:
@@ -1011,12 +1127,12 @@ def test_actual_xtf_side_scan_admission(tmp_path: Path) -> None:
             "xtf-acquisition",
         )
 
-    # 1. Basic uint16 ping + non-ping note packet skipped + 64-byte alignment padding.
-    samples = np.asarray((1, 2, 3, 4), dtype=np.dtype("<u2"))
+    # 1. Unipolar 32-bit ping + non-ping note packet + alignment padding.
+    samples = np.asarray((1, 2, 3, 2**31 + 4), dtype=np.dtype("<u4"))
     source = tmp_path / "side-scan.xtf"
     source.write_bytes(
         _build_xtf_bytes(
-            [(1, 2, 3)],
+            [(1, 4, 2)],
             [
                 _xtf_note_packet(64),
                 _xtf_ping_packet([(0, samples.tobytes(), 4)], align_64=True),
@@ -1037,7 +1153,7 @@ def test_actual_xtf_side_scan_admission(tmp_path: Path) -> None:
         pressure_scale_pascals_per_count=1.0,
         maximum_samples=8,
     )
-    np.testing.assert_allclose(result.measurement.field.values, ((1, 2, 3, 4),))
+    np.testing.assert_allclose(result.measurement.field.values, ((1, 2, 3, 2**31 + 4),))
 
     # 2. >6-channel overflow header (8 channels -> 1 overflow 1024B block) + multiple SampleFormats.
     chan_specs = [
@@ -1051,17 +1167,17 @@ def test_actual_xtf_side_scan_admission(tmp_path: Path) -> None:
         (0, 4, 5),  # ch 7 (overflow block): float32
     ]
     ch0_data = np.asarray((-10, 20, -30, 40), dtype=np.dtype("<i2"))
-    ch7_data = np.asarray((1.5, -2.5, 3.5, 4.5), dtype=np.dtype("<f4"))
+    ch7_data = np.asarray((1.5, -2.5, 3.5), dtype=np.dtype("<f4"))
     overflow_path = tmp_path / "overflow.xtf"
     overflow_path.write_bytes(
         _build_xtf_bytes(
             chan_specs,
             [
+                _xtf_bathymetry_packet(),
                 _xtf_ping_packet(
-                    [(0, ch0_data.tobytes(), 4), (7, ch7_data.tobytes(), 4)],
-                    header_type=2,
+                    [(0, ch0_data.tobytes(), 4), (7, ch7_data.tobytes(), 3)],
                     align_64=True,
-                )
+                ),
             ],
         )
     )
@@ -1080,8 +1196,33 @@ def test_actual_xtf_side_scan_admission(tmp_path: Path) -> None:
     )
     np.testing.assert_allclose(
         overflow_res.measurement.field.values,
-        ((-20.0, 40.0, -60.0, 80.0), (3.0, -5.0, 7.0, 9.0)),
+        ((-20.0, 40.0, -60.0, 80.0), (3.0, -5.0, 7.0, 0.0)),
     )
+    np.testing.assert_array_equal(
+        overflow_res.measurement.field.valid_mask,
+        ((True, True, True, True), (True, True, True, False)),
+    )
+    legacy = tmp_path / "legacy.xtf"
+    legacy.write_bytes(
+        _build_xtf_bytes(
+            [(0, 2, 0)],
+            [_xtf_ping_packet([(0, ch0_data.tobytes(), 0)])],
+            legacy_samples=4,
+        )
+    )
+    legacy_result = phx.sensing.XtfSideScanProvider().read(
+        legacy,
+        _file_manifest(
+            legacy,
+            "legacy-xtf",
+            nondimensionalization={"pressure": 1.0},
+            uncertainty={"pressure": 0.0},
+        ),
+        _sonar_acq(1, 4),
+        asset_id="xtf-legacy",
+        pressure_scale_pascals_per_count=1.0,
+    )
+    np.testing.assert_array_equal(legacy_result.measurement.field.values[0], ch0_data)
 
     # 3. Limits and unsupported SampleFormat refusal.
     with pytest.raises(MemoryError, match="maximum_channels"):

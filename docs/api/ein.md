@@ -3,12 +3,15 @@
 `phydrax.ein` is the package-wide substrate for optimized tensor contractions and
 static JAX axis transformations.
 
-- `contract` is Phydrax's native pure-JAX/NumPy Einstein contraction and
-  path-planning boundary (zero external contraction-planner dependencies). It
+- `contract` evaluates Einstein contractions with JAX or NumPy and selects
+  contraction paths natively, without a separate planner dependency. It
   supports both compact subscript strings and interleaved operand/label forms
   (including arbitrary hashable labels), explicit paths, greedy/optimal path
   optimization, `precision`, `preferred_element_type`, `use_blas`, and explicit
   `"auto"`/`"jax"`/`"numpy"` backend selection.
+- `contract_path_shapes` returns a deterministic path and a product/sum FLOP
+  estimate from shapes alone. Its optional `deadline` is an absolute
+  `time.perf_counter()` value and is checked cooperatively.
 - `rearrange`, `reduce`, and `repeat` compile named unary patterns into a bounded
   sequence of JAX reshape, transpose, reduction, and broadcast primitives.
 
@@ -18,6 +21,11 @@ static-shape contract, and examples.
 ## Public API
 
 ::: phydrax.ein.contract
+    options:
+      show_root_heading: true
+      show_source: false
+
+::: phydrax.ein.contract_path_shapes
     options:
       show_root_heading: true
       show_source: false

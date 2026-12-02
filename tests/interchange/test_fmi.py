@@ -6,12 +6,12 @@
 import ctypes
 import hashlib
 import stat
-import sys
 import zipfile
 from typing import Any
 
 import pytest
 
+from phydrax._external_runtime import ExternalRuntimeError
 from phydrax.interchange import ResourceReadError
 from phydrax.interchange.fmi import FMICoSimulationSession, inspect_fmu
 from phydrax.interchange.fmi._ctypes_loader import (
@@ -281,6 +281,8 @@ def test_real_fmu_strings_discard_status_and_multiple_states(compiled_fmu: Any) 
             "event_done": True,
             "steps": 2,
         }
+        with pytest.raises(ExternalRuntimeError, match="Restore a saved FMU state"):
+            session.advance(1.0)
 
         session.restore_state(state_t1)
         assert session.time == pytest.approx(0.2)
@@ -298,4 +300,156 @@ def test_real_fmu_strings_discard_status_and_multiple_states(compiled_fmu: Any) 
         }
         session.free_state(state_t1)
         session.free_state(state_t0)
-        assert sys.platform in ("darwin", "linux")
+
+
+@pytest.mark.parametrize(
+    ("behavior", "message"),
+    [
+        (2, r"fmi2DoStep failed with FMI2 status 3"),
+        (4, r"fmi2DoStep failed with FMI2 status 5"),
+        (6, "invalid lastSuccessfulTime"),
+        (7, "invalid Boolean status value"),
+        (8, r"fmi2GetRealStatus failed with FMI2 status 2"),
+    ],
+)
+def test_native_step_failure_can_restore_a_checkpoint(
+    compiled_fmu: Any, behavior: int, message: str
+) -> None:
+    path, digest = compiled_fmu
+    with FMICoSimulationSession(
+        path.name,
+        sha256=digest,
+        trusted_root=path.parent,
+        license_id="LicenseRef-PHYDRA-Proprietary",
+        start_values={"u": 2.0},
+    ) as session:
+        session.advance(0.125)
+        state = session.save_state()
+        session.set_values({"step_behavior": behavior})
+        with pytest.raises(ExternalRuntimeError, match=message):
+            session.advance(0.25)
+        with pytest.raises(ExternalRuntimeError, match="Restore a saved FMU state"):
+            session.advance(0.25)
+
+        session.restore_state(state)
+        session.free_state(state)
+        assert session.time == 0.125
+        assert session.get_values(("x", "steps")) == {"x": 0.25, "steps": 1}
+        session.set_values({"step_behavior": 1})
+        step = session.advance(0.25)
+        assert step.status == "warning" and not step.early_return
+        assert session.get_values(("x", "steps")) == {"x": 0.5, "steps": 2}
+
+
+@pytest.mark.parametrize(
+    ("behavior", "status", "has_checkpoint", "cleanup"),
+    [
+        (2, 3, False, ""),
+        (3, 4, True, ""),
+        (5, 5, True, "Canceling the pending step also failed: fmi2CancelStep"),
+    ],
+)
+def test_unrecoverable_native_step_closes_the_session(
+    compiled_fmu: Any, behavior: int, status: int, has_checkpoint: bool, cleanup: str
+) -> None:
+    path, digest = compiled_fmu
+    with FMICoSimulationSession(
+        path.name,
+        sha256=digest,
+        trusted_root=path.parent,
+        license_id="LicenseRef-PHYDRA-Proprietary",
+    ) as session:
+        state = session.save_state() if has_checkpoint else None
+        session.set_values({"step_behavior": behavior})
+        with pytest.raises(
+            ExternalRuntimeError, match=rf"fmi2DoStep failed with FMI2 status {status}"
+        ) as failure:
+            session.advance(0.25)
+        if cleanup:
+            assert cleanup in str(failure.value)
+        assert "Native cleanup also failed" not in str(failure.value)
+        assert session.closed and session.time == 0.0
+        if state is not None:
+            with pytest.raises(RuntimeError, match="closed"):
+                session.restore_state(state)
+
+
+def test_close_after_canceled_step_does_not_terminate_it(compiled_fmu: Any) -> None:
+    path, digest = compiled_fmu
+    with FMICoSimulationSession(
+        path.name,
+        sha256=digest,
+        trusted_root=path.parent,
+        license_id="LicenseRef-PHYDRA-Proprietary",
+    ) as session:
+        session.save_state()
+        session.set_values({"step_behavior": 4})
+        with pytest.raises(
+            ExternalRuntimeError, match="asynchronous steps are not supported"
+        ):
+            session.advance(0.25)
+        assert not session.closed
+    assert session.closed
+
+
+def test_fmu_input_and_state_refusals_leave_the_session_usable(compiled_fmu: Any) -> None:
+    path, digest = compiled_fmu
+    with FMICoSimulationSession(
+        path.name,
+        sha256=digest,
+        trusted_root=path.parent,
+        license_id="LicenseRef-PHYDRA-Proprietary",
+    ) as session:
+        state = session.save_state()
+        session.free_state(state)
+        with pytest.raises(ExternalRuntimeError, match="state token is no longer live"):
+            session.restore_state(state)
+        session.set_values({"u": 4.0})
+        with pytest.raises(
+            ExternalRuntimeError, match="step between setting and getting"
+        ):
+            session.get_values(("x",))
+        session.advance(0.25)
+        assert session.get_values(("x",)) == {"x": 1.0}
+
+
+def test_fixed_step_refusal_can_be_followed_by_the_declared_size(tmp_path: Any) -> None:
+    library = compile_specimen(tmp_path, "energy_accumulator")
+    description = (SPECIMENS / "energy_accumulator.xml").read_text(encoding="utf-8")
+    description = description.replace(
+        'canHandleVariableCommunicationStepSize="true"',
+        'canHandleVariableCommunicationStepSize="false"',
+    )
+    path, digest = package_fmu(tmp_path, library, description, "fixed.fmu")
+    with FMICoSimulationSession(
+        path.name,
+        sha256=digest,
+        trusted_root=path.parent,
+        license_id="LicenseRef-PHYDRA-Proprietary",
+        start_values={"u": 2.0},
+    ) as session:
+        session.advance(0.125)
+        with pytest.raises(
+            ExternalRuntimeError, match="variable communication step sizes"
+        ):
+            session.advance(0.1875)
+        assert session.time == 0.125
+        session.advance(0.25)
+        assert session.get_values(("x", "steps")) == {"x": 0.5, "steps": 2}
+
+
+def test_fmi_reports_the_actual_double_precision_communication_time(
+    compiled_fmu: Any,
+) -> None:
+    path, digest = compiled_fmu
+    with FMICoSimulationSession(
+        path.name,
+        sha256=digest,
+        trusted_root=path.parent,
+        license_id="LicenseRef-PHYDRA-Proprietary",
+        start_time=-1e20,
+    ) as session:
+        step = session.advance(1.0)
+        assert step.status == "ok" and step.early_return and step.reached_time == 0.0
+        # Another step uses the FMU's actual communication point, not 1.0.
+        assert session.advance(0.25).reached_time == 0.25

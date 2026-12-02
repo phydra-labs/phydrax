@@ -173,8 +173,8 @@ class _AxisTransfer(StrictModule, NonTrainableState):
 class StructuredTensorTransferOperator(AbstractLinearOperator):
     """Tensor-product structured restriction or prolongation without global matrices."""
 
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     axis_routes: tuple[_AxisTransfer, ...]
     precision: FDExecutionPrecisionPolicy
 

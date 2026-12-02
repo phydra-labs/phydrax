@@ -360,12 +360,14 @@ class KernelUpdateContext(StrictModule):
 class AbstractKernelUpdateRule(StrictModule):
     """Update rule of the training kernel.
 
-    `propose(parameters, gradients, value, rule_state, context)` returns
-    `(candidate_parameters, candidate_rule_state, finite_rejection_rule_state,
-    accepted)`. The kernel commits the candidate on acceptance. On a finite
-    rejection it commits only the rule-state fields named by the class's
-    `rejection_commit_policy` (taken from `finite_rejection_rule_state`); an
-    empty policy commits nothing. A nonempty policy requires a dataclass rule
+    `propose(parameters, gradients, value, rule_state, context)` receives
+    Euclidean gradients (the conjugates of JAX derivatives for complex leaves).
+    It returns `(candidate_parameters, candidate_rule_state,
+    finite_rejection_rule_state, accepted)`. The kernel commits the candidate
+    on acceptance. On a finite rejection it commits only the rule-state fields
+    named by the class's `rejection_commit_policy` (taken from
+    `finite_rejection_rule_state`); an empty policy commits nothing. A nonempty
+    policy requires a dataclass rule
     state (a `StrictModule`) that has those fields.
     """
 
@@ -439,6 +441,7 @@ class AbstractKernelUpdateRule(StrictModule):
 # Imported after AbstractKernelUpdateRule so optim._evolution_strategy never sees
 # a partially initialized training kernel when either package is imported first.
 from .optim._transformation import (
+    _objective_gradient_argument,
     apply_updates,
     GradientTransformationExtraArgsLike,
     GradientTransformationLike,
@@ -456,7 +459,7 @@ class OptaxUpdateRule(AbstractKernelUpdateRule):
     `reevaluates_objective=True` also passes `value_fn` (the attempt's
     `objective_value`, as line searches require) and therefore refuses
     microbatch accumulation; such an attempt is accepted only when every
-    line-search state reports a finite positive learning rate.
+    line search accepts its step (or reports a stationary no-op).
     `evaluation_parameters(optimizer_state, parameters)` is the
     optimizer-prescribed evaluation view (for example schedule-free averaging);
     it drives EMA targets with `source="evaluation"`, and the
@@ -485,7 +488,7 @@ class OptaxUpdateRule(AbstractKernelUpdateRule):
             raise TypeError("reevaluates_objective must be a bool.")
         if reevaluates_objective and not is_extra_args_transformation(optimizer_):
             raise ValueError(
-                "Only extra-argument Optax transformations can re-evaluate the objective."
+                "Only extra-argument transformations can re-evaluate the objective."
             )
         if evaluation_parameters is not None and not callable(evaluation_parameters):
             raise TypeError("evaluation_parameters must be callable or None.")
@@ -528,7 +531,7 @@ class OptaxUpdateRule(AbstractKernelUpdateRule):
                 rule_state,
                 parameters,
                 value=value,
-                grad=gradients,
+                grad=_objective_gradient_argument(optimizer, gradients),
                 value_fn=context.objective_value,
             )
             candidate = apply_updates(parameters, updates)
@@ -536,7 +539,11 @@ class OptaxUpdateRule(AbstractKernelUpdateRule):
         elif is_extra_args_transformation(self.optimizer):
             extra_optimizer = cast(GradientTransformationExtraArgsLike, self.optimizer)
             updates, next_state = extra_optimizer.update(
-                gradients, rule_state, parameters, value=value, grad=gradients
+                gradients,
+                rule_state,
+                parameters,
+                value=value,
+                grad=_objective_gradient_argument(extra_optimizer, gradients),
             )
         else:
             updates, next_state = self.optimizer.update(gradients, rule_state, parameters)
@@ -1886,7 +1893,11 @@ class PreparedTrainingKernel(StrictModule):
         /,
     ) -> _Proposal:
         candidate, candidate_rule, rejection_rule, accepted = self.rule.propose(
-            state.parameters, gradient, value, state.rule_state, context
+            state.parameters,
+            jax.tree.map(jnp.conj, gradient),
+            value,
+            state.rule_state,
+            context,
         )
         rule_id = self.rule.rule_id
         _require_congruent(state.parameters, candidate, f"Rule {rule_id!r} candidate")

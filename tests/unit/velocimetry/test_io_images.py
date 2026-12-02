@@ -156,6 +156,19 @@ def test_lazy_image_sequence_rejects_multichannel_paletted_and_multipage(
     assert multi_err.value.status == AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
 
 
+def test_lazy_image_sequence_requires_explicit_transparency_policy(
+    tmp_path: Path,
+) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    path = tmp_path / "transparent.png"
+    Image.fromarray(np.asarray(((0, 5), (5, 0)), dtype=np.uint8)).save(
+        path, transparency=0
+    )
+    with pytest.raises(AdapterError, match="transparency") as error:
+        LazyImageSequence2D((path,)).read(0)
+    assert error.value.status == AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
+
+
 def test_lazy_image_sequence_enforces_decoded_limit_and_pair(tmp_path: Path) -> None:
     Image = pytest.importorskip("PIL.Image")
 
@@ -170,6 +183,8 @@ def test_lazy_image_sequence_enforces_decoded_limit_and_pair(tmp_path: Path) -> 
     with pytest.raises(AdapterError) as limit_err:
         LazyImageSequence2D((p0,), maximum_decoded_bytes=16).read(0)
     assert limit_err.value.status == AdapterStatus.INCONSISTENT_SOURCE
+    with pytest.raises(AdapterError, match="maximum_decoded_bytes"):
+        LazyImageSequence2D((p0,), dtype=np.float64, maximum_decoded_bytes=64).read(0)
 
     seq = LazyImageSequence2D((p0, p1), times=(0.0, 0.25), dtype=np.float32)
     pair, report = seq.pair(0, 1)
@@ -177,6 +192,30 @@ def test_lazy_image_sequence_enforces_decoded_limit_and_pair(tmp_path: Path) -> 
     np.testing.assert_allclose(np.asarray(pair.first), frame0.astype(np.float32))
     np.testing.assert_allclose(np.asarray(pair.second), frame1.astype(np.float32))
     assert report.status == AdapterStatus.DECLARED_LOSS
+
+
+def test_lazy_image_sequence_keeps_masked_pixels_and_refuses_numeric_overflow(
+    tmp_path: Path,
+) -> None:
+    first_path, second_path = tmp_path / "first.npy", tmp_path / "second.npy"
+    np.save(first_path, np.asarray(((np.nan, 2.0), (3.0, 4.0))))
+    np.save(second_path, np.asarray(((1.0, 1.0e40), (3.0, 4.0))))
+    sequence = LazyImageSequence2D(
+        (first_path, second_path),
+        dtype=np.dtype(">f4"),
+        mask_loader=lambda path: (
+            ((False, True), (True, True))
+            if path == first_path
+            else ((True, False), (True, True))
+        ),
+    )
+    pair, _ = sequence.pair(0, 1)
+    np.testing.assert_array_equal(pair.first_mask, ((False, True), (True, True)))
+    np.testing.assert_array_equal(pair.second_mask, ((True, False), (True, True)))
+    assert np.isnan(np.asarray(pair.first)[0, 0])
+    assert np.asarray(pair.second)[1, 1] == pytest.approx(4.0)
+    with pytest.raises(AdapterError, match="finite"):
+        sequence.read(1)
 
 
 def test_lazy_image_sequence_reports_missing_pillow(

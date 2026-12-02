@@ -21,6 +21,7 @@ from phydrax.linalg import (
     TolerancePolicy,
 )
 from phydrax.optim import (
+    Bounds,
     cone_barrier_oracle,
     ConicProgram,
     ConvexProgramStatus,
@@ -37,7 +38,7 @@ from phydrax.optim import (
 )
 from phydrax.optim._programming._native_conic import prepare_native_conic
 from phydrax.optim._programming._native_hsd import _direction, _embedding_residual
-from phydrax.sparse import EdgeRelation, SparseCoordinateOperator
+from phydrax.sparse import EdgeRelation, SparseCoordinateOperator, SparseLinearMap
 
 
 def _positive_metric_program(blocks: int = 1) -> ConicProgram:
@@ -568,6 +569,114 @@ def test_sparse_dependent_equalities_preserve_the_primal_and_kkt_contract() -> N
     np.testing.assert_allclose(result.primal, [1.0, 0.0], atol=1e-6)
     assert float(result.kkt_residual_norm) <= 1e-7
     assert not bool(result.certificate.dual_ray_valid)
+
+
+@pytest.mark.parametrize(
+    "sparse_matrix", [False, True], ids=["dense-matrix", "sparse-matrix"]
+)
+def test_factorized_hsd_audits_active_bounds_with_sparse_quadratic(
+    sparse_matrix: bool,
+) -> None:
+    space = ArraySpace((1,))
+    quadratic = SparseCoordinateOperator(
+        EdgeRelation([0], [0], source_size=1, target_size=1),
+        jnp.ones(1),
+        source=space,
+        target=space,
+        properties=OperatorProperties(
+            self_adjoint=True,
+            positive_semidefinite=True,
+            evidence={
+                "self_adjoint": "construction",
+                "positive_semidefinite": "construction",
+            },
+        ),
+    )
+    matrix = (
+        SparseCoordinateOperator(
+            quadratic.relation,
+            jnp.zeros(1),
+            source=space,
+            target=space,
+        )
+        if sparse_matrix
+        else jnp.zeros((1, 1))
+    )
+    program = ConicProgram(
+        quadratic,
+        jnp.asarray([-2.0]),
+        matrix,
+        jnp.ones(1),
+        NonnegativeCone(1),
+        bounds=Bounds(-jnp.inf, 1.0),
+        problem_id="sparse-quadratic-active-bound",
+    )
+
+    result = solve_conic_program(program, policy=_ray_policy(50))
+
+    assert result.status == ConvexProgramStatus.OPTIMAL
+    np.testing.assert_allclose(result.primal, [1.0], atol=1e-7)
+    np.testing.assert_allclose(result.upper_bound_dual, [1.0], atol=1e-7)
+
+
+def test_batched_sparse_conic_bounds_keep_finite_cases() -> None:
+    matrix = SparseLinearMap(
+        EdgeRelation([0], [0], source_size=1, target_size=1),
+        jnp.asarray([[1.0], [1.0]]),
+    )
+    program = ConicProgram(
+        jnp.eye(1),
+        jnp.zeros((2, 1)),
+        matrix,
+        jnp.asarray([[2.0], [jnp.nan]]),
+        NonnegativeCone(1),
+        bounds=Bounds(-1.0, 1.0),
+        problem_id="batched-sparse-bound-status",
+    )
+    policy = ConvexSolvePolicy(
+        NativeHomogeneousConic(), termination=ConvexTermination(maximum_steps=3)
+    )
+
+    result = solve_conic_program(program, policy=policy)
+
+    np.testing.assert_array_equal(
+        result.status, [ConvexProgramStatus.OPTIMAL, ConvexProgramStatus.NONFINITE_INPUT]
+    )
+    np.testing.assert_array_equal(result.primal[0], [0.0])
+    assert result.iterations[1] == 0
+
+
+def test_sparse_conic_ignores_nonfinite_coefficients_in_padded_block_routes() -> None:
+    matrix = SparseCoordinateOperator(
+        EdgeRelation(
+            [0, 0, 0],
+            [0, 0, 0],
+            source_size=1,
+            target_size=1,
+            valid=jnp.asarray([True, False, False]),
+        ),
+        jnp.asarray([[[1.0], [-1.0]], [[jnp.nan], [jnp.nan]], [[jnp.inf], [jnp.inf]]]),
+        source=ArraySpace((1,)),
+        target=ArraySpace((2,)),
+        block_shape=(2, 1),
+    )
+    program = ConicProgram(
+        jnp.eye(1),
+        jnp.zeros(1),
+        matrix,
+        jnp.ones(2),
+        NonnegativeCone(2),
+        bounds=Bounds(-2.0),
+        problem_id="padded-block-conic",
+    )
+    policy = ConvexSolvePolicy(
+        NativeHomogeneousConic(), termination=ConvexTermination(maximum_steps=3)
+    )
+
+    result = solve_conic_program(program, policy=policy)
+
+    assert result.status == ConvexProgramStatus.OPTIMAL
+    np.testing.assert_array_equal(result.primal, [0.0])
 
 
 @pytest.mark.parametrize(

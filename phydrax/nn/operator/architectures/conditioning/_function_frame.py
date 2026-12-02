@@ -1161,7 +1161,7 @@ class _PreparedFunctionFramePointContext(StrictModule):
 class FunctionFrameReconstructor(AbstractEncodedOperatorModel):
     """Project ordered named sources and decode their fused target coefficients."""
 
-    operator_architecture: ClassVar[str] = "FunctionFrameReconstructor"
+    operator_architecture: ClassVar[str | None] = "FunctionFrameReconstructor"
 
     operator: DeepONet
     sources: tuple[FunctionFrameSource, ...]

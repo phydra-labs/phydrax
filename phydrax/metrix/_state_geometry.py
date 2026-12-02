@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
-from typing import Literal, TypeAlias
+from typing import Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 import jax
@@ -116,7 +116,12 @@ class AbstractStateGeometry(StrictModule):
     """
 
     geometry_id: eqx.AbstractVar[str]
-    retraction_method: eqx.AbstractVar[str]
+    if TYPE_CHECKING:
+
+        @property
+        def retraction_method(self) -> str: ...
+    else:
+        retraction_method: eqx.AbstractVar[str]
     trivial: eqx.AbstractVar[bool]
     supports_exact_inverse: eqx.AbstractVar[bool]
     supports_exact_differential: eqx.AbstractVar[bool]

@@ -31,7 +31,9 @@ def test_ein_public_facade_exposes_native_operations() -> None:
     assert phx.ein.get_symbol(51) == "Z"
     assert phx.ein.get_symbol(52) == chr(192)
     assert phx.ein.get_symbol(200) == chr(340)
-    assert phx.ein.get_symbol(55296) == chr(57344)
+    last_before_surrogates = 0xD800 - 140 - 1
+    assert phx.ein.get_symbol(last_before_surrogates) == "\ud7ff"
+    assert phx.ein.get_symbol(last_before_surrogates + 1) == "\ue000"
     with pytest.raises(ValueError, match="nonnegative"):
         phx.ein.get_symbol(-1)
     with pytest.raises(TypeError, match="integer"):
@@ -163,6 +165,158 @@ def test_ein_contract_interleaved_int_string_ellipsis_and_large_symbol_counts() 
     expected_56 = np.full((2, 2), 0.5, dtype=np.float64)
     assert jnp.allclose(res_j, expected_56)
     np.testing.assert_allclose(res_np, expected_56)
+    for args, backend in ((args_np, "numpy"), (args_j, "jax")):
+        with pytest.raises(ValueError, match="reduce to one"):
+            phx.ein.contract(*args, optimize=[(0, 1)], backend=backend)
+
+
+@pytest.mark.parametrize("backend", ("jax", "numpy"))
+def test_interleaved_implicit_output_follows_label_order_past_lowercase(
+    backend: Any,
+) -> None:
+    labels = tuple(range(27))
+    value = np.arange(6).reshape((1,) * 25 + (2, 3))
+    expected = np.einsum(value, labels)
+    observed = phx.ein.contract(value, labels, backend=backend)
+    np.testing.assert_array_equal(observed, expected)
+
+
+@pytest.mark.parametrize("backend", ("jax", "numpy"))
+@pytest.mark.parametrize("batch,contracted", ((2, 3), (0, 3), (2, 0)))
+def test_contract_broadcasts_ellipses_and_diagonals_with_empty_axes(
+    backend: Any, batch: int, contracted: int
+) -> None:
+    matrix = np.arange(batch * contracted**2, dtype=np.float32).reshape(
+        batch, 1, contracted, contracted
+    )
+    weight = np.arange(8, dtype=np.float32).reshape(1, 4, 1, 2)
+    scale = np.asarray([0.5, -2], dtype=np.float32)
+    equation = "...jj,...jk,k->k..."
+    expected = np.einsum(equation, matrix, weight, scale)
+    for optimize in ("greedy", "optimal", False, ((0, 1), (0, 1))):
+        observed = phx.ein.contract(
+            equation, matrix, weight, scale, backend=backend, optimize=optimize
+        )
+        np.testing.assert_array_equal(observed, expected, strict=True)
+
+
+@pytest.mark.parametrize("backend", ("jax", "numpy"))
+def test_empty_reduction_does_not_multiply_zero_by_nonfinite_inputs(
+    backend: Any,
+) -> None:
+    empty = np.empty((2, 0), dtype=np.float32)
+    weights = np.asarray([[np.inf, np.nan]], dtype=np.float32)
+    equation = "ij,jk->ki"
+    expected = np.einsum(equation, empty, weights)
+    for optimize in ("auto", False):
+        np.testing.assert_array_equal(
+            phx.ein.contract(
+                equation, empty, weights, backend=backend, optimize=optimize
+            ),
+            expected,
+            strict=True,
+        )
+
+
+def test_empty_reduction_has_zero_jax_gradient() -> None:
+    empty = jnp.empty((0,), dtype=jnp.float32)
+    weights = jnp.asarray([jnp.inf, jnp.nan], dtype=jnp.float32)
+
+    def loss(vector: jax.Array) -> jax.Array:
+        return phx.ein.contract("i,j->", empty, vector, backend="jax")
+
+    np.testing.assert_array_equal(jax.grad(loss)(weights), jnp.zeros_like(weights))
+
+
+@pytest.mark.parametrize("backend", ("jax", "numpy"))
+def test_contract_rejects_mismatched_diagonal_extents(backend: Any) -> None:
+    matrix = np.ones((1, 2), dtype=np.float32)
+    vector = np.ones(2, dtype=np.float32)
+    with pytest.raises(ValueError, match="Repeated label"):
+        phx.ein.contract("ii,i->i", matrix, vector, backend=backend, optimize=False)
+    with pytest.raises(ValueError, match="Repeated label"):
+        phx.ein.contract_path_shapes("ii,i->i", (matrix.shape, vector.shape))
+
+
+@pytest.mark.parametrize("use_blas", (True, False))
+def test_numpy_contract_planned_steps_keep_global_calculation_dtype(
+    use_blas: bool,
+) -> None:
+    narrow = np.full((2, 2), 100, dtype=np.int8)
+    wide = np.ones((2, 2), dtype=np.float64)
+    equation = "ij,jk,kl->il"
+    expected = np.einsum(equation, narrow, narrow, wide)
+    np.testing.assert_array_equal(
+        phx.ein.contract(
+            equation,
+            narrow,
+            narrow,
+            wide,
+            backend="numpy",
+            optimize=((0, 1), (0, 1)),
+            use_blas=use_blas,
+        ),
+        expected,
+        strict=True,
+    )
+
+    # Input-only reductions and narrow products must use the out buffer's
+    # calculation dtype, not just cast the final overflowing result.
+    vector = narrow[0]
+    expected_out = np.empty((2,), dtype=np.float64)
+    np.einsum("ij,k->j", narrow, vector, out=expected_out)
+    out = np.empty_like(expected_out)
+    observed = phx.ein.contract(
+        "ij,k->j", narrow, vector, out=out, use_blas=use_blas, backend="numpy"
+    )
+    assert observed is out
+    np.testing.assert_array_equal(observed, expected_out, strict=True)
+
+
+@pytest.mark.parametrize("backend", ("numpy", "jax"))
+def test_memory_limit_checks_local_path_shapes_and_not_final_output(
+    backend: Any,
+) -> None:
+    left = np.arange(3, dtype=np.float32).reshape(1, 3)
+    right = np.arange(6, dtype=np.float32).reshape(3, 2)
+    spread = np.arange(5, dtype=np.float32)
+    equation = "ab,bc,a->ac"
+    expected = np.einsum(equation, left, right, spread)
+    # First result is (1, 2), smaller than its eventual broadcast to (5, 2).
+    compact = ((0, 1), (0, 1))
+    for memory_limit in (2, "max_input"):
+        np.testing.assert_array_equal(
+            phx.ein.contract(
+                equation,
+                left,
+                right,
+                spread,
+                optimize=compact,
+                memory_limit=memory_limit,
+                backend=backend,
+            ),
+            expected,
+        )
+    with pytest.raises(MemoryError, match="memory_limit"):
+        phx.ein.contract(
+            equation,
+            left,
+            right,
+            spread,
+            optimize=compact,
+            memory_limit=1,
+            backend=backend,
+        )
+    with pytest.raises(MemoryError, match="memory_limit"):
+        phx.ein.contract(
+            equation,
+            left,
+            right,
+            spread,
+            optimize=((0, 2), (0, 1)),
+            memory_limit="max_input",
+            backend=backend,
+        )
 
 
 def test_ein_contract_backends_precision_explicit_path_and_validation() -> None:
@@ -288,6 +442,9 @@ def test_ein_contract_path_shapes_optimality_flops_and_deadline() -> None:
                 optimize=mode,
                 deadline=expired,
             )
+    for invalid in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="deadline must be finite"):
+            phx.ein.contract_path_shapes("i->i", ((1,),), deadline=invalid)
 
 
 def test_ein_rearrange_preserves_order_and_zero_elements() -> None:

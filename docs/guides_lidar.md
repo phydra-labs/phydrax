@@ -32,3 +32,6 @@ LAS stores derived Cartesian point products, not authoritative pulse origins or
 time-of-flight. The bounded adapter returns a `LidarPointProduct` and an
 `AdapterReport` declaring unavailable raw beam semantics. A coordinate contract is
 required explicitly; missing CRS is never guessed.
+LAS GPS time tags retain their stored values. The report identifies GPS week
+time or adjusted standard GPS time when the file version declares an encoding;
+legacy tags have no declared encoding. They are not converted to UTC.

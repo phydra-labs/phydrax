@@ -148,7 +148,7 @@ def _compiled_lbfgs_step(
     problem: PosteriorProblem,
     *,
     learning_rate: float,
-) -> tuple[PyTree[Array], LBFGSHistory, Array, PyTree[Array], Array, Array]:
+) -> tuple[PyTree[Array], LBFGSHistory, Array, PyTree[Array], Array, Array, Array, Array]:
     objective_fn = lambda value: jnp.asarray(
         problem.negative_log_density(value), dtype=jnp.float64
     ).reshape(())
@@ -187,7 +187,7 @@ def _compiled_lbfgs_step(
 
     def _fallback_steepest(
         _: None,
-    ) -> tuple[PyTree[Array], Array, PyTree[Array], Array, Array, LBFGSHistory]:
+    ) -> tuple[PyTree[Array], Array, PyTree[Array], Array, Array, Array, LBFGSHistory]:
         reset_history = reset_lbfgs_history(
             active_history, jnp.ones((1,), dtype=jnp.bool_)
         )
@@ -207,18 +207,20 @@ def _compiled_lbfgs_step(
             steepest.gradient,
             steepest.accepted,
             ls_result.evaluations + steepest.evaluations,
+            ls_result.finite_candidate_seen | steepest.finite_candidate_seen,
             reset_history,
         )
 
     def _keep_primary(
         _: None,
-    ) -> tuple[PyTree[Array], Array, PyTree[Array], Array, Array, LBFGSHistory]:
+    ) -> tuple[PyTree[Array], Array, PyTree[Array], Array, Array, Array, LBFGSHistory]:
         return (
             ls_result.parameters,
             ls_result.value,
             ls_result.gradient,
             ls_result.accepted,
             ls_result.evaluations,
+            ls_result.finite_candidate_seen,
             active_history,
         )
 
@@ -229,6 +231,7 @@ def _compiled_lbfgs_step(
         next_gradient,
         accepted,
         evaluations,
+        finite_candidate_seen,
         base_history,
     ) = jax.lax.cond(needs_fallback, _fallback_steepest, _keep_primary, None)
 
@@ -247,6 +250,8 @@ def _compiled_lbfgs_step(
         next_gradient,
         _tree_l2_norm(next_gradient),
         evaluations,
+        accepted,
+        finite_candidate_seen,
     )
 
 
@@ -285,12 +290,7 @@ def find_map(
 
     position = problem.initial_position if initial_position is None else initial_position
     problem.parameter_space.constrain(position)
-    history = initial_lbfgs_history(
-        position,
-        history_size,
-        OptimizerGroupLayout(),
-        jnp.float64,
-    )
+    history: LBFGSHistory | None = None
     objective_evaluations = 1
 
     started = time.perf_counter()
@@ -319,6 +319,9 @@ def find_map(
     optimization_seconds = 0.0
     compiled_step = None
     if not converged:
+        history = initial_lbfgs_history(
+            position, history_size, OptimizerGroupLayout(), jnp.float64
+        )
         compilation_started = time.perf_counter()
         compiled_step = (
             cast(Any, _compiled_lbfgs_step)
@@ -348,6 +351,8 @@ def find_map(
             next_gradient,
             next_gradient_norm,
             step_evaluations,
+            accepted,
+            finite_candidate_seen,
         ) = compiled_step(
             position,
             history,
@@ -359,20 +364,16 @@ def find_map(
         jax.block_until_ready(next_gradient_norm)
         optimization_seconds += time.perf_counter() - step_started
         objective_evaluations += int(step_evaluations)
-        next_objective = jnp.asarray(next_objective, dtype=jnp.float64).reshape(())
+        if not bool(accepted):
+            termination_reason = (
+                "line_search_failed"
+                if bool(finite_candidate_seen)
+                else "non_finite_evaluation"
+            )
+            break
         num_steps = step
 
-        try:
-            _validate_evaluation(next_objective, next_gradient)
-        except FloatingPointError:
-            objective = next_objective
-            gradient = next_gradient
-            gradient_norm = next_gradient_norm
-            position = next_position
-            objective_history.append(next_objective)
-            termination_reason = "non_finite_evaluation"
-            break
-
+        next_objective = jnp.asarray(next_objective, dtype=jnp.float64).reshape(())
         objective_history.append(next_objective)
         previous_value = float(jnp.asarray(objective, dtype=jnp.float64).reshape(()))
         next_value = float(jnp.asarray(next_objective, dtype=jnp.float64).reshape(()))

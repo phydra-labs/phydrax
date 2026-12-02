@@ -389,8 +389,8 @@ def _prepare_interior(
 
 
 class PreparedStencilExecutionOperator(AbstractLinearOperator):
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
     execution: StencilExecutionPlan
 
     @checked

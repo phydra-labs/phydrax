@@ -34,7 +34,7 @@ class HermitianSpectralCoordinates(AbstractRealCoordinateMap, NonTrainableState)
     fixed_indices: Array
     representative_indices: Array
     partner_indices: Array
-    coordinate_space: ArraySpace
+    coordinate_space: ArraySpace  # ty: ignore[incompatible-mutable-override]
     state_shape: tuple[int, ...] = eqx.field(static=True)
     component_shape: tuple[int, ...] = eqx.field(static=True)
     coordinate_size: int = eqx.field(static=True)

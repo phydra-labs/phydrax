@@ -90,7 +90,7 @@ def _detect_requires_init_key(algorithm: Callable[..., Any]) -> bool:
 
 @final
 class BlackJAXKernel(AbstractMCMCTransitionKernel):
-    """Wrap any BlackJAX sampling algorithm as a Phydrax MCMC transition kernel.
+    """Wrap a BlackJAX transition factory with a compatible state/step protocol.
 
     Array-valued keyword arguments are placed in ``dynamic_parameters`` so they
     remain JAX PyTree leaves (updatable via ``eqx.tree_at`` without recompilation),
@@ -195,7 +195,8 @@ class BlackJAXKernel(AbstractMCMCTransitionKernel):
             return next_state, evidence
         evidence = MCMCTransitionEvidence(
             acceptance_rate=_record_field(info, "acceptance_rate", jnp.nan),
-            divergent=_record_field(info, "is_divergent", False),
+            divergent=_record_field(info, "is_divergent", False)
+            | ~jnp.asarray(_record_field(info, "nonans", True), dtype=jnp.bool_),
             energy=_record_field(info, "energy", jnp.nan),
             num_integration_steps=_record_field(info, "num_integration_steps", 1),
             num_trajectory_expansions=_record_field(info, "num_trajectory_expansions", 0),

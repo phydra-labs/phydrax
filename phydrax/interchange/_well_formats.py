@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import csv
+from collections.abc import Iterator
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from typing import assert_never, Literal
 
@@ -49,7 +51,10 @@ def _classify_las_section(header_line: str, /) -> str:
     body = header_line[1:].strip()
     if not body:
         raise ValueError("LAS section header cannot be empty.")
-    token = body.split("|", 1)[0].strip().split()[0].upper()
+    name = body.split("|", 1)[0].split()
+    if not name:
+        raise ValueError("LAS section header cannot be empty.")
+    token = name[0].upper()
     if token == "V" or token.startswith("VERSION"):
         return "version"
     if token == "W" or token.startswith("WELL"):
@@ -138,39 +143,43 @@ def _parse_las_float(token: str, label: str, /) -> float:
 
 
 def _collect_las_sections(
-    text: str, limits: ResourceLimits, /
+    lines: Iterator[str], limits: ResourceLimits, /
 ) -> tuple[
     dict[str, str],
     dict[str, str],
     list[tuple[str, str]],
     dict[str, int],
-    list[str],
-    bool,
+    str,
 ]:
     section: str | None = None
     version_fields: dict[str, str] = {}
     well_fields: dict[str, str] = {}
     curves: list[tuple[str, str]] = []
     curve_indices: dict[str, int] = {}
-    data_lines: list[str] = []
-    seen_data = False
+    header_count = 0
 
-    for raw_line in text.splitlines():
+    for raw_line in lines:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         if stripped.startswith("~"):
             section = _classify_las_section(stripped)
             if section == "data":
-                if seen_data:
-                    raise ValueError("LAS file contains duplicate log data sections.")
-                seen_data = True
+                return version_fields, well_fields, curves, curve_indices, stripped
             continue
+        if section in {"version", "well", "curve"}:
+            header_count += 1
+            if header_count > limits.max_attributes:
+                raise ValueError("LAS selected curve exceeds decoded resource limits.")
         if section == "version":
             mnem, _, value = _parse_las_header_line(stripped)
+            if mnem in {"VERS", "DLM", "WRAP"} and mnem in version_fields:
+                raise ValueError(f"Duplicate LAS version field {mnem!r}.")
             version_fields[mnem] = value
         elif section == "well":
             mnem, _, value = _parse_las_header_line(stripped)
+            if mnem == "NULL" and mnem in well_fields:
+                raise ValueError("Duplicate LAS NULL field.")
             well_fields[mnem] = value
         elif section == "curve":
             mnem, unit, _ = _parse_las_header_line(stripped)
@@ -178,15 +187,26 @@ def _collect_las_sections(
                 raise ValueError(f"Duplicate LAS curve mnemonic {mnem!r}.")
             curve_indices[mnem] = len(curves)
             curves.append((mnem, unit))
-            if len(curves) > limits.max_attributes:
-                raise ValueError("LAS selected curve exceeds decoded resource limits.")
-        elif section == "data":
-            data_lines.append(raw_line)
-    return version_fields, well_fields, curves, curve_indices, data_lines, seen_data
+    raise ValueError("LAS file is missing log data.")
+
+
+def _las_data_lines(lines: Iterator[str], /) -> Iterator[str]:
+    in_data = True
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("~"):
+            section = _classify_las_section(stripped)
+            if section != "other":
+                raise ValueError(
+                    "LAS contains an unexpected section following the log data."
+                )
+            in_data = False
+        elif in_data and stripped and not stripped.startswith("#"):
+            yield line
 
 
 def _stream_las_rows(
-    data_lines: list[str],
+    data_lines: Iterator[str],
     *,
     n_curves: int,
     target_column: int,
@@ -226,7 +246,7 @@ def _stream_las_rows(
 
 
 def _parse_las_document(
-    text: str,
+    lines: Iterator[str],
     *,
     curve_name: str,
     expected_depth_unit: str,
@@ -237,12 +257,16 @@ def _parse_las_document(
         well_fields,
         curves,
         curve_indices,
-        data_lines,
-        seen_data,
-    ) = _collect_las_sections(text, limits)
-    _, wrapped, delimiter = _parse_las_version_policy(version_fields)
-    if not curves or not seen_data:
-        raise ValueError("LAS file is missing curve definitions or log data.")
+        section_header,
+    ) = _collect_las_sections(lines, limits)
+    major, wrapped, delimiter = _parse_las_version_policy(version_fields)
+    if not curves:
+        raise ValueError("LAS file is missing curve definitions.")
+    _, separator, association = section_header.partition("|")
+    if major == 3 and separator and association.strip().upper() != "LOG_DEFINITION":
+        raise ValueError(
+            "LAS log data must reference the admitted Log_Definition section."
+        )
     if curve_name not in curve_indices:
         raise ValueError("Requested LAS curve is absent.")
     depth_name = curves[0][1].strip().upper()
@@ -255,7 +279,7 @@ def _parse_las_document(
         raise ValueError("LAS NULL sentinel must be finite.")
     target_column = curve_indices[curve_name]
     depths, values = _stream_las_rows(
-        data_lines,
+        _las_data_lines(lines),
         n_curves=len(curves),
         target_column=target_column,
         curve_name=curve_name,
@@ -286,21 +310,26 @@ def read_las_curve(
         raise ValueError("LAS curve mnemonic and expected index-unit label are required.")
     resource = read_bounded_resource(path, trusted_root=trusted_root, limits=limits)
     try:
-        text = resource.data.decode("utf-8", errors="strict")
+        with TextIOWrapper(BytesIO(resource.data), encoding="utf-8-sig") as stream:
+            raw_depth, values, depth_name, unit_label, null = _parse_las_document(
+                iter(stream),
+                curve_name=curve_name,
+                expected_depth_unit=expected_depth_unit,
+                limits=limits,
+            )
     except UnicodeDecodeError as error:
         raise ValueError("LAS file must be valid UTF-8 text.") from error
-    raw_depth, values, depth_name, unit_label, null = _parse_las_document(
-        text,
-        curve_name=curve_name,
-        expected_depth_unit=expected_depth_unit,
-        limits=limits,
-    )
+    if np.any(raw_depth == null):
+        raise ValueError("LAS measured depths cannot contain the NULL sentinel.")
     factor = float(conversion_factor(measured_depth_unit, METER))
     depth = raw_depth * factor
-    if depth.ndim != 1 or values.shape != depth.shape or depth.size == 0:
-        raise ValueError("LAS index and selected curve must be matching vectors.")
-    if np.any(~np.isfinite(depth)) or np.any(np.diff(depth) <= 0):
-        raise ValueError("LAS measured depth must be finite and strictly increasing.")
+    if np.any(~np.isfinite(depth)):
+        raise ValueError("LAS measured depth must be finite and strictly monotonic.")
+    steps = np.diff(depth)
+    if steps.size and np.all(steps < 0):
+        depth, values = depth[::-1], values[::-1]
+    elif np.any(steps <= 0):
+        raise ValueError("LAS measured depth must be finite and strictly monotonic.")
     stations = np.asarray(trajectory.measured_depth_m)
     if depth[0] < stations[0] or depth[-1] > stations[-1]:
         raise ValueError("LAS curve lies outside the qualified borehole trajectory.")
@@ -314,6 +343,7 @@ def read_las_curve(
             "mnemonic": curve_name,
             "value_unit_label": unit_label,
             "depth_unit_label": depth_name,
+            "depth_unit": measured_depth_unit.unit_id,
             "depth_m": depth,
             "values": data,
             "valid": valid,

@@ -90,8 +90,8 @@ def coordinate_space(space: AbstractVectorSpace, /) -> ArraySpace:
 @final
 class _CoordinateOperator(AbstractLinearOperator):
     operator: AbstractLinearOperator
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(self, operator: AbstractLinearOperator, /) -> None:
         self.operator = operator
@@ -396,8 +396,8 @@ def hodge_laplacian(
 @final
 class _CoordinateMassOperator(AbstractLinearOperator):
     paired_space: AbstractVectorSpace
-    source: ArraySpace
-    target: ArraySpace
+    source: ArraySpace  # ty: ignore[incompatible-mutable-override]
+    target: ArraySpace  # ty: ignore[incompatible-mutable-override]
 
     def __init__(self, space: AbstractVectorSpace, /) -> None:
         self.paired_space = space
