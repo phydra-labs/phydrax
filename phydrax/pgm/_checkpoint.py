@@ -25,6 +25,7 @@ from ._model import (
     DiscreteFactorGraph,
     DiscreteVariableGroup,
     EnumeratedFactorGroup,
+    EvenParityFactorGroup,
     factor_group_cardinality_signature,
     IsingFactorGroup,
     KernelFactorGroup,
@@ -177,6 +178,8 @@ def write_factor_graph_checkpoint(
         elif isinstance(group, LogicalFactorGroup):
             record["kind"] = "logical"
             record["logical_kind"] = group.kind
+        elif isinstance(group, EvenParityFactorGroup):
+            record["kind"] = "even-parity"
         elif isinstance(group, BinaryCardinalityFactorGroup):
             record["kind"] = "cardinality"
             record["parameters"] = f"factor_{index}_count_potentials"
@@ -251,6 +254,8 @@ def read_factor_graph_checkpoint(path: str | Path, /) -> FactorGraphCheckpoint:
                 selections[-1],
                 kind=record["logical_kind"],
             )
+        elif kind == "even-parity":
+            group = EvenParityFactorGroup(selections)
         elif kind == "cardinality":
             group = BinaryCardinalityFactorGroup(
                 selections,

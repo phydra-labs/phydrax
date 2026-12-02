@@ -47,6 +47,8 @@ LIBRARY_ENVIRONMENT: Final[Mapping[LibrarySetting, str]] = MappingProxyType(
         "cuda_collective": "PHYDRAX_CUDA_COLLECTIVE_LIBRARY",
         "cuda_cudecomp": "PHYDRAX_CUDA_CUDECOMP_LIBRARY",
         "cuda_cudss_mgmn": "PHYDRAX_CUDA_CUDSS_MGMN_LIBRARY",
+        "cuda_graph_pipeline": "PHYDRAX_CUDA_GRAPH_PIPELINE_LIBRARY",
+        "cuda_ray_trace": "PHYDRAX_CUDA_RAY_TRACE_LIBRARY",
     }
 )
 _CLUSTER_SIZE_ENVIRONMENTS: Final = (

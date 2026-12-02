@@ -107,6 +107,48 @@ def _slerp(left: Array, right: Array, weight: Array) -> Array:
     return value / jnp.sqrt(jnp.sum(value * value, axis=-1, keepdims=True))
 
 
+def _quaternion_multiply(left: Array, right: Array) -> Array:
+    w1, x1, y1, z1 = left[..., 0], left[..., 1], left[..., 2], left[..., 3]
+    w2, x2, y2, z2 = right[..., 0], right[..., 1], right[..., 2], right[..., 3]
+    return jnp.stack(
+        (
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ),
+        axis=-1,
+    )
+
+
+def _quaternion_conjugate(q: Array) -> Array:
+    return jnp.concatenate((q[..., :1], -q[..., 1:]), axis=-1)
+
+
+def _slerp_angular_velocity(left: Array, right: Array, width: Array) -> Array:
+    """Target-frame angular velocity ω satisfying dR/dt = [ω]× R on a SLERP segment."""
+    dtype = left.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    two = jnp.asarray(2.0, dtype=dtype)
+    three = jnp.asarray(3.0, dtype=dtype)
+    eps = jnp.asarray(1.0e-7, dtype=dtype)
+
+    dot = jnp.sum(left * right, axis=-1, keepdims=True)
+    right_aligned = jnp.where(dot < zero, -right, right)
+    # q_rel_world = q_right * conj(q_left) gives R(t) = exp(s * Δθ [u_world]×) R(q_left).
+    q_rel = _quaternion_multiply(right_aligned, _quaternion_conjugate(left))
+    w = q_rel[..., 0]
+    vec = q_rel[..., 1:]
+    v_norm_sq = jnp.sum(vec * vec, axis=-1)
+    v_norm = jnp.sqrt(jnp.where(v_norm_sq > zero, v_norm_sq, one))
+    safe_w = jnp.where(jnp.abs(w) > eps, w, one)
+    taylor_scale = (one - v_norm_sq / (three * safe_w * safe_w)) / safe_w
+    exact_scale = jnp.arctan2(v_norm, w) / jnp.where(v_norm_sq > zero, v_norm, one)
+    log_scale = jnp.where(v_norm_sq > eps * eps, exact_scale, taylor_scale)
+    return (two * log_scale / width)[..., None] * vec
+
+
 @final
 class FrameQueryEvidence(StrictModule, NonTrainableState):
     in_domain: Array
@@ -208,6 +250,49 @@ class PreparedFrameTransformTimeline(StrictModule, NonTrainableState):
             in_domain, finite, ~in_domain, finite & jnp.all(accepted), self.timeline_id
         )
         return rotation, translation, evidence
+
+    def evaluate_kinematics(
+        self, time: ArrayLike, /, *, allow_extrapolation: bool = False
+    ) -> tuple[Array, Array, Array, Array, FrameQueryEvidence]:
+        """Evaluate pose and exact piecewise-SLERP linear/angular velocities."""
+        dtype = self.times.dtype
+        value = jnp.asarray(time, dtype=dtype)
+        in_domain = (value >= self.times[0]) & (value <= self.times[-1])
+        index = jnp.clip(
+            jnp.searchsorted(self.times, value, side="right") - jnp.int32(1),
+            jnp.int32(0),
+            jnp.int32(self.times.size - 2),
+        )
+        width = self.times[index + jnp.int32(1)] - self.times[index]
+        fraction = (value - self.times[index]) / width
+        q_left = self.quaternions[index]
+        q_right = self.quaternions[index + jnp.int32(1)]
+        t_left = self.translations[index]
+        t_right = self.translations[index + jnp.int32(1)]
+
+        quaternion = _slerp(q_left, q_right, fraction)
+        one = jnp.asarray(1.0, dtype=dtype)
+        translation = (one - fraction[..., None]) * t_left + fraction[..., None] * t_right
+        rotation = _quaternion_rotation(quaternion)
+        linear_velocity = (t_right - t_left) / width[..., None]
+        angular_velocity = _slerp_angular_velocity(q_left, q_right, width)
+
+        accepted = in_domain | jnp.asarray(bool(allow_extrapolation), dtype=jnp.bool_)
+        nan = jnp.asarray(jnp.nan, dtype=dtype)
+        rotation = jnp.where(accepted[..., None, None], rotation, nan)
+        translation = jnp.where(accepted[..., None], translation, nan)
+        linear_velocity = jnp.where(accepted[..., None], linear_velocity, nan)
+        angular_velocity = jnp.where(accepted[..., None], angular_velocity, nan)
+        finite = (
+            jnp.all(jnp.isfinite(rotation))
+            & jnp.all(jnp.isfinite(translation))
+            & jnp.all(jnp.isfinite(linear_velocity))
+            & jnp.all(jnp.isfinite(angular_velocity))
+        )
+        evidence = FrameQueryEvidence(
+            in_domain, finite, ~in_domain, finite & jnp.all(accepted), self.timeline_id
+        )
+        return rotation, translation, linear_velocity, angular_velocity, evidence
 
 
 @final

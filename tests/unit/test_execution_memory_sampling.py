@@ -729,7 +729,7 @@ def test_certified_request_and_memory_basis_are_part_of_identity() -> None:
         != ExecutionResourceEvidence(per_host_peak_bytes=1).evidence_id
     )
     with pytest.raises(ValueError):
-        ResourceRequest(1, 4_096, memory_envelope="optimistic")
+        ResourceRequest(1, 4_096, memory_envelope="optimistic")  # ty: ignore[invalid-argument-type]
 
 
 def test_windows_memory_api_unavailability_remains_explicit(

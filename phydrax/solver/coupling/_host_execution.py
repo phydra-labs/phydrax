@@ -35,6 +35,11 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from ..._execution_plan import (
+    BufferAddressContract,
+    ConnectionCopyMode,
+    negotiate_port_copy_mode,
+)
 from ..._external_runtime import _host_only, ExternalDerivativeSupport
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
@@ -45,6 +50,7 @@ from ...nonlinear import (
     NonlinearStatus,
     NonlinearTermination,
 )
+from ...typing import checked
 from ...units import UnitDefinition
 from .._partitioned_coupling_graph import (
     _prepare_coupling_plan,
@@ -266,11 +272,24 @@ class PreparedHostCoupling(StrictModule, NonTrainableState):
     window_size: float = eqx.field(static=True)
     host_indices: tuple[int, ...] = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
+    exchange_copy_modes: tuple[tuple[str, ConnectionCopyMode], ...] = eqx.field(
+        static=True, default=()
+    )
+    _staged_exchange_indices: frozenset[int] = eqx.field(static=True, default=frozenset())
 
     @property
     def host_participants(self) -> tuple[AbstractHostCouplingParticipant, ...]:
         return tuple(
             _host_participant(self.plan.subsystems[index]) for index in self.host_indices
+        )
+
+    def copy_mode_for(self, exchange_id: str, /) -> ConnectionCopyMode:
+        """Return whether the receiving participant gets a detached signal copy."""
+        for candidate_id, mode in self.exchange_copy_modes:
+            if candidate_id == exchange_id:
+                return mode
+        raise KeyError(
+            f"Prepared host coupling has no copy mode for exchange {exchange_id!r}."
         )
 
 
@@ -540,6 +559,65 @@ def _derived_values(
     return values
 
 
+@checked
+def negotiate_host_coupling_copy_modes(
+    graph: CouplingGraph,
+    port_address_contracts: Mapping[str, BufferAddressContract] | None = None,
+    /,
+) -> tuple[tuple[str, ConnectionCopyMode], ...]:
+    """Negotiate zero-copy vs staged-copy across every exchange in a coupling graph.
+
+    Explicit contracts override the default memory-space declarations (host
+    for host participants, device for native participants). Staging detaches
+    the canonical JAX signal; transport into a host runtime is the participant's
+    responsibility. Neither mode allocates pinned or fixed-address storage.
+    """
+    defaults: dict[str, BufferAddressContract] = {}
+    for subsystem in graph.subsystems:
+        space = (
+            "host" if isinstance(subsystem, AbstractHostCouplingParticipant) else "device"
+        )
+        default_contract = BufferAddressContract(
+            provides_fixed_address=False,
+            requires_fixed_address=False,
+            memory_space=space,
+        )
+        for port in (*subsystem.input_ports, *subsystem.output_ports):
+            defaults[port.port_id] = default_contract
+
+    overrides: dict[str, BufferAddressContract] = {}
+    if port_address_contracts is not None:
+        if not isinstance(port_address_contracts, Mapping):
+            raise TypeError(
+                "port_address_contracts must map port IDs to BufferAddressContract."
+            )
+        unknown = sorted(set(port_address_contracts) - set(defaults))
+        if unknown:
+            raise ValueError(
+                "port_address_contracts names unknown coupling ports: "
+                + ", ".join(unknown)
+            )
+        for port_id, contract in port_address_contracts.items():
+            if not isinstance(contract, BufferAddressContract):
+                raise TypeError(
+                    f"port_address_contracts[{port_id!r}] must be BufferAddressContract."
+                )
+            overrides[port_id] = contract
+
+    resolved: list[tuple[str, ConnectionCopyMode]] = []
+    for exchange in graph.exchanges:
+        upstream = overrides.get(
+            exchange.source_port_id, defaults[exchange.source_port_id]
+        )
+        downstream = overrides.get(
+            exchange.target_port_id, defaults[exchange.target_port_id]
+        )
+        resolved.append(
+            (exchange.exchange_id, negotiate_port_copy_mode(upstream, downstream))
+        )
+    return tuple(resolved)
+
+
 def prepare_host_coupling(
     declaration: PartitionedCouplingDeclaration,
     native_states: Mapping[str, Any],
@@ -549,6 +627,7 @@ def prepare_host_coupling(
     window_size: float,
     args: Any = None,
     exchange_values: Mapping[str, Any] | None = None,
+    port_address_contracts: Mapping[str, BufferAddressContract] | None = None,
     problem_id: str = "host-coupling",
 ) -> PreparedHostCoupling:
     """Prepare one mixed host/native declaration for explicit host execution.
@@ -569,6 +648,9 @@ def prepare_host_coupling(
     if not isinstance(declaration, PartitionedCouplingDeclaration):
         raise TypeError("declaration must be PartitionedCouplingDeclaration.")
     graph = declaration.graph
+    exchange_copy_modes = negotiate_host_coupling_copy_modes(
+        graph, port_address_contracts
+    )
     host, native = _classify_participants(graph.subsystems)
     _refuse_host_derivatives(declaration.differentiation, host)
     _admit_host_policy(declaration, host)
@@ -632,6 +714,15 @@ def prepare_host_coupling(
         for index, subsystem in enumerate(prepared.subsystems)
         if isinstance(subsystem, AbstractHostCouplingParticipant)
     )
+    plan_payload: dict[str, object] = {
+        "kind": "prepared-host-coupling",
+        "plan": prepared.plan_id,
+        "window_size": size.hex(),
+    }
+    if port_address_contracts is not None:
+        plan_payload["exchange_copy_modes"] = [
+            [exchange_id, mode] for exchange_id, mode in exchange_copy_modes
+        ]
     return PreparedHostCoupling(
         plan=prepared,
         execution=eqx.tree_at(
@@ -647,12 +738,12 @@ def prepare_host_coupling(
         initial_state=prepared.reference_state,
         window_size=size,
         host_indices=host_indices,
-        plan_id=canonical_fingerprint(
-            {
-                "kind": "prepared-host-coupling",
-                "plan": prepared.plan_id,
-                "window_size": size.hex(),
-            }
+        plan_id=canonical_fingerprint(plan_payload),
+        exchange_copy_modes=exchange_copy_modes,
+        _staged_exchange_indices=frozenset(
+            index
+            for index, (_, mode) in enumerate(exchange_copy_modes)
+            if mode == "staged-copy"
         ),
     )
 
@@ -802,6 +893,8 @@ def _host_fixed_point(
     args: Any,
     restore: Callable[[], None],
     /,
+    *,
+    staged_exchanges: frozenset[int],
 ) -> _HostIterate:
     """Damped fixed-point interface sweep with host restore before every iterate.
 
@@ -820,7 +913,13 @@ def _host_fixed_point(
     def evaluate(coordinates: Array) -> tuple[_CouplingEvaluation, Array]:
         values = _unpack_interface(plan, coordinates, state.exchange_values)
         evaluation = _stagewise_evaluation(
-            plan, window, state, values, args, gauss_seidel_order=order
+            plan,
+            window,
+            state,
+            values,
+            args,
+            gauss_seidel_order=order,
+            staged_exchanges=staged_exchanges,
         )
         return evaluation, _pack_interface(plan, evaluation.exchange_values) - coordinates
 
@@ -872,11 +971,18 @@ def _explicit_window(
     window: CouplingWindow,
     args: Any,
     /,
+    *,
+    staged_exchanges: frozenset[int],
 ) -> CouplingWindowResult:
     match policy.sweep.kind:
         case "jacobi":
             evaluation = _global_jacobi_evaluation(
-                plan, window, state, state.exchange_values, args
+                plan,
+                window,
+                state,
+                state.exchange_values,
+                args,
+                staged_exchanges=staged_exchanges,
             )
         case "gauss-seidel":
             evaluation = _global_gauss_seidel_evaluation(
@@ -886,6 +992,7 @@ def _explicit_window(
                 state.exchange_values,
                 policy.sweep.subsystem_order,
                 args,
+                staged_exchanges=staged_exchanges,
             )
         case _:
             raise ValueError(f"Unknown coupling sweep {policy.sweep.kind!r}.")
@@ -909,8 +1016,12 @@ def _implicit_window(
     args: Any,
     restore: Callable[[], None],
     /,
+    *,
+    staged_exchanges: frozenset[int],
 ) -> tuple[CouplingWindowResult, int]:
-    iterate = _host_fixed_point(plan, policy, state, window, args, restore)
+    iterate = _host_fixed_point(
+        plan, policy, state, window, args, restore, staged_exchanges=staged_exchanges
+    )
     result = _window_result(
         plan,
         state,
@@ -968,7 +1079,18 @@ def _execute_window(
     plan = prepared.execution
     policy = plan.policy
     if isinstance(policy, ExplicitCouplingPolicy):
-        return _explicit_window(plan, policy, state, window, args), 1, 0
+        return (
+            _explicit_window(
+                plan,
+                policy,
+                state,
+                window,
+                args,
+                staged_exchanges=prepared._staged_exchange_indices,
+            ),
+            1,
+            0,
+        )
     if not isinstance(policy, ImplicitCouplingPolicy):
         raise TypeError("Unsupported prepared coupling policy.")
     if len(captured) != len(prepared.host_indices):
@@ -980,7 +1102,15 @@ def _execute_window(
         _restore(captured)
         restores += 1
 
-    result, evaluations = _implicit_window(plan, policy, state, window, args, restore)
+    result, evaluations = _implicit_window(
+        plan,
+        policy,
+        state,
+        window,
+        args,
+        restore,
+        staged_exchanges=prepared._staged_exchange_indices,
+    )
     return result, evaluations, restores
 
 
@@ -1115,6 +1245,7 @@ __all__ = [
     "HostWindowCommit",
     "PreparedHostCoupling",
     "advance_host_coupling_window",
+    "negotiate_host_coupling_copy_modes",
     "prepare_host_coupling",
     "solve_host_coupling",
 ]

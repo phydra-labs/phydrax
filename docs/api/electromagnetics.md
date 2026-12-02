@@ -796,3 +796,12 @@ explicit admissibility margins and `MagnetostaticStatus` evidence flags.
 ---
 
 ::: phydrax.electromagnetics.DipoleDipoleInteractionPlan
+
+## High-frequency wave propagation
+
+Differentiable coherent polarized EM ray tracing, ITU-R P.2040/P.833 materials, UTD
+edge diffraction, Physical Optics, polarized antenna arrays, programmable metasurfaces
+(RIS), radio maps, and frozen-topology calibration live in
+`phydrax.electromagnetics.propagation`. See the
+[Electromagnetic Propagation API](electromagnetics_propagation.md) and
+[High-Frequency Wave Propagation Guide](../guides_wave_propagation.md).

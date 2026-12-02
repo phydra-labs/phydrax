@@ -18,6 +18,8 @@ from ._belief_propagation import SumProductBeliefPropagationResult
 from ._model import (
     DiscreteFactorGraph,
     EnumeratedFactorGroup,
+    EvenParityFactorGroup,
+    factor_count,
     factor_graph_contains,
     factor_graph_log_score,
     factor_group_cardinality_signature,
@@ -79,6 +81,8 @@ def _exact_log_normalizer(
         expected = tuple(
             group.log_potentials
             if isinstance(group, EnumeratedFactorGroup)
+            else jnp.zeros((factor_count(group), 1), dtype=jnp.float64)
+            if isinstance(group, EvenParityFactorGroup)
             else factor_group_dense_tables(graph, index)
             for index, group in enumerate(graph.factor_groups)
         )

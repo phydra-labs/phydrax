@@ -114,7 +114,7 @@ def test_batched_ephemeris_ids_and_endpoints_preserve_original_support() -> None
         ),
         [True, True, False, False, False],
     )
-    with jax.enable_x64(False):
+    with phx.config.context(phx.config.NumericsConfig(enable_x64=False)):
         for wide in (2**90, np.uint64(2**32)):
             assert int(ephemeris.evaluate(0.5, wide).status) == int(
                 astro.AstrodynamicsStatus.INVALID_DOMAIN

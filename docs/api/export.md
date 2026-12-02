@@ -248,6 +248,18 @@ remain unsupported.
 
 ---
 
+::: phydrax.export.IREETargetBackend
+
+---
+
+::: phydrax.export.IREERuntimeDriver
+
+---
+
+::: phydrax.export.IREEExecutableFormat
+
+---
+
 ::: phydrax.export.IREEArtifactManifest
 
 ---
@@ -417,4 +429,104 @@ assert portable.kind == "map"
 ---
 
 ::: phydrax.uq.read_result_archive
+
+## Shared StableHLO MLIR lowering and precision admission
+
+See the [Compiled GPU Pipelines Guide](../guides_compiled_gpu_pipelines.md) for MLIR AST
+lowering, zero-silent-narrowing precision envelopes, reversible `(Re, Im)` complex
+boundaries, and optional MLIR-TensorRT compilation.
+
+::: phydrax.export.ComplexBoundaryMode
+
+---
+
+::: phydrax.export.ExportSpecRole
+
+---
+
+::: phydrax.export.OpaquePluginBinding
+
+---
+
+::: phydrax.export.export_stablehlo_module
+
+---
+
+::: phydrax.export.legalize_stablehlo_scatters_and_gathers
+
+---
+
+::: phydrax.export.ExportTensorSpec
+
+---
+
+::: phydrax.export.PrecisionEvidenceEnvelope
+
+---
+
+::: phydrax.export.admit_export_dtypes
+
+---
+
+::: phydrax.export.ComplexBoundarySlot
+
+---
+
+::: phydrax.export.ComplexBoundaryMetadata
+
+---
+
+::: phydrax.export.ComplexBoundaryAdapter
+
+---
+
+::: phydrax.export.wrap_complex_boundary
+
+---
+
+::: phydrax.export.rewrite_custom_calls_to_opaque_plugins
+
+## Optional MLIR-TensorRT deployment
+
+::: phydrax.export.TENSORRT_CAPABILITIES
+
+---
+
+::: phydrax.export.tensorrt_availability
+
+---
+
+::: phydrax.export.TensorRTPluginBinding
+
+---
+
+::: phydrax.export.TensorRTExportPolicy
+
+---
+
+::: phydrax.export.PreparedTensorRTProgram
+
+---
+
+::: phydrax.export.TensorRTArtifactManifest
+
+---
+
+::: phydrax.export.TensorRTExportResult
+
+---
+
+::: phydrax.export.TensorRTExecutable
+
+---
+
+::: phydrax.export.prepare_tensorrt_mlir
+
+---
+
+::: phydrax.export.save_tensorrt
+
+---
+
+::: phydrax.export.load_tensorrt
 

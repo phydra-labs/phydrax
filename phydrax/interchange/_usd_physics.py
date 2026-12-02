@@ -26,9 +26,8 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-import tempfile
 from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import (
@@ -38,8 +37,6 @@ from typing import (
     get_args,
     Literal,
     Never,
-    Protocol,
-    runtime_checkable,
 )
 
 import equinox as eqx
@@ -77,12 +74,6 @@ from ..applications.solid_mechanics._xpbd_deformables import (
     XPBDShellClothPlan,
     XPBDTetrahedralMaterial,
     XPBDTetrahedralPlan,
-)
-from ..backends._availability import import_backend_module, probe_backend
-from ..backends._types import (
-    BackendAvailability,
-    BackendCapabilities,
-    BackendUnavailableError,
 )
 from ..discretization.contact._articulated_geometry import ArticulatedPrimitiveKind
 from ..discretization.contact._element_filter import (
@@ -167,13 +158,41 @@ from ._report import (
     negotiate_adapter,
     require_lossless,
 )
+from ._usd_common import (
+    add_emit_schema as _add_schema,
+    all_stage_asset_refs as _all_stage_asset_refs,
+    compose_external_stage as _compose_external_stage_common,
+    compute_max_prim_depth as _compute_max_prim_depth,
+    detect_usd_format_kind as _detect_usd_format_kind_common,
+    ensure_emit_node as _ensure_emit_node,
+    export_pxr_binary_stage as _export_pxr_binary_stage,
+    fmt_usda_float as _fmt_float,
+    fmt_usda_int_list as _fmt_int_list,
+    fmt_usda_str_list as _fmt_str_list,
+    fmt_usda_tet_list as _fmt_tet_list,
+    fmt_usda_tuple as _fmt_tuple,
+    fmt_usda_vec_list as _fmt_vec_list,
+    parse_pxr_binary_stage as _parse_pxr_binary_stage,
+    parse_usda_text as _parse_usda_text,
+    relative_target_for_root as _relative_target_for_root,
+    render_usda_stage as _render_usda_stage,
+    require_pxr_modules as _require_pxr_modules_common,
+    scan_pxr_external_arcs as _scan_pxr_external_arcs_common,
+    usd_pxr_availability,
+    USD_PXR_BACKEND_CAPABILITIES,
+    UsdAssetRef as _UsdAssetRef,
+    UsdEmitNode as _EmitNode,
+    UsdFormatKind,
+    UsdPrimAst as _UsdPrimAst,
+    UsdStageAst as _UsdStageAst,
+)
 
 
 # ---------------------------------------------------------------------------
 # Closed selectors, constants, capabilities, and optional pxr backend probe.
 # ---------------------------------------------------------------------------
 
-type UsdPhysicsFormatKind = Literal["usda", "usdc", "usd"]
+type UsdPhysicsFormatKind = UsdFormatKind
 type UsdPhysicsUpAxis = Literal["X", "Y", "Z"]
 type UsdPhysicsMeshCollisionPolicy = Literal["reject", "convex-hull", "subgrid-sdf"]
 type UsdPhysicsColliderKind = Literal[
@@ -203,7 +222,6 @@ DEFAULT_USD_PHYSICS_LIMITS: ResourceLimits = ResourceLimits(
     max_losses=_DEFAULT_MAX_LOSSES,
 )
 
-_USDC_MAGIC: bytes = b"PXR-USDC"
 _IDENTITY_QUAT: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
 _ZERO_VEC3: tuple[float, float, float] = (0.0, 0.0, 0.0)
 _ONE_VEC3: tuple[float, float, float] = (1.0, 1.0, 1.0)
@@ -212,18 +230,6 @@ _D6_TRANSLATION_AXES: tuple[str, str, str] = ("transX", "transY", "transZ")
 _D6_ROTATION_AXES: tuple[str, str, str] = ("rotX", "rotY", "rotZ")
 _ANGULAR_DRIVE_AXES: frozenset[str] = frozenset(
     ("angular", "rotX", "rotY", "rotZ", "slerp", "swing", "twist")
-)
-
-USD_PXR_BACKEND_CAPABILITIES: BackendCapabilities = BackendCapabilities(
-    backend="pxr-usd",
-    problem_kinds=("usd-binary-read", "usd-binary-write"),
-    execution="host",
-    host_only=True,
-    supports_matrix_free=False,
-    supports_assembled=True,
-    coordinate_dtypes=("float32", "float64"),
-    supports_plan_prepare_solve_refresh=False,
-    requires_explicit_release=False,
 )
 
 _CAP_USD_SCENE = AdapterCapability("usd-physics.scene-ir")
@@ -256,16 +262,6 @@ _CAP_ID_SPATIAL_TENDON_GEARING: str = AdapterCapability(
 _CAP_ID_STATIC_WORLD_COLLIDER: str = AdapterCapability(
     "usd-physics.static-world-collider"
 ).capability_id
-
-
-def usd_pxr_availability() -> BackendAvailability:
-    """Probe optional ``pxr.Usd`` availability without importing at module load."""
-    return probe_backend(
-        USD_PXR_BACKEND_CAPABILITIES,
-        module="pxr.Usd",
-        requirement="usd-core (pxr.Usd)",
-        distributions=("usd-core",),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -2545,34 +2541,7 @@ def _import_loss(
 def _detect_format_kind(
     data: bytes, source_path: str | None, explicit: UsdPhysicsFormatKind | None, /
 ) -> UsdPhysicsFormatKind:
-    if explicit is not None:
-        return parse(explicit, UsdPhysicsFormatKind, "format_kind")
-    if data.startswith(_USDC_MAGIC):
-        return "usdc"
-    stripped = data.lstrip(b"\xef\xbb\xbf \t\r\n")
-    if stripped.startswith(b"#usda"):
-        return "usda"
-    if source_path is not None:
-        suffix = Path(source_path).suffix.lower()
-        if suffix == ".usda":
-            return "usda"
-        if suffix == ".usdc":
-            return "usdc"
-        if suffix == ".usd":
-            return "usd"
-    _fail(
-        AdapterStatus.MALFORMED_SOURCE,
-        "Input does not begin with a recognized '#usda' or 'PXR-USDC' header.",
-    )
-
-
-def _relative_target_for_root(path: Path, trusted_root: Path, /) -> Path:
-    """Return a path suitable for ``read_bounded_resource`` without following symlinks."""
-    if ".." in path.parts or path.is_absolute():
-        return path
-    if not trusted_root.is_absolute() and path.is_relative_to(trusted_root):
-        return path.relative_to(trusted_root)
-    return path
+    return _detect_usd_format_kind_common(data, source_path, explicit, fail=_fail)
 
 
 def _admit_usd_source(
@@ -2624,805 +2593,6 @@ def _admit_usd_source(
         )
         return resource, explicit_root, resolved_dir
     raise TypeError("source must be a file path, bytes, or USDA text string.")
-
-
-# ---------------------------------------------------------------------------
-# Tier 1: Zero-dependency bounded .usda Lexer & Recursive-Descent Parser.
-# ---------------------------------------------------------------------------
-
-
-class _TokKind:
-    IDENT: int = 0
-    STRING: int = 1
-    NUMBER: int = 2
-    ASSET: int = 3
-    PATH: int = 4
-    PUNCT: int = 5
-    EOF: int = 6
-
-
-@dataclass(frozen=True, slots=True)
-class _Token:
-    kind: int
-    value: str
-    line: int
-
-
-@dataclass(frozen=True, slots=True)
-class _UsdAssetRef:
-    kind: Literal["subLayers", "references", "payload"]
-    asset_path: str
-    prim_path: str
-
-
-@dataclass(slots=True)
-class _UsdPrimAst:
-    specifier: str
-    type_name: str
-    name: str
-    path: str
-    api_schemas: list[str]
-    metadata: dict[str, Any]
-    attributes: dict[str, tuple[str, Any]]
-    relationships: dict[str, list[str]]
-    children: list[_UsdPrimAst]
-    asset_refs: list[_UsdAssetRef]
-
-
-@dataclass(slots=True)
-class _UsdStageAst:
-    metadata: dict[str, Any]
-    root_prims: list[_UsdPrimAst]
-    asset_refs: list[_UsdAssetRef]
-    max_depth: int
-    prim_count: int
-    attribute_count: int
-
-
-_LIST_OP_PREFIXES: frozenset[str] = frozenset(
-    ("prepend", "append", "add", "delete", "explicit")
-)
-_PRIM_SPECIFIERS: frozenset[str] = frozenset(("def", "over", "class"))
-_PROPERTY_QUALIFIERS: frozenset[str] = frozenset(
-    ("custom", "uniform", "varying", "prepend", "append", "add", "delete", "explicit")
-)
-_PUNCT_CHARS: frozenset[str] = frozenset("{}()[],;=:.+-")
-
-
-def _skip_ws_and_comments(text: str, pos: int, line: int, /) -> tuple[int, int]:
-    length = len(text)
-    while pos < length:
-        ch = text[pos]
-        if ch in " \t\r":
-            pos += 1
-        elif ch == "\n":
-            pos += 1
-            line += 1
-        elif ch == "#":
-            end = text.find("\n", pos)
-            if end < 0:
-                return length, line
-            pos = end + 1
-            line += 1
-        elif ch == "/" and pos + 1 < length and text[pos + 1] == "*":
-            end = text.find("*/", pos + 2)
-            if end < 0:
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"Unterminated block comment at line {line}.",
-                )
-            line += text.count("\n", pos, end + 2)
-            pos = end + 2
-        else:
-            break
-    return pos, line
-
-
-_STRING_ESCAPE_MAP: dict[str, str] = {
-    "n": "\n",
-    "t": "\t",
-    "r": "\r",
-    "\\": "\\",
-    '"': '"',
-    "'": "'",
-}
-
-
-def _scan_triple_quoted_string(
-    text: str, pos: int, line: int, quote: str, /
-) -> tuple[_Token, int, int]:
-    start_line = line
-    pos += 3
-    chars: list[str] = []
-    length = len(text)
-    delim = quote * 3
-    while pos < length:
-        if text[pos : pos + 3] == delim:
-            return _Token(_TokKind.STRING, "".join(chars), start_line), pos + 3, line
-        ch = text[pos]
-        if ch == "\\":
-            if pos + 1 >= length:
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"Truncated escape in triple-quoted string at line {start_line}.",
-                )
-            nxt = text[pos + 1]
-            if nxt == "\n":
-                line += 1
-            else:
-                chars.append(_STRING_ESCAPE_MAP.get(nxt, nxt))
-            pos += 2
-        else:
-            if ch == "\n":
-                line += 1
-            chars.append(ch)
-            pos += 1
-    _fail(
-        AdapterStatus.MALFORMED_SOURCE,
-        f"Unterminated triple-quoted string at line {start_line}.",
-    )
-
-
-def _scan_quoted_string(text: str, pos: int, line: int, /) -> tuple[_Token, int, int]:
-    quote = text[pos]
-    if text[pos : pos + 3] == quote * 3:
-        return _scan_triple_quoted_string(text, pos, line, quote)
-    start_line = line
-    pos += 1
-    chars: list[str] = []
-    length = len(text)
-    while pos < length:
-        ch = text[pos]
-        if ch == "\\":
-            if pos + 1 >= length:
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"Truncated escape at line {start_line}.",
-                )
-            nxt = text[pos + 1]
-            chars.append(_STRING_ESCAPE_MAP.get(nxt, nxt))
-            pos += 2
-        elif ch == quote:
-            return _Token(_TokKind.STRING, "".join(chars), start_line), pos + 1, line
-        elif ch == "\n":
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Unterminated string literal at line {start_line}.",
-            )
-        else:
-            chars.append(ch)
-            pos += 1
-    _fail(
-        AdapterStatus.MALFORMED_SOURCE,
-        f"Unterminated string literal at line {start_line}.",
-    )
-
-
-def _scan_delimited(
-    text: str, pos: int, line: int, open_ch: str, close_ch: str, kind: int, /
-) -> tuple[_Token, int, int]:
-    start_line = line
-    if open_ch == "@" and text[pos : pos + 3] == "@@@":
-        end = text.find("@@@", pos + 3)
-        if end < 0:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Unterminated asset path at line {start_line}.",
-            )
-        content = text[pos + 3 : end]
-        return _Token(kind, content, start_line), end + 3, line + content.count("\n")
-    end = text.find(close_ch, pos + 1)
-    if end < 0:
-        _fail(
-            AdapterStatus.MALFORMED_SOURCE,
-            f"Unterminated token '{open_ch}' at line {start_line}.",
-        )
-    content = text[pos + 1 : end]
-    if "\n" in content:
-        _fail(
-            AdapterStatus.MALFORMED_SOURCE,
-            f"Newline inside '{open_ch}...{close_ch}' at line {start_line}.",
-        )
-    return _Token(kind, content, start_line), end + 1, line
-
-
-def _scan_number(text: str, pos: int, line: int, /) -> tuple[_Token, int]:
-    length = len(text)
-    start = pos
-    if text[pos] in "+-":
-        pos += 1
-    while pos < length and text[pos].isdigit():
-        pos += 1
-    if pos < length and text[pos] == ".":
-        pos += 1
-        while pos < length and text[pos].isdigit():
-            pos += 1
-    if pos < length and text[pos] in "eE":
-        pos += 1
-        if pos < length and text[pos] in "+-":
-            pos += 1
-        exp_start = pos
-        while pos < length and text[pos].isdigit():
-            pos += 1
-        if pos == exp_start:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Malformed numeric exponent at line {line}.",
-            )
-    return _Token(_TokKind.NUMBER, text[start:pos], line), pos
-
-
-def _scan_ident(text: str, pos: int, line: int, /) -> tuple[_Token, int]:
-    length = len(text)
-    start = pos
-    while pos < length and (text[pos].isalnum() or text[pos] in "_:"):
-        pos += 1
-    return _Token(_TokKind.IDENT, text[start:pos], line), pos
-
-
-def _is_number_start(text: str, pos: int, /) -> bool:
-    ch = text[pos]
-    length = len(text)
-    if ch.isdigit():
-        return True
-    if ch == "." and pos + 1 < length and text[pos + 1].isdigit():
-        return True
-    if ch in "+-" and pos + 1 < length:
-        nxt = text[pos + 1]
-        if nxt.isdigit():
-            return True
-        if nxt == "." and pos + 2 < length and text[pos + 2].isdigit():
-            return True
-    return False
-
-
-def _tokenize_usda(text: str, /) -> list[_Token]:
-    lines = text.splitlines()
-    if not lines or not lines[0].lstrip("\ufeff").startswith("#usda "):
-        _fail(
-            AdapterStatus.MALFORMED_SOURCE,
-            "ASCII USD layer must start with '#usda <version>'.",
-        )
-    tokens: list[_Token] = []
-    pos = len(lines[0])
-    line = 1
-    length = len(text)
-    while pos < length:
-        pos, line = _skip_ws_and_comments(text, pos, line)
-        if pos >= length:
-            break
-        ch = text[pos]
-        if ch in "\"'":
-            tok, pos, line = _scan_quoted_string(text, pos, line)
-            tokens.append(tok)
-        elif ch == "@":
-            tok, pos, line = _scan_delimited(text, pos, line, "@", "@", _TokKind.ASSET)
-            tokens.append(tok)
-        elif ch == "<":
-            tok, pos, line = _scan_delimited(text, pos, line, "<", ">", _TokKind.PATH)
-            tokens.append(tok)
-        elif _is_number_start(text, pos):
-            tok, pos = _scan_number(text, pos, line)
-            tokens.append(tok)
-        elif ch.isalpha() or ch == "_":
-            tok, pos = _scan_ident(text, pos, line)
-            tokens.append(tok)
-        elif ch in _PUNCT_CHARS:
-            tokens.append(_Token(_TokKind.PUNCT, ch, line))
-            pos += 1
-        else:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Unexpected character {ch!r} in USDA source at line {line}.",
-            )
-    tokens.append(_Token(_TokKind.EOF, "", line))
-    return tokens
-
-
-@dataclass(slots=True)
-class _UsdaParser:
-    tokens: list[_Token]
-    limits: ResourceLimits
-    losses: _LossAccumulator
-    pos: int = 0
-    max_depth: int = 0
-    prim_count: int = 0
-    attribute_count: int = 0
-
-    def peek(self, offset: int = 0, /) -> _Token:
-        idx = self.pos + offset
-        if idx >= len(self.tokens):
-            return self.tokens[-1]
-        return self.tokens[idx]
-
-    def advance(self, /) -> _Token:
-        tok = self.peek()
-        if self.pos < len(self.tokens) - 1:
-            self.pos += 1
-        return tok
-
-    def expect_punct(self, char: str, /) -> None:
-        tok = self.advance()
-        if tok.kind != _TokKind.PUNCT or tok.value != char:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Expected {char!r} at line {tok.line}, got {tok.value!r}.",
-            )
-
-    def match_punct(self, char: str, /) -> bool:
-        tok = self.peek()
-        if tok.kind == _TokKind.PUNCT and tok.value == char:
-            self.pos += 1
-            return True
-        return False
-
-    def count_attribute(self, /) -> None:
-        self.attribute_count += 1
-        if self.attribute_count > self.limits.max_attributes:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"USD attribute count exceeds configured limit {self.limits.max_attributes}.",
-            )
-
-    def count_prim(self, depth: int, /) -> None:
-        if depth > self.max_depth:
-            self.max_depth = depth
-        if depth > self.limits.max_depth:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"USD prim nesting depth exceeds configured limit {self.limits.max_depth}.",
-            )
-        self.prim_count += 1
-        if self.prim_count > self.limits.max_nodes:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"USD prim count exceeds configured limit {self.limits.max_nodes}.",
-            )
-
-    def parse_stage(self, /) -> _UsdStageAst:
-        metadata: dict[str, Any] = {}
-        asset_refs: list[_UsdAssetRef] = []
-        if self.peek().kind == _TokKind.PUNCT and self.peek().value == "(":
-            metadata, asset_refs = self._parse_metadata_block("/")
-        prims: list[_UsdPrimAst] = []
-        while self.peek().kind != _TokKind.EOF:
-            if self.match_punct(";"):
-                continue
-            prims.append(self._parse_prim("", 1))
-        return _UsdStageAst(
-            metadata=metadata,
-            root_prims=prims,
-            asset_refs=asset_refs,
-            max_depth=self.max_depth,
-            prim_count=self.prim_count,
-            attribute_count=self.attribute_count,
-        )
-
-    def _parse_metadata_block(
-        self, owner_path: str, /
-    ) -> tuple[dict[str, Any], list[_UsdAssetRef]]:
-        self.expect_punct("(")
-        meta: dict[str, Any] = {}
-        refs: list[_UsdAssetRef] = []
-        while not self.match_punct(")"):
-            if self.match_punct(";") or self.match_punct(","):
-                continue
-            if self.peek().kind == _TokKind.EOF:
-                _fail(AdapterStatus.MALFORMED_SOURCE, "Unterminated metadata block '('.")
-            self._parse_metadata_entry(owner_path, meta, refs)
-        return meta, refs
-
-    def _parse_metadata_entry(
-        self, owner_path: str, meta: dict[str, Any], refs: list[_UsdAssetRef], /
-    ) -> None:
-        tok = self.advance()
-        if tok.kind == _TokKind.STRING:
-            meta["doc"] = tok.value
-            return
-        if tok.kind != _TokKind.IDENT:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Expected metadata key at line {tok.line}, got {tok.value!r}.",
-            )
-        key = tok.value
-        if key in _LIST_OP_PREFIXES:
-            nxt = self.advance()
-            if nxt.kind != _TokKind.IDENT:
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"Expected metadata key after {key!r} at line {nxt.line}.",
-                )
-            key = nxt.value
-        if self.match_punct("="):
-            val = self._parse_value(depth=1)
-        elif self.peek().kind == _TokKind.PUNCT and self.peek().value == "{":
-            val = self._parse_dict(depth=1)
-        else:
-            val = True
-        self._merge_metadata_value(owner_path, key, val, meta, refs)
-
-    def _merge_metadata_value(
-        self,
-        owner_path: str,
-        key: str,
-        val: Any,
-        meta: dict[str, Any],
-        refs: list[_UsdAssetRef],
-        /,
-    ) -> None:
-        if key == "apiSchemas":
-            existing = list(meta.get("apiSchemas", []))
-            if isinstance(val, list):
-                existing.extend(str(item) for item in val)
-            elif isinstance(val, str):
-                existing.append(val)
-            meta["apiSchemas"] = existing
-        else:
-            meta[key] = val
-        if key in ("subLayers", "references", "payload"):
-            ref_kind: Literal["subLayers", "references", "payload"] = (
-                "subLayers"
-                if key == "subLayers"
-                else "references"
-                if key == "references"
-                else "payload"
-            )
-            _collect_asset_refs(val, ref_kind, owner_path, refs)
-
-    def _parse_prim(self, parent_path: str, depth: int, /) -> _UsdPrimAst:
-        self.count_prim(depth)
-        spec_tok = self.advance()
-        if spec_tok.kind != _TokKind.IDENT or spec_tok.value not in _PRIM_SPECIFIERS:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Expected prim specifier (def/over/class) at line {spec_tok.line}, "
-                f"got {spec_tok.value!r}.",
-            )
-        type_name = ""
-        if self.peek().kind == _TokKind.IDENT:
-            type_name = self.advance().value
-        name_tok = self.advance()
-        if name_tok.kind != _TokKind.STRING or not name_tok.value:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Expected prim name string at line {name_tok.line}.",
-            )
-        prim_name = name_tok.value
-        prim_path = f"{parent_path}/{prim_name}"
-        meta: dict[str, Any] = {}
-        refs: list[_UsdAssetRef] = []
-        if self.peek().kind == _TokKind.PUNCT and self.peek().value == "(":
-            meta, refs = self._parse_metadata_block(prim_path)
-        api_schemas = list(meta.get("apiSchemas", []))
-        prim = _UsdPrimAst(
-            specifier=spec_tok.value,
-            type_name=type_name,
-            name=prim_name,
-            path=prim_path,
-            api_schemas=api_schemas,
-            metadata=meta,
-            attributes={},
-            relationships={},
-            children=[],
-            asset_refs=refs,
-        )
-        self.expect_punct("{")
-        self._parse_prim_body(prim, depth)
-        return prim
-
-    def _parse_prim_body(self, prim: _UsdPrimAst, depth: int, /) -> None:
-        while not self.match_punct("}"):
-            tok = self.peek()
-            if tok.kind == _TokKind.EOF:
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"Unterminated prim block {prim.path!r}.",
-                )
-            if self.match_punct(";"):
-                continue
-            if tok.kind == _TokKind.IDENT and tok.value in _PRIM_SPECIFIERS:
-                prim.children.append(self._parse_prim(prim.path, depth + 1))
-            elif tok.kind == _TokKind.IDENT and tok.value == "variantSet":
-                self._skip_variant_set(prim.path)
-            elif tok.kind == _TokKind.IDENT and tok.value == "reorder":
-                self._skip_reorder()
-            else:
-                self._parse_property(prim)
-
-    def _skip_variant_set(self, prim_path: str, /) -> None:
-        self.advance()  # variantSet
-        vname = self.advance()
-        self.expect_punct("=")
-        self._skip_balanced_braces()
-        self.losses.append(
-            _import_loss(
-                f"{prim_path}/variantSet/{vname.value}",
-                "USD variantSet declarations are not evaluated by the static physics importer.",
-                changes_interpretation=True,
-            )
-        )
-
-    def _skip_reorder(self, /) -> None:
-        self.advance()  # reorder
-        self.advance()  # nameChildren / properties
-        if self.match_punct("="):
-            self._parse_value(depth=1)
-
-    def _skip_balanced_braces(self, /) -> None:
-        self.expect_punct("{")
-        nest = 1
-        while nest > 0:
-            tok = self.advance()
-            if tok.kind == _TokKind.EOF:
-                _fail(AdapterStatus.MALFORMED_SOURCE, "Unterminated '{' block in USDA.")
-            if tok.kind == _TokKind.PUNCT and tok.value == "{":
-                nest += 1
-            elif tok.kind == _TokKind.PUNCT and tok.value == "}":
-                nest -= 1
-
-    def _parse_property(self, prim: _UsdPrimAst, /) -> None:
-        self.count_attribute()
-        while (
-            self.peek().kind == _TokKind.IDENT
-            and self.peek().value in _PROPERTY_QUALIFIERS
-        ):
-            self.advance()
-        head = self.advance()
-        if head.kind != _TokKind.IDENT:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Expected property type or 'rel' at line {head.line}, got {head.value!r}.",
-            )
-        if head.value == "rel":
-            self._parse_relationship(prim)
-            return
-        self._parse_attribute(prim, head.value)
-
-    def _parse_relationship(self, prim: _UsdPrimAst, /) -> None:
-        name_tok = self.advance()
-        if name_tok.kind != _TokKind.IDENT:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Expected relationship name at line {name_tok.line}.",
-            )
-        targets: list[str] = []
-        if self.match_punct("="):
-            val = self._parse_value(depth=1)
-            targets = _extract_path_targets(val)
-        if self.peek().kind == _TokKind.PUNCT and self.peek().value == "(":
-            _, extra_refs = self._parse_metadata_block(f"{prim.path}.{name_tok.value}")
-            prim.asset_refs.extend(extra_refs)
-        prim.relationships[name_tok.value] = targets
-
-    def _parse_attribute(self, prim: _UsdPrimAst, type_name: str, /) -> None:
-        if self.match_punct("["):
-            self.expect_punct("]")
-            type_name = f"{type_name}[]"
-        name_tok = self.advance()
-        if name_tok.kind != _TokKind.IDENT:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Expected attribute name at line {name_tok.line}, got {name_tok.value!r}.",
-            )
-        attr_name = name_tok.value
-        is_time_samples = False
-        if self.match_punct("."):
-            suffix_tok = self.advance()
-            if suffix_tok.value == "timeSamples":
-                is_time_samples = True
-            else:
-                attr_name = f"{attr_name}.{suffix_tok.value}"
-        val: Any = None
-        if self.match_punct("="):
-            if is_time_samples:
-                val = self._parse_time_samples(prim.path, attr_name)
-            else:
-                val = self._parse_value(depth=1)
-        if self.peek().kind == _TokKind.PUNCT and self.peek().value == "(":
-            _, extra_refs = self._parse_metadata_block(f"{prim.path}.{attr_name}")
-            prim.asset_refs.extend(extra_refs)
-        prim.attributes[attr_name] = (type_name, val)
-
-    def _parse_time_samples(self, prim_path: str, attr_name: str, /) -> Any:
-        self.expect_punct("{")
-        samples: list[tuple[float, Any]] = []
-        while not self.match_punct("}"):
-            if self.match_punct(","):
-                continue
-            if self.peek().kind == _TokKind.EOF:
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"Unterminated timeSamples block on {prim_path}.{attr_name}.",
-                )
-            time_val = self._parse_value(depth=1)
-            if isinstance(time_val, bool) or not isinstance(time_val, (int, float)):
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"Invalid non-numeric timeSamples key {time_val!r} on "
-                    f"{prim_path}.{attr_name}.",
-                )
-            t_float = float(time_val)
-            if not math.isfinite(t_float):
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"Non-finite timeSamples key {time_val!r} on {prim_path}.{attr_name}.",
-                )
-            self.expect_punct(":")
-            sample_val = self._parse_value(depth=1)
-            samples.append((t_float, sample_val))
-        if len(samples) > 1:
-            self.losses.append(
-                _import_loss(
-                    f"{prim_path}.{attr_name}.timeSamples",
-                    "Time-varying USD attribute samples were collapsed to the first time sample.",
-                    changes_interpretation=True,
-                    category="transformed",
-                    affected_capability_ids=(_CAP_ID_TIME_SAMPLES,),
-                )
-            )
-        return samples[0][1] if samples else None
-
-    def _parse_value(self, *, depth: int) -> Any:
-        if depth > self.limits.max_depth:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"USD value nesting exceeds configured depth limit {self.limits.max_depth}.",
-            )
-        tok = self.peek()
-        if tok.kind == _TokKind.NUMBER:
-            return _parse_number_literal(self.advance().value)
-        if tok.kind == _TokKind.STRING:
-            return self.advance().value
-        if tok.kind == _TokKind.ASSET:
-            return _AssetLiteral(self.advance().value)
-        if tok.kind == _TokKind.PATH:
-            return _PathLiteral(self.advance().value)
-        if tok.kind == _TokKind.IDENT:
-            return self._parse_ident_value()
-        if tok.kind == _TokKind.PUNCT:
-            return self._parse_punct_value(depth=depth)
-        _fail(
-            AdapterStatus.MALFORMED_SOURCE,
-            f"Unexpected token {tok.value!r} while parsing value at line {tok.line}.",
-        )
-
-    def _parse_ident_value(self, /) -> Any:
-        val = self.advance().value
-        if val == "true":
-            return True
-        if val == "false":
-            return False
-        if val == "None":
-            return None
-        if val == "inf":
-            return math.inf
-        if val == "nan":
-            return math.nan
-        return val
-
-    def _parse_punct_value(self, *, depth: int) -> Any:
-        tok = self.peek()
-        if tok.value == "(":
-            return self._parse_tuple(depth=depth)
-        if tok.value == "[":
-            return self._parse_list(depth=depth)
-        if tok.value == "{":
-            return self._parse_dict(depth=depth)
-        if tok.value in "+-":
-            sign = -1.0 if self.advance().value == "-" else 1.0
-            nxt = self.advance()
-            if nxt.kind == _TokKind.IDENT and nxt.value == "inf":
-                return sign * math.inf
-            if nxt.kind == _TokKind.NUMBER:
-                return sign * float(nxt.value)
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Unexpected token {nxt.value!r} after unary sign at line {nxt.line}.",
-            )
-        _fail(
-            AdapterStatus.MALFORMED_SOURCE,
-            f"Unexpected punctuation {tok.value!r} in value at line {tok.line}.",
-        )
-
-    def _parse_tuple(self, *, depth: int) -> tuple[Any, ...]:
-        self.expect_punct("(")
-        items: list[Any] = []
-        while not self.match_punct(")"):
-            if self.peek().kind == _TokKind.EOF:
-                _fail(AdapterStatus.MALFORMED_SOURCE, "Unterminated tuple '('.")
-            items.append(self._parse_value(depth=depth + 1))
-            self.match_punct(",")
-        return tuple(items)
-
-    def _parse_list(self, *, depth: int) -> list[Any]:
-        self.expect_punct("[")
-        items: list[Any] = []
-        while not self.match_punct("]"):
-            if self.peek().kind == _TokKind.EOF:
-                _fail(AdapterStatus.MALFORMED_SOURCE, "Unterminated array '['.")
-            items.append(self._parse_value(depth=depth + 1))
-            self.match_punct(",")
-        return items
-
-    def _parse_dict(self, *, depth: int) -> dict[str, Any]:
-        self.expect_punct("{")
-        out: dict[str, Any] = {}
-        while not self.match_punct("}"):
-            if self.match_punct(",") or self.match_punct(";"):
-                continue
-            if self.peek().kind == _TokKind.EOF:
-                _fail(AdapterStatus.MALFORMED_SOURCE, "Unterminated dictionary '{'.")
-            first = self.advance()
-            if first.kind == _TokKind.IDENT and self.match_punct("["):
-                # Array-typed dict entry: `<type>[] <key> = <val>`
-                self.expect_punct("]")
-                key_tok = self.advance()
-                if key_tok.kind not in (_TokKind.IDENT, _TokKind.STRING):
-                    _fail(
-                        AdapterStatus.MALFORMED_SOURCE,
-                        f"Expected dictionary key after '{first.value}[]' at line {key_tok.line}.",
-                    )
-                key = key_tok.value
-            elif first.kind == _TokKind.IDENT and self.peek().kind in (
-                _TokKind.IDENT,
-                _TokKind.STRING,
-            ):
-                # Scalar-typed dict entry: `<type> <key> = <val>`
-                key = self.advance().value
-            elif first.kind in (_TokKind.IDENT, _TokKind.STRING):
-                key = first.value
-            else:
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"Expected dictionary key at line {first.line}, got {first.value!r}.",
-                )
-            if self.match_punct("=") or self.match_punct(":"):
-                out[key] = self._parse_value(depth=depth + 1)
-            elif self.peek().kind == _TokKind.PUNCT and self.peek().value == "{":
-                out[key] = self._parse_dict(depth=depth + 1)
-            else:
-                out[key] = None
-        return out
-
-
-@dataclass(frozen=True, slots=True)
-class _AssetLiteral:
-    path: str
-
-
-@dataclass(frozen=True, slots=True)
-class _PathLiteral:
-    path: str
-
-
-def _parse_number_literal(text: str, /) -> int | float:
-    if "." not in text and "e" not in text and "E" not in text:
-        return int(text)
-    return float(text)
-
-
-def _extract_path_targets(val: Any, /) -> list[str]:
-    if isinstance(val, _PathLiteral):
-        return [val.path]
-    if isinstance(val, list):
-        return [item.path for item in val if isinstance(item, _PathLiteral)]
-    if isinstance(val, str) and val.startswith("/"):
-        return [val]
-    return []
-
-
-def _collect_asset_refs(
-    val: Any,
-    kind: Literal["subLayers", "references", "payload"],
-    owner_path: str,
-    out: list[_UsdAssetRef],
-    /,
-) -> None:
-    if isinstance(val, _AssetLiteral):
-        out.append(_UsdAssetRef(kind, val.path, owner_path))
-    elif isinstance(val, (list, tuple)):
-        for item in val:
-            _collect_asset_refs(item, kind, owner_path, out)
 
 
 # ---------------------------------------------------------------------------
@@ -3486,181 +2656,10 @@ def _validate_external_asset_path(
     return base / Path(*posix.parts)
 
 
-def _all_stage_asset_refs(stage: _UsdStageAst, /) -> list[_UsdAssetRef]:
-    refs = list(stage.asset_refs)
-    stack = list(stage.root_prims)
-    while stack:
-        prim = stack.pop()
-        refs.extend(prim.asset_refs)
-        stack.extend(prim.children)
-    return refs
-
-
-def _rebase_path_str(target: str, old_prefix: str, new_prefix: str, /) -> str:
-    if not old_prefix or old_prefix == new_prefix:
-        return target
-    if target == old_prefix:
-        return new_prefix
-    if target.startswith(f"{old_prefix}/"):
-        return f"{new_prefix}{target[len(old_prefix) :]}"
-    return target
-
-
-def _clone_prim_ast(
-    prim: _UsdPrimAst,
-    /,
-    *,
-    old_prefix: str = "",
-    new_prefix: str = "",
-) -> _UsdPrimAst:
-    rebased_path = _rebase_path_str(prim.path, old_prefix, new_prefix)
-    rebased_rels = {
-        k: [_rebase_path_str(t, old_prefix, new_prefix) for t in targets]
-        for k, targets in prim.relationships.items()
-    }
-    cloned_children = [
-        _clone_prim_ast(child, old_prefix=old_prefix, new_prefix=new_prefix)
-        for child in prim.children
-    ]
-    return _UsdPrimAst(
-        specifier=prim.specifier,
-        type_name=prim.type_name,
-        name=prim.name,
-        path=rebased_path,
-        api_schemas=list(prim.api_schemas),
-        metadata=dict(prim.metadata),
-        attributes=dict(prim.attributes),
-        relationships=rebased_rels,
-        children=cloned_children,
-        asset_refs=[],
-    )
-
-
-def _merge_prim_into(existing: _UsdPrimAst, src: _UsdPrimAst, /) -> None:
-    if not existing.type_name and src.type_name:
-        existing.type_name = src.type_name
-    for schema in src.api_schemas:
-        if schema not in existing.api_schemas:
-            existing.api_schemas.append(schema)
-    for k, v in src.attributes.items():
-        existing.attributes.setdefault(k, v)
-    for k, v in src.relationships.items():
-        existing.relationships.setdefault(k, v)
-    _merge_prim_lists(existing.children, src.children)
-
-
-def _merge_prim_lists(
-    target: list[_UsdPrimAst], incoming: Sequence[_UsdPrimAst], /
-) -> None:
-    by_name = {prim.name: prim for prim in target}
-    for src in incoming:
-        existing = by_name.get(src.name)
-        if existing is None:
-            target.append(src)
-            by_name[src.name] = src
-        else:
-            _merge_prim_into(existing, src)
-
-
-def _find_prim_by_path(
-    prims: Sequence[_UsdPrimAst], target_path: str, /
-) -> _UsdPrimAst | None:
-    parts = [part for part in PurePosixPath(target_path).parts if part != "/"]
-    if not parts:
-        return None
-    current_list: Sequence[_UsdPrimAst] = prims
-    found: _UsdPrimAst | None = None
-    for part in parts:
-        found = next((p for p in current_list if p.name == part), None)
-        if found is None:
-            return None
-        current_list = found.children
-    return found
-
-
-def _ensure_prim_ast(roots: list[_UsdPrimAst], target_path: str, /) -> _UsdPrimAst:
-    parts = [part for part in PurePosixPath(target_path).parts if part != "/"]
-    if not parts:
-        _fail(
-            AdapterStatus.MALFORMED_SOURCE,
-            f"Invalid USD prim target path {target_path!r}.",
-        )
-    current_list = roots
-    cur_path = ""
-    node: _UsdPrimAst | None = None
-    for part in parts:
-        cur_path = f"{cur_path}/{part}"
-        node = next((p for p in current_list if p.name == part), None)
-        if node is None:
-            node = _UsdPrimAst(
-                specifier="over",
-                type_name="",
-                name=part,
-                path=cur_path,
-                api_schemas=[],
-                metadata={},
-                attributes={},
-                relationships={},
-                children=[],
-                asset_refs=[],
-            )
-            current_list.append(node)
-        current_list = node.children
-    if node is None:
-        _fail(
-            AdapterStatus.MALFORMED_SOURCE,
-            f"Invalid USD prim target path {target_path!r}.",
-        )
-    return node
-
-
-def _select_referenced_root_prim(sub_stage: _UsdStageAst, /) -> _UsdPrimAst | None:
-    default_name = sub_stage.metadata.get("defaultPrim")
-    if isinstance(default_name, str) and default_name:
-        for prim in sub_stage.root_prims:
-            if prim.name == default_name:
-                return prim
-    if len(sub_stage.root_prims) == 1:
-        return sub_stage.root_prims[0]
-    return None
-
-
 def _compose_external_stage(
     stage: _UsdStageAst, sub_stage: _UsdStageAst, ref: _UsdAssetRef, /
 ) -> None:
-    if ref.kind == "subLayers" or ref.prim_path == "/" or "." in ref.prim_path:
-        cloned_roots = [_clone_prim_ast(prim) for prim in sub_stage.root_prims]
-        _merge_prim_lists(stage.root_prims, cloned_roots)
-        return
-    host_prim = _find_prim_by_path(stage.root_prims, ref.prim_path)
-    if host_prim is None:
-        host_prim = _ensure_prim_ast(stage.root_prims, ref.prim_path)
-    selected = _select_referenced_root_prim(sub_stage)
-    if selected is not None:
-        cloned = _clone_prim_ast(
-            selected, old_prefix=selected.path, new_prefix=host_prim.path
-        )
-        _merge_prim_into(host_prim, cloned)
-        return
-    rebased_children = [
-        _clone_prim_ast(
-            prim, old_prefix=prim.path, new_prefix=f"{host_prim.path}/{prim.name}"
-        )
-        for prim in sub_stage.root_prims
-    ]
-    _merge_prim_lists(host_prim.children, rebased_children)
-
-
-def _compute_max_prim_depth(prims: Sequence[_UsdPrimAst], /) -> int:
-    max_depth = 0
-    stack: list[tuple[_UsdPrimAst, int]] = [(prim, 1) for prim in prims]
-    while stack:
-        prim, depth = stack.pop()
-        if depth > max_depth:
-            max_depth = depth
-        for child in prim.children:
-            stack.append((child, depth + 1))
-    return max_depth
+    _compose_external_stage_common(stage, sub_stage, ref, fail=_fail)
 
 
 def _load_external_layer(
@@ -3804,212 +2803,18 @@ def _resolve_external_layers(
 
 
 # ---------------------------------------------------------------------------
-# Tier 2: Optional binary .usdc/.usd reading & writing via pxr.
+# Tier 2: Optional binary .usdc/.usd reading & writing via shared _usd_common.
 # ---------------------------------------------------------------------------
 
 
-@runtime_checkable
-class _PxrQuaternion(Protocol):
-    def GetReal(self) -> float: ...
-    def GetImaginary(self) -> Sequence[float]: ...
-
-
 def _require_pxr_modules(capability: str, /) -> tuple[Any, Any]:
-    avail = usd_pxr_availability()
-    if not avail.available:
-        raise UsdPhysicsAdapterError(
-            AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE,
-            f"Binary OpenUSD (.usdc/.usd) support requires optional 'usd-core' (pxr.Usd): {avail.reason}",
-        )
-    try:
-        usd_mod = import_backend_module(avail, capability, "pxr.Usd")
-        sdf_mod = import_backend_module(avail, capability, "pxr.Sdf")
-    except BackendUnavailableError as error:
-        raise UsdPhysicsAdapterError(
-            AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE, str(error)
-        ) from error
-    return usd_mod, sdf_mod
-
-
-def _iter_pxr_prim_specs(container: Any, /) -> Iterable[Any]:
-    if isinstance(container, Mapping):
-        return container.values()
-    if isinstance(container, Iterable):
-        return container
-    return ()
-
-
-def _collect_pxr_list_op_refs(
-    list_op: Any,
-    kind: Literal["references", "payload"],
-    prim_path: str,
-    out: list[_UsdAssetRef],
-    /,
-) -> None:
-    if list_op is None:
-        return
-    for bucket in (
-        list_op.explicitItems,
-        list_op.prependedItems,
-        list_op.appendedItems,
-        list_op.addedItems,
-    ):
-        for item in bucket:
-            asset_path = str(item.assetPath)
-            if asset_path:
-                out.append(_UsdAssetRef(kind, asset_path, prim_path))
-
-
-def _strip_pxr_list_op_externals(list_op: Any, /) -> None:
-    if list_op is None:
-        return
-    explicit = list(list_op.explicitItems)
-    prepended = list(list_op.prependedItems)
-    appended = list(list_op.appendedItems)
-    added = list(list_op.addedItems)
-    has_ext = any(
-        str(item.assetPath)
-        for bucket in (explicit, prepended, appended, added)
-        for item in bucket
-    )
-    if not has_ext:
-        return
-    list_op.ClearEdits()
-    kept_explicit = [item for item in explicit if not str(item.assetPath)]
-    kept_prepended = [item for item in prepended if not str(item.assetPath)]
-    kept_appended = [item for item in appended if not str(item.assetPath)]
-    kept_added = [item for item in added if not str(item.assetPath)]
-    if kept_explicit:
-        list_op.explicitItems = kept_explicit
-    if kept_prepended:
-        list_op.prependedItems = kept_prepended
-    if kept_appended:
-        list_op.appendedItems = kept_appended
-    if kept_added:
-        list_op.addedItems = kept_added
+    return _require_pxr_modules_common(capability, fail=_fail)
 
 
 def _scan_pxr_external_arcs(
     layer: Any, limits: ResourceLimits | None = None, /
 ) -> list[_UsdAssetRef]:
-    """Scan a ``pxr.Sdf.Layer`` for all external subLayers, references, and payloads."""
-    refs: list[_UsdAssetRef] = [
-        _UsdAssetRef("subLayers", str(path), "/")
-        for path in layer.subLayerPaths
-        if str(path)
-    ]
-    stack: list[tuple[Any, int]] = [
-        (spec, 1) for spec in _iter_pxr_prim_specs(layer.rootPrims)
-    ]
-    visited_specs = 0
-    while stack:
-        spec, depth = stack.pop()
-        visited_specs += 1
-        if limits is not None:
-            if depth > limits.max_depth:
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"USD prim depth exceeds limit {limits.max_depth}.",
-                )
-            if visited_specs > limits.max_nodes:
-                _fail(
-                    AdapterStatus.MALFORMED_SOURCE,
-                    f"USD prim count exceeds limit {limits.max_nodes}.",
-                )
-        prim_path = str(spec.path)
-        _collect_pxr_list_op_refs(spec.referenceList, "references", prim_path, refs)
-        _collect_pxr_list_op_refs(spec.payloadList, "payload", prim_path, refs)
-        for child in _iter_pxr_prim_specs(spec.nameChildren):
-            stack.append((child, depth + 1))
-    return refs
-
-
-def _strip_pxr_external_arcs(layer: Any, /) -> None:
-    """Remove all external subLayer, reference, and payload arcs from an in-memory layer."""
-    if layer.subLayerPaths:
-        layer.subLayerPaths.clear()
-    stack: list[Any] = list(_iter_pxr_prim_specs(layer.rootPrims))
-    while stack:
-        spec = stack.pop()
-        _strip_pxr_list_op_externals(spec.referenceList)
-        _strip_pxr_list_op_externals(spec.payloadList)
-        stack.extend(_iter_pxr_prim_specs(spec.nameChildren))
-
-
-def _pxr_convert_value(value: Any, sdf_mod: Any, /) -> Any:
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, _PxrQuaternion):
-        imag = value.GetImaginary()
-        return (float(value.GetReal()), float(imag[0]), float(imag[1]), float(imag[2]))
-    if isinstance(value, sdf_mod.AssetPath):
-        return _AssetLiteral(str(value.path))
-    if isinstance(value, Sequence):
-        return [_pxr_convert_value(item, sdf_mod) for item in value]
-    if isinstance(value, Iterable):
-        return tuple(_pxr_convert_value(item, sdf_mod) for item in value)
-    return str(value)
-
-
-def _extract_pxr_prim(
-    prim: Any,
-    depth: int,
-    limits: ResourceLimits,
-    counters: list[int],
-    usd_mod: Any,
-    sdf_mod: Any,
-    prim_refs_by_path: dict[str, list[_UsdAssetRef]],
-    /,
-) -> _UsdPrimAst:
-    counters[0] = max(counters[0], depth)
-    counters[1] += 1
-    if depth > limits.max_depth:
-        _fail(
-            AdapterStatus.MALFORMED_SOURCE,
-            f"USD prim depth exceeds limit {limits.max_depth}.",
-        )
-    if counters[1] > limits.max_nodes:
-        _fail(
-            AdapterStatus.MALFORMED_SOURCE,
-            f"USD prim count exceeds limit {limits.max_nodes}.",
-        )
-    prim_path = str(prim.GetPath())
-    api_schemas = [str(s) for s in prim.GetAppliedSchemas()]
-    attrs: dict[str, tuple[str, Any]] = {}
-    rels: dict[str, list[str]] = {}
-    for prop in prim.GetProperties():
-        counters[2] += 1
-        if counters[2] > limits.max_attributes:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"USD attribute count exceeds limit {limits.max_attributes}.",
-            )
-        pname = str(prop.GetName())
-        if isinstance(prop, usd_mod.Relationship):
-            rels[pname] = [str(t) for t in prop.GetTargets()]
-        elif isinstance(prop, usd_mod.Attribute) and prop.HasAuthoredValueOpinion():
-            attrs[pname] = (
-                str(prop.GetTypeName()),
-                _pxr_convert_value(prop.Get(), sdf_mod),
-            )
-    children = [
-        _extract_pxr_prim(
-            child, depth + 1, limits, counters, usd_mod, sdf_mod, prim_refs_by_path
-        )
-        for child in prim.GetChildren()
-    ]
-    return _UsdPrimAst(
-        specifier="def",
-        type_name=str(prim.GetTypeName()),
-        name=str(prim.GetName()),
-        path=prim_path,
-        api_schemas=api_schemas,
-        metadata={},
-        attributes=attrs,
-        relationships=rels,
-        children=children,
-        asset_refs=prim_refs_by_path.pop(prim_path, []),
-    )
+    return _scan_pxr_external_arcs_common(layer, limits, fail=_fail)
 
 
 def _parse_pxr_binary_bytes(
@@ -4021,78 +2826,22 @@ def _parse_pxr_binary_bytes(
     source_dir: Path | None = None,
     /,
 ) -> _UsdStageAst:
-    usd_mod, sdf_mod = _require_pxr_modules("usd-binary-read")
-    suffix = ".usdc" if format_kind == "usdc" else ".usd"
-    with tempfile.TemporaryDirectory(prefix="phydrax-usd-") as tmpdir:
-        staged = Path(tmpdir) / f"stage{suffix}"
-        staged.write_bytes(data)
-        layer = sdf_mod.Layer.FindOrOpen(str(staged))
-        if layer is None:
-            _fail(AdapterStatus.MALFORMED_SOURCE, "pxr failed to open binary USD layer.")
-        all_refs = _scan_pxr_external_arcs(layer, limits)
-        for ref in all_refs:
-            _validate_external_asset_path(ref, policy, trusted_root, source_dir)
-        # Strip external arcs in memory before Stage.Open so pxr never performs
-        # direct filesystem I/O bypassing read_bounded_resource (O_NOFOLLOW).
-        _strip_pxr_external_arcs(layer)
-        stage_refs: list[_UsdAssetRef] = []
-        prim_refs_by_path: dict[str, list[_UsdAssetRef]] = {}
-        for ref in all_refs:
-            if ref.kind == "subLayers" or ref.prim_path == "/":
-                stage_refs.append(ref)
-            else:
-                prim_refs_by_path.setdefault(ref.prim_path, []).append(ref)
-        stage = usd_mod.Stage.Open(layer, usd_mod.Stage.LoadNone)
-        try:
-            meta: dict[str, Any] = {}
-            if stage.HasDefaultPrim():
-                meta["defaultPrim"] = str(stage.GetDefaultPrim().GetName())
-            if layer.HasMetadata("metersPerUnit"):
-                meta["metersPerUnit"] = float(layer.GetMetadata("metersPerUnit"))
-            if layer.HasMetadata("upAxis"):
-                meta["upAxis"] = str(layer.GetMetadata("upAxis"))
-            counters = [0, 0, 0]
-            roots = [
-                _extract_pxr_prim(
-                    child, 1, limits, counters, usd_mod, sdf_mod, prim_refs_by_path
-                )
-                for child in stage.GetPseudoRoot().GetChildren()
-            ]
-        finally:
-            del stage
-            del layer
-    # Preserve any external refs attached to pure `over` prim specs not returned by GetChildren().
-    for leftover in prim_refs_by_path.values():
-        stage_refs.extend(leftover)
-    return _UsdStageAst(
-        metadata=meta,
-        root_prims=roots,
-        asset_refs=stage_refs,
-        max_depth=counters[0],
-        prim_count=counters[1],
-        attribute_count=counters[2],
+    return _parse_pxr_binary_stage(
+        data,
+        format_kind,
+        limits,
+        lambda ref: _validate_external_asset_path(ref, policy, trusted_root, source_dir),
+        _require_pxr_modules,
+        fail=_fail,
     )
 
 
 def _export_pxr_binary_bytes(
     usda_text: str, format_kind: UsdPhysicsFormatKind, /
 ) -> bytes:
-    _, sdf_mod = _require_pxr_modules("usd-binary-write")
-    suffix = ".usdc" if format_kind == "usdc" else ".usd"
-    with tempfile.TemporaryDirectory(prefix="phydrax-usd-out-") as tmpdir:
-        src = Path(tmpdir) / "canonical.usda"
-        dst = Path(tmpdir) / f"output{suffix}"
-        src.write_text(usda_text, encoding="utf-8")
-        layer = sdf_mod.Layer.FindOrOpen(str(src))
-        if layer is None:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE, "pxr failed to open canonical USDA stage."
-            )
-        try:
-            layer.Export(str(dst), args={"format": "usdc"})
-            return dst.read_bytes()
-        finally:
-            del layer
+    return _export_pxr_binary_stage(
+        usda_text, format_kind, _require_pxr_modules, fail=_fail
+    )
 
 
 def _parse_stage_bytes(
@@ -4105,6 +2854,29 @@ def _parse_stage_bytes(
     source_dir: Path | None = None,
     /,
 ) -> _UsdStageAst:
+    def _record_parser_loss(
+        path: str,
+        rationale: str,
+        category: _AdapterLossCategory,
+        changes_interpretation: bool,
+        reason_tag: str,
+        /,
+    ) -> None:
+        cap_ids = (
+            (_CAP_ID_TIME_SAMPLES,)
+            if reason_tag == "time-samples"
+            else (_CAP_ID_EXTENSION,)
+        )
+        losses.append(
+            _import_loss(
+                path,
+                rationale,
+                changes_interpretation=changes_interpretation,
+                category=category,
+                affected_capability_ids=cap_ids,
+            )
+        )
+
     match format_kind:
         case "usda":
             try:
@@ -4114,9 +2886,7 @@ def _parse_stage_bytes(
                     AdapterStatus.MALFORMED_SOURCE,
                     "USDA source must be valid UTF-8.",
                 ) from error
-            tokens = _tokenize_usda(text)
-            parser = _UsdaParser(tokens=tokens, limits=limits, losses=losses)
-            return parser.parse_stage()
+            return _parse_usda_text(text, limits, on_loss=_record_parser_loss, fail=_fail)
         case "usdc" | "usd":
             return _parse_pxr_binary_bytes(
                 data, format_kind, limits, policy, trusted_root, source_dir
@@ -5749,73 +4519,6 @@ _KIND_TO_ATTACHMENT_TYPE: dict[UsdPhysicsAttachmentKind, str] = {
 }
 
 
-def _fmt_float(value: float, /) -> str:
-    if _is_neg_inf(value):
-        return "-inf"
-    if _is_pos_inf(value):
-        return "inf"
-    clean = 0.0 if value == 0.0 else float(value)
-    return repr(clean)
-
-
-def _fmt_tuple(values: Sequence[float], /) -> str:
-    return "(" + ", ".join(_fmt_float(v) for v in values) + ")"
-
-
-def _fmt_int_list(values: Sequence[int], /) -> str:
-    return "[" + ", ".join(str(int(v)) for v in values) + "]"
-
-
-def _fmt_vec_list(rows: Sequence[Sequence[float]], /) -> str:
-    return "[" + ", ".join(_fmt_tuple(row) for row in rows) + "]"
-
-
-def _fmt_tet_list(rows: Sequence[tuple[int, int, int, int]], /) -> str:
-    return "[" + ", ".join(f"({a}, {b}, {c}, {d})" for a, b, c, d in rows) + "]"
-
-
-def _fmt_str_list(values: Sequence[str], /) -> str:
-    return "[" + ", ".join(f'"{v}"' for v in values) + "]"
-
-
-@dataclass(slots=True)
-class _EmitNode:
-    name: str
-    path: str
-    type_name: str
-    api_schemas: list[str]
-    lines: list[str]
-    children: dict[str, _EmitNode]
-
-
-def _ensure_emit_node(
-    roots: dict[str, _EmitNode], prim_path: str, default_type: str = "Xform", /
-) -> _EmitNode:
-    parts = [p for p in PurePosixPath(prim_path).parts if p != "/"]
-    if not parts:
-        raise ValueError(f"Invalid USD prim path {prim_path!r}.")
-    top = parts[0]
-    top_type = default_type if len(parts) == 1 else "Xform"
-    if top not in roots:
-        roots[top] = _EmitNode(top, f"/{top}", top_type, [], [], {})
-    node = roots[top]
-    cur_path = f"/{top}"
-    last_idx = len(parts) - 1
-    for idx in range(1, len(parts)):
-        part = parts[idx]
-        cur_path = f"{cur_path}/{part}"
-        node_type = default_type if idx == last_idx else "Xform"
-        if part not in node.children:
-            node.children[part] = _EmitNode(part, cur_path, node_type, [], [], {})
-        node = node.children[part]
-    return node
-
-
-def _add_schema(node: _EmitNode, schema: str, /) -> None:
-    if schema not in node.api_schemas:
-        node.api_schemas.append(schema)
-
-
 def _emit_xform_lines(
     node: _EmitNode,
     pos: tuple[float, float, float],
@@ -6456,28 +5159,6 @@ def _emit_element_filters_into_tree(
             )
 
 
-def _render_emit_node(node: _EmitNode, indent: int, out: list[str], /) -> None:
-    pad = "    " * indent
-    header = (
-        f'{pad}def {node.type_name} "{node.name}"'
-        if node.type_name
-        else f'{pad}def "{node.name}"'
-    )
-    if node.api_schemas:
-        schemas = sorted(node.api_schemas)
-        out.append(f"{header} (")
-        out.append(f"{pad}    prepend apiSchemas = {_fmt_str_list(schemas)}")
-        out.append(f"{pad})")
-    else:
-        out.append(header)
-    out.append(f"{pad}{{")
-    for line in node.lines:
-        out.append(f"{pad}    {line}")
-    for child_name in sorted(node.children):
-        _render_emit_node(node.children[child_name], indent + 1, out)
-    out.append(f"{pad}}}")
-
-
 def _serialize_document_to_usda(
     doc: UsdPhysicsSceneDocument, policy: UsdPhysicsPolicy, /
 ) -> str:
@@ -6501,18 +5182,12 @@ def _serialize_document_to_usda(
     _emit_colliders_into_tree(roots, doc, inv_scale)
     _emit_joints_mimics_tendons(roots, doc, inv_scale)
     _emit_deformables_and_filters(roots, doc, inv_scale)
-    lines = [
-        "#usda 1.0",
-        "(",
-        f'    defaultPrim = "{doc.default_prim}"',
-        f"    metersPerUnit = {_fmt_float(meters_per_unit)}",
-        f'    upAxis = "{up_axis}"',
-        ")",
-        "",
-    ]
-    for top_name in sorted(roots):
-        _render_emit_node(roots[top_name], 0, lines)
-    return "\n".join(lines) + "\n"
+    return _render_usda_stage(
+        roots,
+        default_prim=doc.default_prim,
+        meters_per_unit=meters_per_unit,
+        up_axis=up_axis,
+    )
 
 
 def _negotiate_and_build_report(

@@ -420,6 +420,14 @@ from ._residual_graph import (
     ResidualBlock,
     ResidualGraphProblem,
 )
+from ._resource_allocation import (
+    AlphaFairAllocationPlan,
+    AlphaFairAllocationResult,
+    solve_alpha_fair_allocation,
+    solve_wmmse_beamforming,
+    WMMSEBeamformingPlan,
+    WMMSEBeamformingResult,
+)
 from ._riemannian import (
     ArmijoLineSearch,
     ParameterGeometry,
@@ -1058,4 +1066,10 @@ __all__ = [
     "DenseQuasiNewtonState",
     "SelfScalingPolicy",
     "SSBroyden",
+    "AlphaFairAllocationPlan",
+    "AlphaFairAllocationResult",
+    "WMMSEBeamformingPlan",
+    "WMMSEBeamformingResult",
+    "solve_alpha_fair_allocation",
+    "solve_wmmse_beamforming",
 ]

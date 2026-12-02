@@ -153,6 +153,69 @@ class HeightFieldCellColDim(Dim, minimum=1):
     """Number of cell columns (``columns - 1``) in a heightfield."""
 
 
+class SceneActorDim(Dim, minimum=1):
+    """Number of rigid actors in a scene query."""
+
+
+@final
+class SceneActorVelocities(StrictModule):
+    """Differentiable per-actor rigid linear and angular velocity state.
+
+    Surface velocity at world hit point ``p_hit`` on actor ``a`` is
+    ``v_hit = linear_velocities[a] + cross(angular_velocities[a], p_hit - reference_points[a])``.
+    """
+
+    __strict_contract__ = True
+
+    linear_velocities: Float[SceneActorDim, Literal[3]]
+    angular_velocities: Float[SceneActorDim, Literal[3]]
+    reference_points: Float[SceneActorDim, Literal[3]]
+
+    def __init__(
+        self,
+        linear_velocities: ConvertibleToArray,
+        angular_velocities: ConvertibleToArray,
+        reference_points: ConvertibleToArray | None = None,
+        /,
+        *,
+        dtype: DTypeLike | None = None,
+    ) -> None:
+        scope = Scope()
+        raw_lin = jnp.asarray(linear_velocities)
+        if dtype is not None:
+            dt = jnp.dtype(dtype)
+        elif jnp.issubdtype(raw_lin.dtype, jnp.floating):
+            dt = raw_lin.dtype
+        else:
+            dt = jnp.dtype(jnp.float64)
+        lin = as_array(
+            raw_lin.astype(dt),
+            Float[SceneActorDim, Literal[3]],
+            "linear_velocities",
+            scope=scope,
+        )
+        ang = as_array(
+            jnp.asarray(angular_velocities, dtype=dt),
+            Float[SceneActorDim, Literal[3]],
+            "angular_velocities",
+            scope=scope,
+        )
+        ref_raw = (
+            jnp.zeros_like(lin)
+            if reference_points is None
+            else jnp.asarray(reference_points, dtype=dt)
+        )
+        ref = as_array(
+            ref_raw,
+            Float[SceneActorDim, Literal[3]],
+            "reference_points",
+            scope=scope,
+        )
+        self.linear_velocities = lin
+        self.angular_velocities = ang
+        self.reference_points = ref
+
+
 _DEFAULT_FILTER_WORDS = (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
 _IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)
 
@@ -505,6 +568,8 @@ class SceneShapeEntry(StrictModule, NonTrainableState):
                 if isinstance(triangle_mesh, TriangleRayQueryPlan)
                 else triangle_mesh
             )
+            if prep_mesh.hit_mode != "closest":
+                raise ValueError("Scene triangle meshes require hit_mode='closest'.")
         payload_id = _validate_scene_shape_payload(
             kind_, convex_core, prep_mesh, heightfield, subgrid_sdf
         )
@@ -2374,6 +2439,7 @@ class SceneRaycastResult(StrictModule):
     distance: Array
     position: Array
     normal: Array
+    hit_velocities: Array
     shape_id: Array
     actor_index: Array
     initial_overlap: Array
@@ -2538,6 +2604,7 @@ class SceneQueryPlan(StrictModule, NonTrainableState):
     max_sweep_iterations: int = eqx.field(static=True)
     max_sphere_trace_steps: int = eqx.field(static=True)
     hit_tolerance: float = eqx.field(static=True)
+    inside_parity_guard: bool = eqx.field(static=True)
     gjk_policy: GJKPolicy
     epa_policy: EPAPolicy
     actor_count: int = eqx.field(static=True)
@@ -2558,6 +2625,7 @@ class SceneQueryPlan(StrictModule, NonTrainableState):
         max_sweep_iterations: int = 64,
         max_sphere_trace_steps: int = 128,
         hit_tolerance: float = 1.0e-7,
+        inside_parity_guard: bool = False,
         gjk_policy: GJKPolicy = GJKPolicy(),
         epa_policy: EPAPolicy = EPAPolicy(),
         dtype: DTypeLike = jnp.float64,
@@ -2567,6 +2635,8 @@ class SceneQueryPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 "SceneQueryPlan requires a nonempty sequence of SceneShapeEntry."
             )
+        if not isinstance(inside_parity_guard, bool):
+            raise TypeError("inside_parity_guard must be a bool.")
         mt = positive_integer(max_touches, "max_touches")
         stack_cap = positive_integer(traversal_stack_capacity, "traversal_stack_capacity")
         leaf_sz = positive_integer(bvh_leaf_size, "bvh_leaf_size")
@@ -2585,28 +2655,30 @@ class SceneQueryPlan(StrictModule, NonTrainableState):
         self.max_sweep_iterations = sweep_it
         self.max_sphere_trace_steps = trace_steps
         self.hit_tolerance = h_tol
+        self.inside_parity_guard = inside_parity_guard
         self.gjk_policy = gjk_policy
         self.epa_policy = epa_policy
         self.actor_count = actor_count
         self.resolved_actor_indices = resolved_actors
         self.resolved_shape_ids = resolved_ids
-        self.plan_id = canonical_fingerprint(
-            {
-                "kind": "scene-query-plan",
-                "entries": [item.entry_id for item in items],
-                "actors": list(resolved_actors),
-                "shape_ids": list(resolved_ids),
-                "initial_poses": array_tree_fingerprint(poses_host),
-                "max_touches": mt,
-                "traversal_stack_capacity": stack_cap,
-                "bvh_leaf_size": leaf_sz,
-                "max_sweep_iterations": sweep_it,
-                "max_sphere_trace_steps": trace_steps,
-                "hit_tolerance": h_tol,
-                "gjk_policy": gjk_policy.policy_id,
-                "epa_policy": epa_policy.policy_id,
-            }
-        )
+        payload: dict[str, object] = {
+            "kind": "scene-query-plan",
+            "entries": [item.entry_id for item in items],
+            "actors": list(resolved_actors),
+            "shape_ids": list(resolved_ids),
+            "initial_poses": array_tree_fingerprint(poses_host),
+            "max_touches": mt,
+            "traversal_stack_capacity": stack_cap,
+            "bvh_leaf_size": leaf_sz,
+            "max_sweep_iterations": sweep_it,
+            "max_sphere_trace_steps": trace_steps,
+            "hit_tolerance": h_tol,
+            "gjk_policy": gjk_policy.policy_id,
+            "epa_policy": epa_policy.policy_id,
+        }
+        if inside_parity_guard:
+            payload["inside_parity_guard"] = True
+        self.plan_id = canonical_fingerprint(payload)
 
     def prepare(self) -> PreparedSceneQuery:
         """Build static, dynamic, and compound actor-local PackedBVH hierarchies."""
@@ -2785,6 +2857,124 @@ def _touch_buffer_finalize(
         touch_ov,
         o_mtd[0],
         status,
+    )
+
+
+def _apply_inside_parity_guard(
+    t_val: Array,
+    t_dist: Array,
+    t_pos: Array,
+    t_norm: Array,
+    t_sid: Array,
+    t_aid: Array,
+    t_iov: Array,
+    t_cnt: Array,
+    touch_ov: Array,
+    fail: Array,
+    actor_count: int,
+    hit_tolerance: float,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
+    """Track per-actor parity on sorted multi-touch hits and deduplicate abutting walls."""
+    dtype = t_dist.dtype
+    mt = t_val.shape[0]
+    one = jnp.asarray(1.0, dtype=dtype)
+    inf = jnp.asarray(jnp.inf, dtype=dtype)
+    tol = jnp.asarray(hit_tolerance, dtype=dtype)
+    parallel_cos = jnp.asarray(1.0 - 1.0e-3, dtype=dtype)
+    zero_i = jnp.int32(0)
+    neg_i = jnp.int32(-1)
+    last_slot = jnp.int32(mt - 1)
+
+    init_state = (
+        jnp.zeros((mt,), dtype=jnp.bool_),
+        jnp.full((mt,), inf, dtype=dtype),
+        jnp.zeros((mt, 3), dtype=dtype),
+        jnp.zeros((mt, 3), dtype=dtype),
+        jnp.full((mt,), neg_i, dtype=jnp.int32),
+        jnp.full((mt,), neg_i, dtype=jnp.int32),
+        jnp.zeros((mt,), dtype=jnp.bool_),
+        jnp.zeros((actor_count,), dtype=jnp.bool_),
+        jnp.asarray(-jnp.inf, dtype=dtype),
+        jnp.zeros((3,), dtype=dtype),
+        neg_i,
+        zero_i,
+    )
+
+    def body(k: Array, state: tuple[Array, ...]) -> tuple[Array, ...]:
+        (
+            ov,
+            od,
+            op,
+            on,
+            osid,
+            oaid,
+            oiov,
+            parity,
+            prev_d,
+            prev_n,
+            prev_a,
+            out_cnt,
+        ) = state
+        valid_k = t_val[k]
+        d_k = t_dist[k]
+        p_k = t_pos[k]
+        n_k = t_norm[k]
+        sid_k = t_sid[k]
+        aid_k = t_aid[k]
+        iov_k = t_iov[k]
+
+        safe_aid = jnp.maximum(aid_k, zero_i)
+        toggle = valid_k & (aid_k >= zero_i)
+        parity = parity.at[safe_aid].set(
+            jnp.where(toggle, ~parity[safe_aid], parity[safe_aid])
+        )
+        band = tol * jnp.maximum(one, jnp.abs(d_k))
+        coincident = valid_k & (out_cnt > zero_i) & (jnp.abs(d_k - prev_d) <= band)
+        same_actor = coincident & (aid_k == prev_a)
+        parallel_wall = coincident & (jnp.abs(jnp.dot(n_k, prev_n)) >= parallel_cos)
+        emit = valid_k & (~(same_actor | parallel_wall))
+
+        slot = jnp.minimum(out_cnt, last_slot)
+        ov = ov.at[slot].set(jnp.where(emit, valid_k, ov[slot]))
+        od = od.at[slot].set(jnp.where(emit, d_k, od[slot]))
+        op = op.at[slot].set(jnp.where(emit, p_k, op[slot]))
+        on = on.at[slot].set(jnp.where(emit, n_k, on[slot]))
+        osid = osid.at[slot].set(jnp.where(emit, sid_k, osid[slot]))
+        oaid = oaid.at[slot].set(jnp.where(emit, aid_k, oaid[slot]))
+        oiov = oiov.at[slot].set(jnp.where(emit, iov_k, oiov[slot]))
+        next_prev_d = jnp.where(emit, d_k, prev_d)
+        next_prev_n = jnp.where(emit, n_k, prev_n)
+        next_prev_a = jnp.where(emit, aid_k, prev_a)
+        next_cnt = out_cnt + emit.astype(jnp.int32)
+        return (
+            ov,
+            od,
+            op,
+            on,
+            osid,
+            oaid,
+            oiov,
+            parity,
+            next_prev_d,
+            next_prev_n,
+            next_prev_a,
+            next_cnt,
+        )
+
+    out = jax.lax.fori_loop(0, mt, body, init_state)
+    ov, od, op, on, osid, oaid, oiov = out[:7]
+    out_cnt = out[11]
+    keep_raw = fail | touch_ov
+    return (
+        jnp.where(keep_raw, t_val, ov),
+        jnp.where(keep_raw, t_dist, od),
+        jnp.where(keep_raw, t_pos, op),
+        jnp.where(keep_raw, t_norm, on),
+        jnp.where(keep_raw, t_sid, osid),
+        jnp.where(keep_raw, t_aid, oaid),
+        jnp.where(keep_raw, t_iov, oiov),
+        jnp.where(keep_raw, t_cnt, out_cnt),
     )
 
 
@@ -4275,7 +4465,10 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
                         if entry.triangle_mesh is None:
                             raise ValueError("Missing triangle_mesh payload.")
                         res = intersect_triangle_rays(
-                            entry.triangle_mesh, o_loc[None, :], d_loc[None, :]
+                            entry.triangle_mesh,
+                            o_loc[None, :],
+                            d_loc[None, :],
+                            max_distances=max_distance[None],
                         )
                         dist = res.intersection.distances[0].astype(dtype)
                         tri_ok = (
@@ -4285,6 +4478,11 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
                             int(
                                 TriangleRayIntersectionStatus.TRAVERSAL_CAPACITY_EXHAUSTED
                             )
+                        )
+                        tri_unresolved = ~(
+                            res.successful[0]
+                            | tri_ov
+                            | (res.status[0] == int(TriangleRayIntersectionStatus.MISS))
                         )
                         pos_w = w_pos + w_rot @ res.intersection.points[0].astype(dtype)
                         n_loc = res.oriented_normals[0].astype(dtype)
@@ -4296,7 +4494,7 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
                             w_rot @ n_loc,
                             false,
                             tri_ov,
-                            false,
+                            tri_unresolved,
                         )
                     case "heightfield":
                         if entry.heightfield is None:
@@ -4466,8 +4664,13 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
         *,
         query_filter: SceneQueryFilter = SceneQueryFilter(),
         mode: SceneQueryMode = "closest-block",
+        actor_velocities: SceneActorVelocities | None = None,
     ) -> SceneRaycastResult:
         """Pure-JAX raycast against all admitted shapes in the scene."""
+        # The scalar kernel keeps both hierarchy levels, touch ordering, parity
+        # filtering, and failure masking in one vmap. Their intermediate
+        # buffers have fixed capacity; exposing them as separate batched phases
+        # would materialize one full candidate bank per ray.
         mode_ = parse(mode, SceneQueryMode, "mode")
         orig = jnp.asarray(origins)
         if not jnp.issubdtype(orig.dtype, jnp.floating):
@@ -4481,6 +4684,25 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
         if max_d.shape != batch:
             raise ValueError(f"max_distances must have shape {batch}; got {max_d.shape}.")
         scene_poses, poses_finite = self._resolve_poses(poses, dtype)
+        if actor_velocities is not None:
+            if actor_velocities.linear_velocities.shape[0] != self.plan.actor_count:
+                raise ValueError(
+                    f"actor_velocities must have {self.plan.actor_count} actors; "
+                    f"got {actor_velocities.linear_velocities.shape[0]}."
+                )
+            lin_vel = actor_velocities.linear_velocities.astype(dtype)
+            ang_vel = actor_velocities.angular_velocities.astype(dtype)
+            ref_pts = actor_velocities.reference_points.astype(dtype)
+            vel_finite = (
+                jnp.all(jnp.isfinite(lin_vel))
+                & jnp.all(jnp.isfinite(ang_vel))
+                & jnp.all(jnp.isfinite(ref_pts))
+            )
+            poses_finite = poses_finite & vel_finite
+        else:
+            lin_vel = None
+            ang_vel = None
+            ref_pts = None
         dyn_bvh = self._active_dynamic_bvh(scene_poses)
         shape_filter_ok = self._shape_filter_mask(query_filter)
 
@@ -4544,7 +4766,71 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
                 distance_cull=True,
             )
             fin = _touch_buffer_finalize(buf, input_ok, stack_ov, nonconv, mode_)
-            return (*fin[:15], stack_ov, fin[16], input_ok, nonconv)
+            (
+                has_hit,
+                dist0,
+                pos0,
+                norm0,
+                sid0,
+                aid0,
+                iov0,
+                t_val,
+                t_dist,
+                t_pos,
+                t_norm,
+                t_sid,
+                t_aid,
+                t_cnt,
+                t_ov,
+                _mtd0,
+                status,
+            ) = fin
+            if self.plan.inside_parity_guard and mode_ == "multi-touch":
+                fail = (~input_ok) | stack_ov | nonconv
+                t_val, t_dist, t_pos, t_norm, t_sid, t_aid, t_iov, t_cnt = (
+                    _apply_inside_parity_guard(
+                        t_val,
+                        t_dist,
+                        t_pos,
+                        t_norm,
+                        t_sid,
+                        t_aid,
+                        buf[6],
+                        t_cnt,
+                        t_ov,
+                        fail,
+                        self.plan.actor_count,
+                        self.plan.hit_tolerance,
+                    )
+                )
+                has_hit = t_val[0]
+                dist0 = t_dist[0]
+                pos0 = t_pos[0]
+                norm0 = t_norm[0]
+                sid0 = t_sid[0]
+                aid0 = t_aid[0]
+                iov0 = t_iov[0]
+            return (
+                has_hit,
+                dist0,
+                pos0,
+                norm0,
+                sid0,
+                aid0,
+                iov0,
+                t_val,
+                t_dist,
+                t_pos,
+                t_norm,
+                t_sid,
+                t_aid,
+                t_cnt,
+                t_ov,
+                stack_ov,
+                status,
+                input_ok,
+                nonconv,
+            )
 
         (
             hit,
@@ -4567,6 +4853,14 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
             input_ok,
             nonconv,
         ) = jax.vmap(eval_one)(flat_o, flat_d, flat_m)
+        if lin_vel is not None and ang_vel is not None and ref_pts is not None:
+            safe_aid = jnp.maximum(aid, jnp.int32(0))
+            v_hit = lin_vel[safe_aid] + jnp.cross(
+                ang_vel[safe_aid], pos - ref_pts[safe_aid]
+            )
+            hit_vel = jnp.where(hit[:, None], v_hit, zero)
+        else:
+            hit_vel = jnp.zeros_like(pos)
         status_b = status.reshape(batch)
         adm = _query_admissibility(
             status_b,
@@ -4584,6 +4878,7 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
             distance=dist.reshape(batch),
             position=pos.reshape((*batch, 3)),
             normal=norm.reshape((*batch, 3)),
+            hit_velocities=hit_vel.reshape((*batch, 3)),
             shape_id=sid.reshape(batch),
             actor_index=aid.reshape(batch),
             initial_overlap=iov.reshape(batch),
@@ -6203,6 +6498,8 @@ __all__ = [
     "HeightFieldGeometrySpec",
     "HeightFieldRowDim",
     "PreparedSceneQuery",
+    "SceneActorDim",
+    "SceneActorVelocities",
     "SceneOverlapResult",
     "ScenePenetrationResult",
     "ScenePointDistanceResult",

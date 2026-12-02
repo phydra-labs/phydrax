@@ -2,34 +2,43 @@ version = 1
 revision = 5
 requires-python = "==3.13.*"
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
 ]
@@ -104,6 +113,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/a1/98/7e457a3b014976887a050561955c0b76e1e7e2d6e27b78ecef2ef80518f2/anyio-4.16.0.tar.gz", hash = "sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb", size = 310971, upload-time = "2026-11-01T11:20:07.282Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl", hash = "sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026", size = 134521, upload-time = "2026-11-01T11:20:05.59Z" },
+]
+
+[[package]]
+name = "apache-tvm-ffi"
+version = "0.1.16"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2f/73/a7b59c9a7a4cc4ff232dbdf1d0faf923196eb0ccaaf8bb03dbcd978b84bb/apache_tvm_ffi-0.1.16.tar.gz", hash = "sha256:2e8926324a69779d1447f1b04d5b0268caefe7353bfa67a9aa56989d45e5aab3", size = 2365511, upload-time = "2026-11-11T11:04:37.176Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c7/44/db0878a2738c1704285c2e7f9d2a91d377581cc33b2d75b87be614c46d34/apache_tvm_ffi-0.1.16-cp313-cp313-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0c4c5ee5f2b96ef084536329da68622242db8e740c9f3ac422ec84a9f542bff5", size = 3292150, upload-time = "2026-11-11T11:03:40.27Z" },
+    { url = "https://files.pythonhosted.org/packages/e0/f3/4f1d763c1ee00c90d42e766c73920dfa9581ec63383ae1f93447b661f4aa/apache_tvm_ffi-0.1.16-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2778aa58d4dfa681cb9bf0f745daf22abf2b3a82ea14526fcc9fda52809f564e", size = 3531620, upload-time = "2026-11-11T11:03:41.857Z" },
 ]
 
 [[package]]
@@ -210,14 +232,17 @@ name = "attrs"
 version = "23.2.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax')",
 ]
@@ -231,24 +256,30 @@ name = "attrs"
 version = "26.1.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
 ]
@@ -697,7 +728,8 @@ name = "cuda-toolkit"
 version = "13.5.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e6/4a/7d75cd156b6651831473a60f5a4dfa96b5b6f1d04ccb47fcac1f8a08456e/cuda_toolkit-13.5.0-py2.py3-none-any.whl", hash = "sha256:d5b168b8284af2bad07f313b4d9fd5af0d1c7d6a26b7b019f735784ef718a737", size = 2706, upload-time = "2026-11-04T23:44:09.608Z" },
@@ -707,6 +739,9 @@ wheels = [
 cublas = [
     { name = "nvidia-cublas", version = "13.10.0.20", source = { registry = "https://pypi.org/simple" }, marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (extra == 'extra-7-phydrax-fmi' and extra == 'extra-7-phydrax-privacy-jax')" },
     { name = "nvidia-cuda-nvrtc", version = "13.5.37", source = { registry = "https://pypi.org/simple" }, marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (extra == 'extra-7-phydrax-fmi' and extra == 'extra-7-phydrax-privacy-jax')" },
+]
+cudart = [
+    { name = "nvidia-cuda-runtime", version = "13.5.37", source = { registry = "https://pypi.org/simple" } },
 ]
 
 [[package]]
@@ -1807,7 +1842,8 @@ name = "jaxlib"
 version = "0.11.2"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "sys_platform == 'win32'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux') or (sys_platform != 'linux' and sys_platform != 'win32')",
 ]
@@ -1828,25 +1864,31 @@ name = "jaxlib"
 version = "0.12.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra == 'extra-7-phydrax-privacy-jax')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
-    "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax'",
     "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax') or (sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-fmi' and extra != 'extra-7-phydrax-oneapi' and extra != 'extra-7-phydrax-privacy-jax')",
 ]
@@ -2442,6 +2484,84 @@ wheels = [
 ]
 
 [[package]]
+name = "mlir-tensorrt-compiler"
+version = "0.4.9.dev20260218+cuda13.trt1013"
+source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" }
+resolution-markers = [
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+]
+dependencies = [
+    { name = "apache-tvm-ffi" },
+]
+wheels = [
+    { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl", hash = "sha256:11f218432fc9224880b93e61312cd9e3bcaf601b9f710e12715f8a2c25d28129" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "apache-tvm-ffi", specifier = ">=0.1.0,<0.2.0" }]
+
+[[package]]
+name = "mlir-tensorrt-compiler"
+version = "0.4.9.dev20260218+cuda13.trt1013"
+source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" }
+resolution-markers = [
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
+dependencies = [
+    { name = "apache-tvm-ffi" },
+]
+wheels = [
+    { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl", hash = "sha256:d5ba66ff24674f597a6525b86d98111becf472bfc96c3e2e0d89751b01937360" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "apache-tvm-ffi", specifier = ">=0.1.0,<0.2.0" }]
+
+[[package]]
+name = "mlir-tensorrt-runtime"
+version = "0.4.9.dev20260218+cuda13.trt1013"
+source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" }
+resolution-markers = [
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+]
+dependencies = [
+    { name = "apache-tvm-ffi" },
+]
+wheels = [
+    { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl", hash = "sha256:9328d45c3ad38c47643e87ea8f6ec3e5139a2089cb25a84ea8cc27b666733753" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "apache-tvm-ffi", specifier = ">=0.1.0,<0.2.0" },
+    { name = "flashinfer-jit-cache", marker = "extra == 'cu12'", specifier = "==0.5.0rc3+cu129" },
+    { name = "flashinfer-jit-cache", marker = "extra == 'cu13'", specifier = "==0.5.0rc3+cu130" },
+]
+provides-extras = ["cu12", "cu13"]
+
+[[package]]
+name = "mlir-tensorrt-runtime"
+version = "0.4.9.dev20260218+cuda13.trt1013"
+source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" }
+resolution-markers = [
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
+dependencies = [
+    { name = "apache-tvm-ffi" },
+]
+wheels = [
+    { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl", hash = "sha256:9e354994b1731c669c6cc9d462d26a62c17294c15161f1db2458ff4317b289a8" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "apache-tvm-ffi", specifier = ">=0.1.0,<0.2.0" },
+    { name = "flashinfer-jit-cache", marker = "extra == 'cu12'", specifier = "==0.5.0rc3+cu129" },
+    { name = "flashinfer-jit-cache", marker = "extra == 'cu13'", specifier = "==0.5.0rc3+cu130" },
+]
+provides-extras = ["cu12", "cu13"]
+
+[[package]]
 name = "mmtf-python"
 version = "1.1.3"
 source = { registry = "https://pypi.org/simple" }
@@ -2761,7 +2881,8 @@ name = "nvidia-cublas"
 version = "13.10.0.20"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "sys_platform == 'win32'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
@@ -2815,7 +2936,8 @@ name = "nvidia-cuda-cupti"
 version = "13.5.25"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
 wheels = [
@@ -2860,7 +2982,8 @@ name = "nvidia-cuda-nvrtc"
 version = "13.5.37"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "sys_platform == 'win32'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
@@ -2890,7 +3013,8 @@ name = "nvidia-cuda-runtime"
 version = "13.5.37"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "sys_platform == 'win32'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
@@ -2922,7 +3046,8 @@ name = "nvidia-cudnn-cu13"
 version = "9.28.1.4"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
 dependencies = [
@@ -2971,7 +3096,8 @@ name = "nvidia-cufft"
 version = "12.5.0.14"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
 dependencies = [
@@ -3003,7 +3129,8 @@ name = "nvidia-curand"
 version = "10.4.5.25"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/44/33/c8d7fa70f90bde9b88a665734ab5e0440d4749646ac4e8590482760af3c6/nvidia_curand-10.4.5.25-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:07c75d8ba14b627d1a01d2c1bfa1eece88f25d564d3aae7e6b6fb44f7bbec9c1", size = 77529633, upload-time = "2026-11-04T23:28:49.816Z" },
@@ -3036,7 +3163,8 @@ name = "nvidia-cusolver"
 version = "12.4.1.2"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "sys_platform == 'win32'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
@@ -3074,7 +3202,8 @@ name = "nvidia-cusparse"
 version = "12.9.4.2"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "sys_platform == 'win32'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
@@ -3116,7 +3245,8 @@ name = "nvidia-nvjitlink"
 version = "13.5.37"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
     "sys_platform == 'win32'",
     "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
@@ -3832,6 +3962,13 @@ sklearn-interop = [
 sonar-xtf = [
     { name = "pyxtf" },
 ]
+tensorrt = [
+    { name = "mlir-tensorrt-compiler", version = "0.4.9.dev20260218+cuda13.trt1013", source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" }, marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "mlir-tensorrt-compiler", version = "0.4.9.dev20260218+cuda13.trt1013", source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "mlir-tensorrt-runtime", version = "0.4.9.dev20260218+cuda13.trt1013", source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" }, marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "mlir-tensorrt-runtime", version = "0.4.9.dev20260218+cuda13.trt1013", source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "tensorrt-cu13-libs", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
+]
 tests = [
     { name = "hypothesis" },
     { name = "polars" },
@@ -3917,6 +4054,10 @@ requires-dist = [
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.7.7,<10" },
     { name = "mkdocstrings", marker = "extra == 'docs'", specifier = ">=1.0.6,<2" },
     { name = "mkdocstrings-python", marker = "extra == 'docs'", specifier = ">=2.0.9,<3" },
+    { name = "mlir-tensorrt-compiler", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'tensorrt'", url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" },
+    { name = "mlir-tensorrt-compiler", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tensorrt'", url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" },
+    { name = "mlir-tensorrt-runtime", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'tensorrt'", url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" },
+    { name = "mlir-tensorrt-runtime", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tensorrt'", url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" },
     { name = "mpi4jax", marker = "extra == 'mpi'", specifier = ">=0.9.1.post2,<0.10" },
     { name = "mpi4py", marker = "extra == 'mpi'", specifier = ">=4.1.2,<5" },
     { name = "mpmath", specifier = ">=1.3.0,<2" },
@@ -3970,6 +4111,7 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.18.1,<2" },
     { name = "scipy-stubs", marker = "extra == 'qa'", specifier = ">=1.18.1.1,<1.19" },
     { name = "tensorboard", marker = "extra == 'tests'", specifier = ">=2.21.0,<3" },
+    { name = "tensorrt-cu13-libs", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'tensorrt') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tensorrt')", specifier = "==10.13.3.9.post1", index = "https://pypi.nvidia.com/" },
     { name = "trimesh", marker = "extra == 'tests'", specifier = ">=5.1.0,<6" },
     { name = "ty", marker = "extra == 'qa'", specifier = "==0.0.84" },
     { name = "typing-extensions", specifier = ">=4.16.0,<5" },
@@ -3986,7 +4128,7 @@ requires-dist = [
     { name = "zarr", marker = "extra == 'geophysics-io'", specifier = ">=3.4.0,<4" },
     { name = "zospy", marker = "sys_platform == 'win32' and extra == 'opticstudio'", specifier = ">=2.2.0,<3" },
 ]
-provides-extras = ["cpu", "cuda13", "cutensor", "cutensornet", "cuest", "metal", "mpi", "oneapi", "rocm10", "tpu", "meshcore", "atomistic-data", "atomistic-interop", "chemistry-pyscf", "chemistry-qcengine", "chemistry-qcschema", "clarabel", "fmi", "helics", "ipopt", "opendss", "opticstudio", "robotics-mjx", "scip", "uq-arviz", "e57", "geodesy", "geophysical-data", "geophysics-io", "geospatial-render", "hep-columnar", "imaging-dicom", "imaging-nifti", "kinetic-interop", "layout-interop", "lidar-las", "radar-cfradial", "radiation-interop", "rosbag", "sonar-xtf", "velocimetry-images", "velocimetry-xarray", "commercial", "iree", "onnx-export", "onnx-inference", "privacy-jax", "sklearn-interop", "wandb", "docs", "notebooks", "qa", "tests"]
+provides-extras = ["cpu", "cuda13", "cutensor", "cutensornet", "cuest", "metal", "mpi", "oneapi", "rocm10", "tpu", "meshcore", "atomistic-data", "atomistic-interop", "chemistry-pyscf", "chemistry-qcengine", "chemistry-qcschema", "clarabel", "fmi", "helics", "ipopt", "opendss", "opticstudio", "robotics-mjx", "scip", "uq-arviz", "e57", "geodesy", "geophysical-data", "geophysics-io", "geospatial-render", "hep-columnar", "imaging-dicom", "imaging-nifti", "kinetic-interop", "layout-interop", "lidar-las", "radar-cfradial", "radiation-interop", "rosbag", "sonar-xtf", "velocimetry-images", "velocimetry-xarray", "commercial", "iree", "onnx-export", "onnx-inference", "privacy-jax", "sklearn-interop", "tensorrt", "wandb", "docs", "notebooks", "qa", "tests"]
 
 [[package]]
 name = "phydrax-cuda-major"
@@ -5046,6 +5188,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/7a/13/e503968fefabd4c6b2650af21e110aa8466fe21432cd7c43a84577a89438/tensorboard_data_server-0.7.2-py3-none-any.whl", hash = "sha256:7e0610d205889588983836ec05dc098e80f97b7e7bbff7e994ebb78f578d0ddb", size = 2356, upload-time = "2023-10-23T21:23:32.16Z" },
     { url = "https://files.pythonhosted.org/packages/b7/85/dabeaf902892922777492e1d253bb7e1264cadce3cea932f7ff599e53fea/tensorboard_data_server-0.7.2-py3-none-macosx_10_9_x86_64.whl", hash = "sha256:9fe5d24221b29625dbc7328b0436ca7fc1c23de4acf4d272f1180856e32f9f60", size = 4823598, upload-time = "2023-10-23T21:23:33.714Z" },
     { url = "https://files.pythonhosted.org/packages/73/c6/825dab04195756cf8ff2e12698f22513b3db2f64925bdd41671bfb33aaa5/tensorboard_data_server-0.7.2-py3-none-manylinux_2_31_x86_64.whl", hash = "sha256:ef687163c24185ae9754ed5650eb5bc4d84ff257aabdc33f0cc6f74d8ba54530", size = 6590363, upload-time = "2023-10-23T21:23:35.583Z" },
+]
+
+[[package]]
+name = "tensorrt-cu13-libs"
+version = "10.13.3.9.post1"
+source = { registry = "https://pypi.nvidia.com/" }
+dependencies = [
+    { name = "cuda-toolkit", version = "13.5.0", source = { registry = "https://pypi.org/simple" }, extra = ["cudart"] },
+]
+wheels = [
+    { url = "https://pypi.nvidia.com/tensorrt-cu13-libs/tensorrt_cu13_libs-10.13.3.9.post1-py2.py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:f5b010fc16982cb131cd3cf171ef9074f01876c21ec5797ed1802fc43fe09b6d" },
+    { url = "https://pypi.nvidia.com/tensorrt-cu13-libs/tensorrt_cu13_libs-10.13.3.9.post1-py2.py3-none-manylinux_2_35_aarch64.whl", hash = "sha256:4175a5a2d2886e4543cb4820cbcf79c56e78c04f146ee145724cc9534d6b0a66" },
 ]
 
 [[package]]

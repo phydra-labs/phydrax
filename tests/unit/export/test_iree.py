@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
+import os
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import jax
@@ -16,6 +17,8 @@ from phydrax._numerics._checkpointed_scan import (
     checkpointed_scan,
     CheckpointedScanMode,
 )
+from phydrax.backends import BackendUnavailableError
+from phydrax.backends.iree import import_iree, iree_availability
 
 
 def _manifest() -> Any:
@@ -77,8 +80,8 @@ def test_iree_export_rejects_dynamic_key_empty_inputs_and_invalid_policy(
         )
     with pytest.raises(ValueError, match="at least one"):
         phx.export.save_iree(model, tmp_path / "empty", inputs=())
-    with pytest.raises(ValueError, match="non-empty"):
-        phx.export.IREEExportPolicy(target_backend="")
+    with pytest.raises(ValueError, match="expected one of"):
+        phx.export.IREEExportPolicy(target_backend="")  # ty: ignore[invalid-argument-type]
 
     def multi_output_model(x: Any, *, key: Any = None) -> Any:
         del key
@@ -131,12 +134,8 @@ def test_iree_load_requires_an_out_of_band_module_pin(tmp_path: Any) -> None:
         )
 
 
-_HAS_IREE = importlib.util.find_spec("iree") is not None
-if _HAS_IREE:
-    _HAS_IREE = (
-        importlib.util.find_spec("iree.compiler") is not None
-        and importlib.util.find_spec("iree.runtime") is not None
-    )
+_IREE = iree_availability()
+_HAS_IREE = _IREE.available
 
 
 @pytest.mark.skipif(not _HAS_IREE, reason="IREE optional packages are not installed")
@@ -421,3 +420,177 @@ def test_iree_exports_differentiated_one_step_checkpointed_scans(
         np.testing.assert_allclose(
             deployed_value, np.asarray(native_value), rtol=1.0e-6, atol=1.0e-6
         )
+
+
+@pytest.mark.parametrize(
+    ("target_backend", "runtime_driver", "expected_host_only"),
+    (
+        ("llvm-cpu", "local-task", True),
+        ("llvm-cpu", "local-sync", True),
+        ("vmvx", "local-task", True),
+        ("vmvx", "local-sync", True),
+        ("cuda", "cuda", False),
+        ("rocm", "hip", False),
+        ("metal-spirv", "metal", False),
+        ("vulkan-spirv", "vulkan", False),
+    ),
+)
+def test_iree_policy_valid_targets_and_host_only_capabilities(
+    target_backend: phx.export.IREETargetBackend,
+    runtime_driver: phx.export.IREERuntimeDriver,
+    expected_host_only: bool,
+) -> None:
+    policy = phx.export.IREEExportPolicy(
+        target_backend=target_backend,
+        runtime_driver=runtime_driver,
+    )
+    caps = policy.execution_capabilities
+    assert caps.tier == "compiled-inference"
+    assert caps.host_only is expected_host_only
+    assert caps.jit is False
+    assert caps.vmap is False
+    if target_backend != "llvm-cpu":
+        with pytest.raises(ValueError, match="llvm-cpu target backend"):
+            phx.export.IREEExportPolicy(
+                target_backend=target_backend,
+                runtime_driver=runtime_driver,
+                executable_format="system-library",
+            )
+
+
+@pytest.mark.parametrize(
+    ("target_backend", "runtime_driver"),
+    (
+        ("cuda", "local-task"),
+        ("rocm", "cuda"),
+        ("metal-spirv", "vulkan"),
+        ("vulkan-spirv", "metal"),
+        ("llvm-cpu", "cuda"),
+        ("vmvx", "hip"),
+    ),
+)
+def test_iree_policy_refuses_incompatible_backend_driver_pairs(
+    target_backend: phx.export.IREETargetBackend,
+    runtime_driver: phx.export.IREERuntimeDriver,
+) -> None:
+    with pytest.raises(ValueError, match="incompatible"):
+        phx.export.IREEExportPolicy(
+            target_backend=target_backend,
+            runtime_driver=runtime_driver,
+        )
+
+
+def test_iree_policy_refuses_unknown_target_backend_and_runtime_driver() -> None:
+    with pytest.raises(ValueError, match="expected one of"):
+        phx.export.IREEExportPolicy(
+            target_backend="tpu",  # ty: ignore[invalid-argument-type]
+        )
+    with pytest.raises(ValueError, match="expected one of"):
+        phx.export.IREEExportPolicy(
+            runtime_driver="opencl",  # ty: ignore[invalid-argument-type]
+        )
+
+
+def test_iree_manifest_refuses_an_incompatible_backend_driver() -> None:
+    invalid = _manifest().to_dict()
+    invalid["runtime_driver"] = "cuda"
+    with pytest.raises(ValueError, match="incompatible"):
+        phx.export.IREEArtifactManifest.from_dict(invalid)
+
+
+def test_iree_save_refuses_disabled_input_precision(tmp_path: Path) -> None:
+    x = np.array([1.0, 2.0], dtype=np.float64)
+    with phx.config.context(phx.config.NumericsConfig(enable_x64=False)):
+        with pytest.raises(ValueError, match=r"float64.*silent narrowing"):
+            phx.export.save_iree(lambda x: x + x, tmp_path / "no-narrowing", inputs=(x,))
+    assert not (tmp_path / "no-narrowing").exists()
+
+
+@pytest.mark.skipif(not _HAS_IREE, reason=_IREE.reason)
+def test_iree_deployment_keeps_declared_unused_input(tmp_path: Path) -> None:
+    x = np.asarray([-0.25, 0.5], dtype=np.float32)
+    ignored = np.asarray(3, dtype=np.int32)
+    artifact = phx.export.save_iree(
+        lambda values, unused: values + values,
+        tmp_path / "unused-input",
+        inputs=(x, ignored),
+    )
+    model = phx.export.load_iree(
+        artifact.path, trusted_module_sha256=artifact.manifest.module_sha256
+    )
+    np.testing.assert_array_equal(model(x, ignored), 2 * x)
+    with pytest.raises(TypeError, match="input 1 must have dtype"):
+        model(x, ignored.astype(np.float32))
+
+
+@pytest.mark.skipif(not _HAS_IREE, reason=_IREE.reason)
+def test_iree_rejects_unregistered_hal_driver(tmp_path: Path) -> None:
+    _, runtime = import_iree()
+    if "metal" in runtime.HalDriver.query():
+        pytest.skip("The installed runtime does register the Metal HAL driver.")
+    destination = tmp_path / "unavailable"
+    with pytest.raises(BackendUnavailableError, match="no HAL runtime driver 'metal'"):
+        phx.export.save_iree(
+            lambda x: x + x,
+            destination,
+            inputs=(np.ones(4, dtype=np.float32),),
+            policy=phx.export.IREEExportPolicy(
+                target_backend="metal-spirv", runtime_driver="metal"
+            ),
+            validate=False,
+        )
+    assert not destination.exists()
+
+
+@pytest.mark.skipif(not _HAS_IREE, reason=_IREE.reason)
+def test_iree_cuda_compiles_without_opening_a_device(tmp_path: Path) -> None:
+    compiler, runtime = import_iree()
+    if (
+        "cuda" not in compiler.query_available_targets()
+        or "cuda" not in runtime.HalDriver.query()
+    ):
+        pytest.skip("The installed IREE provider lacks CUDA compile/deployment support.")
+    result = phx.export.save_iree(
+        lambda x: x + x,
+        tmp_path / "cuda-compile-only",
+        inputs=(np.arange(4, dtype=np.float32),),
+        policy=phx.export.IREEExportPolicy(
+            target_backend="cuda", runtime_driver="cuda", target_arch="sm_80"
+        ),
+        validate=False,
+    )
+    assert result.manifest.validation_ok is None
+    assert result.manifest.target_arch == "sm_80"
+    assert (result.path / result.manifest.module_file).stat().st_size > 0
+
+
+@pytest.mark.skipif(
+    os.environ.get("PHYDRAX_TEST_IREE_CUDA") != "1",
+    reason="Set PHYDRAX_TEST_IREE_CUDA=1 to require live CUDA roundtrip.",
+)
+def test_iree_cuda_live_roundtrip(tmp_path: Path) -> None:
+    x = np.linspace(-0.5, 0.5, 64, dtype=np.float32)
+
+    def model(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        y = x * jnp.float32(1.25) + jnp.float32(0.75)
+        return y, y > jnp.float32(0.75)
+
+    result = phx.export.save_iree(
+        model,
+        tmp_path / "cuda-live",
+        inputs=(x,),
+        policy=phx.export.IREEExportPolicy(
+            target_backend="cuda", runtime_driver="cuda", target_arch="sm_80"
+        ),
+    )
+    assert result.manifest.validation_ok is True
+    executable = phx.export.load_iree(
+        result.path, trusted_module_sha256=result.manifest.module_sha256
+    )
+    assert not executable.capabilities.host_only
+    y, mask = executable(-x)
+    expected = -x * np.float32(1.25) + np.float32(0.75)
+    np.testing.assert_allclose(y, expected, rtol=1e-6, atol=0)
+    np.testing.assert_array_equal(mask, expected > np.float32(0.75))
+    with pytest.raises(TypeError, match="JAX transformations"):
+        jax.jit(executable)(jnp.asarray(x))
