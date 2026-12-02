@@ -65,7 +65,7 @@ toolchains. The five execution platform extras (`cpu`, `cuda13`, `metal`,
 | | `xarray` | `xarray` | Standalone `xarray` DataArray/Dataset bridge without GDAL/rasterio |
 | **Contributor (4)** | `docs` | `griffelib`, `mkdocs`, `mkdocs-material`, `mkdocstrings`, `mkdocstrings-python`, `pymdown-extensions` | Documentation site build |
 | | `notebooks` | `marimo`, `matplotlib` | Interactive notebooks and plotting |
-| | `qa` | `ruff`, `scikit-build-core`, `scipy-stubs`, `ty` | Pinned linting, formatting, and static type checking |
+| | `qa` | `clang-format`, `clang-tidy`, `ruff`, `scikit-build-core`, `scipy-stubs`, `ty` | Pinned Python and C/C++ linting, formatting, and static checking |
 | | `tests` | `hypothesis`, `pytest`, `pytest-xdist` | Test runner and property-based testing |
 
 Install `phydrax[ml]` to convert fitted scikit-learn estimators with
