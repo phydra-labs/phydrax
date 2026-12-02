@@ -2,28 +2,17 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Deterministic compiled multi-stage execution pipeline spine.
-
-Orchestrates the full static execution lifecycle:
-  1. Stage and DAG construction with explicit port address contracts,
-  2. Port copy-mode negotiation (zero-copy vs staged-copy),
-  3. Pre-allocation block-size, memory, and step-latency budget admission,
-  4. Five-tier aligned static arena layout resolution,
-  5. Optional warmup (and child-graph capture under ``"cuda-graph"``), and
-  6. Steady-state execution with explicit :class:`PipelineStepEvidence`.
-
-``"eager-jax"`` runs deterministically on every JAX backend (CPU, Metal, CUDA,
-ROCm, TPU). ``"cuda-stream"`` and ``"cuda-graph"`` admit strictly through the
-native ``"graph_pipeline"`` CUDA companion and fail closed with
-:class:`ExecutionAdmissionError` when unavailable.
-"""
+"""Plan and execute host-orchestrated JAX DAGs and native CUDA copy chains."""
 
 from __future__ import annotations
 
-import sys
 import time
-from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from heapq import heappop, heappush
+from itertools import count
+from threading import Lock
+from types import TracebackType
 from typing import Any, assert_never, final, Literal
 
 import equinox as eqx
@@ -33,10 +22,12 @@ import numpy as np
 from jax import Array
 
 from ._cuda_native import (
-    cuda_partition_key,
     CudaNativeUnavailableError,
     load_cuda_component,
+    release_cuda_entries,
+    release_cuda_partition,
 )
+from ._execution_device import device_platform
 from ._execution_plan import (
     BufferAddressContract,
     ConnectionCopyMode,
@@ -46,16 +37,16 @@ from ._execution_plan import (
     StageBufferRequirement,
 )
 from ._execution_resources import (
+    _plan_execution_block_size,
     BlockSizingObjective,
     BlockSizingPlan,
     BlockSizingPreference,
     ExecutionAdmissionError,
-    MemoryBudgetError,
-    plan_execution_block_size,
     ResourceRequest,
     StageResourceModel,
 )
 from ._fingerprint import canonical_fingerprint
+from ._jax_context import inside_jax_transformation
 from ._strict import StrictModule
 from ._trainable import NonTrainableState
 from ._validation import normalized_identifier
@@ -325,6 +316,10 @@ class PipelineEdgeSpec(StrictModule, NonTrainableState):
             )
         src_port = normalized_identifier(source_port, "source_port")
         dst_port = normalized_identifier(target_port, "target_port")
+        if dst_port == "external":
+            raise ValueError(
+                "Pipeline target port 'external' is reserved for external input."
+            )
         self.edge_id = eid
         self.source_stage_id = src
         self.target_stage_id = dst
@@ -366,18 +361,15 @@ def _topological_stage_order(
         outgoing[edge.source_stage_id].append(edge.target_stage_id)
         indegree[edge.target_stage_id] += 1
 
-    ready = deque(stage.stage_id for stage in stages if indegree[stage.stage_id] == 0)
+    ready = [index for index, stage in enumerate(stages) if indegree[stage.stage_id] == 0]
     resolved: list[str] = []
     while ready:
-        current = ready.popleft()
+        current = stages[heappop(ready)].stage_id
         resolved.append(current)
-        newly_ready: list[str] = []
         for target in outgoing[current]:
             indegree[target] -= 1
             if indegree[target] == 0:
-                newly_ready.append(target)
-        newly_ready.sort(key=lambda sid: order_index[sid])
-        ready.extend(newly_ready)
+                heappush(ready, order_index[target])
 
     if len(resolved) != len(stages):
         raise ValueError("CompiledPipelinePlan edges must form an acyclic DAG.")
@@ -546,6 +538,22 @@ class CompiledPipelinePlan(StrictModule, NonTrainableState):
         }
 
 
+_CUDA_PARTITIONS = count(1)
+_CUDA_COPY_TARGET = "memcpy"
+
+
+@dataclass(eq=False, slots=True)
+class _CudaPipeline:
+    partition: int
+    handle: int
+    device: jax.Device
+    shape: tuple[int, ...]
+    dtype: np.dtype[Any]
+    lock: Lock = field(default_factory=Lock)
+    closed: bool = False
+    replays: int = 0
+
+
 @final
 class PipelineStepEvidence(StrictModule, NonTrainableState):
     """Consumer-visible evidence emitted by one compiled pipeline step."""
@@ -579,9 +587,35 @@ class PreparedCompiledPipeline(StrictModule, NonTrainableState):
     warmed_up: bool = eqx.field(static=True)
     captured_child_stages: tuple[str, ...] = eqx.field(static=True)
     cuda_component_hash: str | None = eqx.field(static=True)
-    cuda_partition: int | None = eqx.field(static=True)
-    cuda_handle_id: int = eqx.field(static=True)
+    _cuda: _CudaPipeline | None = eqx.field(static=True)
     prepared_id: str = eqx.field(static=True)
+
+    def close(self) -> None:
+        """Release this prepared pipeline's native resources, if any."""
+        cuda = self._cuda
+        if cuda is not None:
+            with cuda.lock:
+                if not cuda.closed:
+                    release_cuda_entries("graph_pipeline", cuda.partition, (cuda.handle,))
+                    cuda.closed = True
+
+    def __enter__(self) -> PreparedCompiledPipeline:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+        /,
+    ) -> None:
+        if exc is None:
+            self.close()
+        else:
+            try:
+                self.close()
+            except Exception as cleanup:
+                exc.add_note(f"Native pipeline cleanup failed: {cleanup}")
 
     def copy_mode_for(self, edge_id: str, /) -> ConnectionCopyMode:
         for candidate, mode in self.edge_copy_modes:
@@ -600,27 +634,91 @@ class PreparedCompiledPipeline(StrictModule, NonTrainableState):
         return sum(1 for _, mode in self.edge_copy_modes if mode == "staged-copy")
 
 
-def _admit_execution_mode(plan: CompiledPipelinePlan, /) -> tuple[str | None, int | None]:
-    match plan.execution_mode:
-        case "eager-jax":
-            missing = [stage.stage_id for stage in plan.stages if stage.fn is None]
-            if missing:
+def _validate_native_route(
+    plan: CompiledPipelinePlan,
+    edge_copy_modes: tuple[tuple[str, ConnectionCopyMode], ...],
+    /,
+) -> tuple[str, int, tuple[str, ...]]:
+    stage_map = {stage.stage_id: stage for stage in plan.stages}
+    ordered_stages = tuple(stage_map[stage_id] for stage_id in plan.topological_order)
+    expected = tuple(zip(plan.topological_order, plan.topological_order[1:]))
+    actual = {(edge.source_stage_id, edge.target_stage_id) for edge in plan.edges}
+    if (
+        len(plan.edges) != len(expected)
+        or actual != set(expected)
+        or any(
+            edge.source_port != "output" or edge.target_port != "input"
+            for edge in plan.edges
+        )
+    ):
+        raise ExecutionAdmissionError(
+            "Native CUDA requires a linear chain of default ports."
+        )
+    if any(mode != "zero-copy" for _, mode in edge_copy_modes):
+        raise ExecutionAdmissionError(
+            "Native CUDA supports only zero-copy internal edges."
+        )
+    if (
+        plan.green_context_sm_count is not None
+        or plan.enable_device_conditional_graph
+        or plan.enable_gdrcopy_status
+    ):
+        raise ExecutionAdmissionError(
+            "Native copy pipelines do not support Green Context, conditional graphs, or GDRCopy status."
+        )
+    if plan.block_size != 1 or plan.candidate_block_sizes:
+        raise ExecutionAdmissionError(
+            "Native copy pipelines use one fixed warmup tensor, not block sizing."
+        )
+    if (
+        ordered_stages[0].input_contract.requires_fixed_address
+        or ordered_stages[-1].output_contract.provides_fixed_address
+    ):
+        raise ExecutionAdmissionError(
+            "Native CUDA does not guarantee fixed XLA boundary addresses."
+        )
+    alignment = plan.default_alignment_bytes
+    route: list[str] = []
+    children: list[str] = []
+    for stage in ordered_stages:
+        if stage.fn is not None or stage.child_capture_fn is not None:
+            raise ExecutionAdmissionError(
+                f"Native CUDA cannot dispatch callbacks on stage {stage.stage_id!r}."
+            )
+        if stage.ffi_target != _CUDA_COPY_TARGET or stage.stage_kind == "jax-callable":
+            raise ExecutionAdmissionError(
+                f"Native CUDA stage {stage.stage_id!r} requires a native stage with ffi_target='memcpy'."
+            )
+        if (
+            stage.static_descriptor_bytes
+            or stage.dynamic_descriptor_bytes
+            or stage.per_item_device_bytes
+            or stage.per_item_host_bytes
+            or stage.per_item_latency_ns
+            or stage.device_tensor_bytes
+        ):
+            raise ExecutionAdmissionError(
+                f"Native copy stage {stage.stage_id!r} takes no descriptors or declared buffers; "
+                "its arena is sized from the warmup tensor."
+            )
+        for contract in (stage.input_contract, stage.output_contract):
+            if contract.memory_space != "device":
+                raise ExecutionAdmissionError("Native CUDA requires device-memory ports.")
+            alignment = max(alignment, contract.alignment_bytes)
+        if stage.stage_kind == "captured-child-graph":
+            if plan.execution_mode != "cuda-graph":
                 raise ExecutionAdmissionError(
-                    "Pipeline mode 'eager-jax' requires a callable fn on every stage; "
-                    f"missing on {missing!r}."
+                    "Captured child copies require execution_mode='cuda-graph'."
                 )
-            return None, None
-        case "cuda-stream" | "cuda-graph":
-            try:
-                component = load_cuda_component("graph_pipeline")
-            except CudaNativeUnavailableError as error:
-                raise ExecutionAdmissionError(
-                    f"Pipeline execution mode {plan.execution_mode!r} requires CUDA "
-                    f"native component 'graph_pipeline': {error}"
-                ) from error
-            return component.build_hash, cuda_partition_key(plan.plan_fingerprint)
-        case _:
-            assert_never(plan.execution_mode)
+            children.append(stage.stage_id)
+            route.append("c")
+        else:
+            route.append("m")
+    if alignment > 256:
+        raise ExecutionAdmissionError(
+            "Native CUDA arena alignment must not exceed 256 bytes."
+        )
+    return "".join(route), alignment, tuple(children)
 
 
 def _negotiate_pipeline_edges(
@@ -639,67 +737,77 @@ def _negotiate_pipeline_edges(
     )
 
 
-def _admit_budget_and_layout(
+def _eager_layout(
     plan: CompiledPipelinePlan, /
 ) -> tuple[int, BlockSizingPlan | None, PipelineBufferPlan]:
-    block_sizing_plan: BlockSizingPlan | None = None
-    admitted_block_size = plan.block_size
-    if plan.resources is not None:
-        candidates = (
-            plan.candidate_block_sizes
-            if plan.candidate_block_sizes
-            else (plan.block_size,)
-        )
-        models = tuple(stage.to_resource_model() for stage in plan.stages)
-        block_sizing_plan = plan_execution_block_size(
-            plan.resources,
-            BlockSizingObjective(candidates, models, prefer=plan.block_sizing_preference),
-        )
-        admitted_block_size = block_sizing_plan.block_size
-
     stage_map = {stage.stage_id: stage for stage in plan.stages}
-    requirements: list[StageBufferRequirement] = []
-    for stage_id in plan.topological_order:
-        requirements.extend(stage_map[stage_id].buffer_requirements(admitted_block_size))
-    buffer_plan = resolve_pipeline_buffer_plan(
-        requirements, default_alignment_bytes=plan.default_alignment_bytes
+    stages = tuple(stage_map[stage_id] for stage_id in plan.topological_order)
+
+    def layout(size: int) -> PipelineBufferPlan:
+        return resolve_pipeline_buffer_plan(
+            tuple(req for stage in stages for req in stage.buffer_requirements(size)),
+            default_alignment_bytes=plan.default_alignment_bytes,
+        )
+
+    if plan.resources is None:
+        if plan.candidate_block_sizes:
+            raise ExecutionAdmissionError(
+                "Candidate block sizes require a resource request."
+            )
+        return plan.block_size, None, layout(plan.block_size)
+
+    models = tuple(stage.to_resource_model() for stage in stages)
+    layouts: dict[int, PipelineBufferPlan] = {}
+
+    def alignment_overhead(size: int) -> tuple[int, int]:
+        buffer_plan = layout(size)
+        layouts[size] = buffer_plan
+        raw_device = sum(
+            model.fixed_device_bytes + model.per_item_device_bytes * size
+            for model in models
+        )
+        raw_host_arena = sum(model.fixed_host_bytes for model in models)
+        return (
+            buffer_plan.total_device_bytes - raw_device,
+            buffer_plan.total_host_bytes - raw_host_arena,
+        )
+
+    sizing = _plan_execution_block_size(
+        plan.resources,
+        BlockSizingObjective(
+            plan.candidate_block_sizes or (plan.block_size,),
+            models,
+            prefer=plan.block_sizing_preference,
+        ),
+        arena_overhead=alignment_overhead,
     )
-    if plan.resources is not None:
-        _verify_arena_against_request(plan.resources, buffer_plan)
-    return admitted_block_size, block_sizing_plan, buffer_plan
+    return sizing.block_size, sizing, layouts[sizing.block_size]
 
 
-def _verify_arena_against_request(
-    request: ResourceRequest, buffer_plan: PipelineBufferPlan, /
+def _validate_inputs(
+    plan: CompiledPipelinePlan,
+    inputs: Mapping[str, Any],
+    params: Mapping[str, Any] | None,
+    /,
 ) -> None:
-    if (
-        request.maximum_device_bytes is not None
-        and buffer_plan.total_device_bytes > request.maximum_device_bytes
-    ):
-        raise MemoryBudgetError(
-            "maximum_device_bytes",
-            buffer_plan.total_device_bytes,
-            request.maximum_device_bytes,
-            detail="aligned five-tier pipeline arena exceeds device memory cap",
-        )
-    if (
-        request.maximum_host_bytes is not None
-        and buffer_plan.total_host_bytes > request.maximum_host_bytes
-    ):
-        raise MemoryBudgetError(
-            "maximum_host_bytes",
-            buffer_plan.total_host_bytes,
-            request.maximum_host_bytes,
-            detail="aligned five-tier pipeline arena exceeds host memory cap",
-        )
-    combined = buffer_plan.total_device_bytes + buffer_plan.total_host_bytes
-    if combined > request.memory_bytes:
-        raise MemoryBudgetError(
-            "memory_bytes",
-            combined,
-            request.memory_bytes,
-            detail="aligned five-tier pipeline arena exceeds total memory cap",
-        )
+    if not isinstance(inputs, Mapping):
+        raise TypeError("inputs must be a mapping from stage IDs to stage inputs.")
+    if params is not None and not isinstance(params, Mapping):
+        raise TypeError("dynamic parameters must be a mapping or None.")
+    stage_ids = set(plan.topological_order)
+    targets = {edge.target_stage_id for edge in plan.edges}
+    for stage_id in inputs:
+        if stage_id not in stage_ids:
+            raise KeyError(f"Unknown pipeline input stage {stage_id!r}.")
+    if params is not None:
+        for stage_id in params:
+            if stage_id not in stage_ids:
+                raise KeyError(f"Unknown pipeline parameter stage {stage_id!r}.")
+    for stage_id in plan.topological_order:
+        if stage_id not in targets and stage_id not in inputs:
+            raise KeyError(
+                f"Missing required external input for root stage {stage_id!r}."
+            )
 
 
 def _execute_eager_dag(
@@ -739,15 +847,18 @@ def _gather_stage_input(
 ) -> Any:
     has_external = stage_id in external_inputs
     if not incoming:
-        if not has_external:
-            raise KeyError(
-                f"Missing required external input for root stage {stage_id!r}."
-            )
         return external_inputs[stage_id]
 
     transferred: list[tuple[str, Any]] = []
     for edge in incoming:
         raw_value = stage_outputs[edge.source_stage_id]
+        if edge.source_port != "output":
+            if not isinstance(raw_value, Mapping):
+                raise TypeError(
+                    f"Named source port {edge.source_port!r} on edge {edge.edge_id!r} "
+                    "requires a mapping output."
+                )
+            raw_value = raw_value[edge.source_port]
         mode = edge_copy_modes[edge.edge_id]
         match mode:
             case "zero-copy":
@@ -758,7 +869,7 @@ def _gather_stage_input(
                 assert_never(mode)
         transferred.append((edge.target_port, value))
 
-    if len(transferred) == 1 and not has_external:
+    if len(transferred) == 1 and transferred[0][0] == "input" and not has_external:
         return transferred[0][1]
     combined = dict(transferred)
     if has_external:
@@ -766,139 +877,140 @@ def _gather_stage_input(
     return combined
 
 
-def _pack_u8_payload(value: Any, /) -> tuple[Array, tuple[int, ...], np.dtype[Any]]:
-    array = jnp.asarray(value)
-    flat_bytes = jax.lax.bitcast_convert_type(array.reshape(-1), jnp.uint8).reshape(-1)
-    return flat_bytes, array.shape, array.dtype
-
-
-def _unpack_u8_payload(
-    raw_bytes: Array, shape: tuple[int, ...], dtype: np.dtype[Any], /
-) -> Array:
-    itemsize = dtype.itemsize
-    if itemsize == 1:
-        return jax.lax.bitcast_convert_type(raw_bytes, dtype).reshape(shape)
-    return jax.lax.bitcast_convert_type(raw_bytes.reshape(-1, itemsize), dtype).reshape(
-        shape
-    )
-
-
-def _cuda_capture_child_graphs(
-    plan: CompiledPipelinePlan,
-    partition: int,
-    warmup_inputs: Mapping[str, Any] | None,
-    /,
-) -> tuple[int, tuple[str, ...]]:
-    child_stages = tuple(
-        stage.stage_id
-        for stage in plan.stages
-        if stage.stage_kind == "captured-child-graph"
-    )
-    if not child_stages or warmup_inputs is None:
-        return 0, child_stages
-    root_id = plan.topological_order[0]
-    if root_id not in warmup_inputs:
-        return 0, child_stages
-    payload_u8, _, _ = _pack_u8_payload(warmup_inputs[root_id])
-    capture_call = jax.ffi.ffi_call(
-        "phydrax_graph_pipeline_capture_child",
-        (
-            jax.ShapeDtypeStruct(payload_u8.shape, jnp.uint8),
-            jax.ShapeDtypeStruct((2,), jnp.int64),
-        ),
-    )
-    handle_id = 0
-    for _ in child_stages:
-        _, info = capture_call(
-            payload_u8,
-            partition=partition,
-            handle_id=handle_id,
-            alignment=plan.default_alignment_bytes,
+def _native_payload(
+    root_id: str, inputs: Mapping[str, Any], params: Mapping[str, Any] | None, /
+) -> tuple[Array, jax.Device]:
+    if params or set(inputs) != {root_id}:
+        raise ExecutionAdmissionError(
+            "Native CUDA requires only the root tensor and no parameters."
         )
-        handle_id = int(np.asarray(jax.device_get(info))[0])
-    return handle_id, child_stages
+    payload = inputs[root_id]
+    if not isinstance(payload, Array):
+        raise TypeError("Native CUDA requires a JAX array on a CUDA device.")
+    if payload.size == 0 or not isinstance(payload.dtype, np.dtype):
+        raise ValueError("Native CUDA requires a nonempty tensor with a standard dtype.")
+    devices = payload.devices()
+    if len(devices) != 1 or not payload.is_fully_addressable:
+        raise ExecutionAdmissionError(
+            "Native CUDA requires a single addressable CUDA device."
+        )
+    device = next(iter(devices))
+    if device_platform(device) != "cuda":
+        raise ExecutionAdmissionError("Native CUDA requires a CUDA-resident tensor.")
+    return payload, device
+
+
+def _cuda_call(
+    payload: Array,
+    partition: int,
+    handle: int,
+    graph: bool,
+    /,
+    *,
+    alignment: int = 1,
+    route: str = "",
+) -> tuple[Array, Array]:
+    call = jax.ffi.ffi_call(
+        "phydrax_graph_pipeline_execute",
+        (
+            jax.ShapeDtypeStruct(payload.shape, payload.dtype),
+            jax.ShapeDtypeStruct((int(handle == 0),), jnp.int32),
+        ),
+        has_side_effect=True,
+    )
+    output, token = call(
+        payload,
+        partition=np.int64(partition),
+        handle_id=np.int64(handle),
+        graph=np.int64(graph),
+        alignment=np.int64(alignment),
+        route=route,
+    )
+    return output, token
+
+
+def _native_layout(
+    plan: CompiledPipelinePlan, payload_bytes: int, alignment: int, /
+) -> tuple[BlockSizingPlan | None, PipelineBufferPlan]:
+    root = plan.topological_order[0]
+    buffer_plan = resolve_pipeline_buffer_plan(
+        (
+            StageBufferRequirement(root, "input-tensor", "device-tensors", payload_bytes),
+            *(
+                StageBufferRequirement(
+                    stage, "output-tensor", "device-tensors", payload_bytes
+                )
+                for stage in plan.topological_order
+            ),
+        ),
+        default_alignment_bytes=alignment,
+    )
+    if plan.resources is None:
+        return None, buffer_plan
+    models = tuple(
+        StageResourceModel(
+            stage.stage_id,
+            fixed_device_bytes=payload_bytes,
+            fixed_latency_ns=stage.estimated_latency_ns,
+        )
+        for stage in plan.stages
+    )
+    return _plan_execution_block_size(
+        plan.resources,
+        BlockSizingObjective(
+            (1,),
+            models,
+            shared_overhead_device_bytes=buffer_plan.total_device_bytes
+            - len(models) * payload_bytes,
+        ),
+    ), buffer_plan
+
+
+def _warm_up_cuda(
+    payload: Array, device: jax.Device, graph: bool, alignment: int, route: str, /
+) -> _CudaPipeline:
+    partition = next(_CUDA_PARTITIONS)
+    try:
+        _, token = _cuda_call(
+            payload, partition, 0, graph, alignment=alignment, route=route
+        )
+        handle = int(np.asarray(jax.device_get(token))[0])
+    except Exception as error:
+        try:
+            release_cuda_partition("graph_pipeline", partition)
+        except Exception as cleanup:
+            error.add_note(f"Native pipeline cleanup failed: {cleanup}")
+        raise ExecutionAdmissionError(
+            f"Native CUDA pipeline warmup failed: {error}"
+        ) from error
+    return _CudaPipeline(partition, handle, device, payload.shape, payload.dtype)
 
 
 def _execute_cuda_pipeline(
     prepared: PreparedCompiledPipeline,
     inputs: Mapping[str, Any],
     dynamic_params: Mapping[str, Any] | None,
-    step_index: int,
     /,
-) -> tuple[dict[str, Any], PipelineStepEvidence]:
-    if prepared.cuda_component_hash is None or prepared.cuda_partition is None:
-        raise ExecutionAdmissionError(
-            f"Prepared pipeline {prepared.plan.pipeline_id!r} lacks an admitted "
-            "CUDA 'graph_pipeline' component."
+) -> tuple[dict[str, Any], int]:
+    cuda = prepared._cuda
+    if cuda is None:
+        raise RuntimeError("Native CUDA preparation has no resource owner.")
+    payload, device = _native_payload(
+        prepared.plan.topological_order[0], inputs, dynamic_params
+    )
+    if (device, payload.shape, payload.dtype) != (cuda.device, cuda.shape, cuda.dtype):
+        raise ValueError(
+            "Native CUDA execution requires the prepared device, shape, and dtype."
         )
-    root_id = prepared.plan.topological_order[0]
-    if root_id not in inputs:
-        raise KeyError(f"Missing required pipeline input for stage {root_id!r}.")
-    payload_u8, orig_shape, orig_dtype = _pack_u8_payload(inputs[root_id])
-    if dynamic_params is not None and root_id in dynamic_params:
-        desc_u8, _, _ = _pack_u8_payload(dynamic_params[root_id])
-    else:
-        desc_size = max(1, prepared.buffer_plan.dynamic_upload_bytes)
-        desc_u8 = jnp.zeros((desc_size,), dtype=jnp.uint8)
-
-    mode_code = 1 if prepared.execution_mode == "cuda-graph" else 0
-    enable_gdrcopy = (
-        1 if (prepared.plan.enable_gdrcopy_status and sys.platform == "linux") else 0
-    )
-    green_sm = (
-        0
-        if prepared.plan.green_context_sm_count is None
-        else prepared.plan.green_context_sm_count
-    )
-    static_desc_bytes = prepared.buffer_plan.tier_size("static-desc-device")
-
-    start_ns = time.perf_counter_ns()
-    exec_call = jax.ffi.ffi_call(
-        "phydrax_graph_pipeline_execute",
-        (
-            jax.ShapeDtypeStruct(payload_u8.shape, jnp.uint8),
-            jax.ShapeDtypeStruct((4,), jnp.int64),
-        ),
-    )
-    out_u8, metrics = exec_call(
-        payload_u8,
-        desc_u8,
-        partition=prepared.cuda_partition,
-        handle_id=prepared.cuda_handle_id,
-        mode=mode_code,
-        alignment=prepared.plan.default_alignment_bytes,
-        green_ctx_sm_count=green_sm,
-        enable_gdrcopy=enable_gdrcopy,
-        static_desc_bytes=static_desc_bytes,
-    )
-    metrics_host = np.asarray(jax.device_get(metrics), dtype=np.int64)
-    elapsed_ns = max(0, time.perf_counter_ns() - start_ns)
-
-    restored = _unpack_u8_payload(out_u8, orig_shape, orig_dtype)
-    outputs = {prepared.plan.topological_order[-1]: restored}
-    budget = (
-        None
-        if prepared.plan.resources is None
-        else prepared.plan.resources.maximum_step_latency_ns
-    )
-    overrun = budget is not None and elapsed_ns > budget
-    status: PipelineStepStatus = "overrun" if overrun else "ok"
-    return outputs, PipelineStepEvidence(
-        execution_mode=prepared.execution_mode,
-        status=status,
-        step_index=step_index,
-        zero_copy_edge_count=prepared.zero_copy_edge_count,
-        staged_copy_edge_count=prepared.staged_copy_edge_count,
-        graph_replay_count=int(metrics_host[0]),
-        dynamic_upload_bytes=int(metrics_host[1]),
-        elapsed_ns=elapsed_ns,
-        step_latency_budget_ns=budget,
-        overrun=overrun,
-        captured_child_graph_count=len(prepared.captured_child_stages),
-        green_context_active=bool(metrics_host[2]),
-        gdrcopy_status_active=bool(metrics_host[3]),
-        stage_order=prepared.plan.topological_order,
-    )
+    graph = prepared.execution_mode == "cuda-graph"
+    with cuda.lock:
+        if cuda.closed:
+            raise ExecutionAdmissionError("The prepared CUDA pipeline is closed.")
+        output, _ = _cuda_call(payload, cuda.partition, cuda.handle, graph)
+        output.block_until_ready()
+        if graph:
+            cuda.replays += 1
+        return {prepared.plan.topological_order[-1]: output}, cuda.replays
 
 
 @checked
@@ -909,32 +1021,64 @@ def prepare_compiled_pipeline(
     warmup_inputs: Mapping[str, Any] | None = None,
     warmup_params: Mapping[str, Any] | None = None,
 ) -> PreparedCompiledPipeline:
-    """Admit backend, negotiate copy modes, check budgets, lay out arena, and warm up."""
-    cuda_hash, partition = _admit_execution_mode(plan)
+    """Admit resources and prepare the chosen route; native CUDA requires warmup."""
+    if inside_jax_transformation():
+        raise TypeError("Pipeline preparation must run outside JAX transformations.")
+    if warmup_inputs is None and warmup_params is not None:
+        raise ValueError("warmup_params requires warmup_inputs.")
+    if plan.resources is not None and plan.resources.memory_envelope == "certified":
+        raise ExecutionAdmissionError(
+            "Compiled pipelines provide declared budgets, not a certified memory envelope."
+        )
     edge_copy_modes = _negotiate_pipeline_edges(plan)
-    admitted_block_size, block_sizing_plan, buffer_plan = _admit_budget_and_layout(plan)
-
-    warmed_up = False
+    cuda_hash = None
+    cuda = None
     captured_child_stages: tuple[str, ...] = ()
-    cuda_handle_id = 0
     match plan.execution_mode:
         case "eager-jax":
+            for stage in plan.stages:
+                if (
+                    stage.stage_kind != "jax-callable"
+                    or stage.fn is None
+                    or stage.ffi_target is not None
+                    or stage.child_capture_fn is not None
+                ):
+                    raise ExecutionAdmissionError(
+                        f"Eager-JAX stage {stage.stage_id!r} requires only a JAX callable fn."
+                    )
+            admitted_block_size, block_sizing_plan, buffer_plan = _eager_layout(plan)
             if warmup_inputs is not None:
-                _execute_eager_dag(
-                    plan, dict(edge_copy_modes), warmup_inputs, warmup_params
+                _validate_inputs(plan, warmup_inputs, warmup_params)
+                jax.block_until_ready(
+                    _execute_eager_dag(
+                        plan, dict(edge_copy_modes), warmup_inputs, warmup_params
+                    )
                 )
-                warmed_up = True
-        case "cuda-stream":
-            warmed_up = warmup_inputs is not None
-        case "cuda-graph":
-            if partition is None:
-                raise ExecutionAdmissionError(
-                    "CUDA graph pipeline preparation lacked a valid partition key."
-                )
-            cuda_handle_id, captured_child_stages = _cuda_capture_child_graphs(
-                plan, partition, warmup_inputs
+        case "cuda-stream" | "cuda-graph":
+            route, alignment, captured_child_stages = _validate_native_route(
+                plan, edge_copy_modes
             )
-            warmed_up = warmup_inputs is not None
+            try:
+                cuda_hash = load_cuda_component("graph_pipeline").build_hash
+            except CudaNativeUnavailableError as error:
+                raise ExecutionAdmissionError(
+                    f"Pipeline mode {plan.execution_mode!r} requires CUDA native component 'graph_pipeline': {error}"
+                ) from error
+            if warmup_inputs is None:
+                raise ExecutionAdmissionError(
+                    "Native CUDA preparation requires warmup_inputs."
+                )
+            _validate_inputs(plan, warmup_inputs, warmup_params)
+            payload, device = _native_payload(
+                plan.topological_order[0], warmup_inputs, warmup_params
+            )
+            block_sizing_plan, buffer_plan = _native_layout(
+                plan, payload.nbytes, alignment
+            )
+            admitted_block_size = 1
+            cuda = _warm_up_cuda(
+                payload, device, plan.execution_mode == "cuda-graph", alignment, route
+            )
         case _:
             assert_never(plan.execution_mode)
 
@@ -947,6 +1091,8 @@ def prepare_compiled_pipeline(
             "edge_copy_modes": [[eid, mode] for eid, mode in edge_copy_modes],
             "buffer_plan": buffer_plan.plan_id,
             "cuda_component_hash": cuda_hash,
+            "cuda_shape": None if cuda is None else list(cuda.shape),
+            "cuda_dtype": None if cuda is None else cuda.dtype.name,
         }
     )
     return PreparedCompiledPipeline(
@@ -956,11 +1102,10 @@ def prepare_compiled_pipeline(
         block_sizing_plan=block_sizing_plan,
         edge_copy_modes=edge_copy_modes,
         buffer_plan=buffer_plan,
-        warmed_up=warmed_up,
+        warmed_up=warmup_inputs is not None,
         captured_child_stages=captured_child_stages,
         cuda_component_hash=cuda_hash,
-        cuda_partition=partition,
-        cuda_handle_id=cuda_handle_id,
+        _cuda=cuda,
         prepared_id=prepared_id,
     )
 
@@ -974,48 +1119,46 @@ def execute_compiled_pipeline(
     dynamic_params: Mapping[str, Any] | None = None,
     step_index: int = 0,
 ) -> tuple[dict[str, Any], PipelineStepEvidence]:
-    """Execute one steady-state step of a prepared compiled pipeline."""
-    if not isinstance(inputs, Mapping):
-        raise TypeError("inputs must be a mapping from stage IDs to stage inputs.")
-    if dynamic_params is not None and not isinstance(dynamic_params, Mapping):
-        raise TypeError("dynamic_params must be a mapping or None.")
+    """Execute a synchronous step and report wall-clock completion latency."""
+    if inside_jax_transformation():
+        raise TypeError("Pipeline steps must run outside JAX transformations.")
+    _validate_inputs(prepared.plan, inputs, dynamic_params)
     step = _nonnegative_int(step_index, "step_index")
-
+    start_ns = time.perf_counter_ns()
     match prepared.execution_mode:
         case "eager-jax":
-            start_ns = time.perf_counter_ns()
             outputs = _execute_eager_dag(
                 prepared.plan, dict(prepared.edge_copy_modes), inputs, dynamic_params
             )
-            elapsed_ns = max(0, time.perf_counter_ns() - start_ns)
-            budget = (
-                None
-                if prepared.plan.resources is None
-                else prepared.plan.resources.maximum_step_latency_ns
-            )
-            overrun = budget is not None and elapsed_ns > budget
-            status: PipelineStepStatus = "overrun" if overrun else "ok"
-            evidence = PipelineStepEvidence(
-                execution_mode="eager-jax",
-                status=status,
-                step_index=step,
-                zero_copy_edge_count=prepared.zero_copy_edge_count,
-                staged_copy_edge_count=prepared.staged_copy_edge_count,
-                graph_replay_count=0,
-                dynamic_upload_bytes=prepared.buffer_plan.dynamic_upload_bytes,
-                elapsed_ns=elapsed_ns,
-                step_latency_budget_ns=budget,
-                overrun=overrun,
-                captured_child_graph_count=0,
-                green_context_active=False,
-                gdrcopy_status_active=False,
-                stage_order=prepared.plan.topological_order,
-            )
-            return outputs, evidence
+            jax.block_until_ready(outputs)
+            replays = 0
         case "cuda-stream" | "cuda-graph":
-            return _execute_cuda_pipeline(prepared, inputs, dynamic_params, step)
+            outputs, replays = _execute_cuda_pipeline(prepared, inputs, dynamic_params)
         case _:
             assert_never(prepared.execution_mode)
+    elapsed_ns = time.perf_counter_ns() - start_ns
+    budget = (
+        None
+        if prepared.plan.resources is None
+        else prepared.plan.resources.maximum_step_latency_ns
+    )
+    overrun = budget is not None and elapsed_ns > budget
+    return outputs, PipelineStepEvidence(
+        execution_mode=prepared.execution_mode,
+        status="overrun" if overrun else "ok",
+        step_index=step,
+        zero_copy_edge_count=prepared.zero_copy_edge_count,
+        staged_copy_edge_count=prepared.staged_copy_edge_count,
+        graph_replay_count=replays,
+        dynamic_upload_bytes=0,
+        elapsed_ns=elapsed_ns,
+        step_latency_budget_ns=budget,
+        overrun=overrun,
+        captured_child_graph_count=len(prepared.captured_child_stages),
+        green_context_active=False,
+        gdrcopy_status_active=False,
+        stage_order=prepared.plan.topological_order,
+    )
 
 
 __all__ = (

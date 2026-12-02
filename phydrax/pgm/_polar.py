@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from enum import IntEnum
 from math import isfinite
+from numbers import Integral
 from typing import assert_never, final, Literal
 
 import equinox as eqx
@@ -60,6 +61,8 @@ def _validate_power_of_two(name: str, value: int, /) -> tuple[int, int]:
 
 
 def _validate_crc_polynomial(poly: Sequence[int], /) -> tuple[int, ...]:
+    if any(not isinstance(c, Integral) or c not in (0, 1) for c in poly):
+        raise ValueError("crc_polynomial coefficients must be binary (0 or 1).")
     coeffs = tuple(int(c) for c in poly)
     if not coeffs:
         return ()
@@ -67,24 +70,9 @@ def _validate_crc_polynomial(poly: Sequence[int], /) -> tuple[int, ...]:
         raise ValueError(
             "crc_polynomial must have degree >= 1 (at least 2 coefficients)."
         )
-    if any(c not in (0, 1) for c in coeffs):
-        raise ValueError("crc_polynomial coefficients must be binary (0 or 1).")
     if coeffs[0] != 1 or coeffs[-1] != 1:
         raise ValueError("crc_polynomial must start and end with 1.")
     return coeffs
-
-
-def _crc_remainder_host(bits: np.ndarray, poly: tuple[int, ...]) -> np.ndarray:
-    crc_len = len(poly) - 1
-    reg = np.zeros((crc_len,), dtype=np.int32)
-    gen = np.asarray(poly[1:], dtype=np.int32)
-    for bit in bits.tolist():
-        feedback = int(bit) ^ int(reg[0])
-        reg[:-1] = reg[1:]
-        reg[-1] = 0
-        if feedback:
-            reg ^= gen
-    return reg
 
 
 def _crc_generator_matrix(payload_bits: int, poly: tuple[int, ...]) -> np.ndarray:
@@ -93,10 +81,17 @@ def _crc_generator_matrix(payload_bits: int, poly: tuple[int, ...]) -> np.ndarra
     if crc_len <= 0:
         return np.zeros((payload_bits, 0), dtype=np.int32)
     matrix = np.zeros((payload_bits, crc_len), dtype=np.int32)
-    for bit_idx in range(payload_bits):
-        basis = np.zeros((payload_bits,), dtype=np.int32)
-        basis[bit_idx] = 1
-        matrix[bit_idx] = _crc_remainder_host(basis, poly)
+    gen = np.asarray(poly[1:], dtype=np.int32)
+    reg = gen.copy()
+    # The last payload impulse enters an empty register. Earlier impulses
+    # differ only by one additional zero clock per row.
+    for bit_idx in range(payload_bits - 1, -1, -1):
+        matrix[bit_idx] = reg
+        feedback = reg[0]
+        reg[:-1] = reg[1:]
+        reg[-1] = 0
+        if feedback:
+            reg ^= gen
     return matrix
 
 
@@ -250,6 +245,8 @@ def polar_code_from_reliability(
         raise ValueError(
             f"payload_bits + crc_length ({total_unfrozen}) exceeds block_length ({n_len})."
         )
+    if any(isinstance(v, bool) or not isinstance(v, Integral) for v in reliability_order):
+        raise TypeError("reliability_order must contain integer indices.")
     order = [int(v) for v in reliability_order]
     if len(order) != n_len or set(order) != set(range(n_len)):
         raise ValueError("reliability_order must be a permutation of 0..block_length-1.")

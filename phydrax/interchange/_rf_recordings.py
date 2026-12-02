@@ -12,9 +12,8 @@ Implements two fail-closed host interchange adapters:
   parameter (PVP) binary tables, and ``CF8`` / ``CI4`` / ``CI2`` complex signal
   blocks.
 * **SigMF** (core ``.sigmf-meta`` JSON + ``.sigmf-data`` binary samples):
-  bounded JSON decoding via ``decode_json_resource``, strict ``core:sha512``
-  integrity verification, typed complex/real IQ decoding, and atomic pair
-  publication via ``publish_bytes``.
+  bounded JSON decoding, optional verification against the declared digest, and
+  exclusive publication of the data file followed by its metadata.
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -302,11 +302,21 @@ class CPHDChannelData(StrictModule, NonTrainableState):
         seen_extra: set[str] = set()
         for ename, evalues in raw_extras:
             ename_ = str(ename).strip()
-            if not ename_ or ename_ in seen_extra:
-                raise ValueError(f"Invalid or duplicate extra PVP name {ename!r}.")
+            if (
+                not ename_
+                or ename_ in seen_extra
+                or any(ename_ == name for name, _, _ in _STANDARD_PVP_SPEC)
+            ):
+                raise ValueError(
+                    f"Invalid, reserved, or duplicate extra PVP name {ename!r}."
+                )
             seen_extra.add(ename_)
             earr = np.array(evalues, dtype=np.float64, copy=True)
-            if earr.ndim not in (1, 2) or earr.shape[0] != nv:
+            if (
+                earr.ndim not in (1, 2)
+                or earr.shape[0] != nv
+                or (earr.ndim == 2 and earr.shape[1] <= 1)
+            ):
                 raise ValueError(
                     f"Extra PVP {ename_!r} must have leading dimension {nv}."
                 )
@@ -470,7 +480,7 @@ def _xml_text(parent: ET.Element, name: str, default: str = "", /) -> str:
     return node.text.strip()
 
 
-def _parse_cphd_header(data: bytes, /) -> tuple[str, dict[str, str]]:
+def _parse_cphd_header(data: bytes, /) -> tuple[int, dict[str, str]]:
     term_pos = data.find(_SECTION_TERM)
     if term_pos < 0:
         raise RFRecordingAdapterError(
@@ -510,7 +520,7 @@ def _parse_cphd_header(data: bytes, /) -> tuple[str, dict[str, str]]:
                 f"Invalid or duplicate CPHD header key {key_clean!r}.",
             )
         kv[key_clean] = val.strip()
-    return version, kv
+    return term_pos + len(_SECTION_TERM), kv
 
 
 def _header_int(kv: Mapping[str, str], key: str, /) -> int:
@@ -561,6 +571,11 @@ def _parse_pvp_layout(
             raise RFRecordingAdapterError(
                 AdapterStatus.MALFORMED_SOURCE, "CPHD AddedPVP element missing <Name>."
             )
+        if field_name in layouts:
+            raise RFRecordingAdapterError(
+                AdapterStatus.MALFORMED_SOURCE,
+                f"Duplicate CPHD PVP field {field_name!r}.",
+            )
         try:
             offset_words = int(_xml_text(child, "Offset"))
             size_words = int(_xml_text(child, "Size"))
@@ -569,7 +584,7 @@ def _parse_pvp_layout(
                 AdapterStatus.MALFORMED_SOURCE,
                 f"Invalid Offset/Size for CPHD PVP field {field_name!r}.",
             ) from error
-        fmt = _xml_text(child, "Format", "F8")
+        fmt = _xml_text(child, "Format")
         if (
             offset_words < 0
             or size_words <= 0
@@ -580,7 +595,40 @@ def _parse_pvp_layout(
                 f"CPHD PVP field {field_name!r} exceeds NumBytesPVP={num_bytes_pvp}.",
             )
         layouts[field_name] = _PVPFieldLayout(field_name, offset_words, size_words, fmt)
+        if not (
+            (size_words == 1 and fmt == "F8")
+            or (
+                size_words > 1
+                and re.fullmatch(r"(?:[A-Za-z0-9_]+=F8;)+", fmt) is not None
+                and fmt.count(";") == size_words
+            )
+        ):
+            raise RFRecordingAdapterError(
+                AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                f"CPHD PVP {field_name!r} uses unsupported non-float64 format {fmt!r}.",
+            )
+    _check_disjoint_ranges(
+        [
+            (layout.offset_words, layout.offset_words + layout.size_words)
+            for layout in layouts.values()
+        ],
+        num_bytes_pvp // 8,
+        "PVP field",
+    )
     return layouts
+
+
+def _check_disjoint_ranges(
+    ranges: list[tuple[int, int]], block_size: int, name: str, /
+) -> None:
+    previous_end = 0
+    for begin, end in sorted(ranges):
+        if begin < previous_end or end > block_size:
+            raise RFRecordingAdapterError(
+                AdapterStatus.MALFORMED_SOURCE,
+                f"CPHD {name} ranges overlap or extend beyond the containing block.",
+            )
+        previous_end = end
 
 
 def _parse_cphd_data_section(
@@ -637,6 +685,21 @@ def _parse_cphd_data_section(
         raise RFRecordingAdapterError(
             AdapterStatus.MALFORMED_SOURCE, "CPHD <Data> declares no channels."
         )
+    if len({channel.channel_id for channel in channels}) != len(channels):
+        raise RFRecordingAdapterError(
+            AdapterStatus.MALFORMED_SOURCE, "CPHD channel identifiers must be unique."
+        )
+    try:
+        channel_count = int(_xml_text(data_node, "NumCPHDChannels"))
+    except ValueError as error:
+        raise RFRecordingAdapterError(
+            AdapterStatus.MALFORMED_SOURCE, "Invalid CPHD <NumCPHDChannels> value."
+        ) from error
+    if channel_count != len(channels):
+        raise RFRecordingAdapterError(
+            AdapterStatus.MALFORMED_SOURCE,
+            "CPHD NumCPHDChannels disagrees with the declared channel layouts.",
+        )
     return signal_format, num_bytes_pvp, channels
 
 
@@ -658,27 +721,20 @@ def _decode_cphd_signal_bytes(
     count = num_vectors * num_samples
     match signal_format:
         case "CF8":
-            iq = np.frombuffer(raw, dtype=">f4", count=2 * count).reshape(
-                (num_vectors, num_samples, 2)
-            )
-            out = (iq[..., 0] + 1j * iq[..., 1]).astype(np.complex64, copy=False)
+            dtype = np.dtype(">f4")
         case "CI4":
-            iq = np.frombuffer(raw, dtype=">i2", count=2 * count).reshape(
-                (num_vectors, num_samples, 2)
-            )
-            out = (
-                iq[..., 0].astype(np.float32) + 1j * iq[..., 1].astype(np.float32)
-            ).astype(np.complex64, copy=False)
+            dtype = np.dtype(">i2")
         case "CI2":
-            iq = np.frombuffer(raw, dtype=">i1", count=2 * count).reshape(
-                (num_vectors, num_samples, 2)
-            )
-            out = (
-                iq[..., 0].astype(np.float32) + 1j * iq[..., 1].astype(np.float32)
-            ).astype(np.complex64, copy=False)
+            dtype = np.dtype("i1")
         case _ as unreachable:
             assert_never(unreachable)
-    return np.array(out, dtype=np.complex64, copy=True)
+    iq = np.frombuffer(raw, dtype=dtype, count=2 * count).reshape(
+        (num_vectors, num_samples, 2)
+    )
+    out = np.empty((num_vectors, num_samples), dtype=np.complex64)
+    out.real = iq[..., 0]
+    out.imag = iq[..., 1]
+    return out
 
 
 def _encode_cphd_signal_bytes(
@@ -690,35 +746,22 @@ def _encode_cphd_signal_bytes(
             interleaved[..., 0] = signal.real
             interleaved[..., 1] = signal.imag
             return interleaved.tobytes()
-        case "CI4":
-            re = np.rint(signal.real)
-            im = np.rint(signal.imag)
-            if (
-                np.any(re < -32768)
-                or np.any(re > 32767)
-                or np.any(im < -32768)
-                or np.any(im > 32767)
+        case "CI4" | "CI2":
+            dtype = np.dtype(">i2" if signal_format == "CI4" else "i1")
+            info = np.iinfo(dtype)
+            if any(
+                np.any(component < info.min)
+                or np.any(component > info.max)
+                or np.any(component != np.rint(component))
+                for component in (signal.real, signal.imag)
             ):
                 raise ValueError(
-                    "CI4 CPHD signal samples must fit in int16 [-32768, 32767]."
+                    f"{signal_format} CPHD signal samples must be exact "
+                    f"integers within [{info.min}, {info.max}]."
                 )
-            interleaved = np.empty(signal.shape + (2,), dtype=">i2")
-            interleaved[..., 0] = re.astype(np.int16)
-            interleaved[..., 1] = im.astype(np.int16)
-            return interleaved.tobytes()
-        case "CI2":
-            re = np.rint(signal.real)
-            im = np.rint(signal.imag)
-            if (
-                np.any(re < -128)
-                or np.any(re > 127)
-                or np.any(im < -128)
-                or np.any(im > 127)
-            ):
-                raise ValueError("CI2 CPHD signal samples must fit in int8 [-128, 127].")
-            interleaved = np.empty(signal.shape + (2,), dtype=">i1")
-            interleaved[..., 0] = re.astype(np.int8)
-            interleaved[..., 1] = im.astype(np.int8)
+            interleaved = np.empty(signal.shape + (2,), dtype=dtype)
+            interleaved[..., 0] = signal.real
+            interleaved[..., 1] = signal.imag
             return interleaved.tobytes()
         case _ as unreachable:
             assert_never(unreachable)
@@ -885,25 +928,27 @@ def decode_cphd_bytes(
         raise RFRecordingAdapterError(
             AdapterStatus.MALFORMED_SOURCE, str(error)
         ) from error
-    _, kv = _parse_cphd_header(bounded.data)
-    xml_bytes = _slice_cphd_block(
-        bounded.data,
-        _header_int(kv, "XML_BLOCK_BYTE_OFFSET"),
-        _header_int(kv, "XML_BLOCK_SIZE"),
-        "XML",
-    )
-    pvp_bytes = _slice_cphd_block(
-        bounded.data,
-        _header_int(kv, "PVP_BLOCK_BYTE_OFFSET"),
-        _header_int(kv, "PVP_BLOCK_SIZE"),
-        "PVP",
-    )
-    sig_bytes = _slice_cphd_block(
-        bounded.data,
-        _header_int(kv, "SIGNAL_BLOCK_BYTE_OFFSET"),
-        _header_int(kv, "SIGNAL_BLOCK_SIZE"),
-        "SIGNAL",
-    )
+    header_end, kv = _parse_cphd_header(bounded.data)
+    xml_offset = _header_int(kv, "XML_BLOCK_BYTE_OFFSET")
+    xml_size = _header_int(kv, "XML_BLOCK_SIZE")
+    xml_end = xml_offset + xml_size
+    pvp_offset = _header_int(kv, "PVP_BLOCK_BYTE_OFFSET")
+    pvp_size = _header_int(kv, "PVP_BLOCK_SIZE")
+    signal_offset = _header_int(kv, "SIGNAL_BLOCK_BYTE_OFFSET")
+    signal_size = _header_int(kv, "SIGNAL_BLOCK_SIZE")
+    if (
+        xml_offset < header_end
+        or bounded.data[xml_end : xml_end + len(_SECTION_TERM)] != _SECTION_TERM
+        or pvp_offset < xml_end + len(_SECTION_TERM)
+        or signal_offset < pvp_offset + pvp_size
+    ):
+        raise RFRecordingAdapterError(
+            AdapterStatus.MALFORMED_SOURCE,
+            "CPHD header and data blocks overlap, are unordered, or lack the XML terminator.",
+        )
+    xml_bytes = _slice_cphd_block(bounded.data, xml_offset, xml_size, "XML")
+    pvp_bytes = _slice_cphd_block(bounded.data, pvp_offset, pvp_size, "PVP")
+    sig_bytes = _slice_cphd_block(bounded.data, signal_offset, signal_size, "SIGNAL")
     try:
         xml_res = bounded_resource_from_bytes(xml_bytes, limits=resolved_limits)
         decoded_xml = decode_xml_resource(xml_res)
@@ -929,7 +974,7 @@ def decode_cphd_bytes(
         raise RFRecordingAdapterError(
             AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC, str(error)
         ) from error
-    sgn_text = _xml_text(global_node, "SGN", "-1")
+    sgn_text = _xml_text(global_node, "SGN")
     try:
         phase_sgn = int(sgn_text)
     except ValueError as error:
@@ -949,6 +994,34 @@ def decode_cphd_bytes(
     )
     signal_format, num_bytes_pvp, ch_layouts = _parse_cphd_data_section(root)
     pvp_layouts = _parse_pvp_layout(root, num_bytes_pvp)
+    _check_disjoint_ranges(
+        [
+            (ch.pvp_byte_offset, ch.pvp_byte_offset + ch.num_vectors * num_bytes_pvp)
+            for ch in ch_layouts
+        ],
+        pvp_size,
+        "channel PVP",
+    )
+    sample_bytes = _cphd_sample_bytes(signal_format)
+    _check_disjoint_ranges(
+        [
+            (
+                ch.signal_byte_offset,
+                ch.signal_byte_offset + ch.num_vectors * ch.num_samples * sample_bytes,
+            )
+            for ch in ch_layouts
+        ],
+        signal_size,
+        "channel signal",
+    )
+    if resource_manifest is not None and (
+        resource_manifest.content_sha256 != bounded.manifest.content_sha256
+        or resource_manifest.size_bytes != bounded.manifest.size_bytes
+    ):
+        raise RFRecordingAdapterError(
+            AdapterStatus.INCONSISTENT_SOURCE,
+            "CPHD resource manifest does not identify these bytes.",
+        )
     channels = tuple(
         _decode_cphd_channel(
             ch, pvp_bytes, sig_bytes, num_bytes_pvp, signal_format, pvp_layouts
@@ -994,7 +1067,7 @@ def decode_cphd_bytes(
             "signal_iq",
         ),
         assumptions=(
-            "Uncompressed CPHD 1.1.0 FX/TOA phase history",
+            "Uncompressed CPHD subset with float64 per-vector parameters",
             "Host-only bounded decoding with XML entity preflight",
         ),
         requirements=(AdapterRequirement(_CAP_CPHD_PHASE_HISTORY.semantic_id),),
@@ -1020,10 +1093,11 @@ def _build_pvp_schema_for_record(
     for name, size_words, fmt in _STANDARD_PVP_SPEC:
         layouts.append(_PVPFieldLayout(name, offset, size_words, fmt))
         offset += size_words
-    standard_names = {name for name, _, _ in _STANDARD_PVP_SPEC}
     for ename in sorted(extra_shapes):
-        if ename in standard_names:
-            continue
+        if any(ename not in dict(ch.extra_pvps) for ch in record.channels):
+            raise ValueError(
+                f"Extra PVP {ename!r} must be defined for every CPHD channel."
+            )
         words = extra_shapes[ename]
         fmt = "F8" if words == 1 else ";".join(f"V{i}=F8" for i in range(words)) + ";"
         layouts.append(_PVPFieldLayout(ename, offset, words, fmt))
@@ -1127,6 +1201,11 @@ def encode_cphd_bytes(record: CPHDRecord, /) -> bytes:
     pvp_block = b"".join(pvp_chunks)
     sig_block = b"".join(sig_chunks)
     xml_block = _build_cphd_xml(record, pvp_layouts, num_bytes_pvp, ch_offsets)
+    if record.xml_metadata and record.xml_metadata.encode("utf-8") != xml_block:
+        raise RFRecordingAdapterError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "Canonical CPHD export would discard or change source XML metadata.",
+        )
 
     def _build_header(xml_off: int, pvp_off: int, sig_off: int) -> bytes:
         lines = [
@@ -1157,6 +1236,11 @@ def encode_cphd_bytes(record: CPHDRecord, /) -> bytes:
     header_bytes = _build_header(xml_off, pvp_off, sig_off)
     if len(header_bytes) != xml_off:
         raise RuntimeError("CPHD header offset fixed-point failed to stabilize.")
+    if record.header_kv and dict(record.header_kv) != _parse_cphd_header(header_bytes)[1]:
+        raise RFRecordingAdapterError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "Canonical CPHD export would discard or change source header metadata.",
+        )
     return header_bytes + xml_block + _SECTION_TERM + pvp_block + sig_block
 
 
@@ -1283,13 +1367,12 @@ def _decode_sigmf_samples(
         scalars = np.frombuffer(raw, dtype=scalar_dtype).reshape(
             (num_frames, num_channels, 2)
         )
-        if scalar_dtype.itemsize == 8:
-            arr = (scalars[..., 0] + 1j * scalars[..., 1]).astype(np.complex128)
-        else:
-            arr = (
-                scalars[..., 0].astype(np.float32)
-                + 1j * scalars[..., 1].astype(np.float32)
-            ).astype(np.complex64)
+        arr = np.empty(
+            (num_frames, num_channels),
+            dtype=(np.complex128 if scalar_dtype.itemsize == 8 else np.complex64),
+        )
+        arr.real = scalars[..., 0]
+        arr.imag = scalars[..., 1]
     else:
         arr = np.array(
             np.frombuffer(raw, dtype=scalar_dtype).reshape((num_frames, num_channels)),
@@ -1317,9 +1400,11 @@ def _encode_sigmf_samples(
                 or np.any(re > info.max)
                 or np.any(im < info.min)
                 or np.any(im > info.max)
+                or np.any(re != view.real)
+                or np.any(im != view.imag)
             ):
                 raise ValueError(
-                    f"SigMF {datatype} samples must fit in [{info.min}, {info.max}]."
+                    f"SigMF {datatype} samples must be exact integers within [{info.min}, {info.max}]."
                 )
             interleaved[..., 0] = re.astype(scalar_dtype)
             interleaved[..., 1] = im.astype(scalar_dtype)
@@ -1371,13 +1456,12 @@ class SigMFCapture(StrictModule, NonTrainableState):
         if freq is not None and not math.isfinite(freq):
             raise ValueError("SigMF capture frequency_hz must be finite.")
         gidx = None if global_index is None else int(global_index)
-        extra_dict = {} if extra is None else dict(extra)
         self.sample_start = sample_start
         self.frequency_hz = freq
         self.datetime_utc = None if datetime_utc is None else str(datetime_utc)
         self.global_index = gidx
         self.header_bytes = header_bytes
-        self.extra_json = canonical_json(extra_dict)
+        self.extra_json = _sigmf_extra_json(extra, _SIGMF_CAPTURE_FIELDS)
 
     def to_sigmf_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = dict(json.loads(self.extra_json))
@@ -1451,7 +1535,7 @@ class SigMFAnnotation(StrictModule, NonTrainableState):
         self.freq_upper_edge_hz = f_hi
         self.label = None if label is None else str(label)
         self.comment = None if comment is None else str(comment)
-        self.extra_json = canonical_json({} if extra is None else dict(extra))
+        self.extra_json = _sigmf_extra_json(extra, _SIGMF_ANNOTATION_FIELDS)
 
     def to_sigmf_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = dict(json.loads(self.extra_json))
@@ -1508,15 +1592,30 @@ class SigMFRecord(StrictModule, NonTrainableState):
         data_manifest: ResourceManifest | None = None,
     ) -> None:
         dt = parse(datatype, SigMFDatatype, "datatype")
-        _, is_complex, _ = _sigmf_dtype_info(dt)
-        raw = np.array(samples, copy=True)
+        scalar_dtype, is_complex, _ = _sigmf_dtype_info(dt)
+        raw = np.asarray(samples)
         if raw.ndim not in (1, 2) or raw.shape[0] <= 0:
             raise ValueError("SigMF samples must be a non-empty 1D or 2D array.")
+        if raw.dtype.kind not in ("i", "u", "f", "c"):
+            raise TypeError("SigMF samples must be numeric.")
+        if raw.ndim == 2 and raw.shape[1] == 1:
+            raw = raw[:, 0]
         num_ch = 1 if raw.ndim == 1 else raw.shape[1]
         if num_ch <= 0:
             raise ValueError("SigMF num_channels must be positive.")
         if is_complex:
-            target_dt = np.complex128 if dt in ("cf64_le", "cf64_be") else np.complex64
+            target_dt = np.complex128 if scalar_dtype.itemsize == 8 else np.complex64
+            if scalar_dtype.kind == "i":
+                info = np.iinfo(scalar_dtype)
+                if any(
+                    np.any(component < info.min)
+                    or np.any(component > info.max)
+                    or np.any(component != np.rint(component))
+                    for component in (raw.real, raw.imag)
+                ):
+                    raise ValueError(
+                        f"SigMF {dt} requires exact in-range integer samples."
+                    )
             arr = raw.astype(target_dt, copy=True)
             if not np.all(np.isfinite(arr.real)) or not np.all(np.isfinite(arr.imag)):
                 raise ValueError("SigMF complex samples must be finite.")
@@ -1525,9 +1624,21 @@ class SigMFRecord(StrictModule, NonTrainableState):
                 raise TypeError(
                     f"Real SigMF datatype {dt!r} cannot store complex samples."
                 )
-            arr = raw
-            if arr.dtype.kind == "f" and not np.all(np.isfinite(arr)):
-                raise ValueError("SigMF floating samples must be finite.")
+            if scalar_dtype.kind == "i":
+                info = np.iinfo(scalar_dtype)
+                if (
+                    np.any(raw < info.min)
+                    or np.any(raw > info.max)
+                    or np.any(raw != np.rint(raw))
+                ):
+                    raise ValueError(
+                        f"SigMF {dt} requires exact in-range integer samples."
+                    )
+            arr = raw.astype(scalar_dtype, copy=True)
+            if scalar_dtype.kind == "f" and not np.all(np.isfinite(arr)):
+                raise ValueError(
+                    "SigMF floating samples must be finite in the stored dtype."
+                )
         arr.setflags(write=False)
         fs: float | None = None
         if sample_rate_hz is not None:
@@ -1540,6 +1651,25 @@ class SigMFRecord(StrictModule, NonTrainableState):
             raise TypeError("captures must contain SigMFCapture values.")
         if not all(isinstance(a, SigMFAnnotation) for a in annots):
             raise TypeError("annotations must contain SigMFAnnotation values.")
+        if any(c.header_bytes for c in caps):
+            raise ValueError(
+                "SigMF capture headers are outside the contiguous IQ profile."
+            )
+        if any(c.sample_start >= raw.shape[0] for c in caps) or any(
+            end.sample_start <= start.sample_start for start, end in zip(caps, caps[1:])
+        ):
+            raise ValueError(
+                "SigMF capture starts must be ordered, unique and inside the recording."
+            )
+        if any(
+            a.sample_start >= raw.shape[0]
+            or (
+                a.sample_count is not None
+                and a.sample_start + a.sample_count > raw.shape[0]
+            )
+            for a in annots
+        ):
+            raise ValueError("SigMF annotations must lie inside the recording.")
         if meta_manifest is not None and not isinstance(meta_manifest, ResourceManifest):
             raise TypeError("meta_manifest must be a ResourceManifest or None.")
         if data_manifest is not None and not isinstance(data_manifest, ResourceManifest):
@@ -1548,13 +1678,15 @@ class SigMFRecord(StrictModule, NonTrainableState):
         computed_sha512 = hashlib.sha512(encoded_bytes).hexdigest()
         if data_sha512 is not None and data_sha512.lower() != computed_sha512:
             raise ValueError("Provided data_sha512 does not match encoded SigMF samples.")
-        ver = str(version).strip()
-        if not ver:
-            raise ValueError("SigMF core:version must be non-empty.")
-        extra_json = canonical_json({} if global_extra is None else dict(global_extra))
+        if (
+            not isinstance(version, str)
+            or re.fullmatch(r"1\.[0-9]+\.[0-9]+", version) is None
+        ):
+            raise ValueError("SigMF core:version must name a supported 1.x release.")
+        extra_json = _sigmf_extra_json(global_extra, _SIGMF_GLOBAL_FIELDS)
         self.samples = arr
         self.datatype = dt
-        self.version = ver
+        self.version = version
         self.sample_rate_hz = fs
         self.num_channels = num_ch
         self.data_sha512 = computed_sha512
@@ -1570,14 +1702,64 @@ class SigMFRecord(StrictModule, NonTrainableState):
             {
                 "kind": "sigmf-record",
                 "datatype": dt,
-                "version": ver,
+                "version": version,
                 "sample_rate_hz": fs,
                 "num_channels": num_ch,
                 "data_sha512": computed_sha512,
+                "description": self.description,
+                "author": self.author,
+                "hardware": self.hardware,
+                "global_extra": extra_json,
                 "captures": [c.to_sigmf_dict() for c in caps],
                 "annotations": [a.to_sigmf_dict() for a in annots],
             }
         )
+
+
+_SIGMF_GLOBAL_FIELDS = frozenset(
+    {
+        "core:datatype",
+        "core:version",
+        "core:sample_rate",
+        "core:sha512",
+        "core:num_channels",
+        "core:trailing_bytes",
+        "core:description",
+        "core:author",
+        "core:hw",
+        "core:metadata_only",
+        "core:dataset",
+        "core:offset",
+    }
+)
+_SIGMF_CAPTURE_FIELDS = frozenset(
+    {
+        "core:sample_start",
+        "core:frequency",
+        "core:datetime",
+        "core:global_index",
+        "core:header_bytes",
+    }
+)
+_SIGMF_ANNOTATION_FIELDS = frozenset(
+    {
+        "core:sample_start",
+        "core:sample_count",
+        "core:freq_lower_edge",
+        "core:freq_upper_edge",
+        "core:label",
+        "core:comment",
+    }
+)
+
+
+def _sigmf_extra_json(
+    extra: Mapping[str, Any] | None, owned_fields: frozenset[str], /
+) -> str:
+    values = {} if extra is None else dict(extra)
+    if collisions := owned_fields.intersection(values):
+        raise ValueError(f"SigMF extra metadata cannot override {sorted(collisions)!r}.")
+    return canonical_json(values)
 
 
 def _sigmf_pair_paths(path: str | os.PathLike[str], /) -> tuple[Path, Path]:
@@ -1598,20 +1780,13 @@ def _parse_sigmf_captures(raw_captures: Any, /) -> tuple[SigMFCapture, ...]:
             AdapterStatus.MALFORMED_SOURCE, "SigMF 'captures' must be a JSON array."
         )
     parsed: list[SigMFCapture] = []
-    core_keys = {
-        "core:sample_start",
-        "core:frequency",
-        "core:datetime",
-        "core:global_index",
-        "core:header_bytes",
-    }
     for entry in raw_captures:
         if not isinstance(entry, dict) or "core:sample_start" not in entry:
             raise RFRecordingAdapterError(
                 AdapterStatus.MALFORMED_SOURCE,
                 "Every SigMF capture must be an object containing 'core:sample_start'.",
             )
-        extra = {k: v for k, v in entry.items() if k not in core_keys}
+        extra = {k: v for k, v in entry.items() if k not in _SIGMF_CAPTURE_FIELDS}
         parsed.append(
             SigMFCapture(
                 sample_start=entry["core:sample_start"],
@@ -1631,21 +1806,13 @@ def _parse_sigmf_annotations(raw_annotations: Any, /) -> tuple[SigMFAnnotation, 
             AdapterStatus.MALFORMED_SOURCE, "SigMF 'annotations' must be a JSON array."
         )
     parsed: list[SigMFAnnotation] = []
-    core_keys = {
-        "core:sample_start",
-        "core:sample_count",
-        "core:freq_lower_edge",
-        "core:freq_upper_edge",
-        "core:label",
-        "core:comment",
-    }
     for entry in raw_annotations:
         if not isinstance(entry, dict) or "core:sample_start" not in entry:
             raise RFRecordingAdapterError(
                 AdapterStatus.MALFORMED_SOURCE,
                 "Every SigMF annotation must be an object containing 'core:sample_start'.",
             )
-        extra = {k: v for k, v in entry.items() if k not in core_keys}
+        extra = {k: v for k, v in entry.items() if k not in _SIGMF_ANNOTATION_FIELDS}
         parsed.append(
             SigMFAnnotation(
                 sample_start=entry["core:sample_start"],
@@ -1724,17 +1891,30 @@ def read_sigmf(
         raise RFRecordingAdapterError(
             AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC, str(error)
         ) from error
-    version = str(glob.get("core:version", "")).strip()
-    if not version:
+    version = glob.get("core:version")
+    if (
+        not isinstance(version, str)
+        or re.fullmatch(r"1\.[0-9]+\.[0-9]+", version) is None
+    ):
         raise RFRecordingAdapterError(
-            AdapterStatus.MALFORMED_SOURCE, "SigMF 'global' missing 'core:version'."
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "SigMF core:version must name a supported 1.x release.",
         )
-    num_channels = int(glob.get("core:num_channels", 1))
-    trailing_bytes = int(glob.get("core:trailing_bytes", 0))
-    if num_channels <= 0 or trailing_bytes < 0:
+    num_channels = glob.get("core:num_channels", 1)
+    trailing_bytes = glob.get("core:trailing_bytes", 0)
+    if (
+        type(num_channels) is not int
+        or type(trailing_bytes) is not int
+        or (num_channels <= 0 or trailing_bytes < 0)
+    ):
         raise RFRecordingAdapterError(
             AdapterStatus.MALFORMED_SOURCE,
-            "Invalid SigMF core:num_channels or core:trailing_bytes.",
+            "SigMF core:num_channels and core:trailing_bytes must be valid integers.",
+        )
+    if trailing_bytes or "core:dataset" in glob or glob.get("core:offset", 0) != 0:
+        raise RFRecordingAdapterError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "SigMF delegated datasets, trailing bytes, and nonzero offsets are outside the contiguous IQ profile.",
         )
     remaining_bytes = resolved_limits.max_bytes - len(meta_res.data)
     if remaining_bytes <= 0:
@@ -1754,7 +1934,10 @@ def read_sigmf(
     declared_sha512 = glob.get("core:sha512")
     losses: list[AdapterLoss] = []
     if declared_sha512 is not None:
-        if not isinstance(declared_sha512, str) or len(declared_sha512) != 128:
+        if (
+            not isinstance(declared_sha512, str)
+            or re.fullmatch(r"[0-9a-fA-F]{128}", declared_sha512) is None
+        ):
             raise RFRecordingAdapterError(
                 AdapterStatus.MALFORMED_SOURCE,
                 "SigMF 'core:sha512' must be a 128-character hexadecimal digest.",
@@ -1764,7 +1947,7 @@ def read_sigmf(
                 AdapterStatus.INCONSISTENT_SOURCE,
                 "SigMF .sigmf-data SHA-512 digest does not match 'core:sha512'.",
             )
-    elif verify_sha512:
+    else:
         losses.append(
             AdapterLoss(
                 "global.core:sha512",
@@ -1774,30 +1957,15 @@ def read_sigmf(
                 changes_interpretation=False,
             )
         )
-    payload_bytes = (
-        data_res.data if trailing_bytes == 0 else data_res.data[:-trailing_bytes]
-    )
-    if trailing_bytes > len(data_res.data):
-        raise RFRecordingAdapterError(
-            AdapterStatus.MALFORMED_SOURCE,
-            "SigMF core:trailing_bytes exceeds .sigmf-data file length.",
-        )
-    samples = _decode_sigmf_samples(payload_bytes, datatype, num_channels)
     captures = _parse_sigmf_captures(doc.get("captures", []))
+    if any(c.header_bytes for c in captures):
+        raise RFRecordingAdapterError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "SigMF capture headers are outside the contiguous IQ profile.",
+        )
+    samples = _decode_sigmf_samples(data_res.data, datatype, num_channels)
     annotations = _parse_sigmf_annotations(doc.get("annotations", []))
-    known_global = {
-        "core:datatype",
-        "core:version",
-        "core:sample_rate",
-        "core:sha512",
-        "core:num_channels",
-        "core:trailing_bytes",
-        "core:description",
-        "core:author",
-        "core:hw",
-        "core:metadata_only",
-    }
-    global_extra = {k: v for k, v in glob.items() if k not in known_global}
+    global_extra = {k: v for k, v in glob.items() if k not in _SIGMF_GLOBAL_FIELDS}
     accounted_meta = account_bounded_resource(
         decoded_json.resource,
         depth=decoded_json.resource.manifest.observed_depth,
@@ -1841,7 +2009,11 @@ def read_sigmf(
         preserved_fields=("global_metadata", "captures", "annotations", "iq_samples"),
         assumptions=(
             "Host-only bounded read of .sigmf-meta and .sigmf-data beneath trusted_root",
-            "SHA-512 integrity verified against .sigmf-data bytes",
+            (
+                "SHA-512 integrity verified against the declared digest"
+                if verify_sha512 and declared_sha512 is not None
+                else "SHA-512 was not verified against a declared digest"
+            ),
         ),
         losses=losses,
         requirements=(AdapterRequirement(_CAP_SIGMF_IQ.semantic_id),),
@@ -1858,12 +2030,16 @@ def write_sigmf(
     mode: PublicationMode = "exclusive",
     limits: ResourceLimits | None = None,
 ) -> tuple[tuple[PublicationReceipt, PublicationReceipt], AdapterReport]:
-    """Serialize one ``SigMFRecord`` into ``(.sigmf-meta, .sigmf-data)`` atomically."""
+    """Publish a new SigMF pair; two sibling files cannot be replaced atomically."""
     if not isinstance(record, SigMFRecord):
         raise TypeError("record must be a SigMFRecord.")
     resolved_limits = _resolve_limits(limits)
     pub_mode = parse(mode, PublicationMode, "mode")
+    if pub_mode == "atomic_replace":
+        raise ValueError("SigMF sibling-file publication supports exclusive mode only.")
     meta_path, data_path = _sigmf_pair_paths(path)
+    if os.path.lexists(meta_path):
+        raise FileExistsError(meta_path)
     data_bytes = _encode_sigmf_samples(
         record.samples, record.datatype, record.num_channels
     )
@@ -1878,14 +2054,9 @@ def write_sigmf(
     data_receipt = publish_bytes(
         data_path, data_bytes, maximum_bytes=resolved_limits.max_bytes, mode=pub_mode
     )
-    try:
-        meta_receipt = publish_bytes(
-            meta_path, meta_bytes, maximum_bytes=resolved_limits.max_bytes, mode=pub_mode
-        )
-    except BaseException:
-        if pub_mode == "exclusive":
-            data_path.unlink(missing_ok=True)
-        raise
+    meta_receipt = publish_bytes(
+        meta_path, meta_bytes, maximum_bytes=resolved_limits.max_bytes, mode=pub_mode
+    )
     target_id = canonical_fingerprint(
         {
             "kind": "sigmf-output",
@@ -1912,9 +2083,7 @@ def write_sigmf(
             "annotations",
             "iq_samples",
         ),
-        assumptions=(
-            "Atomic publication of .sigmf-data and .sigmf-meta via publish_bytes",
-        ),
+        assumptions=("Each file is published exclusively; metadata is published last",),
         requirements=(AdapterRequirement(_CAP_SIGMF_IQ.semantic_id),),
         capabilities=(_CAP_SIGMF_IQ,),
     )

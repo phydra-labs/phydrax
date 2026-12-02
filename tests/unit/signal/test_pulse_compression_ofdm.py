@@ -308,6 +308,73 @@ def test_ofdm_circular_convolution_isi_evidence_and_differentiable_tukey_filter(
 
 
 @pytest.mark.strict_jax
+def test_ofdm_estimator_interpolates_staggered_pilots_without_zero_fill() -> None:
+    mask = np.asarray(
+        [
+            [True, False, True, False],
+            [False, False, False, False],
+            [False, True, False, True],
+        ]
+    )
+    grid = OFDMResourceGrid(
+        4, 1.0e3, 3, pilot_mask=mask, pilot_values=mask.astype(np.float64)
+    )
+    estimator = OFDMChannelEstimatorPlan(grid, interpolation="linear")
+    channel_by_symbol = np.asarray([[1.0 + 1j], [2.0 + 2j], [3.0 + 3j]])
+    received = np.where(mask, channel_by_symbol, 17.0 + 19j)
+    result = jax.jit(lambda y: estimator.estimate(y))(jnp.asarray(received))
+    assert bool(result.successful)
+    np.testing.assert_allclose(
+        result.channel_estimate, np.broadcast_to(channel_by_symbol, mask.shape)
+    )
+
+
+@pytest.mark.strict_jax
+def test_ofdm_dense_lmmse_uses_each_frames_noise_variance() -> None:
+    mask = np.ones((1, 4), dtype=np.bool_)
+    grid = OFDMResourceGrid(4, 1.0e3, 1, pilot_mask=mask, pilot_values=np.ones((1, 4)))
+    estimator = OFDMChannelEstimatorPlan(
+        grid, interpolation="separable-lmmse", delay_spread_samples=4.0
+    )
+    received = jnp.ones((2, 1, 4), dtype=jnp.complex128)
+    noise = jnp.asarray([0.25, 1.0], dtype=jnp.float64)
+    result = jax.jit(lambda r, n: estimator.estimate(r, noise_variance=n))(
+        received, noise
+    )
+    assert bool(result.successful)
+    # Both correlations are the identity, so each pass shrinks by 1 / (1 + n).
+    expected = (1.0 + np.asarray(noise)) ** -2
+    np.testing.assert_allclose(
+        result.channel_estimate, np.broadcast_to(expected[:, None, None], (2, 1, 4))
+    )
+
+
+@pytest.mark.strict_jax
+def test_ofdm_odd_fft_matches_centered_reference_in_low_precision() -> None:
+    size = 1023
+    symbols = np.zeros((1, size), dtype=np.float16)
+    symbols[0, size // 2 + 1] = 1.0
+    plan = OFDMPlan(OFDMResourceGrid(size, 1000.0, 1))
+    actual = jax.jit(lambda x: plan.modulate(x))(jnp.asarray(symbols))
+    expected = np.exp((2.0j * np.pi / size) * np.arange(size)) / np.sqrt(size)
+    assert actual.dtype == jnp.complex64
+    np.testing.assert_allclose(actual, expected, atol=3.0e-8)
+
+
+def test_ofdm_guard_and_dc_null_count_overlapping_exclusions_once() -> None:
+    grid = OFDMResourceGrid(4, 1000.0, 1, dc_null=True, guard_carriers=(3, 0))
+    np.testing.assert_array_equal(grid.active_mask, [False, False, False, True])
+
+
+@pytest.mark.strict_jax
+def test_automatic_delay_filter_jacobian_is_finite_for_single_path() -> None:
+    filt = DelayDomainTukeyFilter(8)
+    flat = jnp.ones((8,), dtype=jnp.float64)
+    derivative = jax.jacrev(lambda h: jnp.real(filt.apply(h)[0]))(flat)
+    assert bool(jnp.all(jnp.isfinite(derivative)))
+
+
+@pytest.mark.strict_jax
 def test_constellation_shaping_gradients_and_soft_demapper_llr_calibration() -> None:
     # Verify ParameterOwner role resolution on Constellation + ModulationMapperPlan + SoftDemapperPlan.
     qam16 = Constellation("qam", 4)
@@ -397,3 +464,20 @@ def test_constellation_shaping_gradients_and_soft_demapper_llr_calibration() -> 
     assert grad_c.points is not None
     assert bool(jnp.all(jnp.isfinite(grad_c.points)))
     assert float(jnp.linalg.norm(grad_c.points)) > 0.0
+
+
+@pytest.mark.strict_jax
+def test_mapper_rejects_fractional_bits_before_integer_conversion() -> None:
+    mapper = ModulationMapperPlan(Constellation("bpsk", 1))
+    with pytest.raises(eqx.EquinoxRuntimeError, match="only 0 and 1"):
+        mapper.map_bits(jnp.asarray([1.0, 0.25], dtype=jnp.float64))
+
+
+def test_custom_constellation_rejects_duplicate_bit_labels() -> None:
+    with pytest.raises(eqx.EquinoxRuntimeError, match="every label exactly once"):
+        Constellation(
+            "custom",
+            1,
+            points=jnp.asarray([-1.0, 1.0]),
+            bit_labels=jnp.zeros((2, 1), dtype=jnp.int32),
+        )

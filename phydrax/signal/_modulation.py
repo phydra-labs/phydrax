@@ -44,6 +44,22 @@ def _int_to_bit_table(integers: np.ndarray, bits: int, /) -> np.ndarray:
     return ((integers[:, None] >> shifts[None, :]) & 1).astype(np.int32)
 
 
+def _bit_weights(bits_per_symbol: int, /) -> Array:
+    return 1 << jnp.arange(bits_per_symbol - 1, -1, -1, dtype=jnp.int32)
+
+
+def _binary_bits(values: Array, name: str, /) -> Array:
+    if jnp.issubdtype(values.dtype, jnp.complexfloating):
+        raise TypeError(f"{name} must contain real binary values.")
+    if values.dtype == jnp.dtype(jnp.bool_):
+        return values.astype(jnp.int32)
+    return eqx.error_if(
+        values.astype(jnp.int32),
+        jnp.any((values != 0) & (values != 1)),
+        f"{name} must contain only 0 and 1 values.",
+    )
+
+
 def _builtin_constellation(
     kind: ConstellationKind,
     bits_per_symbol: int,
@@ -155,7 +171,11 @@ class Constellation(StrictModule, ParameterOwner):
                     dtype=jnp.int32,
                 )
             else:
-                labels = jnp.asarray(bit_labels, dtype=jnp.int32)
+                labels = jnp.asarray(bit_labels)
+                if labels.dtype != jnp.dtype(jnp.bool_) and not jnp.issubdtype(
+                    labels.dtype, jnp.integer
+                ):
+                    raise TypeError("bit_labels must contain integer or boolean bits.")
         else:
             if points is not None or bit_labels is not None:
                 raise ValueError(
@@ -168,6 +188,14 @@ class Constellation(StrictModule, ParameterOwner):
         if labels.shape != (count, bps):
             raise ValueError(
                 f"bit_labels must have shape {(count, bps)}; got {labels.shape}."
+            )
+        if resolved_kind == "custom" and bit_labels is not None:
+            labels = _binary_bits(labels, "bit_labels")
+            labels_codes = jnp.sum(labels * _bit_weights(bps)[None, :], axis=-1)
+            labels = eqx.error_if(
+                labels,
+                jnp.any(jnp.sort(labels_codes) != jnp.arange(count, dtype=jnp.int32)),
+                "bit_labels must contain every label exactly once.",
             )
         self.kind = resolved_kind
         self.bits_per_symbol = bps
@@ -230,22 +258,15 @@ class ModulationMapperPlan(StrictModule):
             raise ValueError(
                 f"Trailing bit length ({raw.shape[-1]}) must be a positive multiple of bits_per_symbol ({bps})."
             )
-        bit_int = raw.astype(jnp.int32)
-        bit_int = eqx.error_if(
-            bit_int,
-            jnp.any((bit_int != 0) & (bit_int != 1)),
-            "bits must contain only 0 and 1 values.",
-        )
+        bit_int = _binary_bits(raw, "bits")
         grouped = bit_int.reshape((*raw.shape[:-1], raw.shape[-1] // bps, bps))
-        weights = (1 << jnp.arange(bps - 1, -1, -1, dtype=jnp.int32)).reshape(
-            (1,) * (grouped.ndim - 1) + (bps,)
-        )
+        bit_weights = _bit_weights(bps)
+        weights = bit_weights.reshape((1,) * (grouped.ndim - 1) + (bps,))
         symbol_indices = jnp.sum(grouped * weights, axis=-1)
         # Look up by matching integer label index (built-in tables are natural-order indexed).
         points = self.constellation.normalized_points()
-        label_weights = 1 << jnp.arange(bps - 1, -1, -1, dtype=jnp.int32)
         label_codes = jnp.sum(
-            self.constellation.bit_labels * label_weights[None, :], axis=-1
+            self.constellation.bit_labels * bit_weights[None, :], axis=-1
         )
         reorder = jnp.argsort(label_codes)
         ordered_points = points[reorder]

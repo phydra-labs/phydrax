@@ -707,7 +707,7 @@ def triangle_ray_intersect(
         points_out,
         barycentric_out,
         normals_out,
-        front_facing_raw.astype(np.bool_),
+        front_facing_raw.view(np.bool_),
         tie_count_out,
         uniqueness_margin_out,
         traversal_steps_out,

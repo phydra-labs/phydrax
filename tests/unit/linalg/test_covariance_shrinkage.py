@@ -190,6 +190,51 @@ def test_covariance_shrinkage_is_differentiable_and_supports_batches() -> None:
 
 
 @pytest.mark.strict_jax
+@pytest.mark.parametrize("method", ("oas", "rblw"))
+@pytest.mark.parametrize("is_complex", (False, True), ids=("real", "complex"))
+def test_shrinkage_intensity_is_invariant_to_covariance_units(
+    method: ShrinkageEstimatorKind,
+    is_complex: bool,
+) -> None:
+    if is_complex:
+        matrix = np.asarray([[4.0, 0.75 + 0.5j], [0.75 - 0.5j, 1.0]])
+        covariance = jnp.asarray(matrix, dtype=jnp.complex64)
+    else:
+        matrix = np.asarray([[4.0, 0.75], [0.75, 1.0]])
+        covariance = jnp.asarray(matrix, dtype=jnp.float32)
+    scales = jnp.asarray([2.0**-70, 1.0, 2.0**70], dtype=jnp.float32)
+    plan = CovarianceShrinkagePlan(method=method)
+    scales = scales[:, None, None]
+    result = jax.jit(lambda x: plan.evaluate(x, 32))(
+        scales.astype(covariance.dtype) * covariance[None, :, :]
+    )
+    expected, rho, _ = _reference_shrinkage(matrix, 32, method)
+    np.testing.assert_array_equal(result.successful, [True, True, True])
+    np.testing.assert_allclose(result.shrinkage_intensity, rho, rtol=1.0e-6)
+    np.testing.assert_allclose(
+        result.shrunk_covariance / scales.astype(covariance.dtype),
+        np.broadcast_to(expected, (3, 2, 2)),
+        rtol=1.0e-6,
+    )
+
+
+@pytest.mark.strict_jax
+def test_saturated_shrinkage_has_zero_derivative_near_sphericity() -> None:
+    plan = CovarianceShrinkagePlan(method="oas")
+
+    def intensity(correlation: jax.Array) -> jax.Array:
+        covariance = jnp.eye(2, dtype=correlation.dtype)
+        covariance = covariance.at[0, 1].set(correlation).at[1, 0].set(correlation)
+        return plan.evaluate(covariance, 32).shrinkage_intensity
+
+    rho, derivative = jax.jit(jax.value_and_grad(intensity))(
+        jnp.asarray(1.0e-16, dtype=jnp.float32)
+    )
+    np.testing.assert_allclose(rho, 1.0)
+    np.testing.assert_allclose(derivative, 0.0)
+
+
+@pytest.mark.strict_jax
 def test_covariance_shrinkage_rejects_invalid_arguments() -> None:
     with pytest.raises(ValueError, match="method"):
         # ty: ignore[invalid-argument-type]

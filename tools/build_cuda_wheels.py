@@ -65,7 +65,10 @@ type Json = None | bool | int | float | str | Sequence[Json] | Mapping[str, Json
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENTS = ("cudss", "amgx", "quda", "cutensor", "cutensornet", "cuest")
 WINDOWS_COMPONENTS = ("cudss", "amgx", "quda", "cutensor")
-HOST_ONLY_COMPONENTS = frozenset(("cudss", "cutensor", "cutensornet", "cuest"))
+OPTIONAL_COMPONENTS = ("graph_pipeline", "ray_trace")
+HOST_ONLY_COMPONENTS = frozenset(
+    ("cudss", "cutensor", "cutensornet", "cuest", "graph_pipeline")
+)
 DRIVER_LIBRARIES = frozenset(("libcuda.so.1", "libnvidia-ml.so.1"))
 CLEAN_ENVIRONMENT = ("LD_LIBRARY_PATH", "CUDA_HOME", "CUDA_PATH", "CUDA_ROOT")
 RELEASE_ARCHITECTURES = (
@@ -159,6 +162,9 @@ def host_platform() -> HostPlatform:
 
 def parse_configuration(argv: Sequence[str] | None = None) -> Configuration:
     parser = argparse.ArgumentParser(description=__doc__)
+    supported = (
+        WINDOWS_COMPONENTS if sys.platform == "win32" else COMPONENTS
+    ) + OPTIONAL_COMPONENTS
     parser.add_argument(
         "--architectures",
         help="Semicolon-separated CMake targets, or native (development only). "
@@ -168,7 +174,7 @@ def parse_configuration(argv: Sequence[str] | None = None) -> Configuration:
         "--components",
         default=";".join(WINDOWS_COMPONENTS if sys.platform == "win32" else COMPONENTS),
         help="Semicolon- or comma-separated subset of "
-        + ", ".join(COMPONENTS)
+        + ", ".join(supported)
         + ". Windows default: "
         + ", ".join(WINDOWS_COMPONENTS)
         + ".",
@@ -216,12 +222,14 @@ def parse_configuration(argv: Sequence[str] | None = None) -> Configuration:
     if len(set(architectures)) != len(architectures):
         parser.error("--architectures contains duplicate targets")
     selected = options.components.replace(",", ";").split(";")
-    if not selected or any(entry not in COMPONENTS for entry in selected):
-        parser.error("--components must select from " + ", ".join(COMPONENTS))
+    if not selected or any(
+        entry not in COMPONENTS + OPTIONAL_COMPONENTS for entry in selected
+    ):
+        parser.error("--components must select from " + ", ".join(supported))
     if len(set(selected)) != len(selected):
         parser.error("--components contains duplicates")
     if sys.platform == "win32":
-        unavailable = sorted(set(selected).difference(WINDOWS_COMPONENTS))
+        unavailable = sorted(set(selected).difference(supported))
         if unavailable:
             parser.error("Windows components unavailable: " + ", ".join(unavailable))
         if options.container != "none":
@@ -232,7 +240,7 @@ def parse_configuration(argv: Sequence[str] | None = None) -> Configuration:
         parser.error("--jobs must be positive")
     return Configuration(
         architectures,
-        tuple(component for component in COMPONENTS if component in selected),
+        tuple(component for component in supported if component in selected),
         options.python.absolute(),
         options.wheelhouse.resolve(),
         options.build_dir.resolve(),

@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import os
 import platform
 import re
@@ -15,11 +16,11 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from types import ModuleType
 from typing import Any, assert_never, final, Literal
 
 import jax
 import jax.core
-import jax.numpy as jnp
 import numpy as np
 from jax.extend.mlir import ir
 
@@ -39,10 +40,12 @@ from .._jax_context import inside_jax_transformation
 from .._model._component import ExecutionCapabilities
 from .._publication import publish_resource_set, ResourceSetPublicationReceipt
 from .._resource_set import open_bounded_resource_set, ResourceSetLimits
+from ..backends._types import BackendUnavailableError
 from ..backends.iree import import_iree, iree_availability
 from ..typing import parse
 from ._inference import make_inference_export_callable
 from ._stablehlo_mlir import (
+    _normalize_export_input,
     export_stablehlo_module,
     legalize_stablehlo_scatters_and_gathers,
     stablehlo_ir_context,
@@ -418,6 +421,38 @@ def _validate_iree_backend_driver(
         )
 
 
+_IREE_ARCH_ARGUMENTS = {
+    "cuda": "--iree-cuda-target",
+    "rocm": "--iree-rocm-target",
+    "vulkan-spirv": "--iree-vulkan-target",
+}
+
+
+def _validate_target_arch(target_backend: IREETargetBackend, arch: str | None, /) -> None:
+    if arch is None:
+        return
+    if target_backend not in _IREE_ARCH_ARGUMENTS:
+        raise ValueError(f"IREE target {target_backend!r} does not accept target_arch.")
+    if (
+        not isinstance(arch, str)
+        or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", arch) is None
+    ):
+        raise ValueError("IREE target_arch must be one architecture or device name.")
+
+
+def _require_iree_feature(
+    requested: str, offered: Sequence[str], feature: str, /
+) -> None:
+    if requested not in offered:
+        raise BackendUnavailableError(
+            "iree",
+            "compiled-inference",
+            "install phydrax[iree]",
+            f"installed provider has no {feature} {requested!r}; "
+            f"available: {', '.join(sorted(offered)) or 'none'}.",
+        )
+
+
 def _is_host_runtime_driver(runtime_driver: IREERuntimeDriver, /) -> bool:
     """Whether ``runtime_driver`` executes solely on the host CPU."""
     match runtime_driver:
@@ -485,12 +520,15 @@ class IREEExportPolicy:
     ``llvm-cpu`` backend. ``system_linker`` is the linker executable; when
     omitted it is resolved once from ``PATH`` as ``ld`` and recorded as an
     absolute path, so compilation never searches the environment again.
+    ``target_arch`` optionally supplies the compiler's CUDA, ROCm, or Vulkan
+    architecture/device name; when omitted, IREE chooses its own default.
     """
 
     target_backend: IREETargetBackend = "llvm-cpu"
     runtime_driver: IREERuntimeDriver = "local-task"
     executable_format: IREEExecutableFormat = "embedded-elf"
     system_linker: str | None = None
+    target_arch: str | None = None
 
     def __post_init__(self) -> None:
         target_backend = parse(self.target_backend, IREETargetBackend, "target_backend")
@@ -502,6 +540,7 @@ class IREEExportPolicy:
         object.__setattr__(self, "runtime_driver", runtime_driver)
         object.__setattr__(self, "executable_format", executable_format)
         _validate_iree_backend_driver(target_backend, runtime_driver)
+        _validate_target_arch(target_backend, self.target_arch)
         if executable_format == "embedded-elf":
             if self.system_linker is not None:
                 raise ValueError("Embedded-ELF IREE executables use no system linker.")
@@ -533,11 +572,19 @@ class IREEExportPolicy:
             if self.executable_format == "system-library"
             else ()
         )
+        arch = (
+            ()
+            if self.target_arch is None
+            else (f"{_IREE_ARCH_ARGUMENTS[self.target_backend]}={self.target_arch}",)
+        )
         return (
             "--iree-input-demote-f64-to-f32=false",
             "--iree-input-demote-i64-to-i32=false",
+            "--iree-input-demote-f32-to-f16=false",
+            "--iree-global-opt-enable-demote-contraction-inputs-to-bf16=none",
             "--iree-opt-const-expr-hoisting=false",
             *linkage,
+            *arch,
         )
 
 
@@ -573,6 +620,7 @@ class IREEArtifactManifest:
     maximum_absolute_errors: tuple[float, ...] | None
     maximum_relative_errors: tuple[float, ...] | None
     domain_contract: str | None = None
+    target_arch: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -590,6 +638,15 @@ class IREEArtifactManifest:
             "executable_format",
             parse(self.executable_format, IREEExecutableFormat, "executable_format"),
         )
+        _validate_iree_backend_driver(self.target_backend, self.runtime_driver)
+        _validate_target_arch(self.target_backend, self.target_arch)
+        if (
+            self.executable_format == "system-library"
+            and self.target_backend != "llvm-cpu"
+        ):
+            raise ValueError(
+                "IREE system-library executables require the llvm-cpu target backend."
+            )
         if (
             not self.input_names
             or len(self.input_names) != len(self.input_shapes)
@@ -632,7 +689,7 @@ class IREEArtifactManifest:
     @classmethod
     def from_dict(cls, value: Mapping[str, Any], /) -> "IREEArtifactManifest":
         expected = set(cls.__dataclass_fields__)
-        missing = expected - set(value)
+        missing = (expected - {"target_arch"}) - set(value)
         unknown = set(value) - expected
         if missing or unknown:
             if {"executable_format", "executable_platform"} <= missing:
@@ -694,6 +751,7 @@ class IREEArtifactManifest:
                 if value["domain_contract"] is None
                 else str(value["domain_contract"])
             ),
+            target_arch=value.get("target_arch"),
         )
 
     def binding_identity(self) -> ArtifactBindingIdentity:
@@ -739,6 +797,7 @@ class IREEArtifactManifest:
                     "runtime_driver": self.runtime_driver,
                     "executable_format": self.executable_format,
                     "executable_platform": self.executable_platform,
+                    **({"target_arch": self.target_arch} if self.target_arch else {}),
                     **(
                         {}
                         if self.system_linker is None
@@ -908,6 +967,14 @@ def _require_declared_abi(
                 )
 
 
+def _admit_iree_entry(module: Any, manifest: IREEArtifactManifest, /) -> Any:
+    entry = module.lookup_function(manifest.entry_point)
+    if entry is None:
+        raise ValueError(f"IREE module has no entry point {manifest.entry_point!r}.")
+    _require_declared_abi(manifest, entry.reflection)
+    return entry
+
+
 @final
 class IREEExecutable:
     """Loaded IREE executable with exact positional input and output ABI checks.
@@ -941,14 +1008,22 @@ class IREEExecutable:
     ) -> None:
         compiler, runtime = import_iree()
         del compiler
-        config = runtime.Config(manifest.runtime_driver)
+        _require_iree_feature(
+            manifest.runtime_driver, runtime.HalDriver.query(), "HAL runtime driver"
+        )
+        try:
+            config = runtime.Config(manifest.runtime_driver)
+        except (ValueError, RuntimeError) as error:
+            raise BackendUnavailableError(
+                "iree",
+                "compiled-inference",
+                f"usable {manifest.runtime_driver} device",
+                str(error),
+            ) from error
         context = runtime.SystemContext(config=config)
         module = runtime.VmModule.copy_buffer(context.instance, module_bytes)
         context.add_vm_module(module)
-        function = module.lookup_function(manifest.entry_point)
-        if function is None:
-            raise ValueError(f"IREE module has no entry point {manifest.entry_point!r}.")
-        _require_declared_abi(manifest, function.reflection)
+        function = _admit_iree_entry(module, manifest)
         self.manifest = manifest
         self.capabilities = _iree_execution_capabilities(manifest.runtime_driver)
         self.binding = manifest.binding_identity()
@@ -975,8 +1050,7 @@ class IREEExecutable:
             arguments.push_ref(
                 self._device.allocator.allocate_buffer_copy(
                     memory_type=runtime.MemoryType.DEVICE_LOCAL,
-                    allowed_usage=runtime.BufferUsage.DEFAULT
-                    | runtime.BufferUsage.MAPPING,
+                    allowed_usage=runtime.BufferUsage.DEFAULT,
                     device=self._device,
                     buffer=np.require(array, requirements="C"),
                     element_type=interop.map_dtype_to_element_type(array.dtype),
@@ -1021,14 +1095,38 @@ class IREEExecutable:
             expected = np.dtype(dtype)
             boolean = expected == np.bool_
             stored = np.dtype(np.uint8) if boolean else expected
-            if view.byte_length != int(np.prod(shape, dtype=np.int64)) * stored.itemsize:
+            element_count = math.prod(shape)
+            if view.byte_length != element_count * stored.itemsize:
                 raise RuntimeError(
                     f"{label} byte length differs from its {dtype} shape {shape}."
                 )
-            mapped = view.map()
-            with memoryview(mapped) as memory:
-                values = np.frombuffer(memory, dtype=stored).reshape(shape).copy()
-            del mapped
+            if element_count == 0:
+                values = np.empty(shape, dtype=stored)
+            else:
+                source = view.get_buffer()
+                if source.memory_type() & int(
+                    runtime.MemoryType.HOST_VISIBLE
+                ) and source.allowed_usage() & int(runtime.BufferUsage.MAPPING_SCOPED):
+                    mapped = view.map()
+                else:
+                    staging = self._device.allocator.allocate_buffer(
+                        memory_type=runtime.MemoryType.HOST_LOCAL
+                        | runtime.MemoryType.DEVICE_VISIBLE,
+                        allowed_usage=runtime.BufferUsage.TRANSFER_TARGET
+                        | runtime.BufferUsage.MAPPING_SCOPED,
+                        allocation_size=source.byte_length(),
+                    )
+                    semaphore = self._device.create_semaphore(0)
+                    self._device.queue_copy(source, staging, [], [(semaphore, 1)])
+                    semaphore.wait(1)
+                    mapped = staging.map()
+                with memoryview(mapped) as memory:
+                    values = (
+                        np.frombuffer(memory, dtype=stored, count=element_count)
+                        .reshape(shape)
+                        .copy()
+                    )
+                del mapped
             if boolean:
                 if np.any(values > 1):
                     raise RuntimeError(
@@ -1152,6 +1250,95 @@ def load_iree(
     return IREEExecutable(manifest, module_bytes)
 
 
+def _compile_iree_module(
+    exported: jax.export.Exported, policy: IREEExportPolicy, /
+) -> tuple[bytes, ModuleType]:
+    compiler, runtime = import_iree()
+    _require_iree_feature(
+        policy.target_backend, compiler.query_available_targets(), "compiler target"
+    )
+    _require_iree_feature(
+        policy.runtime_driver, runtime.HalDriver.query(), "HAL runtime driver"
+    )
+    binary = compiler.tools.compile_str(
+        _legalized_iree_input(exported.mlir_module()),
+        target_backends=[policy.target_backend],
+        extra_args=policy.compiler_arguments,
+    )
+    return bytes(binary), runtime
+
+
+def _validate_iree_parity(
+    executable: IREEExecutable,
+    export_function: Callable[..., Any],
+    input_arrays: Sequence[jax.Array],
+    rtol: float,
+    atol: float,
+    /,
+) -> IREEArtifactManifest:
+    manifest = executable.manifest
+    native_result = export_function(*input_arrays)
+    native_outputs = (
+        native_result if isinstance(native_result, tuple) else (native_result,)
+    )
+    output_count = len(manifest.output_names)
+    if len(native_outputs) != output_count:
+        raise RuntimeError(
+            f"Native output arity changed after export: expected {output_count}; "
+            f"got {len(native_outputs)}."
+        )
+    deployed_result = executable(*(np.asarray(value) for value in input_arrays))
+    deployed_outputs = (
+        deployed_result if isinstance(deployed_result, tuple) else (deployed_result,)
+    )
+    absolute_errors: list[float] = []
+    relative_errors: list[float] = []
+    for index, (name, native_value, deployed) in enumerate(
+        zip(manifest.output_names, native_outputs, deployed_outputs, strict=True)
+    ):
+        native = np.asarray(native_value)
+        expected_shape = manifest.output_shapes[index]
+        expected_dtype = manifest.output_dtypes[index]
+        label = f"IREE output {index} ({name!r})"
+        if tuple(native.shape) != expected_shape:
+            raise RuntimeError(
+                f"Native {label.lower()} shape changed after export: expected "
+                f"{expected_shape}; got {native.shape}."
+            )
+        if native.dtype.str != expected_dtype:
+            raise RuntimeError(
+                f"Native {label.lower()} dtype changed after export: expected "
+                f"{expected_dtype}; got {native.dtype.str}."
+            )
+        if not np.all(np.isfinite(native)):
+            raise RuntimeError(f"Native {label.lower()} contains non-finite values.")
+        if np.issubdtype(native.dtype, np.inexact):
+            absolute = np.abs(native - deployed)
+            scale = np.maximum(np.abs(native), np.finfo(native.real.dtype).tiny)
+            output_ok = bool(np.allclose(native, deployed, rtol=rtol, atol=atol))
+        else:
+            native_numeric = native.astype(np.float64)
+            deployed_numeric = deployed.astype(np.float64)
+            absolute = np.abs(native_numeric - deployed_numeric)
+            scale = np.maximum(np.abs(native_numeric), np.finfo(np.float64).tiny)
+            output_ok = bool(np.array_equal(native, deployed))
+        max_absolute_error = float(np.max(absolute, initial=0.0))
+        max_relative_error = float(np.max(absolute / scale, initial=0.0))
+        if not output_ok:
+            raise RuntimeError(
+                f"{label} failed native parity: max_abs={max_absolute_error:.3e}, "
+                f"max_rel={max_relative_error:.3e}."
+            )
+        absolute_errors.append(max_absolute_error)
+        relative_errors.append(max_relative_error)
+    return replace(
+        manifest,
+        validation_ok=True,
+        maximum_absolute_errors=tuple(absolute_errors),
+        maximum_relative_errors=tuple(relative_errors),
+    )
+
+
 def save_iree(
     function: Callable[..., Any] | DomainFunction,
     path: str | Path,
@@ -1176,11 +1363,9 @@ def save_iree(
     manifest and bound into the artifact identity, for domain owners whose ABI
     carries semantics beyond array names, shapes, and dtypes.
 
-    The body is one publication transaction on purpose: export, legalized
-    compile, manifest identity (including executable format/platform/linker),
-    native-parity validation, and atomic publication share the same module
-    bytes and provisional manifest, so nothing is published unless every
-    earlier step succeeded on exactly those bytes.
+    The publication transaction binds ABI reflection, optional parity, and
+    atomic publication to the same VMFB bytes and manifest. A failed phase
+    cannot publish a partial or unvalidated replacement.
     """
 
     contract_json = (
@@ -1196,12 +1381,22 @@ def save_iree(
 
     if key is not None:
         raise ValueError("IREE export requires key=None for deterministic inference.")
+    if not isinstance(validate, bool):
+        raise TypeError("validate must be a bool.")
+    if not all(
+        math.isfinite(float(value)) and float(value) >= 0.0 for value in (rtol, atol)
+    ):
+        raise ValueError("rtol and atol must be finite and non-negative.")
     policy_ = IREEExportPolicy() if policy is None else policy
     if not isinstance(policy_, IREEExportPolicy):
         raise TypeError("policy must be IREEExportPolicy or None.")
-    input_arrays = tuple(jnp.asarray(value) for value in inputs)
-    if not input_arrays:
-        raise ValueError("IREE export requires at least one concrete input array.")
+    input_arrays = tuple(_normalize_export_input(value) for value in inputs)
+    if not input_arrays or any(
+        isinstance(value, jax.ShapeDtypeStruct) for value in input_arrays
+    ):
+        raise ValueError(
+            "IREE export requires at least one concrete input array and no abstract inputs."
+        )
     names = (
         tuple(f"input_{index}" for index in range(len(input_arrays)))
         if input_names is None
@@ -1219,7 +1414,7 @@ def save_iree(
         postprocess=postprocess,
         vectorize=bool(vectorize),
     )
-    exported = export_stablehlo_module(jax.jit(export_function), input_arrays)
+    exported = export_stablehlo_module(export_function, input_arrays, platforms=("cpu",))
     output_avals = exported.out_avals
     output_count = len(output_avals)
     single_array_tree = jax.tree.structure(0)
@@ -1241,14 +1436,7 @@ def save_iree(
     if len(set(output_names_)) != len(output_names_):
         raise ValueError("output_names must be unique.")
 
-    compiler, _ = import_iree()
-    module_bytes = bytes(
-        compiler.tools.compile_str(
-            _legalized_iree_input(exported.mlir_module()),
-            target_backends=[policy_.target_backend],
-            extra_args=policy_.compiler_arguments,
-        )
-    )
+    module_bytes, runtime = _compile_iree_module(exported, policy_)
     module_hash = _sha256_bytes(module_bytes)
     versions = dict(iree_availability().versions)
     compiler_version = versions["iree-base-compiler"]
@@ -1277,6 +1465,8 @@ def save_iree(
         "has_preprocess": preprocess is not None,
         "has_postprocess": postprocess is not None,
     }
+    if policy_.target_arch is not None:
+        metadata["target_arch"] = policy_.target_arch
     if contract_json is not None:
         metadata["domain_contract"] = contract_json
     artifact_id = canonical_fingerprint(metadata)
@@ -1308,74 +1498,20 @@ def save_iree(
         maximum_absolute_errors=None,
         maximum_relative_errors=None,
         domain_contract=contract_json,
+        target_arch=policy_.target_arch,
     )
-    executable = IREEExecutable(provisional, module_bytes)
-    validation_ok = None
-    maximum_absolute_errors = None
-    maximum_relative_errors = None
     if validate:
-        native_result = export_function(*input_arrays)
-        native_outputs = (
-            native_result if isinstance(native_result, tuple) else (native_result,)
+        manifest = _validate_iree_parity(
+            IREEExecutable(provisional, module_bytes),
+            export_function,
+            input_arrays,
+            float(rtol),
+            float(atol),
         )
-        if len(native_outputs) != len(output_names_):
-            raise RuntimeError(
-                f"Native output arity changed after export: expected {len(output_names_)}; got {len(native_outputs)}."
-            )
-        deployed_result = executable(*(np.asarray(value) for value in input_arrays))
-        deployed_outputs = (
-            deployed_result if isinstance(deployed_result, tuple) else (deployed_result,)
-        )
-        absolute_errors: list[float] = []
-        relative_errors: list[float] = []
-        for index, (name, native_value, deployed) in enumerate(
-            zip(output_names_, native_outputs, deployed_outputs, strict=True)
-        ):
-            native = np.asarray(native_value)
-            expected_shape = provisional.output_shapes[index]
-            expected_dtype = provisional.output_dtypes[index]
-            label = f"IREE output {index} ({name!r})"
-            if tuple(native.shape) != expected_shape:
-                raise RuntimeError(
-                    f"Native {label.lower()} shape changed after export: expected {expected_shape}; got {native.shape}."
-                )
-            if native.dtype.str != expected_dtype:
-                raise RuntimeError(
-                    f"Native {label.lower()} dtype changed after export: expected "
-                    f"{expected_dtype}; got {native.dtype.str}."
-                )
-            if not np.all(np.isfinite(native)):
-                raise RuntimeError(f"Native {label.lower()} contains non-finite values.")
-
-            if np.issubdtype(native.dtype, np.inexact):
-                absolute = np.abs(native - deployed)
-                scale = np.maximum(np.abs(native), np.finfo(native.real.dtype).tiny)
-                output_ok = bool(
-                    np.allclose(native, deployed, rtol=float(rtol), atol=float(atol))
-                )
-            else:
-                native_numeric = native.astype(np.float64)
-                deployed_numeric = deployed.astype(np.float64)
-                absolute = np.abs(native_numeric - deployed_numeric)
-                scale = np.maximum(np.abs(native_numeric), np.finfo(np.float64).tiny)
-                output_ok = bool(np.array_equal(native, deployed))
-            max_absolute_error = float(np.max(absolute, initial=0.0))
-            max_relative_error = float(np.max(absolute / scale, initial=0.0))
-            absolute_errors.append(max_absolute_error)
-            relative_errors.append(max_relative_error)
-            if not output_ok:
-                raise RuntimeError(
-                    f"{label} failed native parity: max_abs={max_absolute_error:.3e}, max_rel={max_relative_error:.3e}."
-                )
-        validation_ok = True
-        maximum_absolute_errors = tuple(absolute_errors)
-        maximum_relative_errors = tuple(relative_errors)
-    manifest = replace(
-        provisional,
-        validation_ok=validation_ok,
-        maximum_absolute_errors=maximum_absolute_errors,
-        maximum_relative_errors=maximum_relative_errors,
-    )
+    else:
+        module = runtime.VmModule.copy_buffer(runtime.VmInstance(), module_bytes)
+        _admit_iree_entry(module, provisional)
+        manifest = provisional
     destination = Path(path)
     publication = publish_resource_set(
         destination,

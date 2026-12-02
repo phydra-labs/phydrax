@@ -97,10 +97,7 @@ CUDA_NATIVE_HANDLERS: dict[CudaNativeComponentName, tuple[str, ...]] = {
     )
     + tuple(f"phydrax_cudss_mgmn_reduce_{dtype}" for dtype in ("f32", "f64", "i32"))
     + ("phydrax_cudss_mgmn_release",),
-    "graph_pipeline": (
-        "phydrax_graph_pipeline_execute",
-        "phydrax_graph_pipeline_capture_child",
-    ),
+    "graph_pipeline": ("phydrax_graph_pipeline_execute",),
     "ray_trace": ("phydrax_ray_trace_triangles",),
 }
 _SETTINGS: dict[CudaNativeComponentName, LibrarySetting] = {

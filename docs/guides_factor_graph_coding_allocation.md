@@ -10,10 +10,10 @@ compose cleanly with `phydrax.optim` and `phydrax.signal`.
 
 ### Exact GF(2) parity constraints in discrete factor graphs
 
-`EvenParityFactorGroup` embeds exact binary even-parity constraints (`XOR == 0`) directly
-inside `DiscreteFactorGraph`, participating cleanly in exact enumeration, variable
-elimination, junction-tree calibration, and general factor-graph message passing without
-constructing dense `2^d` factor tables.
+`EvenParityFactorGroup` embeds exact binary even-parity constraints (`XOR == 0`) in
+`DiscreteFactorGraph`. Belief propagation and smooth dual LP use structured parity
+messages rather than dense `2^d` factor tables. Exact enumeration, variable elimination,
+and junction-tree calibration remain subject to their usual state-space or table limits.
 
 ### 1-scalar-per-edge LLR BP and QC-LDPC lifting
 
@@ -91,8 +91,9 @@ result = run_llr_belief_propagation(prepared, channel_llrs)
 - `TrellisBCJRPlan` implements exact differentiable forward-backward SISO decoding in
   `"log-map"` or `"max-log"` mode (`TrellisMetricMode`).
 - `TrellisViterbiPlan` computes exact maximum-likelihood sequence estimation (MLSE).
-- `IterativeTurboPlan` couples two `TrellisBCJRPlan` constituent decoders across an
-  explicit interleaver with configurable extrinsic scaling and residual monitoring.
+- `IterativeTurboPlan` couples two binary systematic `TrellisBCJRPlan` decoders across
+  an explicit interleaver. Declare which output carries the input bit on each constituent;
+  either output order is supported.
 
 ## Hybrid Gaussian–discrete Expectation Propagation and MMSE-PIC
 
@@ -139,29 +140,27 @@ grouping, and differentiable surrogate primitives:
 
 - **Alpha-fair allocation**: `AlphaFairAllocationPlan` and `solve_alpha_fair_allocation`
   maximize batched weighted alpha-fair utility subject to sum-budget and box constraints
-  via log-dual bisection, returning KKT optimality residuals (`AlphaFairAllocationResult`)
-  and exact implicit dual derivatives with respect to weights, budgets, and bounds.
+  via log-dual bisection. The result exposes the budget residual and dual multiplier;
+  implicit derivatives apply where the dual root is regular and the active set is stable.
 - **WMMSE MIMO beamforming**: `WMMSEBeamformingPlan` and `solve_wmmse_beamforming`
-  maximize multi-user / multi-cell MIMO weighted sum-rate via alternating MMSE receiver,
-  weight, and power-constrained transmit-beamformer updates, recording monotonic objective
-  histories and per-cell power evidence (`WMMSEBeamformingResult`).
+  improve multi-user / multi-cell MIMO weighted sum-rate by alternating MMSE receiver,
+  weight, and power-constrained transmit-beamformer updates. The result records objective
+  history, a monotonicity check, and per-cell power usage (`WMMSEBeamformingResult`).
 
 ## Capability boundaries and non-claims
 
-- **Exact vs heuristic optimality**: `ExactContiguousPartition`, `TrellisBCJRPlan`,
-  `TrellisViterbiPlan`, and `solve_alpha_fair_allocation` compute exact optima within
-  their declared numerical tolerances. Loopy `LLRBeliefPropagationPlan`,
-  `ExpectationPropagationPlan`, `HybridRidingPeaks`, `OrthogonalityPairingPlan`, and
-  `WMMSEBeamformingPlan` solve non-convex or cyclic problems to stationary points or
-  bounded-iteration heuristics and surface explicit convergence/residual evidence.
+- **Exact vs heuristic methods**: `ExactContiguousPartition`, `TrellisViterbiPlan`, and
+  `solve_alpha_fair_allocation` target exact optima within their numerical tolerances.
+  `TrellisBCJRPlan` gives exact posterior LLRs in log-MAP mode; max-log mode approximates
+  them. Loopy BP, expectation propagation, riding peaks, orthogonality pairing, and
+  WMMSE do not certify global optimality.
 - **Implicit BP fixed-point requirement**: `run_implicit_llr_belief_propagation`
-  differentiates accurately only when damped message passing reaches a contractive fixed
-  point; oscillating or non-converged instances report non-converged status in
-  `ImplicitLLRBeliefPropagationResult`.
+  differentiates a converged fixed point where the linearized fixed-point residual is
+  nonsingular. Check the nonlinear convergence evidence in
+  `ImplicitLLRBeliefPropagationResult`; it is distinct from syndrome satisfaction.
 - **Host compilation of polar trees**: `FastSSCPolarPlan` and `CRCSCLPolarPlan` compile
-  the static frozen-mask pruning schedule (`CompiledPolarOpList`) on the host once per
-  code specification; the frozen mask itself is static metadata, not a differentiated
-  leaf.
+  frozen-mask pruning schedule (`CompiledPolarOpList`) on the host once per code
+  specification; the schedule does not depend on observed LLRs.
 - **Smooth relaxation bias**: `SinkhornAssignmentPlan` (entropy `epsilon > 0`) and
   `perturbed_combinatorial_solution` (noise scale `sigma > 0`) trade discrete tightness
   for gradient smoothness; verify discrete feasibility with the underlying hard oracle at

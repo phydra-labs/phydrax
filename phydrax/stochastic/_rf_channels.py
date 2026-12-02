@@ -452,17 +452,17 @@ class FadingEnvelopeLaw(StrictModule, NonTrainableState):
                 k = self.k_factor
                 # Exact Laguerre L_{1/2}(-K) via Bessel I0/I1 identity.
                 half_k = 0.5 * k
-                i0 = float(jnp.i0(jnp.asarray(half_k, dtype=jnp.float64)))
-                i1 = float(jax.lax.bessel_i1e(jnp.asarray(half_k, dtype=jnp.float64)))
-                i0e = float(jax.lax.bessel_i0e(jnp.asarray(half_k, dtype=jnp.float64)))
-                del i0
-                laguerre = (1.0 + k) * i0e + k * i1
-                return math.sqrt(0.25 * math.pi * self.mean_power / (k + 1.0)) * laguerre
+                arg = jnp.asarray(half_k, dtype=jnp.float64)
+                i1e = float(jax.lax.bessel_i1e(arg))
+                i0e = float(jax.lax.bessel_i0e(arg))
+                return math.sqrt(0.25 * math.pi * self.mean_power * (k + 1.0)) * (
+                    i0e + (k / (k + 1.0)) * i1e
+                )
             case "nakagami-m":
                 m = self.nakagami_m
-                return (
-                    math.sqrt(self.mean_power / m) * math.gamma(m + 0.5) / math.gamma(m)
-                )
+                # The gamma ratio remains finite after either gamma overflows.
+                ratio = math.exp(math.lgamma(m + 0.5) - math.lgamma(m))
+                return math.sqrt(self.mean_power / m) * ratio
             case _:
                 assert_never(self.kind)
 
@@ -530,6 +530,41 @@ class FadingEnvelopeLaw(StrictModule, NonTrainableState):
         return jnp.abs(self.sample_complex(key, shape, dtype=c_dtype)).astype(r_dtype)
 
 
+def _bessel_j0(x: Array, /) -> Array:
+    """Evaluate J0 with a local series, backward recurrence, and Hankel expansion."""
+    abs_x = jnp.abs(x)
+    small = abs_x < 1.0
+    large = abs_x > 24.0
+
+    # The direct series avoids the overflow of backward recurrence near zero.
+    series_x = jnp.where(small, x, 0.0)
+    z = -0.25 * series_x * series_x
+    coefficients = tuple(1.0 / (math.factorial(k) ** 2) for k in range(10))
+    series = jnp.polyval(jnp.asarray(coefficients[::-1], dtype=x.dtype), z)
+
+    recurrence_x = jnp.where(small | large, 1.0, abs_x)
+    recurrence = jax.scipy.special.bessel_jn(recurrence_x, v=0, n_iter=60)[0]
+
+    # DLMF 10.17.1 and 10.17.3, optimally well before the least term for |x| > 24.
+    asymptotic_x = jnp.where(large, abs_x, 24.0)
+    a = 1.0
+    p = [a]
+    q: list[float] = []
+    for k in range(1, 19):
+        a *= -((2 * k - 1) ** 2) / (8 * k)
+        (q if k % 2 else p).append((-1.0) ** (k // 2) * a)
+    inv_x = 1.0 / asymptotic_x
+    inv_x2 = inv_x * inv_x
+    p_val = jnp.polyval(jnp.asarray(p[::-1], dtype=x.dtype), inv_x2)
+    q_val = inv_x * jnp.polyval(jnp.asarray(q[::-1], dtype=x.dtype), inv_x2)
+    sin_x = jnp.sin(asymptotic_x)
+    cos_x = jnp.cos(asymptotic_x)
+    hankel = ((cos_x + sin_x) * p_val - (sin_x - cos_x) * q_val) / (
+        math.sqrt(math.pi) * jnp.sqrt(asymptotic_x)
+    )
+    return jnp.where(small, series, jnp.where(large, hankel, recurrence))
+
+
 @final
 class JakesDopplerProcess(StrictModule, NonTrainableState):
     """Zheng–Xiao sum-of-sinusoids Clarke/Jakes fading process with exact ``J_0`` autocorrelation."""
@@ -564,19 +599,8 @@ class JakesDopplerProcess(StrictModule, NonTrainableState):
     def theoretical_autocorrelation(self, lags_s: ArrayLike, /) -> Array:
         """Return exact Clarke/Jakes autocorrelation ``mean_power * J_0(2π f_D τ)``."""
         lags = jnp.asarray(lags_s, dtype=jnp.float64)
-        arg = jnp.abs(
-            jnp.asarray(2.0 * math.pi * self.max_doppler_hz, dtype=jnp.float64) * lags
-        )
-        zero = jnp.asarray(0.0, dtype=jnp.float64)
-        one = jnp.asarray(1.0, dtype=jnp.float64)
-        is_zero = arg == zero
-        safe_arg = jnp.where(is_zero, one, arg)
-        j0_vals = jnp.where(
-            is_zero,
-            one,
-            jax.scipy.special.bessel_jn(safe_arg, v=0, n_iter=30)[0],
-        )
-        return jnp.asarray(self.mean_power, dtype=jnp.float64) * j0_vals
+        arg = jnp.asarray(2.0 * math.pi * self.max_doppler_hz, dtype=jnp.float64) * lags
+        return jnp.asarray(self.mean_power, dtype=jnp.float64) * _bessel_j0(arg)
 
     @checked
     def sample(

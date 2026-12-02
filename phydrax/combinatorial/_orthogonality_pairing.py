@@ -101,7 +101,7 @@ def initialize_incremental_gram(
     cols = jnp.asarray(cols_np, dtype=jnp.int32)
     inner = jnp.sum(vecs[rows] * jnp.conj(vecs[cols]), axis=-1)
     denom = norms[rows] * norms[cols]
-    valid_pair = (norms[rows] > tol) & (norms[cols] > tol) & (denom > tol)
+    valid_pair = (norms[rows] > tol) & (norms[cols] > tol)
     safe_denom = jnp.where(valid_pair, denom, jnp.asarray(1.0, dtype=real_dtype))
     corr = jnp.where(
         valid_pair,
@@ -163,7 +163,7 @@ def update_dirty_rows(
     lo = jnp.minimum(dirty[:, None], all_cols[None, :])
     inner = jnp.sum(new_vecs[hi] * jnp.conj(new_vecs[lo]), axis=-1)  # (K, N)
     denom = new_norms[hi] * new_norms[lo]
-    valid_pair = (new_norms[hi] > tol) & (new_norms[lo] > tol) & (denom > tol)
+    valid_pair = (new_norms[hi] > tol) & (new_norms[lo] > tol)
     safe_denom = jnp.where(valid_pair, denom, jnp.asarray(1.0, dtype=real_dtype))
     corr = jnp.where(
         valid_pair,
@@ -289,7 +289,7 @@ class OrthogonalityPairingPlan(StrictModule, NonTrainableState):
             }
         )
 
-    def _group_sinr_score(
+    def _candidate_sinr_scores(
         self,
         member_mask: Array,
         weights: Array,
@@ -298,16 +298,16 @@ class OrthogonalityPairingPlan(StrictModule, NonTrainableState):
     ) -> Array:
         dtype = weights.dtype
         nv = jnp.asarray(self.noise_variance, dtype=dtype)
-        power = norms * norms
-        snr = power / nv
-        # Zero out diagonal for interference sum
-        n_ent = weights.shape[0]
-        off_diag = 1.0 - jnp.eye(n_ent, dtype=dtype)
-        rho_sq = (gram * gram) * off_diag
-        interf = snr * (rho_sq @ member_mask.astype(dtype))
-        sinr = snr / (jnp.asarray(1.0, dtype=dtype) + interf)
-        rates = weights * jnp.log1p(sinr)
-        return jnp.sum(jnp.where(member_mask, rates, jnp.asarray(0.0, dtype=dtype)))
+        snr = jnp.square(norms) / nv
+        identity = jnp.eye(weights.shape[0], dtype=jnp.bool_)
+        rho_sq = jnp.where(identity, 0, jnp.square(gram))
+        # Column j contributes only j's additional interference to every
+        # member; candidate j itself sees the current interference.
+        current = rho_sq @ member_mask.astype(dtype)
+        with_candidate = current[:, None] + rho_sq
+        sinr = snr[:, None] / (1 + snr[:, None] * with_candidate)
+        rates = weights[:, None] * jnp.log1p(sinr)
+        return jnp.sum(jnp.where(member_mask[:, None] | identity, rates, 0), axis=0)
 
     @checked
     def pair(
@@ -332,12 +332,14 @@ class OrthogonalityPairingPlan(StrictModule, NonTrainableState):
         layers = (
             jnp.ones((n_ent,), dtype=jnp.int32)
             if entity_layers is None
-            else jnp.asarray(entity_layers, dtype=jnp.int32)
+            else jnp.asarray(entity_layers)
         )
         if layers.shape != (n_ent,):
             raise ValueError(
                 f"entity_layers must have shape ({n_ent},); got {layers.shape}."
             )
+        if not jnp.issubdtype(layers.dtype, jnp.integer):
+            raise TypeError("entity_layers must have an integer dtype.")
         elig = (
             jnp.ones((n_ent,), dtype=jnp.bool_)
             if eligible_mask is None
@@ -348,17 +350,16 @@ class OrthogonalityPairingPlan(StrictModule, NonTrainableState):
                 f"eligible_mask must have shape ({n_ent},); got {elig.shape}."
             )
 
-        input_finite = jnp.all(jnp.isfinite(w)) & jnp.all(
-            jnp.isfinite(gram_state.gram_packed)
+        input_finite = (
+            jnp.all(jnp.isfinite(w))
+            & jnp.all(jnp.isfinite(gram_state.gram_packed))
+            & jnp.all(jnp.isfinite(gram_state.norms))
+            & jnp.all(layers >= 0)
         )
         gram = unpack_gram_matrix(gram_state)
         num_groups = n_ent if self.max_groups is None else min(self.max_groups, n_ent)
         max_g_size = min(self.max_group_size, n_ent)
-        layer_cap = (
-            max_g_size * int(jnp.max(layers)) + 1
-            if self.max_layers_per_group is None
-            else self.max_layers_per_group
-        )
+        layer_cap = self.max_layers_per_group
         rho_max = jnp.asarray(self.correlation_threshold, dtype=dtype)
         neg_inf = jnp.asarray(-jnp.inf, dtype=dtype)
         zero = jnp.asarray(0.0, dtype=dtype)
@@ -370,7 +371,7 @@ class OrthogonalityPairingPlan(StrictModule, NonTrainableState):
             init_members = jnp.full((max_g_size,), -1, dtype=jnp.int32)
             init_valid = jnp.zeros((max_g_size,), dtype=jnp.bool_)
             init_mask = jnp.zeros((n_ent,), dtype=jnp.bool_)
-            init_layers = jnp.asarray(0, dtype=jnp.int32)
+            init_layers = jnp.asarray(0, dtype=layers.dtype)
             init_score = zero
 
             def add_member(
@@ -378,7 +379,7 @@ class OrthogonalityPairingPlan(StrictModule, NonTrainableState):
             ) -> tuple[tuple[Array, Array, Array, Array, Array, Array], None]:
                 rem, mem, m_valid, m_mask, used_l, cur_score = carry
                 # Candidate i must be unassigned, eligible, fit layer cap, and orthogonal to all m_mask
-                fits_layer = (used_l + layers) <= layer_cap
+                fits_layer = True if layer_cap is None else layers <= layer_cap - used_l
                 # Compatible with every current member in m_mask
                 ortho_ok = jnp.all(compatible | ~m_mask[None, :], axis=-1)
                 cand_ok = rem & elig & fits_layer & ortho_ok
@@ -387,13 +388,10 @@ class OrthogonalityPairingPlan(StrictModule, NonTrainableState):
                     case "linear-weight":
                         gains = w
                     case "sinr-sum-rate":
-                        cand_masks = m_mask[None, :] | jnp.eye(n_ent, dtype=jnp.bool_)
-                        cand_scores = jax.vmap(
-                            lambda cm: self._group_sinr_score(
-                                cm, w, gram, gram_state.norms
-                            )
-                        )(cand_masks)
-                        gains = cand_scores - cur_score
+                        gains = (
+                            self._candidate_sinr_scores(m_mask, w, gram, gram_state.norms)
+                            - cur_score
+                        )
                     case unreachable:
                         assert_never(unreachable)
 
@@ -412,9 +410,9 @@ class OrthogonalityPairingPlan(StrictModule, NonTrainableState):
                 next_mem = mem.at[slot].set(jnp.where(take, best_i, mem[slot]))
                 next_valid = m_valid.at[slot].set(take)
                 next_mask = m_mask.at[best_i].set(m_mask[best_i] | take)
-                next_l = used_l + jnp.where(
-                    take, layers[best_i], jnp.asarray(0, dtype=jnp.int32)
-                )
+                next_l = used_l
+                if layer_cap is not None:
+                    next_l = used_l + jnp.where(take, layers[best_i], 0)
                 next_score = cur_score + jnp.where(take, best_gain, zero)
                 return (
                     next_rem,

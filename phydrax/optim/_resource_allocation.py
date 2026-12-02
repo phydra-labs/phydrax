@@ -102,9 +102,13 @@ def _alpha_fair_primal(
     upper: Array,
     alpha: Array,
 ) -> Array:
-    # Clip exponent safely before exp to avoid overflow on extreme brackets
-    exponent = jnp.clip((log_weights - eta) / alpha, -500.0, 500.0)
-    raw = jnp.exp(exponent)
+    # Keep trial evaluations representable without imposing an allocation floor.
+    dtype = log_weights.dtype
+    max_log = jnp.nextafter(
+        jnp.log(jnp.asarray(jnp.finfo(dtype).max, dtype=dtype)),
+        jnp.asarray(-jnp.inf, dtype=dtype),
+    )
+    raw = jnp.exp(jnp.minimum((log_weights - eta) / alpha, max_log))
     return jnp.clip(raw, lower, upper)
 
 
@@ -114,12 +118,10 @@ def _alpha_fair_utility(
     alpha: float,
 ) -> Array:
     dtype = allocation.dtype
-    eps = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
-    safe_x = jnp.maximum(allocation, eps)
-    if abs(alpha - 1.0) <= 1e-12:
-        return jnp.sum(weights * jnp.log(safe_x), axis=-1)
+    if alpha == 1.0:
+        return jnp.sum(weights * jnp.log(allocation), axis=-1)
     one_minus_a = jnp.asarray(1.0 - alpha, dtype=dtype)
-    return jnp.sum(weights * (safe_x**one_minus_a) / one_minus_a, axis=-1)
+    return jnp.sum(weights * (allocation**one_minus_a) / one_minus_a, axis=-1)
 
 
 def _solve_alpha_fair_single(
@@ -133,7 +135,7 @@ def _solve_alpha_fair_single(
     n_items = weights.shape[0]
     zero = jnp.asarray(0.0, dtype=dtype)
     alpha_arr = jnp.asarray(plan.alpha, dtype=dtype)
-    tol = jnp.asarray(plan.tolerance, dtype=dtype)
+    tol = jnp.asarray(max(plan.tolerance, 8.0 * jnp.finfo(dtype).eps), dtype=dtype)
 
     input_ok = (
         jnp.all(jnp.isfinite(weights))
@@ -146,8 +148,9 @@ def _solve_alpha_fair_single(
     )
     sum_lower = jnp.sum(lower)
     sum_upper = jnp.sum(upper)
-    feasible = input_ok & (sum_lower <= budget + tol)
-    budget_active = feasible & (sum_upper > budget + tol) & (sum_lower < budget - tol)
+    feasible = input_ok & (sum_lower <= budget)
+    capped = sum_upper <= budget
+    budget_active = feasible & ~capped & (sum_lower < budget)
 
     safe_w = jnp.where(
         jnp.isfinite(weights) & (weights > zero), weights, jnp.asarray(1.0, dtype=dtype)
@@ -159,27 +162,21 @@ def _solve_alpha_fair_single(
     safe_hi = jnp.where(upper >= safe_lo, upper, safe_lo + jnp.asarray(1.0, dtype=dtype))
     log_w = jnp.log(safe_w)
 
-    # Exact log-dual bracket [eta_lo, eta_hi] such that S(eta_lo) >= budget >= S(eta_hi)
-    avg_alloc = jnp.maximum(
-        safe_budget / jnp.asarray(float(n_items), dtype=dtype),
-        jnp.asarray(1e-30, dtype=dtype),
+    # At the lower endpoint every unclipped allocation is at least the budget.
+    # At the upper endpoint it is at most the free budget per item.
+    slack = jnp.where(budget_active, safe_budget - sum_lower, safe_budget)
+    eta_lo_init = jnp.min(log_w) - alpha_arr * jnp.log(safe_budget)
+    eta_hi_init = jnp.max(log_w) - alpha_arr * (
+        jnp.log(slack) - jnp.log(jnp.asarray(n_items, dtype=dtype))
     )
-    margin = jnp.asarray(50.0, dtype=dtype) * jnp.maximum(
-        alpha_arr, jnp.asarray(1.0, dtype=dtype)
-    )
-    eta_lo_init = (
-        jnp.min(log_w) - alpha_arr * jnp.log(jnp.maximum(safe_budget, avg_alloc)) - margin
-    )
-    eta_hi_init = jnp.max(log_w) - alpha_arr * jnp.log(avg_alloc) + margin
 
     def bisect_step(
         carry: tuple[Array, Array], _: None
     ) -> tuple[tuple[Array, Array], None]:
         lo_e, hi_e = carry
         mid = jnp.asarray(0.5, dtype=dtype) * (lo_e + hi_e)
-        s_mid = jnp.sum(_alpha_fair_primal(mid, log_w, safe_lo, safe_hi, alpha_arr))
-        # S(eta) is non-increasing in eta
-        go_right = s_mid > safe_budget
+        x_mid = _alpha_fair_primal(mid, log_w, safe_lo, safe_hi, alpha_arr)
+        go_right = jnp.sum(x_mid / safe_budget) > 1.0
         return (jnp.where(go_right, mid, lo_e), jnp.where(go_right, hi_e, mid)), None
 
     (final_lo, final_hi), _ = jax.lax.scan(
@@ -199,7 +196,8 @@ def _solve_alpha_fair_single(
     ) -> Array:
         lw_a, bud_a, lo_a, hi_a, act_a = args
         e_scalar = eta_vec[0]
-        s_val = jnp.sum(_alpha_fair_primal(e_scalar, lw_a, lo_a, hi_a, alpha_arr)) - bud_a
+        alloc = _alpha_fair_primal(e_scalar, lw_a, lo_a, hi_a, alpha_arr)
+        s_val = jnp.sum(alloc / bud_a) - 1.0
         # When budget constraint is inactive, use identity residual (eta - eta_bisect) = 0
         # so the 1x1 Jacobian is nonsingular and gradients through active allocation stay clean.
         res = jnp.where(act_a, s_val, e_scalar - eta_bisect)
@@ -229,30 +227,39 @@ def _solve_alpha_fair_single(
     )
     eta_star = root_res.state[0]
     x_active = _alpha_fair_primal(eta_star, log_w, safe_lo, safe_hi, alpha_arr)
-    x_capped = jnp.where(sum_upper <= safe_budget + tol, safe_hi, safe_lo)
+    x_capped = jnp.where(capped, safe_hi, safe_lo)
     allocation = jnp.where(budget_active, x_active, x_capped)
-    dual_mu = jnp.where(budget_active, jnp.exp(eta_star), zero)
+    lower_pinned = feasible & ~capped & (sum_lower == budget)
+    free = safe_hi > safe_lo
+    log_lo = jnp.log(jnp.where(safe_lo > zero, safe_lo, 1.0))
+    lower_eta = jnp.max(
+        jnp.where(
+            free,
+            jnp.where(safe_lo > zero, log_w - alpha_arr * log_lo, jnp.inf),
+            -jnp.inf,
+        )
+    )
+    dual_mu = jnp.where(
+        budget_active,
+        jnp.exp(eta_star),
+        jnp.where(lower_pinned, jnp.exp(lower_eta), zero),
+    )
+    allocated = jnp.sum(allocation)
     budget_res = jnp.where(
-        budget_active, jnp.abs(jnp.sum(allocation) - safe_budget), zero
+        budget_active,
+        jnp.abs(allocated - safe_budget),
+        jnp.maximum(allocated - safe_budget, zero),
     )
     utility = _alpha_fair_utility(allocation, safe_w, plan.alpha)
     valid = (
-        feasible
-        & jnp.all(jnp.isfinite(allocation))
-        & (
-            ~budget_active
-            | (
-                budget_res
-                <= jnp.maximum(tol * safe_budget, jnp.asarray(1e-7, dtype=dtype))
-            )
-        )
+        feasible & jnp.all(jnp.isfinite(allocation)) & (budget_res / safe_budget <= tol)
     )
     return AlphaFairAllocationResult(
         allocation=allocation,
         dual_multiplier=dual_mu,
         utility=utility,
         budget_residual=budget_res,
-        budget_active=budget_active,
+        budget_active=budget_active | lower_pinned,
         valid=valid,
         plan_id=plan.plan_id,
     )
@@ -443,10 +450,8 @@ def _update_bs_beamformers(
     p_at_zero = jnp.sum(c_modes / ((evals + reg_r) ** 2))
     needs_dual = (total_c > zero) & (p_at_zero > p_budget)
 
-    # Exact bracket: mu_lo = 0, mu_hi = sqrt(total_c / p_budget)
-    mu_hi_init = jnp.sqrt(
-        jnp.maximum(total_c / jnp.maximum(p_budget, reg_r), reg_r)
-    ) + jnp.asarray(1.0, dtype=real_dtype)
+    # Upper bracket since each denominator is at least mu.
+    mu_hi_init = jnp.sqrt(total_c) / jnp.sqrt(p_budget)
 
     def bisect_mu(
         carry: tuple[Array, Array], _: None
@@ -457,15 +462,13 @@ def _update_bs_beamformers(
         go_right = p_mid > p_budget
         return (jnp.where(go_right, mid, lo), jnp.where(go_right, hi, mid)), None
 
-    (mu_lo, mu_hi), _ = jax.lax.scan(
+    (_, mu_hi), _ = jax.lax.scan(
         bisect_mu,
         (zero, mu_hi_init),
         xs=None,
         length=bisection_steps,
     )
-    mu_star = jnp.where(
-        needs_dual, jnp.asarray(0.5, dtype=real_dtype) * (mu_lo + mu_hi), zero
-    )
+    mu_star = jnp.where(needs_dual, mu_hi, zero)
 
     # Solve (A_b + (mu_star + reg) I) V_k = B_k via phydrax.linalg Cholesky for all users in cell
     k_users, _, n_streams = b_list.shape
@@ -476,9 +479,7 @@ def _update_bs_beamformers(
     return v_cell, mu_star, solve_ok & spectrum.valid
 
 
-@checked
-def solve_wmmse_beamforming(
-    plan: WMMSEBeamformingPlan,
+def _prepare_wmmse_inputs(
     channels: ArrayLike,
     power_budgets: ArrayLike,
     noise_variances: ArrayLike,
@@ -488,8 +489,7 @@ def solve_wmmse_beamforming(
     user_cells: ArrayLike | None = None,
     num_streams: int | None = None,
     initial_beamformers: ArrayLike | None = None,
-) -> WMMSEBeamformingResult:
-    """Maximize multi-user / multi-cell MIMO weighted sum-rate via WMMSE."""
+) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
     h_raw = jnp.asarray(channels)
     if not jnp.issubdtype(h_raw.dtype, jnp.inexact):
         h_raw = h_raw.astype(jnp.complex128)
@@ -502,6 +502,8 @@ def solve_wmmse_beamforming(
         raise ValueError("channels must have shape (K, N_r, N_t) or (K, B, N_r, N_t).")
 
     k_users, n_cells, n_r, n_t = h_mat.shape
+    if min(k_users, n_cells, n_r, n_t) < 1:
+        raise ValueError("All channels dimensions must be positive.")
     dtype = h_mat.dtype
     real_dtype = h_mat.real.dtype
     p_max = jnp.broadcast_to(jnp.asarray(power_budgets, dtype=real_dtype), (n_cells,))
@@ -515,13 +517,26 @@ def solve_wmmse_beamforming(
         if n_cells != 1:
             raise ValueError("user_cells is required when num_cells > 1.")
         u_cells = jnp.zeros((k_users,), dtype=jnp.int32)
+        labels_valid = jnp.asarray(True)
     else:
-        u_cells = jnp.asarray(user_cells, dtype=jnp.int32)
-        if u_cells.shape != (k_users,):
+        raw_cells = jnp.asarray(user_cells)
+        if raw_cells.shape != (k_users,):
             raise ValueError(
-                f"user_cells must have shape ({k_users},); got {u_cells.shape}."
+                f"user_cells must have shape ({k_users},); got {raw_cells.shape}."
             )
-    d_streams = min(n_r, n_t) if num_streams is None else int(num_streams)
+        if not jnp.issubdtype(raw_cells.dtype, jnp.integer):
+            raise TypeError("user_cells must have an integer dtype.")
+        in_range = raw_cells >= 0
+        if n_cells <= jnp.iinfo(raw_cells.dtype).max:
+            in_range = in_range & (raw_cells < n_cells)
+        u_cells = jnp.where(in_range, raw_cells, 0).astype(jnp.int32)
+        labels_valid = jnp.all(in_range)
+    if num_streams is None:
+        d_streams = min(n_r, n_t)
+    else:
+        if isinstance(num_streams, bool) or not isinstance(num_streams, Integral):
+            raise TypeError("num_streams must be an integer or None.")
+        d_streams = int(num_streams)
     if d_streams < 1 or d_streams > min(n_r, n_t):
         raise ValueError(f"num_streams must lie in [1, {min(n_r, n_t)}].")
 
@@ -533,47 +548,19 @@ def solve_wmmse_beamforming(
         & jnp.all(sigma2 > 0.0)
         & jnp.all(jnp.isfinite(alpha))
         & jnp.all(alpha > 0.0)
-        & jnp.all((u_cells >= 0) & (u_cells < n_cells))
+        & labels_valid
     )
 
     cell_ids = jnp.arange(n_cells, dtype=jnp.int32)
     cell_membership = u_cells[None, :] == cell_ids[:, None]  # (B, K)
-    users_per_cell = jnp.maximum(
-        jnp.sum(cell_membership.astype(real_dtype), axis=-1),
-        jnp.asarray(1.0, dtype=real_dtype),
-    )
 
     if initial_beamformers is None:
-        # Matched-filter initialization normalized to cell power budget
-        h_direct = h_mat[jnp.arange(k_users, dtype=jnp.int32), u_cells]  # (K, N_r, N_t)
+        # Matched-filter initialization with a nonzero direction for zero rows.
+        h_direct = h_mat[jnp.arange(k_users, dtype=jnp.int32), u_cells]
         v_raw = jnp.conj(jnp.swapaxes(h_direct[:, :d_streams, :], -1, -2))  # (K, N_t, d)
-        v_norms_sq = jnp.sum(jnp.real(v_raw * jnp.conj(v_raw)), axis=(-2, -1))
-        cell_tot = jnp.sum(
-            jnp.where(
-                cell_membership, v_norms_sq[None, :], jnp.asarray(0.0, dtype=real_dtype)
-            ),
-            axis=-1,
-        )
-        scale = jnp.sqrt(
-            p_max
-            / jnp.maximum(cell_tot, jnp.asarray(plan.regularization, dtype=real_dtype))
-        )
-        v_init = v_raw * scale[u_cells, None, None].astype(dtype)
-        # Fallback if a direct channel is zero
-        zero_user = v_norms_sq <= jnp.asarray(plan.regularization, dtype=real_dtype)
-        fallback = (
-            jnp.zeros((n_t, d_streams), dtype=dtype)
-            .at[:d_streams, :d_streams]
-            .set(jnp.eye(d_streams, dtype=dtype))
-        )
-        fb_scale = jnp.sqrt(
-            p_max[u_cells]
-            / (users_per_cell[u_cells] * jnp.asarray(float(d_streams), dtype=real_dtype))
-        )
+        zero_user = jnp.all(v_raw == 0, axis=(-2, -1))
         v_init = jnp.where(
-            zero_user[:, None, None],
-            fallback[None, :, :] * fb_scale[:, None, None].astype(dtype),
-            v_init,
+            zero_user[:, None, None], jnp.eye(n_t, d_streams, dtype=dtype), v_raw
         )
     else:
         v_init = jnp.asarray(initial_beamformers, dtype=dtype)
@@ -581,33 +568,79 @@ def solve_wmmse_beamforming(
             raise ValueError(
                 f"initial_beamformers must have shape {(k_users, n_t, d_streams)}; got {v_init.shape}."
             )
+        input_ok = input_ok & jnp.all(jnp.isfinite(v_init))
+
+    # Use a feasible starting point, including when combining matched-filter and
+    # fallback directions or when the supplied start exceeds a cell budget.
+    init_power = jnp.sum(jnp.real(v_init * jnp.conj(v_init)), axis=(-2, -1))
+    cell_power = jnp.sum(jnp.where(cell_membership, init_power[None, :], 0), axis=-1)
+    denom = jnp.where(cell_power > 0, cell_power, 1)
+    ratio = p_max / denom
+    if initial_beamformers is not None:
+        ratio = jnp.minimum(ratio, 1)
+    v_init = v_init * jnp.sqrt(ratio)[u_cells, None, None].astype(dtype)
+    return h_mat, p_max, sigma2, alpha, u_cells, v_init, input_ok
+
+
+def _wmmse_interference(
+    channels: Array, beamformers: Array, user_cells: Array, user_idx: Array
+) -> Array:
+    """Sum only other-user contributions, with one covariance per receiver."""
+    k_users, _, n_r, _ = channels.shape
+
+    def add_user(cov: Array, tx_user: Array) -> tuple[Array, None]:
+        received = channels[:, user_cells[tx_user]] @ beamformers[tx_user]
+        received = jnp.where((user_idx != tx_user)[:, None, None], received, 0)
+        return cov + received @ jnp.conj(jnp.swapaxes(received, -1, -2)), None
+
+    # The additive carry needs no prior covariances in the transpose. Recompute
+    # each received signal there instead of saving a transmitter-by-receiver tape.
+    cov, _ = jax.lax.scan(
+        jax.checkpoint(add_user, prevent_cse=False),
+        jnp.zeros((k_users, n_r, n_r), dtype=channels.dtype),
+        user_idx,
+    )
+    return cov
+
+
+def _run_wmmse_iterations(
+    plan: WMMSEBeamformingPlan,
+    h_mat: Array,
+    p_max: Array,
+    sigma2: Array,
+    alpha: Array,
+    u_cells: Array,
+    v_init: Array,
+    input_ok: Array,
+) -> WMMSEBeamformingResult:
+    k_users, n_cells, n_r, _ = h_mat.shape
+    d_streams = v_init.shape[-1]
+    dtype = h_mat.dtype
+    real_dtype = h_mat.real.dtype
+    cell_ids = jnp.arange(n_cells, dtype=jnp.int32)
+    cell_membership = u_cells[None, :] == cell_ids[:, None]
 
     eye_nr = jnp.eye(n_r, dtype=dtype)
     eye_d = jnp.eye(d_streams, dtype=dtype)
     user_idx = jnp.arange(k_users, dtype=jnp.int32)
-    h_direct = h_mat[user_idx, u_cells]  # (K, N_r, N_t)
+    direct_channels = h_mat[user_idx, u_cells]
     tol = jnp.asarray(plan.tolerance, dtype=real_dtype)
 
     def eval_u_w_rates(v_cur: Array) -> tuple[Array, Array, Array, Array]:
-        # Compute received signal matrices H_{k, b_j} V_j for all (k, j): shape (K, K, N_r, d)
-        h_kj = h_mat[:, u_cells, :, :]  # (K, K, N_r, N_t)
-        hv = jnp.matmul(h_kj, v_cur[None, :, :, :])  # (K, K, N_r, d)
-        # R_k = sigma2_k I + sum_j (H_{k, b_j} V_j)(H_{k, b_j} V_j)^H
-        cov_terms = jnp.matmul(hv, jnp.conj(jnp.swapaxes(hv, -1, -2)))  # (K, K, N_r, N_r)
-        r_cov = (
-            jnp.sum(cov_terms, axis=1)
-            + sigma2[:, None, None].astype(dtype) * eye_nr[None, :, :]
+        interference = (
+            _wmmse_interference(h_mat, v_cur, u_cells, user_idx)
+            + sigma2[:, None, None].astype(dtype) * eye_nr
         )
-        hv_direct = hv[user_idx, user_idx]  # (K, N_r, d)
+        hv_direct = direct_channels @ v_cur
 
-        def user_uw(rk: Array, hvk: Array) -> tuple[Array, Array, Array, Array]:
-            u_k, _, ok_u = _cholesky_solve_pd(rk, hvk, plan.regularization)
-            e_k = eye_d - jnp.conj(jnp.swapaxes(u_k, -1, -2)) @ hvk
-            w_k, logdet_e, ok_w = _cholesky_solve_pd(e_k, eye_d, plan.regularization)
-            rate_k = jnp.maximum(-logdet_e, jnp.asarray(0.0, dtype=real_dtype))
-            return u_k, w_k, rate_k, ok_u & ok_w
+        def user_uw(interf: Array, signal: Array) -> tuple[Array, Array, Array, Array]:
+            # Woodbury form: never form I - U^H S, which loses precision at high SNR.
+            t, _, ok_t = _cholesky_solve_pd(interf, signal, 0.0)
+            w_k = eye_d + jnp.conj(signal.T) @ t
+            u_h, rate, ok_u = _cholesky_solve_pd(w_k, jnp.conj(t.T), 0.0)
+            return jnp.conj(u_h.T), w_k, jnp.maximum(rate, 0), ok_t & ok_u
 
-        u_all, w_all, rates, ok_all = jax.vmap(user_uw)(r_cov, hv_direct)
+        u_all, w_all, rates, ok_all = jax.vmap(user_uw)(interference, hv_direct)
         return u_all, w_all, rates, jnp.all(ok_all)
 
     def wmmse_step(
@@ -626,6 +659,9 @@ def solve_wmmse_beamforming(
             a_b = jnp.sum(jnp.matmul(jnp.matmul(h_h, weighted_uwu), h_to_b), axis=0)
             b_k = alpha[:, None, None].astype(dtype) * jnp.matmul(h_h, uw)  # (K, N_t, d)
             in_cell = cell_membership[b_idx]
+            # Proximal regularization stabilizes the cell solve without biasing
+            # the MMSE receiver or changing the sum-rate objective.
+            b_k = b_k + jnp.asarray(plan.regularization, dtype=dtype) * v_cur
             return _update_bs_beamformers(
                 a_b,
                 b_k,
@@ -697,11 +733,7 @@ def solve_wmmse_beamforming(
         & solve_ok
         & final_eval_ok
         & jnp.all(jnp.isfinite(final_v))
-        & (
-            power_violation
-            <= jnp.asarray(1e-6, dtype=real_dtype)
-            * jnp.maximum(jnp.max(p_max), jnp.asarray(1.0, dtype=real_dtype))
-        )
+        & jnp.all((power_used - p_max) / p_max <= 1e-6)
     )
     return WMMSEBeamformingResult(
         beamformers=final_v,
@@ -719,6 +751,32 @@ def solve_wmmse_beamforming(
         valid=valid,
         plan_id=plan.plan_id,
     )
+
+
+@checked
+def solve_wmmse_beamforming(
+    plan: WMMSEBeamformingPlan,
+    channels: ArrayLike,
+    power_budgets: ArrayLike,
+    noise_variances: ArrayLike,
+    /,
+    *,
+    user_weights: ArrayLike | None = None,
+    user_cells: ArrayLike | None = None,
+    num_streams: int | None = None,
+    initial_beamformers: ArrayLike | None = None,
+) -> WMMSEBeamformingResult:
+    """Improve multi-user / multi-cell MIMO weighted sum-rate via WMMSE."""
+    inputs = _prepare_wmmse_inputs(
+        channels,
+        power_budgets,
+        noise_variances,
+        user_weights=user_weights,
+        user_cells=user_cells,
+        num_streams=num_streams,
+        initial_beamformers=initial_beamformers,
+    )
+    return _run_wmmse_iterations(plan, *inputs)
 
 
 __all__ = [

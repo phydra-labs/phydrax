@@ -77,6 +77,24 @@ def test_contiguous_partition_exact_dp_riding_peaks_edge_cases_and_blackbox() ->
     assert bool(jnp.all(wide_rp.valid))
     assert bool(jnp.all(wide_space.audit(wide_rp.decision).feasible))
 
+    # With one active agent, the whole interval matters, not the highest local peak.
+    one_agent_space = phx.combinatorial.ContiguousPartitionSpace(
+        2, 3, max_active_agents=1
+    )
+    skewed = jnp.asarray([[-10.0, 10.0, 10.0], [0.0, 0.0, 0.0]])
+    one_agent_problem = phx.combinatorial.LinearCombinatorialProblem(
+        one_agent_space, skewed
+    )
+    limited = phx.combinatorial.solve_combinatorial(one_agent_problem, rp_method)
+    np.testing.assert_array_equal(limited.decision.assignments, [1, 1, 1])
+
+    bad_problem = phx.combinatorial.LinearCombinatorialProblem(
+        one_agent_space, skewed.at[0, 0].set(jnp.nan)
+    )
+    bad = phx.combinatorial.solve_combinatorial(bad_problem, exact_method)
+    assert not bool(bad.certificate.gap_available)
+    assert jnp.isnan(bad.certificate.absolute_gap)
+
     # Compatibility with BlackboxInterpolation surrogate pullback
     bb_policy = phx.combinatorial.BlackboxInterpolation(1.0)
     grad_bb = jax.grad(
@@ -157,6 +175,43 @@ def test_incremental_gram_dirty_updates_zero_norm_and_orthogonality_pairing() ->
                 ]
                 off = sub_gram - jnp.diag(jnp.diag(sub_gram))
                 assert float(jnp.max(off)) <= 0.2 + 1e-12
+                if mode == "sinr-sum-rate":
+                    snr = (
+                        jnp.sum(jnp.square(ent_vecs[members]), axis=-1)
+                        / plan.noise_variance
+                    )
+                    sinr = snr / (1 + snr * jnp.sum(jnp.square(off), axis=-1))
+                    expected = jnp.sum(weights[members] * jnp.log1p(sinr))
+                    assert float(res.group_scores[g_idx]) == pytest.approx(
+                        float(expected)
+                    )
+
+
+def test_pairing_traces_without_layer_cap_and_preserves_small_vector_correlation() -> (
+    None
+):
+    plan = phx.combinatorial.OrthogonalityPairingPlan(max_group_size=2)
+    vectors = jnp.asarray([[1e-8, 0.0], [0.0, 1e-8], [0.0, 1e-8]])
+    state = phx.combinatorial.initialize_incremental_gram(vectors)
+    update = jax.jit(phx.combinatorial.update_dirty_rows)
+    updated = update(state, jnp.asarray([1]), vectors[:1])
+    pair = jax.jit(lambda gram, layers: plan.pair(gram, entity_layers=layers))
+    result = pair(updated, jnp.asarray([4, 3, 8], dtype=jnp.int32))
+    assert bool(result.valid)
+    np.testing.assert_array_equal(result.entity_group, [0, 1, 0])
+
+
+def test_sinkhorn_rejects_relative_mass_mismatch_at_small_scale() -> None:
+    plan = phx.combinatorial.SinkhornAssignmentPlan()
+    costs = jnp.zeros((1, 1))
+    result = phx.combinatorial.solve_sinkhorn_assignment(
+        plan,
+        costs,
+        row_marginals=jnp.asarray([1e-10]),
+        col_marginals=jnp.asarray([2e-10]),
+    )
+    assert not bool(result.valid)
+    assert not bool(result.converged)
 
 
 @pytest.mark.parametrize("diff_mode", ["unrolled", "implicit"])
@@ -239,3 +294,26 @@ def test_perturbed_combinatorial_unbiased_gradient_and_imle() -> None:
     assert jnp.all(jnp.isfinite(grad_imle))
     assert float(grad_imle[0, 0]) < 0.0
     assert float(grad_imle[1, 0]) > 0.0
+
+
+def test_perturbed_imle_accepts_unused_output_leaves() -> None:
+    space = phx.combinatorial.ExplicitDecisionSpace(
+        jnp.asarray([0, 1]),
+        {"primary": jnp.asarray([0.0, 1.0]), "coupled": jnp.asarray([0.0, 2.0])},
+    )
+    oracle = phx.combinatorial.ExhaustiveLinearOracle(batch_size=2)
+    policy = phx.combinatorial.PerturbedCombinatorialPolicy(
+        sigma=1e-6, num_samples=2, estimator="i-mle", imle_lambda=1.0
+    )
+
+    def loss(costs: dict[str, jax.Array]) -> jax.Array:
+        return phx.combinatorial.perturbed_combinatorial_solution(
+            phx.combinatorial.LinearCombinatorialProblem(space, costs),
+            oracle,
+            jax.random.key(0),
+            policy=policy,
+        )["primary"]
+
+    grads = jax.grad(loss)({"primary": jnp.asarray(-0.5), "coupled": jnp.asarray(0.0)})
+    assert float(grads["primary"]) == pytest.approx(-1.0)
+    assert float(grads["coupled"]) == pytest.approx(-2.0)

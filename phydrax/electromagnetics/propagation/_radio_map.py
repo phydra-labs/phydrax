@@ -38,7 +38,13 @@ from ..._validation import (
 )
 from ...ein import contract
 from ...geometry._path_discovery import fibonacci_sphere_directions
-from ...geometry._triangle_ray import intersect_triangle_rays
+from ...geometry._triangle_ray import (
+    intersect_triangle_rays,
+    TriangleRayIntersectionStatus,
+)
+from ...geometry.analytic import RigidFrame
+from ...geometry.analytic._superquadric import quaternion_rotation_matrix
+from ...geometry.surface._model import _validate_triangle_arrays
 from ...typing import (
     checked,
     ConvertibleToArray,
@@ -52,6 +58,8 @@ from ...typing import (
 from ._field_replay import (
     _eval_bank_fresnel,
     _MaterialBank,
+    _ris_visibility_ok,
+    _segment_visibility,
     _stack_materials,
     CoherentFieldReplayPlan,
     PropagationStatus,
@@ -124,6 +132,7 @@ class PlanarRadioMapGrid(StrictModule, NonTrainableState):
         )
         if ori.shape != (3, 3) or not np.all(np.isfinite(ori)):
             raise ValueError("orientation must be a finite (3, 3) rotation matrix.")
+        frame = RigidFrame(ori, ctr)
 
         nx = max(1, int(round(sx / dx)))
         ny = max(1, int(round(sy / dy)))
@@ -134,13 +143,11 @@ class PlanarRadioMapGrid(StrictModule, NonTrainableState):
         gx, gy = np.meshgrid(xs, ys, indexing="ij")
         local_pts = np.stack((gx.reshape(-1), gy.reshape(-1), np.zeros(nx * ny)), axis=-1)
         centers = ctr[None, :] + (ori @ local_pts.T).T
-        normal = ori[:, 2]
-        normal = normal / max(float(np.linalg.norm(normal)), 1.0e-15)
-        normals = np.broadcast_to(normal[None, :], (nx * ny, 3)).copy()
+        normals = np.broadcast_to(ori[:, 2], (nx * ny, 3))
         areas = np.full((nx * ny,), actual_dx * actual_dy, dtype=np.float64)
 
-        self.center = jnp.asarray(ctr, dtype=jnp.float64)
-        self.orientation = jnp.asarray(ori, dtype=jnp.float64)
+        self.center = frame.translation
+        self.orientation = frame.rotation
         self.size_xy = jnp.asarray((sx, sy), dtype=jnp.float64)
         self.cell_size_m = jnp.asarray((actual_dx, actual_dy), dtype=jnp.float64)
         self.cell_centers = jnp.asarray(centers, dtype=jnp.float64)
@@ -174,12 +181,7 @@ class MeshRadioMapSupport(StrictModule, NonTrainableState):
     support_id: str = eqx.field(static=True)
 
     def __init__(self, vertices: ArrayLike, triangles: ArrayLike, /) -> None:
-        verts = np.asarray(vertices, dtype=np.float64)
-        tris = np.asarray(triangles, dtype=np.int32)
-        if verts.ndim != 2 or verts.shape[1] != 3 or verts.shape[0] < 3:
-            raise ValueError("vertices must have shape (n_vertices >= 3, 3).")
-        if tris.ndim != 2 or tris.shape[1] != 3 or tris.shape[0] < 1:
-            raise ValueError("triangles must have shape (n_triangles >= 1, 3).")
+        verts, tris = _validate_triangle_arrays(vertices, triangles)
         tri_v = verts[tris]
         cross = np.cross(tri_v[:, 1] - tri_v[:, 0], tri_v[:, 2] - tri_v[:, 0])
         norms = np.linalg.norm(cross, axis=-1)
@@ -330,30 +332,26 @@ def _accumulate_los_cells(
     cells: Array,
     frequency_hz: float,
     /,
-) -> tuple[Array, Array, Array, Array]:
+) -> tuple[Array, Array, Array, Array, Array]:
     """Direct BVH-shadowed LoS power, delay moments, and arrival vector sum."""
-    tol = jnp.asarray(1.0e-4, dtype=jnp.float64)
     lam = jnp.asarray(SPEED_OF_LIGHT_M_S / frequency_hz, dtype=jnp.float64)
     deltas = cells - tx.position[None, :]
     dists = jnp.sqrt(jnp.maximum(jnp.sum(deltas * deltas, axis=-1), jnp.asarray(1.0e-24)))
     dirs = deltas / dists[:, None]
-    origins = jnp.broadcast_to(tx.position[None, :], dirs.shape) + tol * dirs
-    max_d = jnp.maximum(
-        dists - jnp.asarray(2.0, dtype=jnp.float64) * tol, jnp.asarray(0.0)
-    )
-    vis_res = intersect_triangle_rays(
-        scene.mesh,
-        jax.lax.stop_gradient(origins),
-        jax.lax.stop_gradient(dirs),
-        max_distances=jax.lax.stop_gradient(max_d),
-    )
-    visible = (~vis_res.successful) & (dists > jnp.asarray(1.0e-6))
+    visible, query_ok = _segment_visibility(scene, tx.position, cells)
+    resolved = jnp.all(query_ok)
     tx_gain = _tx_radiated_power_gain(tx, dirs, precoding, frequency_hz)
     fspl = (lam / (jnp.asarray(4.0 * math.pi, dtype=jnp.float64) * dists)) ** 2
     power = jnp.where(visible, tx_gain * fspl, jnp.asarray(0.0, dtype=jnp.float64))
     delay = dists / jnp.asarray(SPEED_OF_LIGHT_M_S, dtype=jnp.float64)
     arr_dir = -dirs
-    return power, power * delay, power * (delay * delay), power[:, None] * arr_dir
+    return (
+        power,
+        power * delay,
+        power * (delay * delay),
+        power[:, None] * arr_dir,
+        resolved,
+    )
 
 
 def _accumulate_sbr_bounces(
@@ -367,19 +365,20 @@ def _accumulate_sbr_bounces(
     replay_cfg: CoherentFieldReplayPlan,
     key: PRNGKey | None,
     /,
-) -> tuple[Array, Array, Array, Array]:
+) -> tuple[Array, Array, Array, Array, Array]:
     """Differentiable multi-bounce SBR with next-event surface-to-cell scoring & RR."""
     n_cells = cells.shape[0]
     zeros_c = jnp.zeros((n_cells,), dtype=jnp.float64)
     zeros_v = jnp.zeros((n_cells, 3), dtype=jnp.float64)
+    resolved = jnp.asarray(True)
     if not plan.include_specular or plan.max_depth < 1:
-        return zeros_c, zeros_c, zeros_c, zeros_v
+        return zeros_c, zeros_c, zeros_c, zeros_v, resolved
 
     n_rays = plan.num_samples
     ray_dirs = fibonacci_sphere_directions(n_rays, dtype=jnp.float64)
     if key is not None:
-        # Random orthogonal rotation of Fibonacci lattice for unbiased Monte Carlo variance.
-        q_mat, _ = jnp.linalg.qr(jr.normal(key, (3, 3), dtype=jnp.float64))
+        # A normalized isotropic Gaussian quaternion induces Haar measure on SO(3).
+        q_mat = quaternion_rotation_matrix(jr.normal(key, (4,), dtype=jnp.float64))
         ray_dirs = contract("ij,rj->ri", q_mat, ray_dirs)
 
     freq = jnp.asarray(plan.frequency_hz, dtype=jnp.float64)
@@ -407,6 +406,11 @@ def _accumulate_sbr_bounces(
             jax.lax.stop_gradient(dirs),
         )
         hit = alive & res.successful
+        resolved &= jnp.all(
+            ~alive
+            | res.successful
+            | (res.status == jnp.int32(TriangleRayIntersectionStatus.MISS))
+        )
         hit_pts = res.intersection.points
         hit_n = res.oriented_normals
         hit_d = jnp.where(hit, res.intersection.distances, jnp.asarray(0.0))
@@ -437,43 +441,44 @@ def _accumulate_sbr_bounces(
             * jnp.sum(dirs * n_face, axis=-1, keepdims=True)
             * n_face
         )
-        to_cell = cells[None, :, :] - hit_pts[:, None, :]  # (R, C, 3)
-        dist_rc = jnp.sqrt(
-            jnp.maximum(jnp.sum(to_cell * to_cell, axis=-1), jnp.asarray(1.0e-24))
-        )
-        u_rc = to_cell / dist_rc[..., None]
-        cos_out = jnp.clip(jnp.sum(u_rc * n_face[:, None, :], axis=-1), 0.0, 1.0)
-        cos_lobe = jnp.clip(jnp.sum(u_rc * r_refl[:, None, :], axis=-1), 0.0, 1.0)
-        # Smooth narrow specular-directive kernel preserving differentiability wrt materials/TX.
-        kernel = (cos_lobe**8) * cos_out / jnp.asarray(math.pi, dtype=jnp.float64)
-        total_d = cum_len[:, None] + dist_rc
-        solid_ang = cell_areas[None, :] / jnp.maximum(
-            dist_rc * dist_rc, jnp.asarray(1.0e-12)
-        )
-        contrib = (
-            weights[:, None]
-            * refl_power[:, None]
-            * omega_ray
-            * kernel
-            * jnp.minimum(solid_ang, jnp.asarray(1.0, dtype=jnp.float64))
-            * (lam / (jnp.asarray(4.0 * math.pi, dtype=jnp.float64) * total_d)) ** 2
-        )
-        contrib = jnp.where(hit[:, None], contrib, jnp.asarray(0.0, dtype=jnp.float64))
-        delay_rc = total_d / c_m_s
 
-        p_acc = p_acc + jnp.sum(contrib, axis=0)
-        t1_acc = t1_acc + jnp.sum(contrib * delay_rc, axis=0)
-        t2_acc = t2_acc + jnp.sum(contrib * delay_rc * delay_rc, axis=0)
-        u_acc = u_acc + contract("rc,rcd->cd", contrib, -u_rc)
+        def score_cell(
+            inputs: tuple[Array, Array],
+        ) -> tuple[Array, Array, Array, Array, Array]:
+            cell, area = inputs
+            to_cell = cell - hit_pts
+            dist = jnp.sqrt(jnp.maximum(jnp.sum(to_cell * to_cell, axis=-1), 1.0e-24))
+            u = to_cell / dist[:, None]
+            cos_out = jnp.clip(jnp.sum(u * n_face, axis=-1), 0.0, 1.0)
+            cos_lobe = jnp.clip(jnp.sum(u * r_refl, axis=-1), 0.0, 1.0)
+            kernel = cos_lobe**8 * cos_out / math.pi
+            total_d = cum_len + dist
+            solid_angle = area / jnp.maximum(dist * dist, 1.0e-12)
+            power = (
+                weights * refl_power * omega_ray * kernel * jnp.minimum(solid_angle, 1.0)
+            )
+            power *= (lam / (4.0 * math.pi * total_d)) ** 2
+            clear, query_ok = _segment_visibility(scene, hit_pts, cell)
+            power = jnp.where(hit & clear, power, 0.0)
+            delay = total_d / c_m_s
+            return (
+                jnp.sum(power),
+                jnp.sum(power * delay),
+                jnp.sum(power * delay * delay),
+                contract("r,rd->d", power, -u),
+                jnp.all(~hit | query_ok),
+            )
+
+        p, t1, t2, u, query_ok = jax.lax.map(score_cell, (cells, cell_areas))
+        resolved &= jnp.all(query_ok)
+        p_acc, t1_acc, t2_acc, u_acc = p_acc + p, t1_acc + t1, t2_acc + t2, u_acc + u
 
         # Russian roulette survival after russian_roulette_depth bounces.
         next_weights = weights * refl_power
-        if depth >= plan.russian_roulette_depth:
+        if key is not None and depth >= plan.russian_roulette_depth:
             survive_prob = jnp.clip(refl_power, jnp.asarray(0.05), jnp.asarray(0.95))
             rr_keep = (
-                jnp.ones((n_rays,), dtype=jnp.bool_)
-                if key is None
-                else jr.uniform(jr.fold_in(key, depth + 1), (n_rays,), dtype=jnp.float64)
+                jr.uniform(jr.fold_in(key, depth + 1), (n_rays,), dtype=jnp.float64)
                 < survive_prob
             )
             next_weights = jnp.where(
@@ -488,7 +493,7 @@ def _accumulate_sbr_bounces(
         weights = next_weights
         path_len = cum_len
 
-    return p_acc, t1_acc, t2_acc, u_acc
+    return p_acc, t1_acc, t2_acc, u_acc, resolved
 
 
 def _accumulate_ris_cells(
@@ -498,15 +503,16 @@ def _accumulate_ris_cells(
     cells: Array,
     plan: RadioMapPlan,
     /,
-) -> tuple[Array, Array, Array, Array]:
+) -> tuple[Array, Array, Array, Array, Array]:
     """Differentiable RIS PO reradiation power and delay moments into map cells."""
     n_cells = cells.shape[0]
     p_acc = jnp.zeros((n_cells,), dtype=jnp.float64)
     t1_acc = jnp.zeros((n_cells,), dtype=jnp.float64)
     t2_acc = jnp.zeros((n_cells,), dtype=jnp.float64)
     u_acc = jnp.zeros((n_cells, 3), dtype=jnp.float64)
+    resolved = jnp.asarray(True)
     if not plan.include_ris or not scene.metasurfaces:
-        return p_acc, t1_acc, t2_acc, u_acc
+        return p_acc, t1_acc, t2_acc, u_acc, resolved
 
     freq = jnp.asarray(plan.frequency_hz, dtype=jnp.float64)
     c_m_s = jnp.asarray(SPEED_OF_LIGHT_M_S, dtype=jnp.float64)
@@ -518,7 +524,7 @@ def _accumulate_ris_cells(
             0
         ]
 
-        def _one_cell(cell_pos: Array) -> tuple[Array, Array, Array]:
+        def _one_cell(cell_pos: Array) -> tuple[Array, Array, Array, Array]:
             dyad = ris.evaluate_po_reradiation(tx.position, cell_pos, freq)
             # Isotropic unpolarized RX cell collects average polarization power 0.5 * ||T||_F^2.
             gain_cell = (
@@ -529,14 +535,22 @@ def _accumulate_ris_cells(
             d_out = cell_pos - ris.center
             r_out = jnp.sqrt(jnp.maximum(jnp.dot(d_out, d_out), jnp.asarray(1.0e-24)))
             delay = (r_in + r_out) / c_m_s
-            return gain_cell, delay, -(d_out / r_out)
+            clear, query_ok = _ris_visibility_ok(
+                scene,
+                tx.position,
+                cell_pos,
+                ris.center,
+                _normalize3(ris.orientation[:, 2]),
+            )
+            return jnp.where(clear, gain_cell, 0.0), delay, -(d_out / r_out), query_ok
 
-        p_c, d_c, u_c = jax.vmap(_one_cell)(cells)
+        p_c, d_c, u_c, query_ok = jax.lax.map(_one_cell, cells)
+        resolved &= jnp.all(query_ok)
         p_acc = p_acc + p_c
         t1_acc = t1_acc + p_c * d_c
         t2_acc = t2_acc + p_c * d_c * d_c
         u_acc = u_acc + p_c[:, None] * u_c
-    return p_acc, t1_acc, t2_acc, u_acc
+    return p_acc, t1_acc, t2_acc, u_acc, resolved
 
 
 def _accumulate_diffraction_cells(
@@ -546,20 +560,20 @@ def _accumulate_diffraction_cells(
     cells: Array,
     plan: RadioMapPlan,
     /,
-) -> tuple[Array, Array, Array, Array]:
+) -> tuple[Array, Array, Array, Array, Array]:
     """First-order Keller-point wedge diffraction contribution to map cells."""
     n_cells = cells.shape[0]
     zeros_c = jnp.zeros((n_cells,), dtype=jnp.float64)
     zeros_v = jnp.zeros((n_cells, 3), dtype=jnp.float64)
     if not plan.include_diffraction or scene.wedges.edge_count == 0:
-        return zeros_c, zeros_c, zeros_c, zeros_v
+        return zeros_c, zeros_c, zeros_c, zeros_v, jnp.asarray(True)
 
     w = scene.wedges
     freq = jnp.asarray(plan.frequency_hz, dtype=jnp.float64)
     lam = jnp.asarray(SPEED_OF_LIGHT_M_S / plan.frequency_hz, dtype=jnp.float64)
     c_m_s = jnp.asarray(SPEED_OF_LIGHT_M_S, dtype=jnp.float64)
 
-    def _one_cell(cell_pos: Array) -> tuple[Array, Array, Array, Array]:
+    def _one_cell(cell_pos: Array) -> tuple[Array, Array, Array, Array, Array]:
         rel_tx = tx.position[None, :] - w.edge_start
         rel_rx = cell_pos[None, :] - w.edge_start
         z_tx = jnp.sum(rel_tx * w.edge_axis, axis=-1)
@@ -600,8 +614,10 @@ def _accumulate_diffraction_cells(
         coeff_pow = jnp.asarray(0.5, dtype=jnp.float64) * (
             jnp.abs(utd.d_soft) ** 2 + jnp.abs(utd.d_hard) ** 2
         )
+        inbound, resolved_in = _segment_visibility(scene, tx.position, p_d)
+        outbound, resolved_out = _segment_visibility(scene, p_d, cell_pos)
         pow_e = jnp.where(
-            on_seg,
+            on_seg & inbound & outbound,
             tx_g * coeff_pow * ((lam / jnp.asarray(4.0 * math.pi)) * utd.spreading) ** 2,
             jnp.asarray(0.0, dtype=jnp.float64),
         )
@@ -611,9 +627,11 @@ def _accumulate_diffraction_cells(
             jnp.sum(pow_e * delay_e),
             jnp.sum(pow_e * delay_e * delay_e),
             contract("e,ec->c", pow_e, -d_out),
+            jnp.all(~on_seg | (resolved_in & resolved_out)),
         )
 
-    return jax.vmap(_one_cell)(cells)
+    p, t1, t2, u, query_ok = jax.lax.map(_one_cell, cells)
+    return p, t1, t2, u, jnp.all(query_ok)
 
 
 @checked
@@ -653,6 +671,7 @@ def compute_radio_map(
     ds_rows: list[Array] = []
     as_rows: list[Array] = []
     tx_keys = [None] * n_tx if key is None else list(jr.split(key, n_tx))
+    resolved = jnp.asarray(True)
 
     for idx, base_tx in enumerate(scene.transmitters):
         tx = (
@@ -687,20 +706,25 @@ def compute_radio_map(
         u_tot = jnp.zeros((plan.support.cell_count, 3), dtype=jnp.float64)
 
         if plan.include_los:
-            p_l, t1_l, t2_l, u_l = _accumulate_los_cells(
+            p_l, t1_l, t2_l, u_l, los_ok = _accumulate_los_cells(
                 scene, tx, w, cells, plan.frequency_hz
             )
+            resolved &= los_ok
             p_tot, t1_tot, t2_tot, u_tot = (
                 p_tot + p_l,
                 t1_tot + t1_l,
                 t2_tot + t2_l,
                 u_tot + u_l,
             )
-        p_s, t1_s, t2_s, u_s = _accumulate_sbr_bounces(
+        p_s, t1_s, t2_s, u_s, sbr_ok = _accumulate_sbr_bounces(
             scene, tx, w, cells, cell_areas, plan, bank, replay_cfg, tx_keys[idx]
         )
-        p_r, t1_r, t2_r, u_r = _accumulate_ris_cells(scene, tx, w, cells, plan)
-        p_d, t1_d, t2_d, u_d = _accumulate_diffraction_cells(scene, tx, w, cells, plan)
+        resolved &= sbr_ok
+        p_r, t1_r, t2_r, u_r, ris_ok = _accumulate_ris_cells(scene, tx, w, cells, plan)
+        p_d, t1_d, t2_d, u_d, diff_ok = _accumulate_diffraction_cells(
+            scene, tx, w, cells, plan
+        )
+        resolved &= ris_ok & diff_ok
         p_tot = p_tot + p_s + p_r + p_d
         t1_tot = t1_tot + t1_s + t1_r + t1_d
         t2_tot = t2_tot + t2_s + t2_r + t2_d
@@ -750,7 +774,11 @@ def compute_radio_map(
     finite = jnp.all(jnp.isfinite(path_gain)) & jnp.all(jnp.isfinite(sinr))
     status = jnp.where(
         finite,
-        jnp.int32(int(PropagationStatus.SUCCESS)),
+        jnp.where(
+            resolved,
+            jnp.int32(PropagationStatus.SUCCESS),
+            jnp.int32(PropagationStatus.RAY_QUERY_FAILED),
+        ),
         jnp.int32(int(PropagationStatus.NONFINITE)),
     )
     return RadioMapResult(

@@ -79,6 +79,9 @@ class OpaquePluginBinding(Protocol):
     def plugin_name(self) -> str: ...
 
     @property
+    def plugin_version(self) -> str: ...
+
+    @property
     def plugin_namespace(self) -> str: ...
 
     @property
@@ -107,19 +110,22 @@ def stablehlo_ir_context(*, allow_unregistered_dialects: bool = False) -> ir.Con
     return context
 
 
-class _OwnedExportCallable:
-    """One-shot owner wrapping an unjitted callable for ``jax.export.export``."""
-
-    __slots__ = ("wrapped",)
-
-    def __init__(self, fn: Callable[..., Any], /) -> None:
-        self.wrapped: jax.stages.Wrapped = jax.jit(fn)
-
-
 def _normalize_export_input(value: Any, /) -> Any:
+    dtype = getattr(value, "dtype", None)
+    if dtype is not None and jax.dtypes.canonicalize_dtype(dtype) != dtype:
+        raise ValueError(
+            f"Export input dtype {dtype} is disabled by the current JAX precision "
+            "configuration (silent narrowing is forbidden)."
+        )
     if isinstance(value, jax.ShapeDtypeStruct):
         return value
-    return jnp.asarray(value)
+    array = jnp.asarray(value)
+    if dtype is not None and array.dtype != dtype:
+        raise ValueError(
+            f"Export input dtype {dtype} became {array.dtype} "
+            "(silent narrowing is forbidden)."
+        )
+    return array
 
 
 def export_stablehlo_module(
@@ -138,9 +144,7 @@ def export_stablehlo_module(
     normalized_inputs = tuple(_normalize_export_input(value) for value in inputs)
     if not normalized_inputs:
         raise ValueError("StableHLO export requires at least one input specification.")
-    wrapped = (
-        fn if isinstance(fn, jax.stages.Wrapped) else _OwnedExportCallable(fn).wrapped
-    )
+    wrapped = fn if isinstance(fn, jax.stages.Wrapped) else jax.jit(fn, keep_unused=True)
     return jax.export.export(
         wrapped,
         platforms=None if platforms is None else tuple(platforms),
@@ -706,6 +710,10 @@ class PrecisionEvidenceEnvelope(StrictModule, NonTrainableState):
             raise ValueError(
                 "Refused PrecisionEvidenceEnvelope must record at least one rejected dtype."
             )
+        if set(rejected) != set(observed).difference(allowed):
+            raise ValueError(
+                "Precision evidence must reject exactly the observed unsupported dtypes."
+            )
         target = target_name.strip()
         self.target_name = target
         self.allowed_dtypes = allowed
@@ -759,8 +767,8 @@ class PrecisionEvidenceEnvelope(StrictModule, NonTrainableState):
             allowed_dtypes=tuple(str(item) for item in value["allowed_dtypes"]),
             observed_dtypes=tuple(str(item) for item in value["observed_dtypes"]),
             rejected_dtypes=tuple(str(item) for item in value["rejected_dtypes"]),
-            admitted=bool(value["admitted"]),
-            silent_narrowing_refused=bool(value["silent_narrowing_refused"]),
+            admitted=value["admitted"],
+            silent_narrowing_refused=value["silent_narrowing_refused"],
         )
         if str(value["envelope_id"]) != envelope.envelope_id:
             raise ValueError("PrecisionEvidenceEnvelope envelope_id checksum mismatch.")
@@ -890,7 +898,9 @@ def _complex_component_dtype_name(dtype_name: str, /) -> tuple[bool, str]:
 
 
 def _require_finite_host_array(array: np.ndarray, label: str, /) -> None:
-    if np.issubdtype(array.dtype, np.inexact) and not bool(np.all(np.isfinite(array))):
+    if (
+        np.issubdtype(array.dtype, np.inexact) or array.dtype.name == "bfloat16"
+    ) and not np.all(np.isfinite(array)):
         raise ValueError(f"{label} must contain finite values.")
 
 
@@ -1005,7 +1015,7 @@ class ComplexBoundarySlot(StrictModule, NonTrainableState):
         return cls(
             logical_index=value["logical_index"],
             logical_name=str(value["logical_name"]),
-            is_complex=bool(value["is_complex"]),
+            is_complex=value["is_complex"],
             logical_dtype=str(value["logical_dtype"]),
             component_dtype=str(value["component_dtype"]),
             shape=tuple(value["shape"]),
@@ -1053,6 +1063,19 @@ class ComplexBoundaryMetadata(StrictModule, NonTrainableState):
             )
         if single_output and len(out_slots) != 1:
             raise ValueError("single_output=True requires exactly one output slot.")
+        for slots in (in_slots, out_slots):
+            if tuple(slot.logical_index for slot in slots) != tuple(range(len(slots))):
+                raise ValueError(
+                    "Complex boundary logical slot indices must be consecutive."
+                )
+            indices = tuple(index for slot in slots for index in slot.lowered_indices)
+            if indices != tuple(range(len(indices))):
+                raise ValueError(
+                    "Complex boundary lowered slot indices must be consecutive."
+                )
+            names = tuple(name for slot in slots for name in slot.lowered_names)
+            if len(set(names)) != len(names):
+                raise ValueError("Complex boundary lowered slot names must be unique.")
         has_complex_in = any(slot.is_complex for slot in in_slots)
         has_complex_out = any(slot.is_complex for slot in out_slots)
         if parsed_mode == "refuse" and (has_complex_in or has_complex_out):
@@ -1107,10 +1130,14 @@ class ComplexBoundaryMetadata(StrictModule, NonTrainableState):
             )
             if slot.is_complex:
                 component = jnp.dtype(slot.component_dtype)
-                lowered.append(np.ascontiguousarray(array.real, dtype=component))
-                lowered.append(np.ascontiguousarray(array.imag, dtype=component))
+                lowered.append(np.require(array.real, dtype=component, requirements="C"))
+                lowered.append(np.require(array.imag, dtype=component, requirements="C"))
             else:
-                lowered.append(np.ascontiguousarray(array))
+                lowered.append(
+                    np.require(
+                        array, dtype=jnp.dtype(slot.logical_dtype), requirements="C"
+                    )
+                )
         return tuple(lowered)
 
     def rejoin_outputs(
@@ -1197,7 +1224,7 @@ class ComplexBoundaryMetadata(StrictModule, NonTrainableState):
             output_slots=tuple(
                 ComplexBoundarySlot.from_dict(item) for item in value["output_slots"]
             ),
-            single_output=bool(value["single_output"]),
+            single_output=value["single_output"],
         )
         if str(value["metadata_id"]) != metadata.metadata_id:
             raise ValueError("ComplexBoundaryMetadata metadata_id checksum mismatch.")
@@ -1564,9 +1591,11 @@ def _replace_custom_call_with_plugin(
             "tensorrt.opaque_plugin",
             results=[result.type for result in operation.results],
             operands=list(operation.operands),
+            regions=1,
             attributes={
                 "dso_path": ir.StringAttr.get(binding.dso_path),
                 "plugin_name": ir.StringAttr.get(binding.plugin_name),
+                "plugin_version": ir.StringAttr.get(binding.plugin_version),
                 "plugin_namespace": ir.StringAttr.get(binding.plugin_namespace),
                 "creator_func": ir.StringAttr.get(binding.creator_func),
                 "creator_params": ir.DictAttr.get(ordered_params),
@@ -1610,6 +1639,25 @@ def rewrite_custom_calls_to_opaque_plugins(
                     "stablehlo.custom_call operation lacks call_target_name attribute."
                 )
             target = ir.StringAttr(operation.attributes["call_target_name"]).value
+            attrs = operation.attributes
+            if (
+                (
+                    "has_side_effect" in attrs
+                    and ir.BoolAttr(attrs["has_side_effect"]).value
+                )
+                or (
+                    "output_operand_aliases" in attrs
+                    and len(ir.ArrayAttr(attrs["output_operand_aliases"]))
+                )
+                or (
+                    "called_computations" in attrs
+                    and len(ir.ArrayAttr(attrs["called_computations"]))
+                )
+            ):
+                raise ValueError(
+                    f"TensorRT plugin rewrite refuses custom call {target!r} with "
+                    "side effects, output aliases, or called computations."
+                )
             dict_attrs, config_keys, raw_string = _extract_custom_call_backend_config(
                 operation
             )

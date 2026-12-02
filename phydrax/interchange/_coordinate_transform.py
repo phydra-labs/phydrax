@@ -32,9 +32,24 @@ _ELLIPSOIDAL_TARGET_KINDS: frozenset[str] = frozenset(
 _WGS84_VERTICAL_DATUMS: frozenset[str] = frozenset(
     ("wgs84", "wgs 84", "wgs84-ellipsoid", "wgs84_ellipsoid", "earth-center")
 )
-_VERTICAL_SHIFT_PATTERN: re.Pattern[str] = re.compile(
-    r"(?:\+proj=vgridshift\b|\+geoidgrids=|\+zoff=)"
-)
+
+
+def _has_forward_vertical_shift(pipeline: str, /) -> bool:
+    for step in re.split(r"(?<!\S)\+step(?=\s|$)", pipeline)[1:]:
+        tokens = set(step.split())
+        if "+omit_fwd" in tokens:
+            continue
+        if "+proj=vgridshift" in tokens and any(
+            token.startswith("+grids=") and token != "+grids=null" for token in tokens
+        ):
+            return True
+        if "+proj=affine" in tokens:
+            for token in tokens:
+                if token.startswith("+zoff="):
+                    offset = float(token.removeprefix("+zoff="))
+                    if np.isfinite(offset) and offset != 0.0:
+                        return True
+    return False
 
 
 def _validate_vertical_datum_contract(
@@ -49,9 +64,17 @@ def _validate_vertical_datum_contract(
         case "preserve":
             return
         case "wgs84-ellipsoidal":
-            if target.vertical_kind not in _ELLIPSOIDAL_TARGET_KINDS:
+            target_datum = (target.vertical_datum or "").casefold()
+            if (
+                target.vertical_kind not in _ELLIPSOIDAL_TARGET_KINDS
+                or target_datum not in _WGS84_VERTICAL_DATUMS
+                or (
+                    target.vertical_kind == "ellipsoidal_height"
+                    and target_datum == "earth-center"
+                )
+            ):
                 raise ValueError(
-                    "vertical_datum_mode='wgs84-ellipsoidal' requires an ellipsoidal "
+                    "vertical_datum_mode='wgs84-ellipsoidal' requires a WGS84 ellipsoidal "
                     "or geocentric target vertical contract."
                 )
             source_datum = (
@@ -67,12 +90,12 @@ def _validate_vertical_datum_contract(
             if (
                 reject_ballpark_transforms
                 and needs_vertical_shift
-                and _VERTICAL_SHIFT_PATTERN.search(pipeline) is None
+                and not _has_forward_vertical_shift(pipeline)
             ):
                 raise ValueError(
                     "Strict 'wgs84-ellipsoidal' vertical datum mode refuses ballpark "
                     "height passthrough; provide an explicit +proj=vgridshift, "
-                    "+geoidgrids, or +zoff step in the PROJ pipeline."
+                    "or nonzero +zoff affine step in the PROJ pipeline."
                 )
         case _ as unreachable:
             assert_never(unreachable)
@@ -365,6 +388,10 @@ def execute_coordinate_transform(
     values = np.asarray(coordinates, dtype=np.float64)
     if values.ndim < 2 or values.shape[-1] not in (2, 3, 4):
         raise ValueError("Coordinates must have trailing arity two, three, or four.")
+    if plan.vertical_datum_mode == "wgs84-ellipsoidal" and values.shape[-1] < 3:
+        raise ValueError(
+            "An ellipsoidal coordinate transform requires a vertical coordinate."
+        )
     if np.any(~np.isfinite(values)):
         raise ValueError("Source coordinates must be finite.")
     if plan.source_bounds is not None:

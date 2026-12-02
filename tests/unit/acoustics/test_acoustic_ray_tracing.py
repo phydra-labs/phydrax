@@ -78,6 +78,44 @@ def test_iso9613_atmospheric_attenuation_matches_standard_values() -> None:
     assert alpha_4k > alpha_1k > 0.0
 
 
+def test_direct_arrival_uses_delay_once_in_pressure_and_transfer_function() -> None:
+    vertices, triangles = _shoebox_mesh(3.0, 2.0, 2.0)
+    plan = AcousticRayTracingPlan(
+        medium=AcousticMedium(density_kg_m3=1.0, sound_speed_m_s=8.0),
+        discovery_plan=PathDiscoveryPlan(
+            PathDiscoveryPolicy(
+                max_bounces=0,
+                max_paths=1,
+                num_rays=1,
+                include_specular=False,
+                include_diffraction=False,
+            )
+        ),
+        reference_frequency_hz=2.0,
+        sample_rate_hz=32.0,
+        impulse_length=16,
+        include_specular=False,
+        include_diffraction=False,
+    )
+    result = trace_acoustic_impulse_response(
+        TriangleRayQueryPlan(vertices, triangles),
+        (AcousticSurfaceMaterial(),),
+        np.zeros(triangles.shape[0], dtype=np.int32),
+        np.asarray((1.0, 1.0, 1.0), dtype=np.float64),
+        np.asarray((2.0, 1.0, 1.0), dtype=np.float64),
+        plan,
+    )
+    gain = 1.0 / (4.0 * math.pi)
+    expected = np.zeros(16, dtype=np.float64)
+    expected[4] = gain
+    np.testing.assert_allclose(result.impulse_response, expected, atol=1e-14)
+    np.testing.assert_allclose(
+        result.frequency_response(np.asarray([0.0, 2.0], dtype=np.float64)),
+        [gain, 1j * gain],
+        atol=1e-14,
+    )
+
+
 def test_shoebox_room_image_sources_eigenfrequencies_and_sabine_rt60() -> None:
     lx, ly, lz = 6.0, 5.0, 3.0
     verts, tris = _shoebox_mesh(lx, ly, lz)

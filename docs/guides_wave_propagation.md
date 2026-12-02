@@ -152,7 +152,10 @@ cfr = paths.to_cfr(jnp.linspace(27.95e9, 28.05e9, 16, dtype=jnp.float64))
 - **Differentiable radio maps**: `compute_radio_map` evaluates per-transmitter path gain,
   received signal strength, SINR, RMS delay spread, and angular spread over either a
   regular `PlanarRadioMapGrid` or an arbitrary triangulated `MeshRadioMapSupport` under
-  `RadioMapPlan`.
+  `RadioMapPlan`. An obstructed segment contributes no power. An unresolved
+  traversal returns `PropagationStatus.RAY_QUERY_FAILED`; do not interpret a
+  partial map with that status as valid coverage. Without a PRNG key, reflection
+  weights use deterministic propagation, not Russian roulette reweighting.
 - **Frozen-topology ray-bulk calibration**: `RayBulkCalibrationPlan` freezes discovered
   `RefinedWavePaths` topologies and groups scene faces by coarsened spatial surface
   hashes (`MaterialGroupMapping`). It exposes `loss`, `residual`, `log_likelihood`, and
@@ -175,6 +178,9 @@ acoustics:
   `AcousticImpulseResponseResult` containing path amplitudes, discrete room impulse
   response (RIR), Schroeder energy decay curve (EDC), RT60 estimate, frequency response,
   and `AcousticTraceStatus`.
+  The coherent RIR uses bandlimited fractional arrivals with path gains frozen
+  at the reference frequency. Delay is applied once. The complex path amplitudes,
+  unlike the time-domain arrival weights, include the reference-frequency phase.
 
 ## Capability boundaries and non-claims
 
@@ -182,10 +188,10 @@ acoustics:
   electrically or acoustically large compared to wavelength. Near-field reactive coupling,
   sub-wavelength resonances, creeping waves on curved bodies, and multiple-scattering
   cavity modes require Phydrax's full-wave Maxwell or Helmholtz solvers.
-- **Fixed capacity and explicit truncation**: Path discovery and replay allocate fixed
-  padded buffers (`max_paths`, `max_bounces`). Scenes exceeding configured capacities
-  surface explicit status/truncation evidence rather than dynamically resizing device
-  buffers.
+- **Path capacity**: discovery packs candidates into `max_paths` and `max_bounces`
+  slots and reports overflow. A channel can append independently evaluated
+  metasurface or slab-transmission paths; its returned shape is not necessarily
+  the discovery buffer shape. Slab crossing discovery uses concrete coordinates.
 - **Differentiation across discrete topology changes**: `"implicit-fermat"` computes
   exact derivatives of smooth stationary paths for a fixed interaction sequence; sudden
   path birth/death across shadow boundaries is inherently discontinuous unless

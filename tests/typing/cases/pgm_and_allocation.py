@@ -109,7 +109,10 @@ def pgm_wave6_public_contracts(llrs: Array, h_mat: Array, y_vec: Array) -> None:
     bcjr = TrellisBCJRPlan(trellis)
     assert_type(bcjr.decode(h_mat), TrellisBCJRResult)
     assert_type(TrellisViterbiPlan(trellis).decode(h_mat), TrellisViterbiResult)
-    turbo = IterativeTurboPlan(bcjr, bcjr, jnp.arange(4, dtype=jnp.int32))
+    component = TrellisBCJRPlan(
+        convolutional_trellis((0o7, 0o5), feedback=0o7, terminated=False)
+    )
+    turbo = IterativeTurboPlan(component, component, jnp.arange(4, dtype=jnp.int32))
     assert_type(turbo.decode(llrs, llrs, llrs), IterativeTurboResult)
 
     ep = ExpectationPropagationPlan(prior_kind="discrete")

@@ -488,10 +488,10 @@ def _parse_args(argv: list[str] | None = None) -> BenchmarkConfig:
     )
     parser.add_argument(
         "--doa-methods",
-        choices=("mvdr", "music", "esprit-1d"),
+        choices=_DEFAULT_DOA_METHODS,
         nargs="+",
         default=None,
-        help="DOA methods to benchmark (default: mvdr music esprit-1d).",
+        help="Defaults to mvdr and music on accelerators; CPU also benchmarks esprit-1d.",
     )
     parser.add_argument("--num-elements", type=int, default=8)
     parser.add_argument("--max-detections", type=int, default=None)
@@ -513,9 +513,14 @@ def _parse_args(argv: list[str] | None = None) -> BenchmarkConfig:
         if args.snapshot_counts is None
         else tuple(args.snapshot_counts)
     )
+    cpu = jax.default_backend() == "cpu"
     doa_methods: tuple[DOAMethod, ...] = (
-        _DEFAULT_DOA_METHODS if args.doa_methods is None else tuple(args.doa_methods)
+        tuple(method for method in _DEFAULT_DOA_METHODS if cpu or method != "esprit-1d")
+        if args.doa_methods is None
+        else tuple(args.doa_methods)
     )
+    if not cpu and "esprit-1d" in doa_methods:
+        parser.error("esprit-1d requires the CPU Schur provider; use JAX_PLATFORMS=cpu")
     max_detections = (
         (16 if args.smoke else 32) if args.max_detections is None else args.max_detections
     )

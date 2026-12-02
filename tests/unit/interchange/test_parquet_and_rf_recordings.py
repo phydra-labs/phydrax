@@ -7,8 +7,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
-import json
 from pathlib import Path
 from typing import Any
 
@@ -339,136 +337,38 @@ def test_parquet_missing_pyarrow_fails_closed_with_report(
     assert write_err.value.report.status is AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE
 
 
-def test_parquet_mocked_pyarrow_roundtrip_and_optional_real_roundtrip(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from phydrax.backends._types import BackendAvailability
-    from phydrax.interchange._parquet import PARQUET_BACKEND_CAPABILITIES
+def test_parquet_string_identity_preserves_embedded_null_boundaries() -> None:
+    left = ParquetTableRecord({" value ": np.asarray(["a", "b\0c"])})
+    right = ParquetTableRecord({" value ": np.asarray(["a\0b", "c"])})
+    assert left.table_id != right.table_id
+    np.testing.assert_array_equal(left.column(" value "), ["a", "b\0c"])
 
-    class _FakeColumn:
-        def __init__(self, arr: np.ndarray, null_count: int = 0) -> None:
-            self._arr = arr
-            self.null_count = null_count
 
-        def to_numpy(self, *, zero_copy_only: bool = False) -> np.ndarray:
-            _ = zero_copy_only
-            return self._arr
-
-    class _FakeSchema:
-        def __init__(self, metadata: dict[bytes, bytes] | None = None) -> None:
-            self.metadata = metadata
-
-    class _FakeTable:
-        def __init__(
-            self,
-            cols: dict[str, np.ndarray],
-            metadata: dict[bytes, bytes] | None = None,
-        ) -> None:
-            self._cols = cols
-            self.column_names = list(cols.keys())
-            self.num_columns = len(cols)
-            self.schema = _FakeSchema(metadata)
-
-        def column(self, idx: int) -> _FakeColumn:
-            return _FakeColumn(self._cols[self.column_names[idx]])
-
-        def replace_schema_metadata(self, meta: dict[bytes, bytes]) -> _FakeTable:
-            return _FakeTable(self._cols, meta)
-
-    class _FakeBuffer:
-        def __init__(self, data: bytes) -> None:
-            self._data = data
-
-        def to_pybytes(self) -> bytes:
-            return self._data
-
-    class _FakeSink:
-        def __init__(self) -> None:
-            self.buf = io.BytesIO()
-
-        def getvalue(self) -> _FakeBuffer:
-            return _FakeBuffer(self.buf.getvalue())
-
-    class _FakePA:
-        @staticmethod
-        def array(arr: np.ndarray) -> np.ndarray:
-            return np.asarray(arr)
-
-        @staticmethod
-        def table(mapping: dict[str, np.ndarray]) -> _FakeTable:
-            return _FakeTable(mapping)
-
-        @staticmethod
-        def BufferOutputStream() -> _FakeSink:
-            return _FakeSink()
-
-        @staticmethod
-        def BufferReader(data: bytes) -> bytes:
-            return data
-
-    class _FakePQ:
-        @staticmethod
-        def write_table(table: _FakeTable, sink: _FakeSink, *, compression: str) -> None:
-            assert compression == "ZSTD"
-            payload = {
-                "columns": {k: [v.dtype.str, v.tolist()] for k, v in table._cols.items()},
-                "metadata": {
-                    k.decode(): v.decode()
-                    for k, v in (table.schema.metadata or {}).items()
-                },
-            }
-            raw = b"PAR1" + json.dumps(payload).encode("utf-8") + b"PAR1"
-            sink.buf.write(raw)
-
-        @staticmethod
-        def read_table(data: bytes, *, columns: list[str] | None = None) -> _FakeTable:
-            payload = json.loads(data[4:-4].decode("utf-8"))
-            cols = {
-                k: np.asarray(vals, dtype=np.dtype(dt))
-                for k, (dt, vals) in payload["columns"].items()
-                if columns is None or k in columns
-            }
-            meta = {k.encode(): v.encode() for k, v in payload["metadata"].items()}
-            return _FakeTable(cols, meta)
-
-    avail = BackendAvailability(
-        capabilities=PARQUET_BACKEND_CAPABILITIES,
-        available=True,
-        requirement="pyarrow",
-        reason="mocked",
-        versions=(("pyarrow", "18.0.0"),),
-    )
-    monkeypatch.setattr(
-        "phydrax.interchange._parquet.parquet_pyarrow_availability",
-        lambda: avail,
-    )
-    monkeypatch.setattr(
-        "phydrax.interchange._parquet.import_backend_module",
-        lambda _avail, _cap, mod: _FakePA if mod == "pyarrow" else _FakePQ,
-    )
-
-    out_path = tmp_path / "channel_cir.parquet"
-    receipt, w_report = write_parquet_table(
+def test_parquet_arrow_projection_and_typed_strings(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "strings.parquet"
+    record = ParquetTableRecord(
         {
-            "delay_ns": np.asarray([10.5, 25.0, 42.25], dtype=np.float64),
-            "tap_idx": np.asarray([0, 1, 2], dtype=np.int32),
-        },
-        out_path,
-        mode="exclusive",
-        compression="zstd",
-        metadata={"scene": "urban-munich"},
+            " text ": np.asarray(["a\0b", "λ"], dtype="U12"),
+            "bytes": np.asarray([b"a\0b", b"\xff"], dtype="S4"),
+        }
     )
-    assert receipt.size_bytes > 8
-    assert w_report.status is AdapterStatus.LOSSLESS
+    write_parquet_table(record, path)
+    assert pq.read_table(path).column("bytes").to_pylist() == [b"a\0b\0", b"\xff\0\0\0"]
+    loaded, _ = read_parquet_table(path)
+    assert loaded.table_id == record.table_id
+    assert read_parquet_table(path, columns=["bytes", " text "])[0].column_names == (
+        "bytes",
+        " text ",
+    )
+    with pytest.raises(ParquetAdapterError, match="do not exist"):
+        read_parquet_table(path, columns=["bytes", "missing"])
 
-    loaded, r_report = read_parquet_table(out_path, trusted_root=tmp_path)
-    assert r_report.status is AdapterStatus.LOSSLESS
-    np.testing.assert_array_equal(loaded.column("delay_ns"), [10.5, 25.0, 42.25])
-    np.testing.assert_array_equal(loaded.column("tap_idx"), [0, 1, 2])
-    assert dict(loaded.metadata) == {"scene": "urban-munich"}
-
-    subset, _ = read_parquet_table(out_path, trusted_root=tmp_path, columns=("delay_ns",))
-    assert subset.column_names == ("delay_ns",)
+    path = tmp_path / "compressed.parquet"
+    pq.write_table(pa.table({"repeated": np.zeros(20_000, dtype=np.float64)}), path)
+    with pytest.raises(ParquetAdapterError, match="configured decode budget"):
+        read_parquet_table(path, limits=ResourceLimits(4096, 8, 32, 32, 1))
 
 
 def test_parquet_optional_live_pyarrow_roundtrip(tmp_path: Path) -> None:
@@ -580,6 +480,12 @@ def test_cphd_refuses_malformed_compressed_and_traversal(tmp_path: Path) -> None
         read_cphd(Path("..") / "outside.cphd", trusted_root=root)
     assert trav_err.value.status is AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
 
+    wrong_pvp_format = valid_bytes.replace(
+        b"<Format>F8</Format>", b"<Format>I8</Format>", 1
+    )
+    with pytest.raises(RFRecordingAdapterError, match="unsupported non-float64"):
+        decode_cphd_bytes(wrong_pvp_format)
+
 
 # ---------------------------------------------------------------------------
 # SigMF tests
@@ -644,6 +550,27 @@ def test_sigmf_roundtrip_sha512_and_metadata(
     assert loaded.captures[0].frequency_hz == 2.45e9
     assert loaded.annotations[0].label == "chirp"
     np.testing.assert_array_equal(loaded.samples, record.samples)
+
+
+def test_sigmf_rejects_destructive_integer_cast_and_pair_replacement(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="exact in-range integer"):
+        SigMFRecord(np.asarray([128], dtype=np.int16), "ri8")
+    with pytest.raises(ValueError, match="exact in-range integer"):
+        SigMFRecord(np.asarray([1.25 + 0j], dtype=np.complex64), "ci8")
+    path = tmp_path / "recording"
+    original = SigMFRecord(np.asarray([[1], [2]], dtype=np.int16), "ri16_le")
+    write_sigmf(original, path)
+    with pytest.raises(ValueError, match="exclusive"):
+        write_sigmf(
+            SigMFRecord(np.asarray([3, 4], dtype=np.int16), "ri16_le"),
+            path,
+            mode="atomic_replace",
+        )
+    restored, report = read_sigmf(path, verify_sha512=False)
+    np.testing.assert_array_equal(restored.samples, [1, 2])
+    assert "SHA-512 was not verified against a declared digest" in report.assumptions
 
 
 def test_sigmf_sha512_tamper_and_trusted_root_refusal(tmp_path: Path) -> None:

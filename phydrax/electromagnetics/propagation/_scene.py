@@ -242,6 +242,19 @@ def _validate_tuple_members[T](
     return out
 
 
+def _face_ids(
+    values: ArrayLike, name: str, count: int, lower: int, upper: int, /
+) -> np.ndarray:
+    ids = np.asarray(values)
+    if ids.shape != (count,):
+        raise ValueError(f"{name} must have shape ({count},); got {ids.shape}.")
+    if not np.issubdtype(ids.dtype, np.integer):
+        raise TypeError(f"{name} must contain integer IDs.")
+    if np.any(ids < lower) or np.any(ids > upper):
+        raise ValueError(f"{name} entries must lie in [{lower}, {upper}].")
+    return ids.astype(np.int32, copy=False)
+
+
 @final
 class PropagationScene(StrictModule):
     """Composable differentiable EM propagation scene.
@@ -303,35 +316,23 @@ class PropagationScene(StrictModule):
         rxs = _validate_tuple_members(receivers, TransceiverPlacement, "receivers")
 
         n_faces = mesh.triangle_count
-        mat_ids = np.asarray(face_material_ids, dtype=np.int32)
-        if mat_ids.shape != (n_faces,):
-            raise ValueError(
-                f"face_material_ids must have shape ({n_faces},); got {mat_ids.shape}."
-            )
-        if np.any(mat_ids < 0) or np.any(mat_ids >= len(mats)):
-            raise ValueError(
-                f"face_material_ids entries must lie in [0, {len(mats) - 1}]."
-            )
+        mat_ids = _face_ids(
+            face_material_ids, "face_material_ids", n_faces, 0, len(mats) - 1
+        )
 
         if face_object_ids is None:
             obj_ids = np.asarray(mesh.entity_ids, dtype=np.int32)
         else:
-            obj_ids = np.asarray(face_object_ids, dtype=np.int32)
-            if obj_ids.shape != (n_faces,):
-                raise ValueError(
-                    f"face_object_ids must have shape ({n_faces},); got {obj_ids.shape}."
-                )
+            obj_ids = _face_ids(
+                face_object_ids, "face_object_ids", n_faces, 0, np.iinfo(np.int32).max
+            )
 
         if canopy_face_ids is None:
             can_ids = np.full((n_faces,), -1, dtype=np.int32)
         else:
-            can_ids = np.asarray(canopy_face_ids, dtype=np.int32)
-            if can_ids.shape != (n_faces,):
-                raise ValueError(
-                    f"canopy_face_ids must have shape ({n_faces},); got {can_ids.shape}."
-                )
-            if np.any(can_ids < -1) or np.any(can_ids >= len(cans)):
-                raise ValueError(f"canopy_face_ids must lie in [-1, {len(cans) - 1}].")
+            can_ids = _face_ids(
+                canopy_face_ids, "canopy_face_ids", n_faces, -1, len(cans) - 1
+            )
 
         if face_surface_hashes is None:
             cfg = SpatialSurfaceHashConfig() if hash_config is None else hash_config
@@ -340,11 +341,16 @@ class PropagationScene(StrictModule):
             )
             hashes_host = np.asarray(hashes_arr, dtype=np.uint64)
         else:
-            hashes_host = np.asarray(face_surface_hashes, dtype=np.uint64)
+            hashes_host = np.asarray(face_surface_hashes)
             if hashes_host.shape != (n_faces,):
                 raise ValueError(
                     f"face_surface_hashes must have shape ({n_faces},); got {hashes_host.shape}."
                 )
+            if not np.issubdtype(hashes_host.dtype, np.integer):
+                raise TypeError("face_surface_hashes must contain integer hashes.")
+            if np.any(hashes_host < 0):
+                raise ValueError("face_surface_hashes must be unsigned.")
+            hashes_host = hashes_host.astype(np.uint64, copy=False)
             hashes_arr = jnp.asarray(hashes_host, dtype=jnp.uint64)
 
         contract_ = (
@@ -379,7 +385,12 @@ class PropagationScene(StrictModule):
                 "rx_names": [r.name for r in rxs],
                 "coordinate_id": contract_.spatial_id,
                 "bindings": array_tree_fingerprint(
-                    {"mat": mat_ids, "obj": obj_ids, "hash": hashes_host}
+                    {
+                        "mat": mat_ids,
+                        "obj": obj_ids,
+                        "hash": hashes_host,
+                        **({"canopy": can_ids} if cans else {}),
+                    }
                 ),
             }
         )
@@ -417,17 +428,21 @@ def build_propagation_scene(
     hash_config: SpatialSurfaceHashConfig | None = None,
 ) -> PropagationScene:
     """Prepare triangle BVH, extract diffraction wedges, and build ``PropagationScene``."""
-    tris = np.asarray(triangles, dtype=np.int32)
+    tris = np.asarray(triangles)
+    if tris.ndim != 2 or tris.shape[1:] != (3,):
+        raise ValueError("triangles must have shape (n_faces, 3).")
     n_faces = tris.shape[0]
     mat_ids = (
         np.zeros((n_faces,), dtype=np.int32)
         if face_material_ids is None
-        else np.asarray(face_material_ids, dtype=np.int32)
+        else _face_ids(
+            face_material_ids, "face_material_ids", n_faces, 0, len(materials) - 1
+        )
     )
     obj_ids = (
         np.zeros((n_faces,), dtype=np.int32)
         if face_object_ids is None
-        else np.asarray(face_object_ids, dtype=np.int32)
+        else np.asarray(face_object_ids)
     )
     ray_plan = TriangleRayQueryPlan(
         vertices,

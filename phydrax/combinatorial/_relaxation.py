@@ -121,7 +121,10 @@ def _sinkhorn_single(
     dtype = costs.dtype
     m_rows, n_cols = costs.shape
     eps = jnp.asarray(plan.epsilon, dtype=dtype)
-    tol = jnp.asarray(plan.tolerance, dtype=dtype)
+    mass_r = jnp.sum(row_marginals)
+    mass_c = jnp.sum(col_marginals)
+    roundoff = jnp.asarray(8.0 * jnp.finfo(dtype).eps, dtype=dtype)
+    tol = jnp.maximum(jnp.asarray(plan.tolerance, dtype=dtype), roundoff * mass_r)
     zero = jnp.asarray(0.0, dtype=dtype)
     input_ok = (
         jnp.all(jnp.isfinite(costs))
@@ -129,11 +132,9 @@ def _sinkhorn_single(
         & jnp.all(jnp.isfinite(col_marginals))
         & jnp.all(row_marginals > zero)
         & jnp.all(col_marginals > zero)
-        & (
-            jnp.abs(jnp.sum(row_marginals) - jnp.sum(col_marginals))
-            <= jnp.asarray(1e-7, dtype=dtype)
-            * jnp.maximum(jnp.sum(row_marginals), jnp.asarray(1.0, dtype=dtype))
-        )
+        & jnp.isfinite(mass_r)
+        & jnp.isfinite(mass_c)
+        & (jnp.abs(mass_r - mass_c) <= roundoff * jnp.maximum(mass_r, mass_c))
     )
     safe_c = jnp.where(jnp.isfinite(costs), costs, zero)
     safe_r = jnp.where(
@@ -186,6 +187,7 @@ def _sinkhorn_single(
     match plan.differentiation:
         case "unrolled":
             u_final, v_final = u_scan, v_scan
+            derivative_valid = jnp.asarray(True)
         case "implicit":
             # Gauge-fixed fixed-point map on (u, v[1:]) via phydrax.nonlinear.implicit_root_result
             init_vec = jax.lax.stop_gradient(
@@ -214,9 +216,12 @@ def _sinkhorn_single(
                     tolerance=TolerancePolicy(relative=1e-10, absolute=0.0, max_steps=64),
                 )
             )
+            root_tolerance = max(
+                min(plan.tolerance, 1e-11), 8.0 * float(jnp.finfo(dtype).eps)
+            )
             term = NonlinearTermination(
-                absolute_residual=min(plan.tolerance, 1e-11),
-                relative_residual=1e-11,
+                absolute_residual=root_tolerance,
+                relative_residual=root_tolerance,
                 maximum_steps=15,
             )
             root_res = implicit_root_result(
@@ -227,6 +232,7 @@ def _sinkhorn_single(
                 args=(log_k, log_r, log_c),
             )
             u_final = root_res.state[:m_rows]
+            derivative_valid = root_res.successful
             v_final = jnp.concatenate(
                 [jnp.zeros((1,), dtype=dtype), root_res.state[m_rows:]], axis=0
             )
@@ -238,12 +244,11 @@ def _sinkhorn_single(
     col_err = jnp.max(jnp.abs(jnp.sum(transport, axis=-2) - safe_col))
     marg_err = jnp.maximum(row_err, col_err)
     obj = jnp.sum(safe_c * transport)
-    finite_out = jnp.all(jnp.isfinite(transport)) & jnp.isfinite(marg_err)
-    converged = (
-        input_ok
-        & finite_out
-        & (marg_err <= jnp.maximum(tol, jnp.asarray(1e-7, dtype=dtype)))
+    finite_out = (
+        jnp.all(jnp.isfinite(transport)) & jnp.isfinite(marg_err) & jnp.isfinite(obj)
     )
+    valid = input_ok & finite_out & derivative_valid
+    converged = valid & (marg_err <= tol)
     return SinkhornAssignmentResult(
         transport=transport,
         log_u=u_final,
@@ -252,7 +257,7 @@ def _sinkhorn_single(
         marginal_error=marg_err,
         iterations_used=iters_used,
         converged=converged,
-        valid=input_ok & finite_out,
+        valid=valid,
         plan_id=plan.plan_id,
     )
 
@@ -475,6 +480,7 @@ def _perturbed_features_bwd(
         lambda g, c: jnp.zeros_like(c) if g is None else jnp.asarray(g, dtype=c.dtype),
         grad_obj,
         costs,
+        is_leaf=lambda leaf: leaf is None,
     )
     match policy.estimator:
         case "perturbed-optimizer":

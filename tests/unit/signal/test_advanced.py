@@ -174,6 +174,22 @@ def test_complex_stft_roundtrip_non_power_of_two_and_single_frame() -> None:
         real_only.transform(signal[:32])
 
 
+@pytest.mark.strict_jax
+def test_stft_inverse_preserves_small_but_nonzero_window_weights() -> None:
+    signal = jnp.asarray([1.0, -2.0, 3.0, -4.0], dtype=jnp.float32)
+    plan = phx.signal.STFTPlan(np.full(4, 1.0e-4, dtype=np.float64), 4)
+    np.testing.assert_allclose(plan.inverse(plan.transform(signal)), signal, rtol=1.0e-6)
+
+
+@pytest.mark.strict_jax
+def test_short_complex_stft_requires_explicit_spectrum_kind() -> None:
+    signal = jnp.asarray([1.0 + 2.0j, -3.0 + 4.0j], dtype=jnp.complex128)
+    with pytest.raises(ValueError, match="complex_input=True"):
+        phx.signal.STFTPlan(np.ones(2), 2).transform(signal)
+    plan = phx.signal.STFTPlan(np.ones(2), 2, complex_input=True)
+    np.testing.assert_allclose(plan.inverse(plan.transform(signal)), signal)
+
+
 def test_complex_cross_spectrum_analytic_signal_and_nco_mix() -> None:
     # Complex two-sided cross-spectrum identifies negative-frequency tone.
     n = jnp.arange(128, dtype=jnp.float64)
@@ -213,6 +229,24 @@ def test_complex_cross_spectrum_analytic_signal_and_nco_mix() -> None:
     assert bool(jnp.isfinite(grad_f))
 
 
+@pytest.mark.strict_jax
+def test_nco_compensates_phase_increment_before_multiplying_by_sample_index() -> None:
+    signal = jnp.ones((128,), dtype=jnp.float32)
+    fs = 1.0e6
+    frequency = jnp.asarray(32_768_002_048.0, dtype=jnp.float32)
+
+    def mix(f: jax.Array) -> jax.Array:
+        return phx.signal.nco_mix(signal, f, fs)
+
+    result, derivative = jax.jit(lambda f: jax.jvp(mix, (f,), (jnp.ones_like(f),)))(
+        frequency
+    )
+    t = np.arange(128, dtype=np.float64) / fs
+    expected = np.exp(-2.0j * np.pi * (float(frequency) - 32_768 * fs) * t)
+    np.testing.assert_allclose(result, expected, atol=5.0e-7)
+    np.testing.assert_allclose(derivative, -2.0j * np.pi * t * expected, atol=5.0e-10)
+
+
 def test_sample_covariance_matrix_mask_spatial_smoothing_and_fb_averaging() -> None:
     # Two coherent ULA sources produce rank-1 SCM; spatial smoothing + FB restores rank 2.
     n_ant = 6
@@ -242,3 +276,28 @@ def test_sample_covariance_matrix_mask_spatial_smoothing_and_fb_averaging() -> N
     eigs = np.linalg.eigvalsh(np.asarray(scm_fb_ss))
     # Two largest eigenvalues are strictly positive (decorrelated coherent sources).
     assert eigs[-2] > 1.0e-3 * eigs[-1]
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize("center", (False, True), ids=("raw", "centered"))
+def test_sample_covariance_excludes_missing_snapshots(center: bool) -> None:
+    data = jnp.asarray([[1.0, 2.0, np.nan], [3.0, 5.0, np.nan]], dtype=jnp.float64)
+    mask = jnp.asarray([True, True, False])
+    actual = jax.jit(
+        lambda x: phx.signal.sample_covariance_matrix(x, mask=mask, center=center)
+    )(data)
+    expected = np.asarray([[2.5, 6.5], [6.5, 17.0]])
+    if center:
+        expected = np.asarray([[0.25, 0.5], [0.5, 1.0]])
+    np.testing.assert_allclose(actual, expected, atol=1.0e-14)
+
+
+@pytest.mark.strict_jax
+def test_sample_covariance_has_finite_weight_derivative_at_zero() -> None:
+    data = jnp.asarray([[1.0, 3.0]], dtype=jnp.float64)
+
+    def covariance(weight: jax.Array) -> jax.Array:
+        weights = jnp.stack((jnp.ones_like(weight), weight))
+        return phx.signal.sample_covariance_matrix(data, mask=weights)[0, 0]
+
+    np.testing.assert_allclose(jax.grad(covariance)(jnp.asarray(0.0)), 8.0)

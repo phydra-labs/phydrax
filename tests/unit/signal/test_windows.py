@@ -106,6 +106,24 @@ def test_dolph_chebyshev_and_taylor_windows_match_scipy_and_differentiate() -> N
 
 
 @pytest.mark.strict_jax
+def test_kaiser_window_is_stable_at_high_beta_in_float32() -> None:
+    def energy(beta: jax.Array) -> jax.Array:
+        return jnp.sum(kaiser_window(17, beta, periodic=False, dtype=jnp.float32) ** 2)
+
+    beta = jnp.asarray(100.0, dtype=jnp.float32)
+    actual = jax.jit(lambda b: kaiser_window(17, b, periodic=False, dtype=jnp.float32))(
+        beta
+    )
+    expected = scipy_windows.kaiser(17, 100.0, sym=True)
+    np.testing.assert_allclose(actual, expected, rtol=1.0e-5, atol=1.0e-7)
+    eps = 0.01
+    above = scipy_windows.kaiser(17, 100.0 + eps, sym=True)
+    below = scipy_windows.kaiser(17, 100.0 - eps, sym=True)
+    expected_grad = np.sum(above**2 - below**2) / (2.0 * eps)
+    np.testing.assert_allclose(jax.grad(energy)(beta), expected_grad, rtol=1.0e-4)
+
+
+@pytest.mark.strict_jax
 def test_window_normalizations_preserve_enbw_and_enforce_gain_contracts() -> None:
     raw = taylor_window(32, nbar=4, sidelobe_db=30.0, periodic=True, dtype=jnp.float64)
     base_enbw = window_enbw(raw)

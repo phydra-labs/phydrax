@@ -297,8 +297,6 @@ class AcousticRayTracingPlan(StrictModule, NonTrainableState):
             if medium is None
             else medium
         )
-        if not isinstance(med, AcousticMedium):
-            raise TypeError("medium must be an AcousticMedium or None.")
         freq = positive_finite_float(reference_frequency_hz, "reference_frequency_hz")
         fs = positive_finite_float(sample_rate_hz, "sample_rate_hz")
         n_samp = positive_integer(impulse_length, "impulse_length")
@@ -350,6 +348,15 @@ class AcousticRayTracingPlan(StrictModule, NonTrainableState):
                 "include_specular": include_specular,
                 "include_diffraction": include_diffraction,
                 "use_iso9613_air_attenuation": use_iso9613_air_attenuation,
+                **(
+                    {
+                        "temperature_k": temp,
+                        "relative_humidity_pct": rh,
+                        "pressure_pa": press,
+                    }
+                    if use_iso9613_air_attenuation
+                    else {}
+                ),
             }
         )
 
@@ -379,11 +386,14 @@ class AcousticImpulseResponseResult(StrictModule, NonTrainableState):
         freqs = jnp.asarray(frequencies_hz, dtype=jnp.float64)
         if freqs.ndim != 1 or freqs.shape[0] < 1:
             raise ValueError("frequencies_hz must be a non-empty 1D array.")
-        delta_f = freqs - self.reference_frequency_hz
-        phasors = compensated_phasor(
-            delta_f[None, :], self.path_delays_s[:, None], sign=1
-        )
-        return jnp.sum(self.path_amplitudes[:, None] * phasors, axis=0)
+
+        def response(frequency: Array) -> Array:
+            phase = compensated_phasor(
+                frequency - self.reference_frequency_hz, self.path_delays_s, sign=1
+            )
+            return jnp.sum(self.path_amplitudes * phase)
+
+        return jax.lax.map(response, freqs)
 
 
 class _AcousticMaterialBank(StrictModule):
@@ -513,16 +523,20 @@ def _synthesize_rir_and_edc(
     n_samp = plan.impulse_length
     fs = jnp.asarray(plan.sample_rate_hz, dtype=jnp.float64)
     t_grid = jnp.arange(n_samp, dtype=jnp.float64) / fs
-    dt_samples = fs * (t_grid[None, :] - delays_s[:, None])
 
     match plan.response_mode:
         case "coherent":
-            # Causal bandlimited sinc fractional-delay synthesis of real pressure RIR.
-            kernel = jnp.sinc(dt_samples)
-            rir = jnp.sum(
-                jnp.where(valid[:, None], jnp.real(amplitudes)[:, None] * kernel, 0.0),
-                axis=0,
-            )
+            # Inverse transform of the frozen positive-frequency pressure gain
+            # and its conjugate at negative frequencies, over the Nyquist band.
+            real_gain = jnp.where(valid, jnp.real(amplitudes), 0.0)
+            imag_gain = jnp.where(valid, jnp.imag(amplitudes), 0.0)
+
+            def pressure(time_s: Array) -> Array:
+                x = fs * (time_s - delays_s)
+                quadrature = (math.pi / 2.0) * x * jnp.sinc(0.5 * x) ** 2
+                return jnp.sum(real_gain * jnp.sinc(x) + imag_gain * quadrature)
+
+            rir = jax.lax.map(pressure, t_grid)
             energy_seq = rir * rir
         case "energy":
             # Linear-binned energy impulse response (|p|^2).
@@ -573,6 +587,76 @@ def _synthesize_rir_and_edc(
     return rir, edc_db, rt60
 
 
+def _bind_acoustic_materials(
+    materials: Sequence[AcousticSurfaceMaterial],
+    face_material_ids: ArrayLike,
+    triangle_count: int,
+    /,
+) -> tuple[_AcousticMaterialBank, Array]:
+    mats = tuple(materials)
+    if not mats:
+        raise ValueError("At least one AcousticSurfaceMaterial is required.")
+    for item in mats:
+        if not isinstance(item, AcousticSurfaceMaterial):
+            raise TypeError(
+                f"materials entries must be AcousticSurfaceMaterial; got {type(item).__name__}."
+            )
+    ids = jnp.asarray(face_material_ids)
+    if not jnp.issubdtype(ids.dtype, jnp.integer):
+        raise TypeError("face_material_ids must contain integer indices.")
+    if ids.shape != (triangle_count,):
+        raise ValueError(
+            f"face_material_ids must have shape ({triangle_count},); got {ids.shape}."
+        )
+    ids = eqx.error_if(
+        ids,
+        jnp.any((ids < 0) | (ids >= len(mats))),
+        "face_material_ids must index a declared acoustic material.",
+    )
+    return _stack_acoustic_materials(mats), ids.astype(jnp.int32)
+
+
+def _resolve_acoustic_paths(
+    prepared: PreparedTriangleRayQuery,
+    face_material_ids: Array,
+    source_position: ArrayLike,
+    receiver_position: ArrayLike,
+    plan: AcousticRayTracingPlan,
+    wedges: WedgeTopology | None,
+    geometry: TriangleRayGeometryState | None,
+    refined_paths: RefinedWavePaths | None,
+    /,
+) -> tuple[WedgeTopology, RefinedWavePaths]:
+    if wedges is None:
+        tris = np.asarray(prepared.triangles, dtype=np.int32)
+        vertices = np.zeros((prepared.vertex_count, 3), dtype=np.float64)
+        vertices[tris] = np.asarray(
+            prepared.reference_geometry.triangle_vertices, dtype=np.float64
+        )
+        wedges, _ = extract_wedge_topology(
+            vertices, tris, face_material_ids=face_material_ids
+        )
+    if refined_paths is None:
+        candidates = discover_wave_paths(
+            prepared,
+            source_position,
+            receiver_position,
+            plan.discovery_plan,
+            wedges=wedges,
+            geometry=geometry,
+        )
+        refined_paths = refine_fermat_paths(
+            candidates,
+            prepared,
+            source_position,
+            receiver_position,
+            plan.fermat_plan,
+            geometry=geometry,
+            wedges=wedges,
+        )
+    return wedges, refined_paths
+
+
 @checked
 def trace_acoustic_impulse_response(
     mesh: PreparedTriangleRayQuery | TriangleRayQueryPlan,
@@ -593,58 +677,19 @@ def trace_acoustic_impulse_response(
         if isinstance(mesh, TriangleRayQueryPlan)
         else mesh
     )
-    mats = tuple(materials)
-    if not mats:
-        raise ValueError("At least one AcousticSurfaceMaterial is required.")
-    for item in mats:
-        if not isinstance(item, AcousticSurfaceMaterial):
-            raise TypeError(
-                f"materials entries must be AcousticSurfaceMaterial; got {type(item).__name__}."
-            )
-    mat_ids_arr = jnp.asarray(face_material_ids, dtype=jnp.int32)
-    if mat_ids_arr.shape != (prepared.triangle_count,):
-        raise ValueError(
-            f"face_material_ids must have shape ({prepared.triangle_count},); "
-            f"got {mat_ids_arr.shape}."
-        )
-
-    if wedges is None:
-        tris_h = np.asarray(prepared.triangles, dtype=np.int32)
-        tri_v_h = np.asarray(
-            prepared.reference_geometry.triangle_vertices, dtype=np.float64
-        )
-        verts_h = np.zeros((prepared.vertex_count, 3), dtype=np.float64)
-        verts_h[tris_h] = tri_v_h
-        wedges_, _ = extract_wedge_topology(
-            verts_h,
-            tris_h,
-            face_material_ids=mat_ids_arr,
-        )
-    else:
-        wedges_ = wedges
-
-    if refined_paths is None:
-        cands = discover_wave_paths(
-            prepared,
-            source_position,
-            receiver_position,
-            plan.discovery_plan,
-            wedges=wedges_,
-            geometry=geometry,
-        )
-        refined = refine_fermat_paths(
-            cands,
-            prepared,
-            source_position,
-            receiver_position,
-            plan.fermat_plan,
-            geometry=geometry,
-            wedges=wedges_,
-        )
-    else:
-        refined = refined_paths
-
-    bank = _stack_acoustic_materials(mats)
+    bank, mat_ids_arr = _bind_acoustic_materials(
+        materials, face_material_ids, prepared.triangle_count
+    )
+    wedges_, refined = _resolve_acoustic_paths(
+        prepared,
+        mat_ids_arr,
+        source_position,
+        receiver_position,
+        plan,
+        wedges,
+        geometry,
+        refined_paths,
+    )
     freq = jnp.asarray(plan.reference_frequency_hz, dtype=jnp.float64)
     c_sound = jnp.asarray(plan.medium.sound_speed_m_s, dtype=jnp.float64)
     k_num = jnp.asarray(2.0 * math.pi, dtype=jnp.float64) * freq / c_sound
@@ -723,12 +768,9 @@ def trace_acoustic_impulse_response(
             )
             return jnp.where(active, gain * factor, gain), ok & ((~active) | enabled)
 
-        coeff, bounces_ok = jax.lax.fori_loop(
-            0,
-            mb,
-            _step,
-            (jnp.asarray(1.0 + 0.0j, dtype=jnp.complex128), jnp.asarray(True)),
-        )
+        initial = (jnp.asarray(1.0 + 0.0j, dtype=jnp.complex128), jnp.asarray(True))
+        # Even an empty fori_loop traces its body; a zero-bounce chain has no slots.
+        coeff, bounces_ok = jax.lax.fori_loop(0, mb, _step, initial) if mb else initial
         is_los = bcount == jnp.int32(0)
         path_ok = (
             valid
@@ -755,20 +797,15 @@ def trace_acoustic_impulse_response(
             is_single_diff, spread_diff, jnp.asarray(1.0, dtype=jnp.float64) / safe_len
         )
         delay = path_len / c_sound
-        phasor = compensated_phasor(freq, delay, sign=1)
         air_loss = jnp.exp(-alpha_air * path_len)
-        amp = (
-            coeff
-            * (
-                spread * air_loss * vis_w / jnp.asarray(4.0 * math.pi, dtype=jnp.float64)
-            ).astype(jnp.complex128)
-            * phasor
-        )
+        amp = coeff * (
+            spread * air_loss * vis_w / jnp.asarray(4.0 * math.pi, dtype=jnp.float64)
+        ).astype(jnp.complex128)
         amp = jnp.where(path_ok, amp, jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
         delay = jnp.where(path_ok, delay, jnp.asarray(0.0, dtype=jnp.float64))
         return amp, delay, path_ok
 
-    amps, delays, valid_out = jax.vmap(_eval_one)(
+    gains, delays, valid_out = jax.vmap(_eval_one)(
         refined.normals,
         refined.path_lengths,
         refined.segment_lengths,
@@ -780,7 +817,8 @@ def trace_acoustic_impulse_response(
         refined.valid_mask,
         refined.visibility_weights,
     )
-    rir, edc_db, rt60 = _synthesize_rir_and_edc(amps, delays, valid_out, plan)
+    rir, edc_db, rt60 = _synthesize_rir_and_edc(gains, delays, valid_out, plan)
+    amps = gains * compensated_phasor(freq, delays, sign=1)
     finite = jnp.all(jnp.isfinite(amps)) & jnp.all(jnp.isfinite(rir))
     status = jnp.where(
         ~finite,

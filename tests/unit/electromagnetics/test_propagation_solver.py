@@ -31,6 +31,7 @@ from phydrax.electromagnetics.propagation import (
     PlanarAntennaArray,
     PlanarRadioMapGrid,
     ProgrammableMetasurface,
+    PropagationScene,
     PropagationStatus,
     RadioMapPlan,
     RayBulkCalibrationPlan,
@@ -47,9 +48,11 @@ from phydrax.geometry import (
     FermatStationPlan,
     PathDiscoveryPlan,
     PathDiscoveryPolicy,
+    prepare_triangle_ray_query,
     refine_fermat_paths,
     refit_triangle_ray_geometry,
     SceneActorVelocities,
+    TriangleRayQueryPlan,
 )
 from phydrax.optim import BFGS, minimize
 from phydrax.solver._maxwell_far_field import (
@@ -73,6 +76,54 @@ def _flat_ground_mesh(half_extent: float = 50.0) -> tuple[np.ndarray, np.ndarray
     )
     tris = np.asarray([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
     return verts, tris
+
+
+def test_radio_map_does_not_report_clear_path_when_traversal_is_incomplete() -> None:
+    vertices, triangles = _flat_ground_mesh()
+    mesh = prepare_triangle_ray_query(
+        TriangleRayQueryPlan(vertices, triangles, leaf_size=1, max_traversal_steps=1)
+    )
+    material = builtin_itu_rf_material("concrete")
+    tx = TransceiverPlacement(
+        "tx", (0.0, 0.0, 1.0), PlanarAntennaArray(num_rows=1, num_cols=1)
+    )
+    base = build_propagation_scene(vertices, triangles, (material,), transmitters=(tx,))
+    scene = PropagationScene(
+        mesh, base.wedges, base.materials, base.face_material_ids, transmitters=(tx,)
+    )
+    support = PlanarRadioMapGrid(
+        (0.0, 0.0, -1.0), size_xy=(1.0, 1.0), cell_size_m=(1.0, 1.0)
+    )
+    result = compute_radio_map(
+        scene,
+        RadioMapPlan(
+            support,
+            1e9,
+            include_specular=False,
+            include_ris=False,
+            include_diffraction=False,
+        ),
+    )
+    assert int(result.status) == PropagationStatus.RAY_QUERY_FAILED
+    np.testing.assert_array_equal(result.path_gain, np.zeros((1, 1), dtype=np.float64))
+
+
+@pytest.mark.parametrize(
+    "indices,kind",
+    [
+        (np.asarray([0.0, 0.9]), TypeError),
+        (np.asarray([0, 2**32], dtype=np.uint64), ValueError),
+    ],
+    ids=["fractional", "int32-wrap"],
+)
+def test_propagation_scene_refuses_lossy_material_bindings(
+    indices: np.ndarray, kind: type[Exception]
+) -> None:
+    vertices, triangles = _flat_ground_mesh()
+    with pytest.raises(kind, match="face_material_ids"):
+        build_propagation_scene(
+            vertices, triangles, (builtin_itu_rf_material("concrete"),), indices
+        )
 
 
 def _dihedral_corner_mesh(size: float = 6.0) -> tuple[np.ndarray, np.ndarray]:

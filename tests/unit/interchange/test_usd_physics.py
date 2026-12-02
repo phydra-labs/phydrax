@@ -1982,6 +1982,10 @@ class _MockPxrPrimSpec:
     referenceList: _MockPxrListOp = field(default_factory=_MockPxrListOp)
     payloadList: _MockPxrListOp = field(default_factory=_MockPxrListOp)
     nameChildren: list[_MockPxrPrimSpec] = field(default_factory=list)
+    variantSets: dict[str, Any] = field(default_factory=dict)
+
+    def HasInfo(self, key: str) -> bool:
+        return False
 
 
 @dataclass
@@ -2085,6 +2089,12 @@ def _make_mock_pxr_modules(
 
         def GetDefaultPrim(self) -> _MockPxrPrim:
             return _MockPxrPrim("World", "/World")
+
+        def HasAuthoredMetadata(self, key: str) -> bool:
+            return self._layer.HasMetadata(key)
+
+        def GetMetadata(self, key: str) -> Any:
+            return self._layer.GetMetadata(key)
 
         def GetPseudoRoot(self) -> _MockPxrPrim:
             child = _MockPxrPrim(

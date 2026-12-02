@@ -362,6 +362,22 @@ def _finalize_evaluation(
     )
 
 
+def _input_values(
+    exchange_values: tuple[Any, ...] | list[Any],
+    indices: tuple[int, ...],
+    staged_exchanges: frozenset[int],
+    /,
+) -> tuple[Any, ...]:
+    if not staged_exchanges:
+        return tuple(exchange_values[index] for index in indices)
+    return tuple(
+        jax.tree.map(lambda leaf: jnp.array(leaf, copy=True), exchange_values[index])
+        if index in staged_exchanges
+        else exchange_values[index]
+        for index in indices
+    )
+
+
 def _global_jacobi_evaluation(
     prepared: PreparedCoupling,
     window: CouplingWindow,
@@ -369,6 +385,8 @@ def _global_jacobi_evaluation(
     exchange_values: tuple[Any, ...],
     args: Any,
     /,
+    *,
+    staged_exchanges: frozenset[int] = frozenset(),
 ) -> _CouplingEvaluation:
     working_values = list(exchange_values)
     used_inputs = list(exchange_values)
@@ -385,10 +403,10 @@ def _global_jacobi_evaluation(
         evidence,
     ) = _empty_evidence(prepared, start_state)
     for subsystem_index in range(len(prepared.subsystems)):
-        input_values = tuple(
-            exchange_values[exchange_index]
-            for exchange_index in prepared.input_exchange_indices[subsystem_index]
-        )
+        indices = prepared.input_exchange_indices[subsystem_index]
+        input_values = _input_values(exchange_values, indices, staged_exchanges)
+        for index, value in zip(indices, input_values, strict=True):
+            used_inputs[index] = value
         result = _evaluate_participant(
             prepared, subsystem_index, window, start_state, input_values, args
         )
@@ -435,6 +453,8 @@ def _global_gauss_seidel_evaluation(
     subsystem_order: tuple[str, ...],
     args: Any,
     /,
+    *,
+    staged_exchanges: frozenset[int] = frozenset(),
 ) -> _CouplingEvaluation:
     working_values = list(exchange_values)
     used_inputs = list(exchange_values)
@@ -457,7 +477,7 @@ def _global_gauss_seidel_evaluation(
     for subsystem_id in subsystem_order:
         subsystem_index = index_by_id[subsystem_id]
         input_indices = prepared.input_exchange_indices[subsystem_index]
-        input_values = tuple(working_values[index] for index in input_indices)
+        input_values = _input_values(working_values, input_indices, staged_exchanges)
         for exchange_index, value in zip(input_indices, input_values, strict=True):
             used_inputs[exchange_index] = value
         result = _evaluate_participant(
@@ -506,6 +526,7 @@ def _stagewise_evaluation(
     /,
     *,
     gauss_seidel_order: tuple[str, ...] | None = None,
+    staged_exchanges: frozenset[int] = frozenset(),
 ) -> _CouplingEvaluation:
     working_values = list(exchange_values)
     used_inputs = list(exchange_values)
@@ -535,7 +556,9 @@ def _stagewise_evaluation(
             )
             for subsystem_index in order:
                 input_indices = prepared.input_exchange_indices[subsystem_index]
-                input_values = tuple(working_values[index] for index in input_indices)
+                input_values = _input_values(
+                    working_values, input_indices, staged_exchanges
+                )
                 for exchange_index, value in zip(
                     input_indices, input_values, strict=True
                 ):
@@ -570,7 +593,7 @@ def _stagewise_evaluation(
         snapshot = tuple(working_values)
         for subsystem_index in stage.subsystem_indices:
             input_indices = prepared.input_exchange_indices[subsystem_index]
-            input_values = tuple(snapshot[index] for index in input_indices)
+            input_values = _input_values(snapshot, input_indices, staged_exchanges)
             for exchange_index, value in zip(input_indices, input_values, strict=True):
                 used_inputs[exchange_index] = value
             result = _evaluate_participant(

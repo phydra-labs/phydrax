@@ -55,12 +55,19 @@ class _BatchDims(VariadicDim):
     """Leading antenna / stream / batch dimensions."""
 
 
+def _fft_dtypes(values: Array, /) -> tuple[jnp.dtype, jnp.dtype]:
+    if not jnp.issubdtype(values.dtype, jnp.inexact):
+        return jnp.dtype(jnp.float64), jnp.dtype(jnp.complex128)
+    if values.real.dtype == jnp.dtype(jnp.float64):
+        return jnp.dtype(jnp.float64), jnp.dtype(jnp.complex128)
+    return jnp.dtype(jnp.float32), jnp.dtype(jnp.complex64)
+
+
 def _center_phase_ramp(fft_size: int, real_dtype: jnp.dtype, /) -> Array:
     """Return time-domain phase ramp implementing exact ``fftshift`` without permutation.
 
     For even ``fft_size``, this simplifies to exact alternating real ``(-1)^n``.
     """
-    n = jnp.arange(fft_size, dtype=real_dtype)
     if fft_size % 2 == 0:
         sign = jnp.where(
             (jnp.arange(fft_size, dtype=jnp.int32) % 2) == 0,
@@ -68,12 +75,10 @@ def _center_phase_ramp(fft_size: int, real_dtype: jnp.dtype, /) -> Array:
             jnp.asarray(-1.0, dtype=real_dtype),
         )
         return jax.lax.complex(sign, jnp.zeros_like(sign))
-    shift = jnp.asarray(float(fft_size // 2), dtype=real_dtype)
-    angle = (
-        jnp.asarray(-2.0 * math.pi, dtype=real_dtype)
-        * shift
-        * n
-        / jnp.asarray(float(fft_size), dtype=real_dtype)
+    # Reduce the odd-size phase in integer cycles before converting to float.
+    phase_indices = ((fft_size // 2) * jnp.arange(fft_size, dtype=jnp.int64)) % fft_size
+    angle = phase_indices.astype(real_dtype) * jnp.asarray(
+        -2.0 * math.pi / fft_size, dtype=real_dtype
     )
     return jax.lax.complex(jnp.cos(angle), jnp.sin(angle))
 
@@ -120,7 +125,8 @@ class OFDMResourceGrid(StrictModule, NonTrainableState):
             raise ValueError("guard_carriers must be a (left, right) 2-tuple.")
         left_g = nonnegative_integer(guard_carriers[0], "guard_carriers[0]")
         right_g = nonnegative_integer(guard_carriers[1], "guard_carriers[1]")
-        if left_g + right_g + int(dc_null) >= n_fft:
+        dc_is_active = dc_null and left_g <= n_fft // 2 < n_fft - right_g
+        if left_g + right_g + int(dc_is_active) >= n_fft:
             raise ValueError("Guard carriers and DC null leave no active subcarriers.")
 
         if pilot_mask is None:
@@ -228,16 +234,7 @@ class OFDMPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 f"frequency_grid must end with {(self.grid.num_symbols, self.grid.fft_size)}; got {symbols.shape}."
             )
-        real_dtype = (
-            symbols.real.dtype
-            if jnp.issubdtype(symbols.dtype, jnp.inexact)
-            else jnp.dtype(jnp.float64)
-        )
-        complex_dtype = (
-            jnp.dtype(jnp.complex128)
-            if real_dtype == jnp.dtype(jnp.float64)
-            else jnp.dtype(jnp.complex64)
-        )
+        real_dtype, complex_dtype = _fft_dtypes(symbols)
         freq = symbols.astype(complex_dtype)
         active = self.grid.active_mask.reshape(
             (1,) * (freq.ndim - 1) + (self.grid.fft_size,)
@@ -267,16 +264,7 @@ class OFDMPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 f"time_samples trailing axis must have length {expected_len}; got {samples.shape}."
             )
-        real_dtype = (
-            samples.real.dtype
-            if jnp.issubdtype(samples.dtype, jnp.inexact)
-            else jnp.dtype(jnp.float64)
-        )
-        complex_dtype = (
-            jnp.dtype(jnp.complex128)
-            if real_dtype == jnp.dtype(jnp.float64)
-            else jnp.dtype(jnp.complex64)
-        )
+        real_dtype, complex_dtype = _fft_dtypes(samples)
         framed = samples.astype(complex_dtype).reshape(
             (*samples.shape[:-1], self.grid.num_symbols, self.grid.symbol_length_samples)
         )
@@ -406,18 +394,24 @@ class DelayDomainTukeyFilter(StrictModule, NonTrainableState):
         safe_sum = jnp.where(positive, excess_sum, jnp.asarray(1.0, dtype=real_dtype))
         mean_k = jnp.sum(k * excess, axis=-1) / safe_sum
         var_k = jnp.sum(((k - mean_k[..., None]) ** 2) * excess, axis=-1) / safe_sum
+        spread_positive = var_k > zero
+        safe_var = jnp.where(spread_positive, var_k, jnp.ones_like(var_k))
+        spread = jnp.where(spread_positive, jnp.sqrt(safe_var), zero)
         tau_est = (
             mean_k
-            + jnp.asarray(3.0, dtype=real_dtype) * jnp.sqrt(jnp.maximum(var_k, zero))
+            + jnp.asarray(3.0, dtype=real_dtype) * spread
             + jnp.asarray(2.0, dtype=real_dtype)
         )
-        default_tau = jnp.asarray(float(max(2, self.fft_size // 4)), dtype=real_dtype)
+        delay_limit = max(1, self.fft_size - 1)
+        default_tau = jnp.asarray(
+            float(min(delay_limit, max(2, self.fft_size // 4))), dtype=real_dtype
+        )
         tau = jnp.where(
             positive,
             jnp.clip(
                 tau_est,
                 jnp.asarray(1.0, dtype=real_dtype),
-                jnp.asarray(float(self.fft_size - 1), dtype=real_dtype),
+                jnp.asarray(float(delay_limit), dtype=real_dtype),
             ),
             default_tau,
         )
@@ -438,16 +432,7 @@ class DelayDomainTukeyFilter(StrictModule, NonTrainableState):
             raise ValueError(
                 f"frequency_response trailing axis must have length {self.fft_size}; got {h_freq.shape}."
             )
-        real_dtype = (
-            h_freq.real.dtype
-            if jnp.issubdtype(h_freq.dtype, jnp.inexact)
-            else jnp.dtype(jnp.float64)
-        )
-        complex_dtype = (
-            jnp.dtype(jnp.complex128)
-            if real_dtype == jnp.dtype(jnp.float64)
-            else jnp.dtype(jnp.complex64)
-        )
+        real_dtype, complex_dtype = _fft_dtypes(h_freq)
         h_c = h_freq.astype(complex_dtype)
         ramp = _center_phase_ramp(self.fft_size, real_dtype).reshape(
             (1,) * (h_c.ndim - 1) + (self.fft_size,)
@@ -507,13 +492,13 @@ def _interpolate_1d_axis(
     /,
     *,
     causal: bool = False,
-) -> Array:
+) -> tuple[Array, Array]:
     """Interpolate trailing axis ``L`` from precomputed pilot indices (pure JAX runtime)."""
     length = values.shape[-1]
     real_dtype = values.real.dtype
     complex_dtype = values.dtype
-    if not pilot_indices or len(pilot_indices) == length:
-        return values
+    if len(pilot_indices) == length and kind != "separable-lmmse":
+        return values, jnp.ones(noise_var.shape, dtype=jnp.bool_)
 
     pilot_idx_np = np.asarray(pilot_indices, dtype=np.int32)
     pilot_idx_arr = jnp.asarray(pilot_idx_np, dtype=jnp.int32)
@@ -522,56 +507,66 @@ def _interpolate_1d_axis(
     pilot_pos = pilot_idx_np.astype(np.float64)
 
     match kind:
-        case "nearest":
-            nearest = np.argmin(np.abs(grid_pos[:, None] - pilot_pos[None, :]), axis=1)
-            return jnp.take(pilot_vals, jnp.asarray(nearest, dtype=jnp.int32), axis=-1)
-        case "linear":
-            weights = np.zeros((length, pilot_idx_np.size), dtype=np.float64)
-            for idx_k in range(length):
-                pos = float(idx_k)
-                if pos <= pilot_pos[0]:
-                    weights[idx_k, 0] = 1.0
-                elif pos >= pilot_pos[-1]:
-                    weights[idx_k, -1] = 1.0
-                else:
-                    right = int(np.searchsorted(pilot_pos, pos))
-                    left = right - 1
-                    frac = (pos - pilot_pos[left]) / (pilot_pos[right] - pilot_pos[left])
-                    weights[idx_k, left] = 1.0 - frac
-                    weights[idx_k, right] = frac
-            w_mat = jnp.asarray(weights, dtype=real_dtype).astype(complex_dtype)
-            return pilot_vals @ w_mat.T
+        case "nearest" | "linear":
+            right = np.searchsorted(pilot_pos, grid_pos)
+            left = np.clip(right - 1, 0, pilot_pos.size - 1)
+            right = np.minimum(right, pilot_pos.size - 1)
+            status = jnp.ones(noise_var.shape, dtype=jnp.bool_)
+            if kind == "nearest":
+                nearest = np.where(
+                    grid_pos - pilot_pos[left] <= pilot_pos[right] - grid_pos,
+                    left,
+                    right,
+                )
+                return (
+                    jnp.take(pilot_vals, jnp.asarray(nearest, dtype=jnp.int32), axis=-1),
+                    status,
+                )
+            span = pilot_pos[right] - pilot_pos[left]
+            frac = np.where(
+                span > 0.0, (grid_pos - pilot_pos[left]) / np.maximum(span, 1.0), 0.0
+            )
+            left_values = jnp.take(
+                pilot_vals, jnp.asarray(left, dtype=jnp.int32), axis=-1
+            )
+            right_values = jnp.take(
+                pilot_vals, jnp.asarray(right, dtype=jnp.int32), axis=-1
+            )
+            fraction = jnp.asarray(frac, dtype=complex_dtype).reshape(
+                (1,) * (values.ndim - 1) + (length,)
+            )
+            return left_values + fraction * (right_values - left_values), status
         case "separable-lmmse":
             diff_pp = pilot_pos[:, None] - pilot_pos[None, :]
             diff_gp = grid_pos[:, None] - pilot_pos[None, :]
-            if causal:
-                # Uniform causal delay support [0, tau_max]: R(dk) = sinc(dk*tau/N) * exp(-i*pi*dk*tau/N).
-                r_pp_np = np.sinc(diff_pp * corr_scale) * np.exp(
-                    -1.0j * np.pi * diff_pp * corr_scale
-                )
-                r_gp_np = np.sinc(diff_gp * corr_scale) * np.exp(
-                    -1.0j * np.pi * diff_gp * corr_scale
-                )
-                r_pp = jnp.asarray(r_pp_np, dtype=complex_dtype)
-                r_gp = jnp.asarray(r_gp_np, dtype=complex_dtype)
-                reg = jnp.maximum(
-                    noise_var, jnp.asarray(1.0e-8, dtype=real_dtype)
-                ).astype(complex_dtype)
-                p_count = pilot_idx_np.size
-                sys_mat = r_pp + reg * jnp.eye(p_count, dtype=complex_dtype)
-                sol = solve(LinearSystem(DenseLinearOperator(sys_mat)), jnp.conj(r_gp.T))
-                w_mat = jnp.conj(sol.value.T)
-                return pilot_vals @ w_mat.T
             r_pp_np = np.sinc(diff_pp * corr_scale)
             r_gp_np = np.sinc(diff_gp * corr_scale)
-            r_pp = jnp.asarray(r_pp_np, dtype=real_dtype)
-            r_gp = jnp.asarray(r_gp_np, dtype=real_dtype)
-            reg = jnp.maximum(noise_var, jnp.asarray(1.0e-8, dtype=real_dtype))
+            if causal:
+                # Uniform causal delay support [0, tau_max].
+                r_pp = jnp.asarray(
+                    r_pp_np * np.exp(-1.0j * np.pi * diff_pp * corr_scale),
+                    dtype=complex_dtype,
+                )
+                r_gp = jnp.asarray(
+                    r_gp_np * np.exp(-1.0j * np.pi * diff_gp * corr_scale),
+                    dtype=complex_dtype,
+                )
+            else:
+                r_pp = jnp.asarray(r_pp_np, dtype=complex_dtype)
+                r_gp = jnp.asarray(r_gp_np, dtype=complex_dtype)
             p_count = pilot_idx_np.size
-            sys_mat = r_pp + reg * jnp.eye(p_count, dtype=real_dtype)
-            sol = solve(LinearSystem(DenseLinearOperator(sys_mat)), r_gp.T)
-            w_mat = sol.value.T.astype(complex_dtype)
-            return pilot_vals @ w_mat.T
+            eye = jnp.eye(p_count, dtype=complex_dtype)
+            rhs = jnp.conj(r_gp.T)
+            min_reg = jnp.asarray(jnp.finfo(real_dtype).eps, dtype=real_dtype)
+
+            def _fit(pilots: Array, noise: Array) -> tuple[Array, Array]:
+                reg = jnp.maximum(noise, min_reg).astype(complex_dtype)
+                sol = solve(LinearSystem(DenseLinearOperator(r_pp + reg * eye)), rhs)
+                return pilots @ jnp.conj(sol.value), jnp.all(sol.successful)
+
+            flat_pilots = pilot_vals.reshape((noise_var.size, values.shape[-2], p_count))
+            estimated, successful = jax.vmap(_fit)(flat_pilots, noise_var.reshape(-1))
+            return estimated.reshape(values.shape), successful.reshape(noise_var.shape)
         case _:
             assert_never(kind)
 
@@ -587,6 +582,9 @@ class OFDMChannelEstimatorPlan(StrictModule, NonTrainableState):
     delay_filter: DelayDomainTukeyFilter | None
     pilot_freq_indices: tuple[int, ...] = eqx.field(static=True)
     pilot_symbol_indices: tuple[int, ...] = eqx.field(static=True)
+    _pilot_rows: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = eqx.field(
+        static=True
+    )
     plan_id: str = eqx.field(static=True)
 
     @checked
@@ -613,8 +611,23 @@ class OFDMChannelEstimatorPlan(StrictModule, NonTrainableState):
         if delay_filter is not None and delay_filter.fft_size != grid.fft_size:
             raise ValueError("delay_filter.fft_size must match grid.fft_size.")
         host_mask = np.asarray(jax.device_get(grid.pilot_mask), dtype=np.bool_)
+        host_mask = host_mask & np.asarray(grid.active_mask)[None, :]
+        if not np.any(host_mask):
+            raise ValueError(
+                "OFDM channel estimation requires at least one active pilot."
+            )
+        host_pilots = np.asarray(grid.pilot_values)[host_mask]
+        if not np.all(np.isfinite(host_pilots)) or np.any(host_pilots == 0):
+            raise ValueError(
+                "OFDM pilot values must be finite and nonzero at active pilot positions."
+            )
         freq_indices = tuple(int(i) for i in np.flatnonzero(np.any(host_mask, axis=0)))
         sym_indices = tuple(int(i) for i in np.flatnonzero(np.any(host_mask, axis=1)))
+        row_groups: dict[tuple[int, ...], list[int]] = {}
+        for row in sym_indices:
+            structure = tuple(int(i) for i in np.flatnonzero(host_mask[row]))
+            row_groups.setdefault(structure, []).append(row)
+        pilot_rows = tuple((columns, tuple(rows)) for columns, rows in row_groups.items())
         self.grid = grid
         self.interpolation = resolved_interp
         self.delay_spread_samples = ds
@@ -622,18 +635,20 @@ class OFDMChannelEstimatorPlan(StrictModule, NonTrainableState):
         self.delay_filter = delay_filter
         self.pilot_freq_indices = freq_indices
         self.pilot_symbol_indices = sym_indices
-        self.plan_id = canonical_fingerprint(
-            {
-                "kind": "ofdm-channel-estimator-plan",
-                "grid_id": grid.grid_id,
-                "interpolation": resolved_interp,
-                "delay_spread_samples": ds,
-                "doppler_spread_cycles": doppler,
-                "delay_filter": None if delay_filter is None else delay_filter.filter_id,
-                "pilot_freq_indices": freq_indices,
-                "pilot_symbol_indices": sym_indices,
-            }
-        )
+        self._pilot_rows = pilot_rows
+        payload: dict[str, object] = {
+            "kind": "ofdm-channel-estimator-plan",
+            "grid_id": grid.grid_id,
+            "interpolation": resolved_interp,
+            "delay_spread_samples": ds,
+            "doppler_spread_cycles": doppler,
+            "delay_filter": None if delay_filter is None else delay_filter.filter_id,
+            "pilot_freq_indices": freq_indices,
+            "pilot_symbol_indices": sym_indices,
+        }
+        if len(pilot_rows) > 1:
+            payload["pilot_rows"] = pilot_rows
+        self.plan_id = canonical_fingerprint(payload)
 
     def estimate(
         self,
@@ -651,19 +666,10 @@ class OFDMChannelEstimatorPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 f"received_grid must end with {expected_tail}; got {rx.shape}."
             )
-        real_dtype = (
-            rx.real.dtype
-            if jnp.issubdtype(rx.dtype, jnp.inexact)
-            else jnp.dtype(jnp.float64)
-        )
-        complex_dtype = (
-            jnp.dtype(jnp.complex128)
-            if real_dtype == jnp.dtype(jnp.float64)
-            else jnp.dtype(jnp.complex64)
-        )
+        real_dtype, complex_dtype = _fft_dtypes(rx)
         rx_c = rx.astype(complex_dtype)
         batch_shape = rx_c.shape[:-2]
-        mask = self.grid.pilot_mask
+        mask = self.grid.pilot_mask & self.grid.active_mask[None, :]
         pvals = self.grid.pilot_values.astype(complex_dtype)
         bshape = (1,) * len(batch_shape) + expected_tail
         mask_b = mask.reshape(bshape)
@@ -671,7 +677,7 @@ class OFDMChannelEstimatorPlan(StrictModule, NonTrainableState):
 
         zero_c = jnp.asarray(0.0, dtype=complex_dtype)
         one_c = jnp.asarray(1.0, dtype=complex_dtype)
-        valid_pilot = mask_b & (jnp.abs(pvals_b) > jnp.asarray(0.0, dtype=real_dtype))
+        valid_pilot = mask_b & jnp.isfinite(pvals_b) & (pvals_b != zero_c)
         safe_pv = jnp.where(valid_pilot, pvals_b, one_c)
         ls_pilots = jnp.where(valid_pilot, rx_c / safe_pv, zero_c)
 
@@ -683,24 +689,46 @@ class OFDMChannelEstimatorPlan(StrictModule, NonTrainableState):
             n0 = jnp.broadcast_to(
                 jnp.asarray(noise_variance, dtype=real_dtype), batch_shape
             )
+            n0 = eqx.error_if(
+                n0,
+                ~jnp.all(jnp.isfinite(n0)) | jnp.any(n0 < 0),
+                "noise_variance must be finite and nonnegative.",
+            )
 
-        scalar_reg = jnp.mean(n0)
-        freq_corr = self.delay_spread_samples / float(self.grid.fft_size)
-        h_freq = _interpolate_1d_axis(
-            ls_pilots,
-            self.pilot_freq_indices,
-            self.interpolation,
-            freq_corr,
-            scalar_reg,
-            causal=True,
-        )
+        success = jnp.all(~mask_b | valid_pilot)
+        freq_corr = self.delay_spread_samples / self.grid.fft_size
+        if len(self._pilot_rows) == 1:
+            h_freq, freq_ok = _interpolate_1d_axis(
+                ls_pilots,
+                self.pilot_freq_indices,
+                self.interpolation,
+                freq_corr,
+                n0,
+                causal=True,
+            )
+            success = success & jnp.all(freq_ok)
+        else:
+            h_freq = jnp.zeros_like(ls_pilots)
+            for columns, rows in self._pilot_rows:
+                row_idx = jnp.asarray(rows, dtype=jnp.int32)
+                pilot_estimates = jnp.take(ls_pilots, row_idx, axis=-2)
+                filled, freq_ok = _interpolate_1d_axis(
+                    pilot_estimates,
+                    columns,
+                    self.interpolation,
+                    freq_corr,
+                    n0,
+                    causal=True,
+                )
+                h_freq = h_freq.at[..., row_idx, :].set(filled)
+                success = success & jnp.all(freq_ok)
         h_swapped = jnp.swapaxes(h_freq, -1, -2)
-        h_time_swapped = _interpolate_1d_axis(
+        h_time_swapped, time_ok = _interpolate_1d_axis(
             h_swapped,
             self.pilot_symbol_indices,
             self.interpolation,
             max(self.doppler_spread_cycles, 1.0e-3),
-            scalar_reg,
+            n0,
             causal=False,
         )
         h_est = jnp.swapaxes(h_time_swapped, -1, -2)
@@ -741,7 +769,13 @@ class OFDMChannelEstimatorPlan(StrictModule, NonTrainableState):
             tail = delay_power[..., self.grid.fft_size // 2 :]
             n0 = jnp.median(tail, axis=-1) / jnp.asarray(math.log(2.0), dtype=real_dtype)
 
-        successful = jnp.all(jnp.isfinite(h_est)) & jnp.all(jnp.isfinite(isi_ratio))
+        successful = (
+            success
+            & jnp.all(time_ok)
+            & jnp.all(jnp.isfinite(h_est))
+            & jnp.all(jnp.isfinite(isi_ratio))
+            & jnp.all(jnp.isfinite(n0))
+        )
         return OFDMChannelEstimateResult(
             channel_estimate=h_est,
             ls_pilots=ls_pilots,

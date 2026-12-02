@@ -92,3 +92,15 @@ def test_welch_complex_two_sided_parseval_and_negative_frequency_tone() -> None:
     real_only = WelchSpectrumPlan(sample_interval, 200, complex_input=False)
     with pytest.raises(TypeError, match="real inexact"):
         real_only.evaluate(signal)
+
+
+@pytest.mark.strict_jax
+def test_welch_low_precision_signal_uses_float32_spectral_arithmetic() -> None:
+    plan = WelchSpectrumPlan(0.25, 8)
+    signal = jnp.asarray([0, 1, 0, -1, 0, 1, 0, -1], dtype=jnp.float16)
+    expected = plan.evaluate(signal.astype(jnp.float32))
+    result = plan.evaluate(signal)
+    assert result.power_spectral_density.dtype == jnp.float32
+    np.testing.assert_allclose(
+        result.power_spectral_density, expected.power_spectral_density
+    )

@@ -2119,6 +2119,29 @@ See the [High-Frequency Wave Propagation Guide](../guides_wave_propagation.md) f
 core precision modes, surface conditioning, wedge extraction, octahedral Morton hashing,
 and Fermat implicit differentiation.
 
+The optional `ray_trace` CUDA companion executes triangle BVH traversal for
+`acceleration="native-cuda"` on a CUDA device. It supports float32 and float64
+triangle geometry and up to 128 traversal stack slots. The selected triangle is
+refined in JAX: points, distances, barycentric coordinates, and normals support
+derivatives while the selected hit remains fixed. Hit selection itself is
+discrete. A query that exceeds its stack or visited-node budget does not report
+a hit or a miss.
+
+Closest queries anchor their tie tolerance to the global nearest distance,
+independent of leaf layout. The lowest triangle index wins a same-entity tie;
+different entities in the band report `AMBIGUOUS_HIT`. The uniqueness margin
+measures the gap from the selected hit to the first hit outside the tie band.
+If distinct depths fall in the band, a second BVH pass determines the full
+cohort and the next depth. Both passes share the caller's explicit visited-node
+budget, and revisits count as work. With no explicit budget, closest BVH queries
+with nonzero tie tolerance admit up to twice the node count; any-hit and
+zero-tolerance queries admit one pass.
+
+Path discovery requires a proven miss on every active segment before accepting
+a clear path. A traversal failure without a known blocker raises during host
+discovery; compiled Fermat refinement reports `VISIBILITY_UNRESOLVED` instead
+of treating the segment as clear or proven occluded.
+
 ::: phydrax.geometry.TriangleRayAcceleration
 
 ---

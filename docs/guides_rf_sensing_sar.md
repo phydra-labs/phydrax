@@ -116,6 +116,9 @@ fixed capacity and zero host synchronization inside `jax.jit`:
   `"root-music"`, `"esprit-1d"`, and `"esprit-2d"` over `ula_steering_matrix` and
   `ura_steering_matrix`, with Quinlan 4th-order source-count estimation
   (`estimate_source_count_eft`) and sparse detection-masked invocation (`estimate_sparse`).
+  Root-MUSIC and both ESPRIT routes require the CPU Schur provider. They do not
+  fall back to host computation inside a GPU executable. The GPU benchmark measures
+  MVDR and grid MUSIC.
 - **Masked DBSCAN**: `MaskedDBSCANPlan` clusters masked detection tables under Euclidean
   or Manhattan metrics with deterministic canonical cluster IDs and explicit overflow
   status (`DBSCANStatus`).

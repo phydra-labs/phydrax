@@ -13,7 +13,6 @@ confinement and ``ResourceLimits``; all file writes flow through
 
 from __future__ import annotations
 
-import hashlib
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -113,26 +112,26 @@ def _normalize_column_array(name: str, value: ArrayLike, /) -> np.ndarray:
             f"Parquet column {name!r} must be a 1D array; got shape {arr.shape}."
         )
     if arr.dtype.kind == "O":
-        if all(isinstance(item, str) for item in arr.tolist()):
-            arr = np.array(arr.tolist(), dtype=np.str_, copy=True)
-        else:
+        items = arr.tolist()
+        if not all(isinstance(item, str) for item in items):
             raise TypeError(
-                f"Parquet column {name!r} contains unsupported object dtype values."
+                f"Parquet column {name!r} contains unsupported object values."
             )
-    if arr.dtype.kind not in ("b", "i", "u", "f", "U", "S"):
+        arr = np.asarray(items, dtype=np.str_)
+    elif arr.dtype.kind == "U":
+        # Arrow string does not encode NumPy's unused fixed-width capacity.
+        arr = np.asarray(arr.tolist(), dtype=np.str_)
+    elif arr.dtype.kind not in ("b", "i", "u", "f", "S") or (
+        arr.dtype.kind == "f" and arr.dtype.itemsize not in (2, 4, 8)
+    ):
         raise TypeError(
             f"Parquet column {name!r} has unsupported dtype {arr.dtype}; "
-            "expected boolean, integer, floating, or string."
+            "expected boolean, integer, float16/32/64, or string."
         )
+    elif not arr.dtype.isnative:
+        arr = arr.astype(arr.dtype.newbyteorder("="))
     arr.setflags(write=False)
     return arr
-
-
-def _column_digest(array: np.ndarray, /) -> str:
-    if array.dtype.kind in ("U", "S"):
-        encoded = "\x00".join(str(v) for v in array.tolist()).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
-    return array_bytes_digest(array)
 
 
 def _normalize_metadata(
@@ -192,9 +191,9 @@ class ParquetTableRecord(StrictModule, NonTrainableState):
             if not isinstance(entry, tuple) or len(entry) != 2:
                 raise TypeError("Each column entry must be a (name, array) pair.")
             raw_name, raw_values = entry
-            if not isinstance(raw_name, str) or not raw_name.strip():
+            if not isinstance(raw_name, str) or not raw_name:
                 raise ValueError("Parquet column names must be non-empty strings.")
-            name = raw_name.strip()
+            name = raw_name
             if name in seen:
                 raise ValueError(f"Duplicate Parquet column name {name!r}.")
             seen.add(name)
@@ -223,7 +222,8 @@ class ParquetTableRecord(StrictModule, NonTrainableState):
                 "kind": "parquet-table-record",
                 "row_count": assert_row_count,
                 "columns": [
-                    [name, arr.dtype.str, _column_digest(arr)] for name, arr in col_tuple
+                    [name, arr.dtype.str, array_bytes_digest(arr)]
+                    for name, arr in col_tuple
                 ],
                 "metadata": [list(item) for item in meta_pairs],
             }
@@ -364,20 +364,55 @@ def _require_pyarrow(
     return pa_mod, pq_mod
 
 
-def _extract_arrow_column(name: str, chunked: Any, /) -> np.ndarray:
+def _extract_arrow_column(name: str, chunked: Any, arrow_types: Any, /) -> np.ndarray:
     if chunked.null_count > 0:
         raise ParquetAdapterError(
             AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
             f"Parquet column {name!r} contains {chunked.null_count} null value(s), "
             "which are refused by the strict dense numeric table profile.",
         )
-    arr = chunked.to_numpy(zero_copy_only=False)
-    try:
-        return _normalize_column_array(name, arr)
-    except (TypeError, ValueError) as error:
+    dtype = chunked.type
+    if arrow_types.is_fixed_size_binary(dtype):
+        return np.asarray(chunked.to_pylist(), dtype=f"S{dtype.byte_width}")
+    if arrow_types.is_string(dtype) or arrow_types.is_large_string(dtype):
+        return np.asarray(chunked.to_pylist(), dtype=np.str_)
+    if not (
+        arrow_types.is_boolean(dtype)
+        or arrow_types.is_integer(dtype)
+        or arrow_types.is_floating(dtype)
+    ):
         raise ParquetAdapterError(
-            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC, str(error)
-        ) from error
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            f"Parquet column {name!r} has unsupported Arrow type {dtype}.",
+        )
+    return chunked.to_numpy(zero_copy_only=False)
+
+
+def _check_parquet_decode_budget(
+    metadata: Any, column_count: int, limits: ResourceLimits, /
+) -> None:
+    if (
+        metadata.num_columns > limits.max_attributes
+        or metadata.num_row_groups > limits.max_nodes
+    ):
+        raise ParquetAdapterError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "Parquet footer exceeds the configured column or row-group limit.",
+        )
+    if metadata.num_rows * column_count * 8 > limits.max_bytes:
+        raise ParquetAdapterError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "Parquet row and column counts exceed the configured decode budget.",
+        )
+    remaining_bytes = limits.max_bytes
+    for index in range(metadata.num_row_groups):
+        group = metadata.row_group(index)
+        remaining_bytes -= group.total_byte_size
+        if remaining_bytes < 0:
+            raise ParquetAdapterError(
+                AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                "Uncompressed Parquet row groups exceed the configured decode budget.",
+            )
 
 
 def read_parquet_table(
@@ -392,9 +427,11 @@ def read_parquet_table(
     resolved_limits = _resolve_limits(limits)
     requested_columns: list[str] | None = None
     if columns is not None:
-        if isinstance(columns, (str, bytes)):
+        if not isinstance(columns, Sequence) or isinstance(columns, (str, bytes)):
             raise TypeError("columns must be a sequence of column names or None.")
-        requested_columns = [str(col) for col in columns]
+        if not all(isinstance(col, str) and col for col in columns):
+            raise ValueError("columns must contain non-empty column names.")
+        requested_columns = list(columns)
         if not requested_columns or len(set(requested_columns)) != len(requested_columns):
             raise ValueError("columns must contain non-empty unique column names.")
     resource = _admit_parquet_bytes(path, trusted_root, resolved_limits)
@@ -419,35 +456,51 @@ def read_parquet_table(
         "import",
     )
     try:
-        table = pq_mod.read_table(pa_mod.BufferReader(data), columns=requested_columns)
+        parquet = pq_mod.ParquetFile(
+            pa_mod.BufferReader(data),
+            thrift_string_size_limit=resolved_limits.max_bytes,
+            thrift_container_size_limit=resolved_limits.max_attributes
+            + resolved_limits.max_nodes,
+        )
+        names = parquet.schema_arrow.names
+        if len(names) != len(set(names)):
+            raise ParquetAdapterError(
+                AdapterStatus.MALFORMED_SOURCE, "Parquet column names must be unique."
+            )
+        order = names if requested_columns is None else requested_columns
+        if missing := set(order).difference(names):
+            raise ParquetAdapterError(
+                AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                f"Requested Parquet columns do not exist: {sorted(missing)!r}.",
+            )
+        _check_parquet_decode_budget(parquet.metadata, len(order), resolved_limits)
+        table = parquet.read(columns=requested_columns, use_threads=False)
+        extracted = [
+            (name, _extract_arrow_column(name, table.column(name), pa_mod.types))
+            for name in order
+        ]
+        decoded_meta = {
+            key.decode("utf-8"): value.decode("utf-8")
+            for key, value in (table.schema.metadata or {}).items()
+        }
+    except ParquetAdapterError:
+        raise
+    except UnicodeDecodeError as error:
+        raise ParquetAdapterError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "Parquet schema metadata must contain UTF-8 keys and values.",
+        ) from error
     except Exception as error:
         raise ParquetAdapterError(
             AdapterStatus.MALFORMED_SOURCE,
             f"Failed to decode Apache Parquet payload: {error}",
         ) from error
-    if table.num_columns > resolved_limits.max_attributes:
-        raise ParquetAdapterError(
-            AdapterStatus.MALFORMED_SOURCE,
-            f"Parquet column count ({table.num_columns}) exceeds "
-            f"max_attributes={resolved_limits.max_attributes}.",
-        )
-    extracted: list[tuple[str, np.ndarray]] = [
-        (str(name), _extract_arrow_column(str(name), table.column(idx)))
-        for idx, name in enumerate(table.column_names)
-    ]
-    raw_meta = table.schema.metadata or {}
-    decoded_meta: dict[str, str] = {}
-    for raw_k, raw_v in raw_meta.items():
-        if isinstance(raw_k, bytes) and isinstance(raw_v, bytes):
-            decoded_meta[raw_k.decode("utf-8", errors="strict")] = raw_v.decode(
-                "utf-8", errors="strict"
-            )
     try:
         accounted = account_bounded_resource(
             resource,
             depth=1,
-            nodes=1,
-            attributes=len(extracted),
+            nodes=max(1, parquet.metadata.num_row_groups),
+            attributes=parquet.metadata.num_columns,
             losses=0,
         )
     except ResourceReadError as error:
@@ -511,14 +564,39 @@ def write_parquet_table(
         record.table_id,
         "export",
     )
-    arrays = {name: pa_mod.array(arr) for name, arr in record.columns}
-    table = pa_mod.table(arrays)
-    if record.metadata:
-        encoded_meta = {k.encode("utf-8"): v.encode("utf-8") for k, v in record.metadata}
-        table = table.replace_schema_metadata(encoded_meta)
-    sink = pa_mod.BufferOutputStream()
-    pq_mod.write_table(table, sink, compression=_pyarrow_compression_name(comp))
-    payload = bytes(sink.getvalue().to_pybytes())
+    if len(record.columns) > resolved_limits.max_attributes:
+        raise ParquetAdapterError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "Parquet column count exceeds the configured limit.",
+        )
+    try:
+        arrays = {
+            name: (
+                pa_mod.array(
+                    arr.view(f"V{arr.dtype.itemsize}").tolist(),
+                    type=pa_mod.binary(arr.dtype.itemsize),
+                )
+                if arr.dtype.kind == "S"
+                else pa_mod.array(arr.tolist(), type=pa_mod.string())
+                if arr.dtype.kind == "U"
+                else pa_mod.array(arr)
+            )
+            for name, arr in record.columns
+        }
+        table = pa_mod.table(arrays)
+        if record.metadata:
+            encoded_meta = {
+                k.encode("utf-8"): v.encode("utf-8") for k, v in record.metadata
+            }
+            table = table.replace_schema_metadata(encoded_meta)
+        sink = pa_mod.BufferOutputStream()
+        pq_mod.write_table(table, sink, compression=_pyarrow_compression_name(comp))
+        payload = sink.getvalue().to_pybytes()
+    except Exception as error:
+        raise ParquetAdapterError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            f"Failed to encode Apache Parquet payload: {error}",
+        ) from error
     if len(payload) > resolved_limits.max_bytes:
         raise ParquetAdapterError(
             AdapterStatus.MALFORMED_SOURCE,

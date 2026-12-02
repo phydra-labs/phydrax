@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -419,6 +420,63 @@ def test_urban_gis_strict_vertical_datum_and_ballpark_refusal() -> None:
         )
 
 
+def test_live_urban_coordinate_plan_transforms_building_elevations() -> None:
+    pyproj = pytest.importorskip("pyproj")
+    spatial = SpatialCoordinateContract.si()
+    source = GeospatialContract.local_cartesian(spatial, vertical_datum="EGM96")
+    target = GeospatialContract(
+        spatial,
+        horizontal_crs=source.horizontal_crs,
+        horizontal_kind="local_cartesian",
+        horizontal_axes=("east", "north"),
+        horizontal_units=(METER, METER),
+        horizontal_datum=source.horizontal_datum,
+        epoch_required=False,
+        vertical_kind="ellipsoidal_height",
+        vertical_positive="up",
+        vertical_datum="WGS84",
+        vertical_unit=METER,
+        longitude_seam="none",
+    )
+    database = Path(pyproj.datadir.get_data_dir()) / "proj.db"
+    transform = CoordinateTransformPlan(
+        source,
+        target,
+        "+proj=pipeline +step +proj=affine +xoff=3 +zoff=20",
+        vertical_datum_mode="wgs84-ellipsoidal",
+        expected_pyproj_version=pyproj.__version__,
+        expected_proj_version=pyproj.proj_version_str,
+        expected_resource_sha256={
+            "proj.db": hashlib.sha256(database.read_bytes()).hexdigest()
+        },
+    )
+    footprint = UrbanBuildingFootprint(
+        "building",
+        ((0, 0), (10, 0), (10, 10), (0, 10)),
+        base_elevation_m=10,
+        roof_elevation_m=15,
+    )
+    doc = UrbanSceneDocument(
+        (footprint,), crs=source.horizontal_crs, vertical_datum="EGM96"
+    )
+    builder = UrbanSceneBuilderPlan(
+        UrbanSceneBuilderPolicy(vertical_datum_mode="wgs84-ellipsoidal"),
+        coordinate_transform=transform,
+    )
+    result = builder.build(doc)
+    np.testing.assert_allclose(np.min(result.vertices, axis=0), [3, 0, 30])
+    np.testing.assert_allclose(np.max(result.vertices, axis=0), [13, 10, 35])
+    with pytest.raises(
+        ValueError, match="terrain grid already in the target vertical datum"
+    ):
+        builder.build(
+            doc,
+            terrain_grid=_make_sloped_dem_grid(
+                vertical_kind="orthometric_height", vertical_datum="EGM96"
+            ),
+        )
+
+
 def test_urban_gis_security_xxe_path_traversal_and_limits(tmp_path: Path) -> None:
     trusted = tmp_path / "gis_root"
     outside = tmp_path / "outside"
@@ -446,3 +504,24 @@ def test_urban_gis_security_xxe_path_traversal_and_limits(tmp_path: Path) -> Non
                 max_bytes=4, max_depth=8, max_nodes=8, max_attributes=8, max_losses=8
             ),
         )
+
+
+def test_osm_building_way_can_precede_nodes_and_cross_antimeridian() -> None:
+    source = b"""<osm version="0.6">
+      <way id="8">
+        <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/>
+        <tag k="building" v="yes"/>
+      </way>
+      <node id="1" lon="179.999" lat="0.001"/>
+      <node id="2" lon="-179.999" lat="0.001"/>
+      <node id="3" lon="-179.999" lat="0.002"/>
+      <node id="4" lon="179.999" lat="0.002"/>
+    </osm>"""
+    doc, _ = read_osm_xml_buildings(source, require_lossless=True)
+    window = UrbanBoundingWindow.from_s2_latlon_box(0.0, 179.9, 0.01, -179.9)
+    result = UrbanSceneBuilderPlan(UrbanSceneBuilderPolicy(s2_bbox_window=window)).build(
+        doc
+    )
+    assert np.ptp(result.vertices[:, 0]) == pytest.approx(222.639, abs=0.001)
+    with pytest.raises(UrbanGISAdapterError, match="duplicate id"):
+        read_osm_xml_buildings(source.replace(b'id="4" lon', b'id="1" lon'))

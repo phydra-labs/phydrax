@@ -4,29 +4,27 @@
 
 """Optional MLIR-TensorRT compiled inference export backend.
 
-Compiles deterministic JAX inference boundaries to cryptographically pinned
-TensorRT engine bundles via shared StableHLO MLIR AST lowering:
-
-  1. Reversible ``(Re, Im)`` complex-boundary adaptation or refusal,
-  2. StableHLO MLIR export via ``export_stablehlo_module``,
-  3. Strict ``PrecisionEvidenceEnvelope`` dtype admission (explicitly refusing
-     ``float64`` and ``int64`` — never silent narrowing),
-  4. MLIR AST rewriting of ``stablehlo.custom_call`` -> ``tensorrt.opaque_plugin``,
-  5. Optional ``mlir_tensorrt`` / ``tensorrt`` compilation (fail-closed when
-     ``phydrax[tensorrt]`` is absent), and
-  6. Atomic resource-set publication and SHA-256 / plugin-DSO / SM-arch-verified
-     loading with Wave 3 ``CompiledPipelinePlan`` child-graph integration.
+Compiles deterministic JAX inference boundaries to pinned MLIR-TensorRT
+executor bundles. A serialized executor is not a standalone TensorRT plan:
+it can contain TensorRT engines, CUDA kernels and host code. The Phydrax
+adapter takes and returns host arrays and does not expose CUDA graph capture.
 """
 
 from __future__ import annotations
 
 import ctypes
 import hashlib
+import importlib
+import importlib.metadata
 import json
 import math
 import platform
 import re
-from collections.abc import Callable, Mapping, Sequence
+import sys
+import tempfile
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import Any, assert_never, final
@@ -57,17 +55,23 @@ from .._publication import publish_resource_set, ResourceSetPublicationReceipt
 from .._resource_set import open_bounded_resource_set, ResourceSetLimits
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from ..backends._availability import import_backend_module, probe_backend
+from ..backends._availability import (
+    distribution_versions,
+    import_backend_module,
+    probe_backend,
+)
 from ..backends._types import BackendAvailability, BackendCapabilities
 from ..typing import checked, parse
 from ._inference import make_inference_export_callable
 from ._stablehlo_mlir import (
+    _normalize_export_input,
     admit_export_dtypes,
     canonical_dtype_name,
     canonical_json_bytes,
     collect_mlir_tensor_specs,
     ComplexBoundaryMetadata,
     ComplexBoundaryMode,
+    ComplexBoundarySlot,
     export_stablehlo_module,
     ExportTensorSpec,
     PrecisionEvidenceEnvelope,
@@ -76,9 +80,27 @@ from ._stablehlo_mlir import (
 )
 
 
-_TENSORRT_ARTIFACT_FORMAT = "phydrax-tensorrt-inference"
+_TENSORRT_ARTIFACT_FORMAT = "phydrax-mlir-tensorrt-executable"
+_MLIR_TENSORRT_VERSION = "0.4.9.dev20260218+cuda13.trt1013"
+_TENSORRT_VERSION = "10.13.3.9.post1"
+_PROVIDER_REQUIREMENT = "install phydrax[tensorrt] and provide a CUDA 13-capable driver"
+_PROVIDER_DISTRIBUTIONS = (
+    "mlir-tensorrt-compiler",
+    "mlir-tensorrt-runtime",
+    "tensorrt-cu13-libs",
+)
+_PROVIDER_MODULES = ("mlir_tensorrt.compiler.api", "mlir_tensorrt.runtime.api")
+_SCALAR_CODES = {
+    "bool": "i1",
+    "float16": "f16",
+    "bfloat16": "bf16",
+    "float32": "f32",
+    "int8": "i8",
+    "int32": "i32",
+    "uint8": "ui8",
+}
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_SM_ARCH_RE = re.compile(r"^sm_[0-9]{2,3}[a-z]?$")
+_SM_ARCH_RE = re.compile(r"^sm_[0-9]{2,3}$")
 _BASE_TENSORRT_DTYPES: tuple[str, ...] = (
     "bool",
     "float32",
@@ -99,36 +121,107 @@ TENSORRT_CAPABILITIES = BackendCapabilities(
 )
 
 
+def _cuda_sm_arch() -> str:
+    """Read the provider's CUDA device zero, independently of JAX placement."""
+    driver = ctypes.CDLL("libcuda.so.1")
+    device = ctypes.c_int()
+    major = ctypes.c_int()
+    minor = ctypes.c_int()
+    for name, args in (
+        ("cuInit", (0,)),
+        ("cuDeviceGet", (ctypes.byref(device), 0)),
+        ("cuDeviceGetAttribute", (ctypes.byref(major), 75, device)),
+        ("cuDeviceGetAttribute", (ctypes.byref(minor), 76, device)),
+    ):
+        status = getattr(driver, name)(*args)
+        if status != 0:
+            raise RuntimeError(f"CUDA {name} failed with error {status}.")
+    return f"sm_{major.value}{minor.value}"
+
+
+def _load_provider_library(distribution: str, soname: str, /) -> None:
+    package = importlib.metadata.distribution(distribution)
+    library = next((file for file in package.files or () if file.name == soname), None)
+    if library is None:
+        raise RuntimeError(f"The {distribution} distribution contains no {soname}.")
+    ctypes.CDLL(str(package.locate_file(library)), mode=ctypes.RTLD_GLOBAL)
+
+
 def tensorrt_availability() -> BackendAvailability:
-    """Probe optional ``mlir_tensorrt`` and ``tensorrt`` packages without eager import."""
-    distributions = ("mlir-tensorrt-compiler", "mlir-tensorrt-runtime", "tensorrt")
-    mlir_trt = probe_backend(
-        TENSORRT_CAPABILITIES,
-        module="mlir_tensorrt",
-        requirement="install phydrax[tensorrt]",
-        distributions=distributions,
-        supported_platforms=("linux", "win32"),
-        device_platform="cuda",
+    """Probe the matched compiler, runtime, TensorRT libraries and CUDA device."""
+    distributions = (*_PROVIDER_DISTRIBUTIONS, "apache-tvm-ffi", "nvidia-cuda-runtime")
+    versions = distribution_versions(distributions)
+    found = dict(versions)
+    if sys.platform != "linux" or platform.machine().lower() not in ("aarch64", "x86_64"):
+        reason = "NVIDIA's pinned MLIR-TensorRT wheels require Linux x86_64 or aarch64."
+    elif tuple(found.get(name) for name in _PROVIDER_DISTRIBUTIONS) != (
+        _MLIR_TENSORRT_VERSION,
+        _MLIR_TENSORRT_VERSION,
+        _TENSORRT_VERSION,
+    ):
+        reason = (
+            f"requires matched MLIR-TensorRT {_MLIR_TENSORRT_VERSION} compiler/runtime "
+            f"and TensorRT CUDA 13 libraries {_TENSORRT_VERSION}; found {found}."
+        )
+    else:
+        try:
+            _load_provider_library("apache-tvm-ffi", "libtvm_ffi.so")
+            _load_provider_library("nvidia-cuda-runtime", "libcudart.so.13")
+            _load_provider_library("tensorrt-cu13-libs", "libnvinfer.so.10")
+            _cuda_sm_arch()
+        except (ImportError, OSError, RuntimeError) as error:
+            reason = str(error)
+        else:
+            for module in _PROVIDER_MODULES:
+                availability = probe_backend(
+                    TENSORRT_CAPABILITIES,
+                    module=module,
+                    requirement=_PROVIDER_REQUIREMENT,
+                    distributions=distributions,
+                )
+                if not availability.available:
+                    return availability
+            return availability
+    return BackendAvailability(
+        capabilities=TENSORRT_CAPABILITIES,
+        available=False,
+        requirement=_PROVIDER_REQUIREMENT,
+        reason=reason,
+        versions=versions,
     )
-    if not mlir_trt.available:
-        return mlir_trt
-    trt = probe_backend(
-        TENSORRT_CAPABILITIES,
-        module="tensorrt",
-        requirement="install phydrax[tensorrt]",
-        distributions=distributions,
-        supported_platforms=("linux", "win32"),
-        device_platform="cuda",
-    )
-    return trt
 
 
 def import_tensorrt() -> tuple[ModuleType, ModuleType]:
-    """Import probed MLIR-TensorRT and TensorRT modules or fail closed."""
+    """Import the admitted NVIDIA compiler and executor Python APIs."""
     availability = tensorrt_availability()
-    mlir_trt = import_backend_module(availability, "compiled-inference", "mlir_tensorrt")
-    trt = import_backend_module(availability, "compiled-inference", "tensorrt")
-    return mlir_trt, trt
+    compiler, runtime = _PROVIDER_MODULES
+    return (
+        import_backend_module(availability, "compiled-inference", compiler),
+        import_backend_module(availability, "compiled-inference", runtime),
+    )
+
+
+@contextmanager
+def _snapshot_plugin_dsos(
+    digests: Sequence[tuple[str, str]], /
+) -> Iterator[dict[str, str]]:
+    """Bind each DSO digest to the private bytes that the native loader reads."""
+    if not digests:
+        yield {}
+        return
+    with tempfile.TemporaryDirectory(prefix="phydrax-tensorrt-") as directory:
+        snapshots = {}
+        for index, (path, expected) in enumerate(digests):
+            snapshot = Path(directory) / f"plugin-{index}.so"
+            digest = hashlib.sha256()
+            with open_regular_file(path) as source, snapshot.open("xb") as output:
+                while chunk := source.read(1024 * 1024):
+                    digest.update(chunk)
+                    output.write(chunk)
+            if digest.hexdigest() != expected:
+                raise ValueError(f"TensorRT plugin DSO SHA-256 mismatch for {path!r}.")
+            snapshots[path] = str(snapshot)
+        yield snapshots
 
 
 def _sha256_bytes(value: bytes, /) -> str:
@@ -248,6 +341,7 @@ class TensorRTPluginBinding(StrictModule, NonTrainableState):
     dso_path: str = eqx.field(static=True)
     dso_sha256: str = eqx.field(static=True)
     plugin_name: str = eqx.field(static=True)
+    plugin_version: str = eqx.field(static=True)
     plugin_namespace: str = eqx.field(static=True)
     creator_func: str = eqx.field(static=True)
     creator_params: tuple[tuple[str, Any], ...] = eqx.field(static=True)
@@ -261,15 +355,21 @@ class TensorRTPluginBinding(StrictModule, NonTrainableState):
         dso_path: str | Path,
         dso_sha256: str,
         plugin_name: str,
+        plugin_version: str = "1",
         plugin_namespace: str = "",
         creator_func: str = "getPluginCreator",
         creator_params: Mapping[str, Any] | Sequence[tuple[str, Any]] | None = None,
         backend_config_key: str | None = None,
     ) -> None:
         target = _validate_nonempty_str(custom_call_target, "custom_call_target")
-        dso = _validate_nonempty_str(str(dso_path), "dso_path")
+        dso = str(
+            Path(_validate_nonempty_str(str(dso_path), "dso_path"))
+            .expanduser()
+            .absolute()
+        )
         sha = _validate_sha256(dso_sha256, "dso_sha256")
         name = _validate_nonempty_str(plugin_name, "plugin_name")
+        version = _validate_nonempty_str(plugin_version, "plugin_version")
         if not isinstance(plugin_namespace, str) or "\x00" in plugin_namespace:
             raise ValueError("plugin_namespace must be a string without NUL bytes.")
         creator = _validate_nonempty_str(creator_func, "creator_func")
@@ -283,6 +383,7 @@ class TensorRTPluginBinding(StrictModule, NonTrainableState):
         self.dso_path = dso
         self.dso_sha256 = sha
         self.plugin_name = name
+        self.plugin_version = version
         self.plugin_namespace = plugin_namespace
         self.creator_func = creator
         self.creator_params = params
@@ -306,6 +407,7 @@ class TensorRTPluginBinding(StrictModule, NonTrainableState):
             "dso_path": self.dso_path,
             "dso_sha256": self.dso_sha256,
             "plugin_name": self.plugin_name,
+            "plugin_version": self.plugin_version,
             "plugin_namespace": self.plugin_namespace,
             "creator_func": self.creator_func,
             "creator_params": self.creator_params_dict(),
@@ -318,6 +420,7 @@ class TensorRTPluginBinding(StrictModule, NonTrainableState):
             "custom_call_target",
             "dso_path",
             "dso_sha256",
+            "plugin_version",
             "plugin_name",
             "plugin_namespace",
             "creator_func",
@@ -336,6 +439,7 @@ class TensorRTPluginBinding(StrictModule, NonTrainableState):
             dso_path=str(value["dso_path"]),
             dso_sha256=str(value["dso_sha256"]),
             plugin_name=str(value["plugin_name"]),
+            plugin_version=str(value["plugin_version"]),
             plugin_namespace=str(value["plugin_namespace"]),
             creator_func=str(value["creator_func"]),
             creator_params=value["creator_params"],
@@ -419,6 +523,10 @@ class TensorRTExportPolicy(StrictModule, NonTrainableState):
     ) -> None:
         if not isinstance(strongly_typed, bool):
             raise TypeError("strongly_typed must be a bool.")
+        if not strongly_typed:
+            raise ValueError(
+                "TensorRT export requires strongly_typed=True to preserve dtypes."
+            )
         if isinstance(builder_opt_level, bool) or not isinstance(builder_opt_level, int):
             raise TypeError("builder_opt_level must be an integer.")
         if not (0 <= builder_opt_level <= 5):
@@ -567,6 +675,8 @@ def _normalize_plugin_digests(entries: Sequence[Any], /) -> tuple[tuple[str, str
                 "plugin_digests entries must be (dso_path, dso_sha256) pairs."
             )
         path = _validate_nonempty_str(entry[0], "plugin_digests dso_path")
+        if not Path(path).is_absolute():
+            raise ValueError("plugin_digests DSO paths must be absolute.")
         digest = _validate_sha256(entry[1], "plugin_digests dso_sha256")
         prior = pairs.get(path)
         if prior is not None and prior != digest:
@@ -666,8 +776,8 @@ class TensorRTArtifactManifest(StrictModule, NonTrainableState):
             )
         aid = _validate_nonempty_str(artifact_id, "artifact_id")
         efile = _validate_nonempty_str(engine_file, "engine_file")
-        if "/" in efile or "\\" in efile or efile in (".", "..", "manifest.json"):
-            raise ValueError(f"Invalid engine_file name {efile!r}.")
+        if "/" in efile or "\\" in efile or not efile.endswith(".rtexe"):
+            raise ValueError(f"Invalid MLIR-TensorRT executor filename {efile!r}.")
         esha = _validate_sha256(engine_sha256, "engine_sha256")
         sm = _validate_sm_arch(sm_arch, "sm_arch")
         cpu = _validate_nonempty_str(cpu_arch, "cpu_arch").lower()
@@ -680,6 +790,21 @@ class TensorRTArtifactManifest(StrictModule, NonTrainableState):
         digests = _normalize_plugin_digests(plugin_digests)
         in_sig = _normalize_signature_entries(input_signature, "input")
         out_sig = _normalize_signature_entries(output_signature, "output")
+        for role, signature, slots in (
+            ("input", in_sig, complex_boundary.input_slots),
+            ("output", out_sig, complex_boundary.output_slots),
+        ):
+            if signature != tuple(
+                (slot.logical_name, slot.shape, slot.logical_dtype) for slot in slots
+            ):
+                raise ValueError(
+                    f"TensorRT {role} signature differs from its boundary metadata."
+                )
+        if any(
+            slot.component_dtype not in precision_envelope.observed_dtypes
+            for slot in (*complex_boundary.input_slots, *complex_boundary.output_slots)
+        ):
+            raise ValueError("TensorRT precision evidence omits a boundary dtype.")
         if not precision_envelope.admitted:
             raise ValueError(
                 "TensorRTArtifactManifest requires an admitted PrecisionEvidenceEnvelope."
@@ -824,12 +949,10 @@ class TensorRTArtifactManifest(StrictModule, NonTrainableState):
             ),
             complex_boundary=ComplexBoundaryMetadata.from_dict(raw_complex),
             precision_envelope=PrecisionEvidenceEnvelope.from_dict(raw_precision),
-            strongly_typed=bool(value["strongly_typed"]),
+            strongly_typed=value["strongly_typed"],
             builder_opt_level=value["builder_opt_level"],
             function_name=str(value["function_name"]),
-            validation_ok=(
-                None if value["validation_ok"] is None else bool(value["validation_ok"])
-            ),
+            validation_ok=value["validation_ok"],
             maximum_absolute_errors=value["maximum_absolute_errors"],
             maximum_relative_errors=value["maximum_relative_errors"],
             domain_contract=(
@@ -919,10 +1042,10 @@ class TensorRTExportResult(StrictModule, NonTrainableState):
 
 def _tensorrt_address_contract() -> BufferAddressContract:
     return BufferAddressContract(
-        provides_fixed_address=True,
-        requires_fixed_address=True,
-        alignment_bytes=256,
-        memory_space="device",
+        provides_fixed_address=False,
+        requires_fixed_address=False,
+        alignment_bytes=1,
+        memory_space="host",
     )
 
 
@@ -940,7 +1063,7 @@ def _estimate_tensor_bytes(
 
 @final
 class TensorRTExecutable:
-    """Loaded TensorRT executable with strict ABI, complex boundary, and graph hooks."""
+    """Loaded MLIR-TensorRT executable with a strict eager host-array ABI."""
 
     capabilities: ExecutionCapabilities = ExecutionCapabilities(
         "compiled-inference", host_only=False, jit=False, vmap=False
@@ -952,19 +1075,11 @@ class TensorRTExecutable:
         manifest: TensorRTArtifactManifest,
         runner: Callable[[Sequence[np.ndarray]], Sequence[np.ndarray]],
         /,
-        *,
-        child_graph_capturer: Callable[[Any], Any] | None = None,
     ) -> None:
-        if child_graph_capturer is not None and not callable(child_graph_capturer):
-            raise TypeError("child_graph_capturer must be callable or None.")
         self.manifest = manifest
         self.binding = manifest.binding_identity()
-        self.capabilities = ExecutionCapabilities(
-            "compiled-inference", host_only=False, jit=False, vmap=False
-        )
         self.address_contract = _tensorrt_address_contract()
         self._runner = runner
-        self._child_graph_capturer = child_graph_capturer
 
     def execute(self, inputs: Sequence[Any], /) -> np.ndarray | tuple[np.ndarray, ...]:
         """Execute synchronously on concrete inputs with complex boundary adaptation."""
@@ -983,20 +1098,6 @@ class TensorRTExecutable:
     def __call__(self, *args: Any) -> np.ndarray | tuple[np.ndarray, ...]:
         return self.execute(args)
 
-    def capture_child_graph(self, stream: Any, /) -> Any:
-        """Enqueue or capture this TensorRT engine into a CUDA stream child graph."""
-        if stream is None:
-            raise ValueError("capture_child_graph requires a non-None CUDA stream.")
-        if inside_jax_transformation():
-            raise TypeError(
-                "TensorRT child-graph capture cannot run inside JAX transformations."
-            )
-        if self._child_graph_capturer is None:
-            raise RuntimeError(
-                "Loaded TensorRT runtime does not support CUDA stream child-graph capture."
-            )
-        return self._child_graph_capturer(stream)
-
     def to_pipeline_stage(
         self,
         stage_id: str,
@@ -1004,7 +1105,7 @@ class TensorRTExecutable:
         *,
         estimated_latency_ns: int = 0,
     ) -> PipelineStageSpec:
-        """Expose this TensorRT engine as a Wave 3 ``CompiledPipelinePlan`` stage."""
+        """Adapt this executable to the eager pipeline, not native CUDA replay."""
         tensor_bytes = _estimate_tensor_bytes(
             self.manifest.input_signature
         ) + _estimate_tensor_bytes(self.manifest.output_signature)
@@ -1016,13 +1117,11 @@ class TensorRTExecutable:
 
         return PipelineStageSpec(
             stage_id,
-            stage_kind="captured-child-graph",
             input_contract=self.address_contract,
             output_contract=self.address_contract,
             device_tensor_bytes=tensor_bytes,
             estimated_latency_ns=estimated_latency_ns,
             fn=stage_fn,
-            child_capture_fn=self.capture_child_graph,
         )
 
 
@@ -1054,8 +1153,8 @@ def _allowed_ir_dtypes(policy: TensorRTExportPolicy, /) -> tuple[str, ...]:
         case "refuse":
             return boundary_allowed
         case "split-real-imag":
-            # Internal complex64 ops lower cleanly to float32 inside MLIR-TensorRT;
-            # complex128, float64, and int64 remain unconditionally refused.
+            # Complex intermediates may use MLIR-TensorRT's non-TensorRT backends.
+            # The vendor compiler must still accept the resulting program.
             return tuple(sorted((*boundary_allowed, "complex64")))
         case _:
             assert_never(policy.complex_boundary)
@@ -1073,10 +1172,7 @@ def prepare_tensorrt_mlir(
 ) -> PreparedTensorRTProgram:
     """Lower, adapt complex boundaries, admit dtypes, and rewrite plugins via MLIR AST."""
     policy_ = TensorRTExportPolicy() if policy is None else policy
-    input_arrays = tuple(
-        value if isinstance(value, jax.ShapeDtypeStruct) else jnp.asarray(value)
-        for value in inputs
-    )
+    input_arrays = tuple(_normalize_export_input(value) for value in inputs)
     if not input_arrays:
         raise ValueError("TensorRT export requires at least one input specification.")
     export_function = make_inference_export_callable(
@@ -1103,6 +1199,7 @@ def prepare_tensorrt_mlir(
         adapter.wrapped_fn,
         adapter.lowered_inputs,
         disabled_checks=disabled_checks,
+        platforms=("cpu",),
     )
     raw_mlir = exported.mlir_module()
     boundary_specs = _build_boundary_admission_specs(adapter.metadata, exported.out_avals)
@@ -1140,117 +1237,172 @@ def prepare_tensorrt_mlir(
 
 
 def _compiler_flags_for_policy(policy: TensorRTExportPolicy, /) -> list[str]:
-    flags = [f"--tensorrt-builder-opt-level={policy.builder_opt_level}"]
-    if policy.strongly_typed:
-        flags.append("--tensorrt-strongly-typed")
+    flags = [
+        f"--tensorrt-builder-opt-level={policy.builder_opt_level}",
+        "--tensorrt-strongly-typed=true",
+        "--force-entrypoints-return-allocs",
+    ]
     if policy.workspace_limit_bytes is not None:
         flags.append(
             f"--tensorrt-workspace-memory-pool-limit={policy.workspace_limit_bytes}"
         )
-    if policy.allow_fp16:
-        flags.append("--tensorrt-enable-fp16")
-    if policy.allow_bf16:
-        flags.append("--tensorrt-enable-bf16")
     return flags
+
+
+def _require_sm_arch(expected: str | None, /) -> str:
+    observed = _cuda_sm_arch()
+    if expected is not None and observed != expected:
+        raise ValueError(
+            f"TensorRT SM architecture mismatch: expected {expected!r}, "
+            f"CUDA device zero is {observed!r}."
+        )
+    return observed
+
+
+def _lowered_layout(
+    slots: Sequence[ComplexBoundarySlot], /
+) -> tuple[tuple[tuple[int, ...], str], ...]:
+    return tuple(
+        (slot.shape, _SCALAR_CODES[slot.component_dtype])
+        for slot in slots
+        for _ in slot.lowered_indices
+    )
+
+
+def _require_executable_abi(
+    compiler: ModuleType, executable: Any, boundary: ComplexBoundaryMetadata, /
+) -> tuple[tuple[str, ...], tuple[tuple[tuple[int, ...], str], ...]]:
+    signature = executable.get_signature("main")
+    inputs = _lowered_layout(boundary.input_slots)
+    outputs = _lowered_layout(boundary.output_slots)
+    if signature.get_num_input_args() != len(
+        inputs
+    ) or signature.get_num_results() != len(outputs):
+        raise ValueError("MLIR-TensorRT executable arity differs from the exported ABI.")
+    spaces = []
+    for role, specs, type_at in (
+        ("input", inputs, signature.get_arg),
+        ("output", outputs, signature.get_result),
+    ):
+        for index, (shape, dtype) in enumerate(specs):
+            memref = compiler.MemRefType(type_at(index))
+            if tuple(memref.shape) != shape or memref.dtype.name != dtype:
+                raise ValueError(
+                    f"MLIR-TensorRT {role} {index} shape or dtype differs from the exported ABI."
+                )
+            space = memref.address_space.name
+            if space not in ("host", "pinned_host", "device"):
+                raise ValueError(
+                    f"Unsupported MLIR-TensorRT {role} address space {space!r}."
+                )
+            if role == "input":
+                if space == "pinned_host":
+                    raise ValueError(
+                        "The MLIR-TensorRT adapter cannot bind pinned-host inputs."
+                    )
+                spaces.append(space)
+    return tuple(spaces), outputs
 
 
 def _compile_mlir_tensorrt(
     prepared: PreparedTensorRTProgram, /
-) -> tuple[bytes, str, str, str | None]:
-    """Compile verified StableHLO/TensorRT MLIR through the optional provider."""
-    mlir_trt, trt = import_tensorrt()
-    compiler_api = getattr(mlir_trt, "compiler", None)
-    compile_fn = getattr(compiler_api, "compile", None)
-    if not callable(compile_fn):
-        api_sub = getattr(compiler_api, "api", None)
-        client_cls = getattr(api_sub, "CompilerClient", None)
-        if client_cls is None:
-            raise RuntimeError(
-                "Installed mlir_tensorrt package exposes neither compiler.compile "
-                "nor compiler.api.CompilerClient."
-            )
-        client = client_cls()
-        task = client.get_compilation_task(
-            "stablehlo-to-executable", _compiler_flags_for_policy(prepared.policy)
-        )
-        executable = task.run(prepared.mlir_text)
-        engine_bytes = bytes(executable.serialize())
-    else:
-        engine_bytes = bytes(
-            compile_fn(
-                prepared.mlir_text,
-                flags=_compiler_flags_for_policy(prepared.policy),
-            )
-        )
-    sm_arch = prepared.policy.target_sm_arch
-    if sm_arch is None:
-        detected = getattr(mlir_trt, "detect_sm_arch", None)
-        sm_arch = (
-            _validate_sm_arch(detected(), "detected sm_arch")
-            if callable(detected)
-            else "sm_80"
-        )
-    trt_version = str(getattr(trt, "__version__", "unknown"))
-    mlir_version = getattr(mlir_trt, "__version__", None)
-    return (
-        engine_bytes,
-        sm_arch,
-        trt_version,
-        None if mlir_version is None else str(mlir_version),
-    )
+) -> tuple[bytes, str, str, str]:
+    """Compile to NVIDIA's serialized executor, including its reflected ABI."""
+    flags = _compiler_flags_for_policy(prepared.policy)
+    compiler, _ = import_tensorrt()
+    sm_arch = _require_sm_arch(prepared.policy.target_sm_arch)
+    ir = importlib.import_module("mlir_tensorrt.compiler.ir")
+    with (
+        _snapshot_plugin_dsos(prepared.policy.plugin_digests()) as plugins,
+        ir.Context() as context,
+    ):
+        module = ir.Module.parse(prepared.mlir_text)
+        if plugins:
+
+            def pin_plugin(operation: Any) -> Any:
+                if operation.name == "tensorrt.opaque_plugin":
+                    source = ir.StringAttr(operation.attributes["dso_path"]).value
+                    operation.attributes["dso_path"] = ir.StringAttr.get(plugins[source])
+                return ir.WalkResult.ADVANCE
+
+            module.operation.walk(pin_plugin)
+        client = compiler.CompilerClient(context)
+        client.get_pipeline(flags).run(module.operation)
+        executable = compiler.translate_mlir_to_executable(module.operation)
+        _require_executable_abi(compiler, executable, prepared.complex_boundary)
+        executable_bytes = executable.serialize()
+    return executable_bytes, sm_arch, _TENSORRT_VERSION, _MLIR_TENSORRT_VERSION
 
 
-def _deserialize_tensorrt_engine(
+def _deserialize_tensorrt_executable(
     manifest: TensorRTArtifactManifest,
     engine_bytes: bytes,
+    plugin_paths: Sequence[str],
     /,
-) -> tuple[
-    Callable[[Sequence[np.ndarray]], Sequence[np.ndarray]],
-    Callable[[Any], Any] | None,
-]:
-    """Load verified plugin DSOs and deserialize the engine via optional TensorRT."""
-    mlir_trt, trt = import_tensorrt()
-    for dso_path, _ in manifest.plugin_digests:
+) -> Callable[[Sequence[np.ndarray]], Sequence[np.ndarray]]:
+    """Load a pinned NVIDIA executor and construct its host-array adapter."""
+    compiler, runtime = import_tensorrt()
+    _require_sm_arch(manifest.sm_arch)
+    if (
+        manifest.tensorrt_version != _TENSORRT_VERSION
+        or manifest.mlir_tensorrt_version != _MLIR_TENSORRT_VERSION
+    ):
+        raise ValueError("TensorRT artifact provider versions differ from this runtime.")
+    executable = compiler.Executable(engine_bytes)
+    input_spaces, output_layout = _require_executable_abi(
+        compiler, executable, manifest.complex_boundary
+    )
+    for dso_path in plugin_paths:
         ctypes.CDLL(dso_path, mode=ctypes.RTLD_GLOBAL)
-    init_plugins = getattr(trt, "init_libnvinfer_plugins", None)
-    logger_cls = getattr(trt, "Logger", None)
-    logger = logger_cls(logger_cls.ERROR) if logger_cls is not None else None
-    if callable(init_plugins) and logger is not None:
-        init_plugins(logger, "")
-    runtime_api = getattr(mlir_trt, "runtime", None)
-    load_exec = getattr(runtime_api, "load_executable", None)
-    if callable(load_exec):
-        loaded = load_exec(engine_bytes)
-        capturer = getattr(loaded, "capture_child_graph", None)
-        return loaded.execute, capturer if callable(capturer) else None
-    runtime_cls = getattr(trt, "Runtime", None)
-    if runtime_cls is None or logger is None:
-        raise RuntimeError(
-            "Installed TensorRT package exposes no supported runtime deserializer."
-        )
-    runtime = runtime_cls(logger)
-    engine = runtime.deserialize_cuda_engine(engine_bytes)
-    if engine is None:
-        raise RuntimeError("TensorRT Runtime.deserialize_cuda_engine returned None.")
-    context = engine.create_execution_context()
+
+    client = runtime.RuntimeClient()
+    device = client.get_devices()[0]
+    stream = device.stream
+    options = runtime.RuntimeSessionOptions(num_devices=1, device_id=0)
+    session = runtime.RuntimeSession(client, options, executable)
+    lock = threading.Lock()
 
     def run_sync(inputs: Sequence[np.ndarray]) -> tuple[np.ndarray, ...]:
-        execute_fn = getattr(context, "execute_v2", None)
-        if not callable(execute_fn):
-            raise RuntimeError(
-                "TensorRT execution context does not expose synchronous host execution."
+        with lock:
+            arguments = []
+            host_results = []
+            try:
+                for value, space in zip(inputs, input_spaces, strict=True):
+                    dtype = value.dtype.name
+                    storage = value.view(np.uint16) if dtype == "bfloat16" else value
+                    arguments.append(
+                        client.create_memref(
+                            storage,
+                            dtype=getattr(runtime.ScalarTypeCode, _SCALAR_CODES[dtype]),
+                            device=device if space == "device" else None,
+                            stream=stream,
+                        )
+                    )
+                results = session.execute_function(
+                    "main", in_args=arguments, stream=stream
+                )
+                for output, (shape, dtype) in zip(results, output_layout, strict=True):
+                    if tuple(output.shape) != shape or output.dtype.name != dtype:
+                        raise RuntimeError(
+                            "MLIR-TensorRT runtime output violates the exported ABI."
+                        )
+                    host_results.append(
+                        client.copy_to_host(output, stream=stream)
+                        if output.address_space.name == "device"
+                        else output
+                    )
+            finally:
+                stream.sync()
+            return tuple(
+                np.from_dlpack(output).copy()
+                if dtype == "ui8"
+                else np.asarray(output).view(jnp.dtype("bfloat16")).copy()
+                if dtype == "bf16"
+                else np.asarray(output).copy()
+                for output, (_, dtype) in zip(host_results, output_layout, strict=True)
             )
-        return tuple(np.asarray(item) for item in execute_fn(list(inputs)))
 
-    def capture_on_stream(stream: Any) -> Any:
-        execute_async = getattr(context, "execute_async_v3", None)
-        if not callable(execute_async):
-            raise RuntimeError(
-                "TensorRT execution context does not expose execute_async_v3."
-            )
-        return execute_async(stream)
-
-    return run_sync, capture_on_stream
+    return run_sync
 
 
 def _validate_tensorrt_parity(
@@ -1289,6 +1441,9 @@ def _validate_tensorrt_parity(
             raise RuntimeError(f"Native output {index} ({name!r}) shape changed.")
         if canonical_dtype_name(native.dtype) != expected_dtype:
             raise RuntimeError(f"Native output {index} ({name!r}) dtype changed.")
+        if expected_dtype in ("float16", "bfloat16"):
+            native = native.astype(np.float32)
+            deployed = deployed.astype(np.float32)
         if np.issubdtype(native.dtype, np.inexact):
             absolute = np.abs(native - deployed)
             scale = np.maximum(np.abs(native), np.finfo(native.real.dtype).tiny)
@@ -1347,7 +1502,7 @@ def _build_manifest(
     return TensorRTArtifactManifest(
         format=_TENSORRT_ARTIFACT_FORMAT,
         artifact_id=canonical_fingerprint(artifact_payload),
-        engine_file=f"engine-{engine_sha256[:16]}.plan",
+        engine_file=f"program-{engine_sha256[:16]}.rtexe",
         engine_sha256=engine_sha256,
         sm_arch=sm_arch,
         cpu_arch=cpu_arch,
@@ -1401,9 +1556,13 @@ def save_tensorrt(
         )
     )
     policy_ = TensorRTExportPolicy() if policy is None else policy
-    input_arrays = tuple(jnp.asarray(value) for value in inputs)
-    if not input_arrays:
-        raise ValueError("TensorRT export requires at least one concrete input array.")
+    input_arrays = tuple(_normalize_export_input(value) for value in inputs)
+    if not input_arrays or any(
+        isinstance(value, jax.ShapeDtypeStruct) for value in input_arrays
+    ):
+        raise ValueError(
+            "TensorRT export requires at least one concrete input array and no abstract inputs."
+        )
     prepared = prepare_tensorrt_mlir(
         function,
         inputs=input_arrays,
@@ -1411,8 +1570,6 @@ def save_tensorrt(
         output_names=output_names,
         policy=policy_,
     )
-    for binding in policy_.plugin_bindings:
-        binding.verify_dso_file()
     engine_bytes, sm_arch, trt_version, mlir_version = _compile_mlir_tensorrt(prepared)
     provisional = _build_manifest(
         prepared,
@@ -1426,10 +1583,11 @@ def save_tensorrt(
     max_abs_errors: tuple[float, ...] | None = None
     max_rel_errors: tuple[float, ...] | None = None
     if validate:
-        runner, capturer = _deserialize_tensorrt_engine(provisional, engine_bytes)
-        executable = TensorRTExecutable(
-            provisional, runner, child_graph_capturer=capturer
-        )
+        with _snapshot_plugin_dsos(provisional.plugin_digests) as plugins:
+            runner = _deserialize_tensorrt_executable(
+                provisional, engine_bytes, tuple(plugins.values())
+            )
+        executable = TensorRTExecutable(provisional, runner)
         export_function = make_inference_export_callable(
             function,
             key=None,
@@ -1532,8 +1690,6 @@ def load_tensorrt(
     observed_engine_sha256 = _sha256_bytes(engine_bytes)
     if observed_engine_sha256 != manifest.engine_sha256:
         raise ValueError("TensorRT engine checksum mismatch.")
-    for dso_path, expected_dso_sha in manifest.plugin_digests:
-        _verify_file_sha256(dso_path, expected_dso_sha, "TensorRT manifest plugin")
     if expected_sm is not None and manifest.sm_arch != expected_sm:
         raise ValueError(
             f"TensorRT engine SM architecture mismatch: manifest declares "
@@ -1545,8 +1701,11 @@ def load_tensorrt(
             f"TensorRT engine CPU architecture mismatch: manifest declares "
             f"{manifest.cpu_arch!r}, host is {host_cpu!r}."
         )
-    runner, capturer = _deserialize_tensorrt_engine(manifest, engine_bytes)
-    return TensorRTExecutable(manifest, runner, child_graph_capturer=capturer)
+    with _snapshot_plugin_dsos(manifest.plugin_digests) as plugins:
+        runner = _deserialize_tensorrt_executable(
+            manifest, engine_bytes, tuple(plugins.values())
+        )
+    return TensorRTExecutable(manifest, runner)
 
 
 __all__ = [

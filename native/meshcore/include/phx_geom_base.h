@@ -647,8 +647,10 @@ PHX_MC_API int32_t phx_mc_affine_tet_locator_query(
  * entity_ids may be null (each triangle defaults to its own index);
  * max_distances may be null (unbounded forward rays). any_hit is 0 (closest
  * hit with tie and ambiguity detection) or 1 (early exit on first valid hit).
- * stack_capacity >= 1 bounds DFS stack slots; max_traversal_steps == 0 uses
- * tree->node_count as the step limit, otherwise caps visited nodes explicitly.
+ * stack_capacity >= 1 bounds DFS stack slots. max_traversal_steps caps total
+ * visited nodes across passes. Zero selects tree->node_count (any-hit or zero
+ * tie tolerance) or twice that (closest with a nonzero tolerance), capped at
+ * INT32_MAX. Triangle tests count revisits in a second pass.
  * Outputs have one row per ray and must be disjoint from one another and inputs.
  * Results are bit-identical for every valid parallelism >= 1. */
 enum phx_mc_ray_status {

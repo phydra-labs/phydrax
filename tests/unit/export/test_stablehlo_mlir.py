@@ -88,6 +88,37 @@ def test_export_stablehlo_module_supports_concrete_and_abstract_specs() -> None:
         export_stablehlo_module("not-callable", (b_spec,))  # ty: ignore[invalid-argument-type]
 
 
+@pytest.mark.parametrize(
+    "value",
+    (
+        np.asarray([1.0 + 2.0**-30], dtype=np.float64),
+        jax.ShapeDtypeStruct((1,), np.float64),
+    ),
+)
+def test_export_stablehlo_refuses_disabled_input_precision(value: Any) -> None:
+    with phx.config.context(phx.config.NumericsConfig(enable_x64=False)):
+        with pytest.raises(ValueError, match=r"float64.*silent narrowing"):
+            export_stablehlo_module(lambda x: x + x, (value,))
+
+
+def test_opaque_plugin_rewrite_refuses_a_side_effecting_custom_call() -> None:
+    def effectful(x: jax.Array) -> jax.Array:
+        return jax.ffi.ffi_call(
+            "test_effectful", jax.ShapeDtypeStruct(x.shape, x.dtype), has_side_effect=True
+        )(x)
+
+    exported = export_stablehlo_module(
+        effectful,
+        (jax.ShapeDtypeStruct((2,), np.float32),),
+        disabled_checks=(jax.export.DisabledSafetyCheck.custom_call("test_effectful"),),
+    )
+    with pytest.raises(ValueError, match="side effects"):
+        rewrite_custom_calls_to_opaque_plugins(
+            exported.mlir_module(),
+            (_binding(target="test_effectful", plugin_name="TestEffectful"),),
+        )
+
+
 def test_complex_boundary_split_real_imag_is_bit_exact_and_reversible() -> None:
     def mixed_rf_step(iq: jax.Array, gain: jax.Array) -> tuple[jax.Array, jax.Array]:
         scaled = iq * gain.astype(jnp.complex64)
@@ -127,10 +158,13 @@ def test_complex_boundary_split_real_imag_is_bit_exact_and_reversible() -> None:
     assert all(aval.dtype == jnp.dtype(jnp.float32) for aval in exported.out_avals)
 
     # Host round-trip through split_inputs -> lowered callable -> rejoin_outputs.
-    split_in = adapter.metadata.split_inputs((iq, gain))
+    opposite_endian_gain = gain.astype(gain.dtype.newbyteorder("S"))
+    split_in = adapter.metadata.split_inputs((iq, opposite_endian_gain))
     assert len(split_in) == 3
     assert np.array_equal(split_in[0].view(np.uint32), iq_real.view(np.uint32))
     assert np.array_equal(split_in[1].view(np.uint32), iq_imag.view(np.uint32))
+    assert split_in[2].shape == ()
+    assert split_in[2].dtype.isnative
 
     lowered_out = adapter.wrapped_fn(*(jnp.asarray(arr) for arr in split_in))
     rejoined = adapter.metadata.rejoin_outputs(tuple(np.asarray(v) for v in lowered_out))

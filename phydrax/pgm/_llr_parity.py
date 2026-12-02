@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from enum import IntEnum
 from math import isfinite
+from numbers import Integral
 from typing import assert_never, final, Literal
 
 import equinox as eqx
@@ -86,11 +87,11 @@ class LLRBeliefPropagationStatus(IntEnum):
 
 
 def _validate_nonneg_int(name: str, value: int, /) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool) or not isinstance(value, Integral):
         raise TypeError(f"{name} must be an integer.")
     if value < 0:
         raise ValueError(f"{name} must be non-negative.")
-    return value
+    return int(value)
 
 
 def _validate_positive_int(name: str, value: int, /) -> int:
@@ -107,7 +108,7 @@ def _validate_column_tuple(
     items: list[int] = []
     seen: set[int] = set()
     for raw in values:
-        col = _validate_nonneg_int(name, int(raw))
+        col = _validate_nonneg_int(name, raw)
         if col >= limit:
             raise ValueError(f"{name} index {col} is out of bounds for width {limit}.")
         if col in seen:
@@ -268,9 +269,7 @@ def _validate_layer_partition(
     layers: list[tuple[int, ...]] = []
     seen: set[int] = set()
     for raw_layer in layer_groups:
-        layer = tuple(
-            _validate_nonneg_int("layer check index", int(idx)) for idx in raw_layer
-        )
+        layer = tuple(_validate_nonneg_int("layer check index", idx) for idx in raw_layer)
         if not layer:
             raise ValueError("Each check layer must contain at least one check index.")
         for idx in layer:
@@ -324,9 +323,7 @@ class ParityCheckGraph(StrictModule, NonTrainableState):
             raise ValueError("ParityCheckGraph requires at least one parity check.")
         canonical_checks: list[tuple[int, ...]] = []
         for check_idx, row in enumerate(check_lists):
-            cols = tuple(
-                sorted(_validate_nonneg_int("variable index", int(v)) for v in row)
-            )
+            cols = tuple(sorted(_validate_nonneg_int("variable index", v) for v in row))
             if not cols:
                 raise ValueError(
                     f"Check row {check_idx} must connect to at least one variable."
@@ -675,8 +672,13 @@ def _safe_phi(x: Array, eps: Array) -> Array:
     """Numerically stable Gallager involution phi(x) = -log(tanh(x / 2)) for x > 0."""
     safe_x = jnp.maximum(x, eps)
     exp_neg = jnp.exp(-safe_x)
-    neg_expm1 = jnp.maximum(-jnp.expm1(-safe_x), eps)
-    return jnp.log1p(exp_neg) - jnp.log(neg_expm1)
+    log_two = jnp.asarray(0.6931471805599453, dtype=x.dtype)
+    log_one_minus = jnp.where(
+        safe_x < log_two,
+        jnp.log(jnp.maximum(-jnp.expm1(-safe_x), eps)),
+        jnp.log1p(-jnp.minimum(exp_neg, jnp.asarray(0.5, dtype=x.dtype))),
+    )
+    return jnp.log1p(exp_neg) - log_one_minus
 
 
 def _check_update_boxplus_tanh(
@@ -714,7 +716,7 @@ def _check_update_boxplus_phi(
     llr_clip: float,
 ) -> Array:
     dtype = slot_v2c.dtype
-    eps = jnp.asarray(max(1e-12, 4.0 * float(jnp.finfo(dtype).eps)), dtype=dtype)
+    eps = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
     one = jnp.asarray(1.0, dtype=dtype)
     zero = jnp.asarray(0.0, dtype=dtype)
     abs_v = jnp.abs(slot_v2c)
@@ -722,22 +724,29 @@ def _check_update_boxplus_phi(
     total_sgn = jnp.prod(sgn, axis=-1, keepdims=True)
     excl_sgn = total_sgn * sgn
 
-    zero_mask = slot_valid & (abs_v <= eps)
-    zero_count = jnp.sum(
-        zero_mask.astype(jnp.int32), axis=-1, keepdims=True, dtype=jnp.int32
-    )
-    other_has_zero = (zero_count - zero_mask.astype(jnp.int32)) > 0
+    zero_mask = slot_valid & (abs_v == zero)
+    zero_count = jnp.sum(zero_mask, axis=-1, keepdims=True, dtype=jnp.int32)
+    other_zero_count = zero_count - zero_mask.astype(jnp.int32)
 
     phi_val = jnp.where(slot_valid & ~zero_mask, _safe_phi(abs_v, eps), zero)
-    total_phi = jnp.sum(phi_val, axis=-1, keepdims=True)
-    excl_phi = total_phi - phi_val
-    deg = jnp.sum(slot_valid.astype(jnp.int32), axis=-1, keepdims=True, dtype=jnp.int32)
-    excl_mag = jnp.where(
-        other_has_zero | (deg <= 1),
-        zero,
-        _safe_phi(excl_phi, eps),
+    padding = jnp.zeros_like(phi_val[..., :1])
+    prefix = jnp.concatenate([padding, jnp.cumsum(phi_val[..., :-1], axis=-1)], axis=-1)
+    suffix = jnp.concatenate(
+        [jnp.cumsum(phi_val[..., :0:-1], axis=-1)[..., ::-1], padding], axis=-1
     )
-    out = excl_sgn * jnp.clip(excl_mag, zero, jnp.asarray(llr_clip, dtype=dtype))
+    excl_phi = prefix + suffix
+    clip = jnp.asarray(llr_clip, dtype=dtype)
+    magnitude = jnp.minimum(_safe_phi(excl_phi, eps), clip)
+
+    # At exactly one zero input, the derivative is the product of the
+    # remaining input tanh magnitudes, with the corresponding signs.
+    zero_values = jnp.where(zero_mask, slot_v2c, zero)
+    other_zero = jnp.sum(zero_values, axis=-1, keepdims=True) - zero_values
+    out = excl_sgn * jnp.where(
+        other_zero_count == 0,
+        magnitude,
+        jnp.where(other_zero_count == 1, jnp.exp(-excl_phi) * other_zero, zero),
+    )
     return jnp.where(slot_valid, out, zero)
 
 
@@ -778,23 +787,27 @@ def _apply_check_rule(
     slot_valid: Array,
     plan: LLRBeliefPropagationPlan,
 ) -> Array:
+    if slot_v2c.shape[-1] == 1:
+        return jnp.where(slot_valid, jnp.asarray(plan.llr_clip, dtype=slot_v2c.dtype), 0)
     match plan.rule:
         case "boxplus-tanh":
-            return _check_update_boxplus_tanh(slot_v2c, slot_valid, plan.llr_clip)
+            output = _check_update_boxplus_tanh(slot_v2c, slot_valid, plan.llr_clip)
         case "boxplus-phi":
-            return _check_update_boxplus_phi(slot_v2c, slot_valid, plan.llr_clip)
+            output = _check_update_boxplus_phi(slot_v2c, slot_valid, plan.llr_clip)
         case "min-sum":
-            return _check_update_min_sum(slot_v2c, slot_valid, plan.llr_clip, 1.0, 0.0)
+            output = _check_update_min_sum(slot_v2c, slot_valid, plan.llr_clip, 1.0, 0.0)
         case "normalized-min-sum":
-            return _check_update_min_sum(
+            output = _check_update_min_sum(
                 slot_v2c, slot_valid, plan.llr_clip, plan.normalization_factor, 0.0
             )
         case "offset-min-sum":
-            return _check_update_min_sum(
+            output = _check_update_min_sum(
                 slot_v2c, slot_valid, plan.llr_clip, 1.0, plan.offset
             )
         case unreachable:
             assert_never(unreachable)
+    unary = slot_valid & (jnp.sum(slot_valid, axis=-1, keepdims=True) == 1)
+    return jnp.where(unary, jnp.asarray(plan.llr_clip, dtype=slot_v2c.dtype), output)
 
 
 def _compute_posterior(
@@ -867,7 +880,7 @@ def _flooding_iteration(
     damp = jnp.asarray(plan.damping, dtype=c2v.dtype)
     updated = (jnp.asarray(1.0, dtype=c2v.dtype) - damp) * c2v + damp * candidate
     residual = jnp.max(jnp.abs(updated - c2v), axis=-1)
-    next_posterior, next_extrinsic = _compute_posterior(
+    next_posterior, _ = _compute_posterior(
         effective_llrs, updated, graph, variable_edge_weights
     )
     return updated, next_posterior, residual
@@ -878,11 +891,12 @@ def _layered_iteration_single(
     effective_llrs: Array,
     c2v: Array,
     check_edge_weights: Array | None = None,
+    variable_edge_weights: Array | None = None,
     check_edge_offsets: Array | None = None,
 ) -> tuple[Array, Array, Array]:
     graph = prepared.graph
     plan = prepared.plan
-    posterior, _ = _compute_posterior(effective_llrs, c2v, graph)
+    posterior, _ = _compute_posterior(effective_llrs, c2v, graph, variable_edge_weights)
     c2e_idx = graph.check_to_edge.source_indices
     c2e_valid = graph.check_to_edge.valid
     c2v_var_idx = graph.check_to_variable.source_indices
@@ -899,7 +913,11 @@ def _layered_iteration_single(
         layer_vars = c2v_var_idx[checks]
         layer_slot_valid = c2e_valid[checks] & l_valid[:, None]
         old_c2v = cur_c2v[layer_edges]
-        slot_v2c = cur_post[layer_vars] - old_c2v
+        edge_weights = (
+            None if variable_edge_weights is None else variable_edge_weights[layer_edges]
+        )
+        old_weighted = old_c2v if edge_weights is None else old_c2v * edge_weights
+        slot_v2c = cur_post[layer_vars] - old_weighted
         slot_new = _apply_check_rule(slot_v2c, layer_slot_valid, plan)
         if check_edge_offsets is not None:
             off_vals = check_edge_offsets[layer_edges]
@@ -914,7 +932,14 @@ def _layered_iteration_single(
         flat_vars = layer_vars.reshape((-1,))
         flat_delta = delta.reshape((-1,))
         next_c2v = cur_c2v + segment_sum(flat_delta, flat_edges, graph.num_edges)
-        next_post = cur_post + segment_sum(flat_delta, flat_vars, graph.num_variables)
+        post_delta = (
+            delta
+            if edge_weights is None
+            else jnp.where(layer_slot_valid, delta * edge_weights, zero)
+        )
+        next_post = cur_post + segment_sum(
+            post_delta.reshape((-1,)), flat_vars, graph.num_variables
+        )
         return (next_c2v, next_post), None
 
     (updated_c2v, updated_post), _ = jax.lax.scan(
@@ -931,18 +956,29 @@ def _layered_iteration(
     effective_llrs: Array,
     c2v: Array,
     check_edge_weights: Array | None = None,
+    variable_edge_weights: Array | None = None,
     check_edge_offsets: Array | None = None,
 ) -> tuple[Array, Array, Array]:
     batch_shape = effective_llrs.shape[:-1]
     if not batch_shape:
         return _layered_iteration_single(
-            prepared, effective_llrs, c2v, check_edge_weights, check_edge_offsets
+            prepared,
+            effective_llrs,
+            c2v,
+            check_edge_weights,
+            variable_edge_weights,
+            check_edge_offsets,
         )
     flat_llrs = effective_llrs.reshape((-1, effective_llrs.shape[-1]))
     flat_c2v = c2v.reshape((-1, c2v.shape[-1]))
     upd_c2v, upd_post, res = jax.vmap(
         lambda llr_row, c2v_row: _layered_iteration_single(
-            prepared, llr_row, c2v_row, check_edge_weights, check_edge_offsets
+            prepared,
+            llr_row,
+            c2v_row,
+            check_edge_weights,
+            variable_edge_weights,
+            check_edge_offsets,
         )
     )(flat_llrs, flat_c2v)
     return (
@@ -960,6 +996,7 @@ def _finalize_llr_result(
     iterations_used: Array,
     final_residual: Array,
     input_finite: Array,
+    solver_success: Array | None = None,
 ) -> LLRBeliefPropagationResult:
     graph = prepared.graph
     extrinsic = posterior - effective_llrs
@@ -968,6 +1005,8 @@ def _finalize_llr_result(
         jnp.isfinite(posterior), axis=-1
     )
     valid = input_finite & msg_finite
+    if solver_success is not None:
+        valid = valid & solver_success
     status = jnp.where(
         ~input_finite,
         jnp.asarray(int(LLRBeliefPropagationStatus.NONFINITE_INPUT), dtype=jnp.int32),
@@ -977,7 +1016,7 @@ def _finalize_llr_result(
                 int(LLRBeliefPropagationStatus.NONFINITE_MESSAGE), dtype=jnp.int32
             ),
             jnp.where(
-                syndrome_ok,
+                syndrome_ok & valid,
                 jnp.asarray(
                     int(LLRBeliefPropagationStatus.SYNDROME_SATISFIED), dtype=jnp.int32
                 ),
@@ -1041,9 +1080,9 @@ def run_llr_belief_propagation(
     iters_init = jnp.zeros(batch_shape, dtype=jnp.int32)
     res_init = jnp.zeros(batch_shape, dtype=llrs.dtype)
 
-    def step_body(
-        carry: tuple[Array, Array, Array, Array, Array], _: None
-    ) -> tuple[tuple[Array, Array, Array, Array, Array], None]:
+    def update_active(
+        carry: tuple[Array, Array, Array, Array, Array],
+    ) -> tuple[Array, Array, Array, Array, Array]:
         cur_c2v, cur_post, active, iters, last_res = carry
         match prepared.plan.schedule:
             case "flooding":
@@ -1066,7 +1105,15 @@ def run_llr_belief_propagation(
             next_active = active & ~syn_ok
         else:
             next_active = active
-        return (next_c2v, next_post, next_active, next_iters, next_res), None
+        return next_c2v, next_post, next_active, next_iters, next_res
+
+    def step_body(
+        carry: tuple[Array, Array, Array, Array, Array], _: None
+    ) -> tuple[tuple[Array, Array, Array, Array, Array], None]:
+        return (
+            jax.lax.cond(jnp.any(carry[2]), update_active, lambda state: state, carry),
+            None,
+        )
 
     (final_c2v, final_post, _, final_iters, final_res), _ = jax.lax.scan(
         step_body,
@@ -1205,6 +1252,7 @@ class WeightedLLRBeliefPropagation(StrictModule, ParameterOwner):
                         effective_llrs,
                         cur_c2v,
                         check_edge_weights=c_w,
+                        variable_edge_weights=v_w,
                         check_edge_offsets=c_o,
                     )
                 case unreachable:
@@ -1276,15 +1324,24 @@ def run_implicit_llr_belief_propagation(
         raise ValueError(
             f"initial_c2v must have shape ({prepared.graph.num_edges},); got {c2v_init.shape}."
         )
-    input_finite = jnp.all(jnp.isfinite(llrs)) & jnp.all(jnp.isfinite(w_edges))
+    input_finite = (
+        jnp.all(jnp.isfinite(llrs))
+        & jnp.all(jnp.isfinite(w_edges))
+        & jnp.all(jnp.isfinite(c2v_init))
+    )
     safe_llrs = jnp.where(jnp.isfinite(llrs), llrs, jnp.asarray(0.0, dtype=llrs.dtype))
     effective_llrs = _apply_puncture_shorten(
         safe_llrs, prepared.graph, prepared.plan.llr_clip
     )
+    iteration = (
+        _flooding_iteration
+        if prepared.plan.schedule == "flooding"
+        else _layered_iteration
+    )
 
     def fixed_point_map(c2v_state: Array, params: tuple[Array, Array]) -> Array:
         eff_in, weights_in = params
-        updated, _, _ = _flooding_iteration(
+        updated, _, _ = iteration(
             prepared, eff_in, c2v_state, check_edge_weights=weights_in
         )
         return updated
@@ -1325,7 +1382,8 @@ def run_implicit_llr_belief_propagation(
         final_post,
         nonlinear.diagnostics.iterations,
         nonlinear.diagnostics.final_residual_norm,
-        input_finite & nonlinear.successful,
+        input_finite,
+        solver_success=nonlinear.successful,
     )
     return ImplicitLLRBeliefPropagationResult(
         inference=inference,

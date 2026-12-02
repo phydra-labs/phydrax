@@ -144,6 +144,10 @@ estimation, RKHS Matching Pursuit, pulse compression, and OFDM workflows.
 
 ::: phydrax.signal.STFTPlan
 
+Set `complex_input=True` for complex STFTs with an FFT size of one or two.
+At those sizes a full complex spectrum and a one-sided real spectrum have
+the same bin count, so the inverse cannot infer which transform produced it.
+
 ## Separable 1D–3D RKHS spectral estimation
 
 ::: phydrax.signal.RKHSSpectralPlan
@@ -163,6 +167,10 @@ estimation, RKHS Matching Pursuit, pulse compression, and OFDM workflows.
 ---
 
 ::: phydrax.signal.estimate_rkhs_spectrum
+
+If supplied for noise estimation, `quiet_mask` must select at least one
+frequency bin. Matching pursuit stops when the best remaining candidate has
+no signal power above the estimated noise contribution.
 
 ## Pulse compression and ambiguity functions
 
@@ -231,6 +239,12 @@ estimation, RKHS Matching Pursuit, pulse compression, and OFDM workflows.
 ---
 
 ::: phydrax.signal.OFDMChannelEstimatorPlan
+
+Channel estimation requires at least one active pilot with a finite, nonzero
+reference value. Guard and DC null bins are not pilot observations. Frequency
+interpolation uses the pilots present in each symbol, including staggered
+pilot layouts. With `"separable-lmmse"`, the frequency and time passes use the
+noise variance of each frame independently.
 
 ---
 

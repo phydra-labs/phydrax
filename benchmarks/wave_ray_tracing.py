@@ -3,7 +3,7 @@
 #
 """Phase-separated scaling benchmark for oriented-triangle wave ray tracing.
 
-Compares three execution routes across mesh triangle counts and ray batch sizes:
+Compares available execution routes across mesh triangle counts and ray batch sizes:
 
 1. ``jax-bvh-while-loop``: JIT-compiled JAX ``while_loop`` BVH traversal via
    :func:`phydrax.geometry.intersect_triangle_rays`.
@@ -11,6 +11,7 @@ Compares three execution routes across mesh triangle counts and ray batch sizes:
 3. ``native-meshcore-host``: Layer-0 native ``meshcore`` host BVH ray query
    dispatched automatically by :func:`phydrax.geometry.intersect_triangle_rays`
    on concrete binary64 inputs.
+4. ``native-cuda``: compiled device-side BVH traversal with JAX hit refinement.
 
 Separates host BVH preparation, JAX lowering, XLA compilation, warmed steady-state
 execution, compiler memory/cost analysis, logical retained bytes, and cross-route
@@ -43,6 +44,8 @@ from benchmarks._runtime import (
     measure_lower_and_compile,
     measure_repeated,
 )
+from phydrax._cuda_native import cuda_component_status
+from phydrax._execution_device import device_platform
 from phydrax._meshcore import meshcore_available
 from phydrax.geometry import (
     intersect_triangle_rays,
@@ -238,10 +241,11 @@ def _benchmark_mesh(
     config: BenchmarkConfig,
     *,
     native_available: bool,
+    cuda_refusal: str | None,
 ) -> list[dict[str, Any]]:
     vertices, triangles, entity_ids = _corrugated_surface_mesh(grid_size)
-    triangle_count = int(triangles.shape[0])
-    vertex_count = int(vertices.shape[0])
+    triangle_count = triangles.shape[0]
+    vertex_count = vertices.shape[0]
 
     bvh_plan = TriangleRayQueryPlan(
         vertices,
@@ -266,6 +270,21 @@ def _benchmark_mesh(
     prepared_exh, exh_prepare_seconds = measure_host(
         lambda: prepare_triangle_ray_query(exh_plan)
     )
+    cuda_plan = None
+    cuda_prepare_seconds = None
+    if cuda_refusal is None:
+        cuda_plan, cuda_prepare_seconds = measure_host(
+            lambda: prepare_triangle_ray_query(
+                TriangleRayQueryPlan(
+                    vertices,
+                    triangles,
+                    entity_ids=entity_ids,
+                    leaf_size=config.leaf_size,
+                    traversal_stack_capacity=config.traversal_stack_capacity,
+                    acceleration="native-cuda",
+                )
+            )
+        )
 
     def _run_query(
         args: tuple[PreparedTriangleRayQuery, Array, Array],
@@ -359,6 +378,27 @@ def _benchmark_mesh(
             }
 
         parity: dict[str, Any] = {}
+        cuda_route: dict[str, Any]
+        if cuda_plan is None:
+            cuda_route = {
+                "route": "native-cuda",
+                "available": False,
+                "unavailable_reason": cuda_refusal,
+            }
+        else:
+            result, cuda_route = _measure_compiled_route(
+                "native-cuda",
+                _run_query,
+                (cuda_plan, origins, directions),
+                warmup=config.warmup,
+                repeats=config.repeats,
+                ray_count=ray_count,
+            )
+            cuda_route["available"] = True
+            cuda_route["diagnostics"] = _ray_diagnostics(result)
+            parity["native_cuda_vs_jax_bvh"] = _parity_record(result, bvh_result)
+            if exh_result is not None:
+                parity["native_cuda_vs_exhaustive"] = _parity_record(result, exh_result)
         if exh_result is not None:
             parity["jax_bvh_vs_exhaustive"] = _parity_record(bvh_result, exh_result)
             if native_result is not None:
@@ -403,11 +443,13 @@ def _benchmark_mesh(
                 "host_prepare_bvh_seconds": bvh_prepare_seconds,
                 "host_prepare_bvh_peak_bytes": bvh_prepare_peak_bytes,
                 "host_prepare_exhaustive_seconds": exh_prepare_seconds,
+                "host_prepare_native_cuda_seconds": cuda_prepare_seconds,
                 "bvh_plan_id": bvh_plan.plan_id,
                 "routes": {
                     "jax_bvh_while_loop": bvh_route,
                     "jax_exhaustive": exh_route,
                     "native_meshcore_host": native_route,
+                    "native_cuda": cuda_route,
                 },
                 "speedups": speedups,
                 "parity": parity,
@@ -523,10 +565,19 @@ def _parse_args(argv: list[str] | None = None) -> BenchmarkConfig:
 
 def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
     native_available = bool(meshcore_available())
+    cuda_refusal: str | None = "CUDA is not the active JAX backend"
+    if device_platform(jax.local_devices()[0]) == "cuda":
+        available, reason, _, _ = cuda_component_status("ray_trace")
+        cuda_refusal = None if available else reason
     records: list[dict[str, Any]] = []
     for grid_size in config.grid_sizes:
         records.extend(
-            _benchmark_mesh(grid_size, config, native_available=native_available)
+            _benchmark_mesh(
+                grid_size,
+                config,
+                native_available=native_available,
+                cuda_refusal=cuda_refusal,
+            )
         )
     return {
         "benchmark": "wave_ray_tracing",

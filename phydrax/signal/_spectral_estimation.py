@@ -35,7 +35,7 @@ class WelchSpectrumResult(StrictModule):
 
 
 def _median_bias(count: int, dtype: DTypeLike, /) -> Array:
-    pairs = 2.0 * np.arange(1, (int(count) - 1) // 2 + 1, dtype=np.float64)
+    pairs = 2.0 * np.arange(1, (count - 1) // 2 + 1, dtype=np.float64)
     bias = 1.0 + np.sum(1.0 / (pairs + 1.0) - 1.0 / pairs)
     return jnp.asarray(bias, dtype=dtype)
 
@@ -138,6 +138,8 @@ class WelchSpectrumPlan(StrictModule, NonTrainableState):
         signal = jnp.asarray(values)
         if not jnp.issubdtype(signal.dtype, jnp.inexact):
             raise TypeError("Welch spectrum requires an inexact signal.")
+        if signal.dtype in (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)):
+            signal = signal.astype(jnp.float32)
         is_complex_signal = bool(jnp.iscomplexobj(signal))
         if self.complex_input is False and is_complex_signal:
             raise TypeError(

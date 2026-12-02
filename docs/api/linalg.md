@@ -5175,6 +5175,10 @@ Ledoit–Wolf (`"rblw"`), Oracle Approximating Shrinkage (`"oas"`), and
 `"diagonal-loading"` Hermitian covariance regularization with optional native Cholesky
 factors and whitening. See the [RF Sensing & SAR Guide](../guides_rf_sensing_sar.md).
 
+OAS and RBLW shrinkage intensities are invariant under a positive rescaling
+of the sample covariance. Diagonal loading is expressed in covariance units
+and should be rescaled with the input when changing units.
+
 ::: phydrax.linalg.ShrinkageEstimatorKind
 
 ---

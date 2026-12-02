@@ -48,6 +48,7 @@ from ...geometry._path_discovery import (
 from ...geometry._triangle_ray import (
     intersect_triangle_rays,
     TriangleRayGeometryState,
+    TriangleRayIntersectionStatus,
 )
 from ...typing import (
     Bool,
@@ -84,6 +85,7 @@ class PropagationStatus(IntEnum):
     NO_VALID_PATHS = 1
     TRUNCATED = 2
     NONFINITE = 3
+    RAY_QUERY_FAILED = 4
 
 
 class RxElemDim(Dim, minimum=1):
@@ -839,6 +841,29 @@ def _project_dyadics_to_arrays(
     return amps, delays
 
 
+def _segment_visibility(
+    scene: PropagationScene, starts: Array, ends: Array, /
+) -> tuple[Array, Array]:
+    """Return clear and resolved masks; failed traversal does not prove visibility."""
+    tol = jnp.asarray(1.0e-4, dtype=jnp.float64)
+    delta = jax.lax.stop_gradient(ends - starts)
+    lengths = jnp.linalg.norm(delta, axis=-1)
+    active = lengths > 2.0 * tol
+    directions = delta / jnp.where(active, lengths, 1.0)[..., None]
+    result = intersect_triangle_rays(
+        scene.mesh,
+        jax.lax.stop_gradient(starts) + tol * directions,
+        directions,
+        max_distances=jnp.maximum(lengths - 2.0 * tol, 0.0),
+    )
+    miss = result.status == jnp.int32(TriangleRayIntersectionStatus.MISS)
+    # Ambiguous triangle ownership still proves an obstruction.
+    blocked = result.successful | (
+        result.status == jnp.int32(TriangleRayIntersectionStatus.AMBIGUOUS_HIT)
+    )
+    return active & miss, jnp.isfinite(lengths) & (~active | miss | blocked)
+
+
 def _ris_visibility_ok(
     scene: PropagationScene,
     tx_pos: Array,
@@ -846,32 +871,14 @@ def _ris_visibility_ok(
     ris_center: Array,
     ris_normal: Array,
     /,
-) -> Array:
+) -> tuple[Array, Array]:
     """Check whether both TX->RIS and RIS->RX paths are unoccluded in ``scene.mesh``."""
     tol = jnp.asarray(1.0e-4, dtype=jnp.float64)
     probe = ris_center + tol * ris_normal
-    d1 = probe - tx_pos
-    d2 = rx_pos - probe
-    l1 = jnp.sqrt(jnp.maximum(jnp.dot(d1, d1), jnp.asarray(1.0e-24)))
-    l2 = jnp.sqrt(jnp.maximum(jnp.dot(d2, d2), jnp.asarray(1.0e-24)))
-    u1 = d1 / l1
-    u2 = d2 / l2
-    origins = jnp.stack((tx_pos + tol * u1, probe + tol * u2), axis=0)
-    dirs = jnp.stack((u1, u2), axis=0)
-    max_d = jnp.stack(
-        (
-            jnp.maximum(l1 - 2.0 * tol, jnp.asarray(0.0)),
-            jnp.maximum(l2 - 2.0 * tol, jnp.asarray(0.0)),
-        ),
-        axis=0,
+    clear, resolved = _segment_visibility(
+        scene, jnp.stack((tx_pos, probe)), jnp.stack((probe, rx_pos))
     )
-    res = intersect_triangle_rays(
-        scene.mesh,
-        jax.lax.stop_gradient(origins),
-        jax.lax.stop_gradient(dirs),
-        max_distances=jax.lax.stop_gradient(max_d),
-    )
-    return ~jnp.any(res.successful)
+    return jnp.all(clear), jnp.all(resolved)
 
 
 def _append_ris_paths(
@@ -893,15 +900,17 @@ def _append_ris_paths(
     arr_list: list[Array] = []
     dop_list: list[Array] = []
     valid_list: list[Array] = []
+    resolved = jnp.asarray(True)
 
     for ris in scene.metasurfaces:
-        vis = _ris_visibility_ok(
+        vis, query_ok = _ris_visibility_ok(
             scene,
             tx.position,
             rx.position,
             ris.center,
             _normalize3(ris.orientation[:, 2]),
         )
+        resolved &= query_ok
         d_in_vec = ris.center - tx.position
         d_out_vec = rx.position - ris.center
         r_in = jnp.sqrt(jnp.maximum(jnp.dot(d_in_vec, d_in_vec), jnp.asarray(1.0e-24)))
@@ -960,9 +969,13 @@ def _append_ris_paths(
         interaction_kinds=kinds_ris,
         carrier_frequency_hz=base.carrier_frequency_hz,
         status=jnp.where(
-            jnp.any(valid_ris),
-            jnp.int32(int(PropagationStatus.SUCCESS)),
-            jnp.int32(int(PropagationStatus.NO_VALID_PATHS)),
+            ~resolved,
+            jnp.int32(PropagationStatus.RAY_QUERY_FAILED),
+            jnp.where(
+                jnp.any(valid_ris),
+                jnp.int32(PropagationStatus.SUCCESS),
+                jnp.int32(PropagationStatus.NO_VALID_PATHS),
+            ),
         ),
         num_rx=base.num_rx,
         num_tx=base.num_tx,
@@ -1124,15 +1137,15 @@ def _append_direct_transmission_path(
     if isinstance(tx.position, jax_core.Tracer) or isinstance(
         rx.position, jax_core.Tracer
     ):
-        return base
-    del geometry
-    walk_geom = scene.mesh.reference_geometry
+        raise ValueError(
+            "Slab crossing discovery requires concrete endpoint positions; perform discovery before tracing."
+        )
+    walk_geom = scene.mesh.reference_geometry if geometry is None else geometry
     delta = rx.position - tx.position
     total_len = jnp.sqrt(jnp.maximum(jnp.dot(delta, delta), jnp.asarray(1.0e-24)))
     if float(np.asarray(jax.lax.stop_gradient(total_len))) <= 1.0e-9:
         return base
     u_dir = delta / total_len
-    tol = jnp.asarray(1.0e-4, dtype=jnp.float64)
     freq = jnp.asarray(plan.frequency_hz, dtype=jnp.float64)
     lam = jnp.asarray(SPEED_OF_LIGHT_M_S / plan.frequency_hz, dtype=jnp.float64)
     bank = _stack_materials(scene.materials)
@@ -1144,8 +1157,7 @@ def _append_direct_transmission_path(
     u_h = np.asarray(jax.lax.stop_gradient(u_dir), dtype=np.float64)
     hit_faces: list[int] = []
     hit_normals: list[Array] = []
-    blocked_pec = False
-    for _ in range(max(base.max_bounces, 4)):
+    for _ in range(scene.face_count + 1):
         rem = total_f - cur_t - 2.0e-4
         if rem <= 1.0e-6:
             break
@@ -1157,13 +1169,19 @@ def _append_direct_transmission_path(
             geometry=walk_geom,
             max_distances=jnp.asarray([rem], dtype=jnp.float64),
         )
-        if not bool(np.asarray(jax.lax.stop_gradient(res.successful[0]))):
+        query_status = TriangleRayIntersectionStatus(int(np.asarray(res.status[0])))
+        if query_status == TriangleRayIntersectionStatus.MISS:
             break
+        if query_status != TriangleRayIntersectionStatus.SUCCESS:
+            return eqx.tree_at(
+                lambda result: result.status,
+                base,
+                jnp.int32(PropagationStatus.RAY_QUERY_FAILED),
+            )
         f_idx = int(np.asarray(jax.lax.stop_gradient(res.triangle_indices[0])))
         mat_idx = int(np.asarray(scene.face_material_ids[f_idx]))
         if scene.materials[mat_idx].is_pec:
-            blocked_pec = True
-            break
+            return base
         hit_faces.append(f_idx)
         hit_normals.append(res.oriented_normals[0])
         cur_t = (
@@ -1171,8 +1189,12 @@ def _append_direct_transmission_path(
             + 1.0e-4
             + float(np.asarray(jax.lax.stop_gradient(res.intersection.distances[0])))
         )
+    else:
+        return eqx.tree_at(
+            lambda result: result.status, base, jnp.int32(PropagationStatus.TRUNCATED)
+        )
 
-    if blocked_pec or not hit_faces:
+    if not hit_faces:
         return base
 
     eye3 = jnp.eye(3, dtype=jnp.complex128)
@@ -1212,13 +1234,12 @@ def _append_direct_transmission_path(
         total_dyadic[None, :, :], dep, arr, lens, valid, tx, rx, plan.frequency_hz
     )
     dop = ((jnp.dot(tx.velocity, u_dir) + jnp.dot(rx.velocity, -u_dir)) / lam)[None]
-    mb = max(base.max_bounces, 1)
-    kinds = (
-        jnp.full((1, mb), -1, dtype=jnp.int32)
-        .at[0, 0]
-        .set(jnp.int32(int(PathInteractionKind.TRANSMISSION)))
+    mb = max(base.max_bounces, len(hit_faces))
+    kinds = jnp.where(
+        jnp.arange(mb, dtype=jnp.int32)[None, :] < len(hit_faces),
+        jnp.int32(PathInteractionKind.TRANSMISSION),
+        jnp.int32(-1),
     )
-    del tol
     trans_paths = CoherentChannelPaths(
         amplitudes=amps,
         delays_s=delays,
@@ -1476,6 +1497,12 @@ def concat_channel_paths(
             jnp.int32(int(PropagationStatus.SUCCESS)),
             jnp.int32(int(PropagationStatus.NO_VALID_PATHS)),
         ),
+    )
+    upstream = jnp.maximum(first.status, second.status)
+    status = jnp.where(
+        upstream >= jnp.int32(PropagationStatus.TRUNCATED),
+        jnp.maximum(upstream, status),
+        status,
     )
     return CoherentChannelPaths(
         amplitudes=amps,

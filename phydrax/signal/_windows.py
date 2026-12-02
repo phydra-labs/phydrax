@@ -8,6 +8,7 @@ import math
 from typing import assert_never, Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
@@ -395,7 +396,11 @@ def kaiser_window(
         two = jnp.asarray(2.0, dtype=resolved_dtype)
         radial = two * coordinate - one
         argument = beta_value * jnp.sqrt(jnp.maximum(zero, one - radial * radial))
-        raw = jnp.i0(argument) / jnp.i0(beta_value)
+        raw = (
+            jax.lax.bessel_i0e(argument)
+            / jax.lax.bessel_i0e(beta_value)
+            * jnp.exp(argument - beta_value)
+        )
     return normalize_window(raw, normalization)
 
 

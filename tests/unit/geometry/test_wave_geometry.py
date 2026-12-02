@@ -405,6 +405,41 @@ def test_spatial_surface_hash_roundtrip_poles_antimeridian_and_coarsening(
 
 
 @pytest.mark.strict_jax
+def test_path_visibility_refuses_incomplete_ray_traversal() -> None:
+    surface = np.asarray(
+        [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]],
+        dtype=np.float64,
+    )
+    faces = np.asarray([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+    prepared = prepare_triangle_ray_query(
+        TriangleRayQueryPlan(surface, faces, leaf_size=1)
+    )
+    capped = prepare_triangle_ray_query(
+        TriangleRayQueryPlan(surface, faces, leaf_size=1, max_traversal_steps=1)
+    )
+    discovery = PathDiscoveryPlan(
+        PathDiscoveryPolicy(
+            max_bounces=0, max_paths=1, include_specular=False, include_diffraction=False
+        )
+    )
+    start = jnp.asarray([-0.25, -0.25, 1.0], dtype=jnp.float64)
+    clear_end = jnp.asarray([0.25, 0.25, 1.0], dtype=jnp.float64)
+    blocked_end = jnp.asarray([-0.25, -0.25, -1.0], dtype=jnp.float64)
+    candidate = discover_wave_paths(prepared, start, clear_end, discovery)
+    assert int(candidate.valid_path_count) == 1
+    with pytest.raises(RuntimeError, match="TRAVERSAL_CAPACITY_EXHAUSTED"):
+        discover_wave_paths(capped, start, blocked_end, discovery)
+
+    refinement = jax.jit(refine_fermat_paths)
+    refused = refinement(candidate, capped, start, blocked_end, FermatStationPlan())
+    assert not bool(refused.valid_mask[0])
+    assert int(refused.rejection_reasons[0]) == PathRejectionReason.VISIBILITY_UNRESOLVED
+    occluded = refinement(candidate, prepared, start, blocked_end, FermatStationPlan())
+    assert not bool(occluded.valid_mask[0])
+    assert int(occluded.rejection_reasons[0]) == PathRejectionReason.OCCLUDED
+
+
+@pytest.mark.strict_jax
 def test_path_discovery_mirror_cube_keller_cone_occlusion_anchors_and_overflow() -> None:
     # 1. Fibonacci directions unit norm & centroid near origin.
     dirs = fibonacci_sphere_directions(256, dtype=jnp.float64)

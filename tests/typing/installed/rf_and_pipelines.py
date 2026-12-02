@@ -810,8 +810,11 @@ def coding_allocation_pipelines_interchange_installed(
     bcjr = TrellisBCJRPlan(trellis)
     assert_type(bcjr.decode(arr2d), TrellisBCJRResult)
     assert_type(TrellisViterbiPlan(trellis).decode(arr2d), TrellisViterbiResult)
+    component = TrellisBCJRPlan(
+        convolutional_trellis((0o7, 0o5), feedback=0o7, terminated=False)
+    )
     assert_type(
-        IterativeTurboPlan(bcjr, bcjr, jnp.arange(4, dtype=jnp.int32)).decode(
+        IterativeTurboPlan(component, component, jnp.arange(4, dtype=jnp.int32)).decode(
             arr1d, arr1d, arr1d
         ),
         IterativeTurboResult,
@@ -937,7 +940,8 @@ def coding_allocation_pipelines_interchange_installed(
 
     assert_type(
         negotiate_external_transport(
-            policy=ExternalTransportNegotiationPolicy(prefer_zero_copy=True)
+            same_process=True,
+            policy=ExternalTransportNegotiationPolicy(prefer_zero_copy=True),
         ),
         ExternalTransportSelection,
     )

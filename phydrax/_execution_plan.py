@@ -1197,14 +1197,35 @@ class PipelineBufferPlan(StrictModule, NonTrainableState):
         alignment = _power_of_two_alignment(
             default_alignment_bytes, "default_alignment_bytes"
         )
-        canonical_tiers = tuple(
-            (tier, _nonnegative_bytes(tier_bytes.get(tier, 0), f"tier {tier!r} bytes"))
-            for tier in PIPELINE_ARENA_TIERS
-        )
-        tier_map = dict(canonical_tiers)
+        tier_map = dict.fromkeys(PIPELINE_ARENA_TIERS, 0)
+        for key, size in tier_bytes.items():
+            tier = parse(key, PipelineArenaTier, "tier")
+            tier_map[tier] = _nonnegative_bytes(size, f"tier {tier!r} bytes")
+        canonical_tiers = tuple(tier_map.items())
         slice_tuple = tuple(slices)
         if any(not isinstance(item, StageBufferSlice) for item in slice_tuple):
             raise TypeError("slices must contain StageBufferSlice values.")
+        by_tier: dict[PipelineArenaTier, list[StageBufferSlice]] = {
+            tier: [] for tier in PIPELINE_ARENA_TIERS
+        }
+        seen: set[tuple[str, str, PipelineArenaTier]] = set()
+        for item in slice_tuple:
+            key = (item.stage_id, item.buffer_name, item.tier)
+            if key in seen:
+                raise ValueError(f"Duplicate buffer requirement for {key!r}.")
+            seen.add(key)
+            if item.alignment_bytes < alignment or item.end_bytes > tier_map[item.tier]:
+                raise ValueError(
+                    f"Buffer slice {key!r} is outside the aligned tier layout."
+                )
+            if item.size_bytes:
+                by_tier[item.tier].append(item)
+        for tier, items in by_tier.items():
+            end = 0
+            for item in sorted(items, key=lambda item: item.offset_bytes):
+                if item.offset_bytes < end:
+                    raise ValueError(f"Overlapping buffer slices in tier {tier!r}.")
+                end = item.end_bytes
         host_bytes = tier_map["static-desc-host"] + tier_map["dynamic-desc-host"]
         device_bytes = (
             tier_map["static-desc-device"]
@@ -1278,9 +1299,9 @@ def resolve_pipeline_buffer_plan(
 
     Assigns monotonic offsets independently within each of the five arena tiers
     (``static-desc-host``, ``static-desc-device``, ``dynamic-desc-host``,
-    ``dynamic-desc-device``, ``device-tensors``). Zero-sized requirements obtain
-    an aligned zero-length slice without advancing the tier cursor, so tiers
-    with only zero-sized requirements remain 0 bytes.
+    (``"static-desc-host"``, ``"static-desc-device"``, ``"dynamic-desc-host"``,
+    ``"dynamic-desc-device"``, ``"device-tensors"``). Empty slices have offset zero
+    and consume no capacity or alignment padding.
     """
     default_alignment = _power_of_two_alignment(
         default_alignment_bytes, "default_alignment_bytes"
@@ -1288,21 +1309,12 @@ def resolve_pipeline_buffer_plan(
     reqs = tuple(requirements)
     if any(not isinstance(req, StageBufferRequirement) for req in reqs):
         raise TypeError("requirements must contain StageBufferRequirement values.")
-    seen_keys: set[tuple[str, str, PipelineArenaTier]] = set()
-    for req in reqs:
-        key = (req.stage_id, req.buffer_name, req.tier)
-        if key in seen_keys:
-            raise ValueError(
-                f"Duplicate buffer requirement for stage {req.stage_id!r}, "
-                f"buffer {req.buffer_name!r} in tier {req.tier!r}."
-            )
-        seen_keys.add(key)
 
     cursors: dict[PipelineArenaTier, int] = {tier: 0 for tier in PIPELINE_ARENA_TIERS}
     slices: list[StageBufferSlice] = []
     for req in reqs:
         alignment = max(default_alignment, req.alignment_bytes)
-        offset = _align_up(cursors[req.tier], alignment)
+        offset = _align_up(cursors[req.tier], alignment) if req.size_bytes else 0
         if req.size_bytes > 0:
             cursors[req.tier] = offset + req.size_bytes
         slices.append(

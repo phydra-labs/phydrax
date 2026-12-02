@@ -385,7 +385,6 @@ def test_mitsuba_xml_ply_and_obj_round_trip_and_propagation_lowering(
     receipt, w_rep = write_mitsuba_scene(doc, xml_path, mesh_format="ply")
     assert receipt.size_bytes > 0
     assert w_rep.status == AdapterStatus.LOSSLESS
-    assert (tmp_path / "meshes" / "building_0.ply").is_file()
 
     loaded, r_rep = read_mitsuba_scene(
         xml_path, trusted_root=tmp_path, require_lossless=True
@@ -397,6 +396,8 @@ def test_mitsuba_xml_ply_and_obj_round_trip_and_propagation_lowering(
     assert loaded.sensors[0].position == pytest.approx((10.0, 0.0, 1.5))
 
     shapes_by_id = {s.shape_id: s for s in loaded.shapes}
+    assert shapes_by_id["building_0"].filename is not None
+    assert (tmp_path / shapes_by_id["building_0"].filename).is_file()
     assert np.allclose(
         shapes_by_id["building_0"].world_vertices(),
         box_shape.world_vertices(),
@@ -538,12 +539,110 @@ def test_mitsuba_xml_security_xxe_path_traversal_and_byte_budget(tmp_path: Path)
 
 def test_usd_rf_encode_helper_is_deterministic() -> None:
     verts, tris = _quad_ground_mesh(5.0, 0.0)
-    mesh = UsdRFMeshPrim("/World/Patch", verts, tris, material_tag="glass")
+    mesh = UsdRFMeshPrim("/World/Patch", verts, tris, material_tag='glass "A"\\panel')
     doc = UsdRFSceneDocument((mesh,))
     text1 = encode_usd_rf_usda(doc)
     text2 = encode_usd_rf_usda(doc)
     assert text1 == text2
-    assert 'primvars:MaterialTag = "glass"' in text1
     reloaded, rep = read_usd_rf_scene(text1.encode("utf-8"))
     assert rep.status == AdapterStatus.LOSSLESS
     assert jnp.asarray(reloaded.meshes[0].vertices).shape == (4, 3)
+    assert reloaded.meshes[0].material_tag == mesh.material_tag
+
+
+def test_usd_rf_world_transforms_roundtrip_parent_child_and_pivot() -> None:
+    source = b"""#usda 1.0
+def Mesh "Parent" {
+    double3 xformOp:translate = (10, 0, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    def Mesh "Child" {
+        double3 xformOp:translate:pivot = (1, 0, 0)
+        double xformOp:rotateZ = 90
+        uniform token[] xformOpOrder = ["xformOp:translate:pivot",
+            "xformOp:rotateZ", "!invert!xformOp:translate:pivot"]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+    }
+}
+"""
+    document, _ = read_usd_rf_scene(source, require_lossless=True)
+    restored, _ = read_usd_rf_scene(
+        encode_usd_rf_usda(document).encode(), require_lossless=True
+    )
+    for result in (document, restored):
+        child = next(mesh for mesh in result.meshes if mesh.path == "/Parent/Child")
+        np.testing.assert_allclose(
+            child.world_vertices(),
+            [(11, -1, 0), (11, 0, 0), (10, -1, 0)],
+            atol=1e-10,
+        )
+
+
+def test_usd_rf_rejects_unrepresentable_shear_and_fractional_indices() -> None:
+    source = b"""#usda 1.0
+def Mesh "Wall" {
+    matrix4d xformOp:transform = ((1, 0, 0, 0), (1, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
+    uniform token[] xformOpOrder = ["xformOp:transform"]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+}
+"""
+    with pytest.raises(UsdRFAdapterError, match="shear"):
+        read_usd_rf_scene(source)
+    with pytest.raises(UsdRFAdapterError, match="Invalid face vertex index"):
+        read_usd_rf_scene(source.replace(b"[0, 1, 2]", b"[0, 1.5, 2]"))
+
+
+def test_mitsuba_scene_replacement_leaves_old_xml_assets_intact(tmp_path: Path) -> None:
+    vertices, triangles = _quad_ground_mesh()
+    material = MitsubaRadioMaterial("concrete", itu_type="concrete")
+    original = MitsubaSceneDocument(
+        (
+            MitsubaShapeEntry(
+                "patch", "obj", vertices, triangles, material_ref="concrete"
+            ),
+        ),
+        materials=(material,),
+    )
+    changed = MitsubaSceneDocument(
+        (
+            MitsubaShapeEntry(
+                "patch", "obj", vertices + 1, triangles, material_ref="concrete"
+            ),
+        ),
+        materials=(material,),
+    )
+    old_path, live_path = tmp_path / "old.xml", tmp_path / "live.xml"
+    write_mitsuba_scene(original, live_path, mesh_format="obj")
+    old_path.write_bytes(live_path.read_bytes())
+    write_mitsuba_scene(changed, live_path, mesh_format="obj", mode="atomic_replace")
+    old, _ = read_mitsuba_scene(old_path)
+    new, _ = read_mitsuba_scene(live_path)
+    np.testing.assert_array_equal(old.shapes[0].world_vertices(), vertices)
+    np.testing.assert_array_equal(new.shapes[0].world_vertices(), vertices + 1)
+
+
+def test_usd_rf_binary_cross_reader_preserves_text_and_georef(tmp_path: Path) -> None:
+    usd = pytest.importorskip("pxr.Usd")
+    vertices, triangles = _quad_ground_mesh()
+    tag = 'sector "A"\\panel'
+    georef = UsdRFGeoreference(crs="EPSG:32632", vertical_datum="WGS84")
+    document = UsdRFSceneDocument(
+        (UsdRFMeshPrim("/World/Patch", vertices, triangles, material_tag=tag),),
+        georeference=georef,
+    )
+    destination = tmp_path / "scene.usdc"
+    write_usd_rf_scene(document, destination, format_kind="usdc")
+    stage = usd.Stage.Open(str(destination))
+    assert (
+        stage.GetPrimAtPath("/World/Patch").GetAttribute("primvars:MaterialTag").Get()
+        == tag
+    )
+    restored, _ = read_usd_rf_scene(destination)
+    assert restored.georeference == georef
+    np.testing.assert_array_equal(restored.meshes[0].world_vertices(), vertices)

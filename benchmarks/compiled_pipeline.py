@@ -6,9 +6,9 @@
 Measures scaling over stage count and per-stage buffer size for
 :class:`phydrax.execution.CompiledPipelinePlan`, separating:
 
-1. Pre-allocation block-size and budget planning via
+1. Standalone affine-cost block planning before layout padding via
    :func:`phydrax.execution.plan_execution_block_size`.
-2. Five-tier aligned static arena layout via
+2. Five-tier static arena layout of the admitted capacity via
    :func:`phydrax.execution.resolve_pipeline_buffer_plan`.
 3. Pipeline admission, port copy-mode negotiation (``zero-copy`` vs
    ``staged-copy``), and warmup via
@@ -28,7 +28,7 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -44,6 +44,7 @@ from benchmarks._runtime import (
     logical_array_bytes,
     measure_host,
     measure_lower_and_compile,
+    measure_paired_alternating,
     measure_repeated,
 )
 from phydrax.execution import (
@@ -53,15 +54,14 @@ from phydrax.execution import (
     execute_compiled_pipeline,
     PIPELINE_ARENA_TIERS,
     PipelineStageSpec,
+    PipelineStepEvidence,
     plan_execution_block_size,
     prepare_compiled_pipeline,
     resolve_pipeline_buffer_plan,
     ResourceRequest,
-    StageBufferRequirement,
 )
 
 
-_T = TypeVar("_T")
 _DEFAULT_CANDIDATE_BLOCK_SIZES: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
 
 
@@ -203,7 +203,7 @@ def _benchmark_cell(
     buffer_elements: int,
     config: BenchmarkConfig,
 ) -> dict[str, Any]:
-    buffer_bytes = buffer_elements * int(np.dtype(np.float64).itemsize)
+    buffer_bytes = buffer_elements * np.dtype(np.float64).itemsize
     rng = np.random.default_rng(config.seed + 97 * stage_count + buffer_elements)
     x = jnp.asarray(rng.normal(0.0, 0.5, size=(buffer_elements,)), dtype=jnp.float64)
     scales_host = rng.uniform(0.85, 1.15, size=(stage_count,))
@@ -235,9 +235,10 @@ def _benchmark_cell(
     est_dev_at_target = stage_count * (
         128 + 64 + buffer_bytes + per_item_dev * target_block
     )
-    # Give generous alignment headroom while keeping larger candidates budget-bound.
-    max_device_bytes = int(est_dev_at_target * 1.25) + 4096 * stage_count
-    max_host_bytes = stage_count * (128 + 64 + 32 * target_block) * 2 + 4096 * stage_count
+    # Keep the target capacity feasible even with high requested alignment.
+    padding = config.alignment_bytes * stage_count
+    max_device_bytes = est_dev_at_target * 5 // 4 + 3 * padding
+    max_host_bytes = stage_count * (128 + 64 + 32 * target_block) * 2 + 2 * padding
     resources = ResourceRequest(
         cpu_cores=4,
         memory_bytes=max_device_bytes + max_host_bytes,
@@ -276,19 +277,7 @@ def _benchmark_cell(
         )
     )
 
-    # 2. Five-tier static arena resolution phase.
-    requirements: list[StageBufferRequirement] = []
-    for stage in zero_plan.stages:
-        requirements.extend(stage.buffer_requirements(block_plan.block_size))
-    (arena_plan, arena_peak_bytes), arena_plan_seconds = measure_host(
-        lambda: host_allocation_peak(
-            lambda: resolve_pipeline_buffer_plan(
-                requirements, default_alignment_bytes=config.alignment_bytes
-            )
-        )
-    )
-
-    # 3. Full prepare_compiled_pipeline (admission, port negotiation, layout, warmup).
+    # Pipeline admission, port negotiation, layout, and warmup.
     zero_prepared, zero_prepare_seconds = measure_host(
         lambda: prepare_compiled_pipeline(
             zero_plan, warmup_inputs={"stage_0": x}, warmup_params=dynamic_params
@@ -300,10 +289,27 @@ def _benchmark_cell(
         )
     )
 
+    admitted = zero_prepared.block_sizing_plan
+    if admitted is None or admitted.block_size != staged_prepared.admitted_block_size:
+        raise RuntimeError("Compared pipelines must admit the same block size.")
+
+    requirements = tuple(
+        req
+        for stage in zero_plan.stages
+        for req in stage.buffer_requirements(admitted.block_size)
+    )
+    (arena_plan, arena_peak_bytes), arena_plan_seconds = measure_host(
+        lambda: host_allocation_peak(
+            lambda: resolve_pipeline_buffer_plan(
+                requirements, default_alignment_bytes=config.alignment_bytes
+            )
+        )
+    )
+
     # 4. Warmed steady-state execute_compiled_pipeline: zero-copy vs staged-copy.
     zero_step_counter = [0]
 
-    def _exec_zero() -> tuple[dict[str, Any], Any]:
+    def _exec_zero() -> tuple[dict[str, Any], PipelineStepEvidence]:
         zero_step_counter[0] += 1
         return execute_compiled_pipeline(
             zero_prepared,
@@ -314,7 +320,7 @@ def _benchmark_cell(
 
     staged_step_counter = [0]
 
-    def _exec_staged() -> tuple[dict[str, Any], Any]:
+    def _exec_staged() -> tuple[dict[str, Any], PipelineStepEvidence]:
         staged_step_counter[0] += 1
         return execute_compiled_pipeline(
             staged_prepared,
@@ -323,12 +329,33 @@ def _benchmark_cell(
             step_index=staged_step_counter[0],
         )
 
-    (zero_outputs, zero_evidence), zero_exec = measure_repeated(
-        _exec_zero, warmup=config.warmup, repeats=config.repeats
+    sink_stage = f"stage_{stage_count - 1}"
+    expected = np.asarray(x)
+    for scale, bias in zip(scales_host, biases_host, strict=True):
+        expected = np.tanh(expected * scale + bias) + 0.25 * expected
+
+    def validate(name: str, result: tuple[dict[str, Any], PipelineStepEvidence]) -> None:
+        outputs, evidence = result
+        zero_edges = stage_count - 1 if name == "zero_copy" else 0
+        if (evidence.zero_copy_edge_count, evidence.staged_copy_edge_count) != (
+            zero_edges,
+            stage_count - 1 - zero_edges,
+        ):
+            raise RuntimeError(f"Incorrect runtime copy evidence for {name}.")
+        np.testing.assert_allclose(
+            np.asarray(outputs[sink_stage]), expected, rtol=1e-12, atol=1e-12
+        )
+
+    outputs, paired = measure_paired_alternating(
+        (("zero_copy", _exec_zero), ("staged_copy", _exec_staged)),
+        warmup=config.warmup,
+        repeats=config.repeats,
+        validator=validate,
     )
-    (staged_outputs, staged_evidence), staged_exec = measure_repeated(
-        _exec_staged, warmup=config.warmup, repeats=config.repeats
-    )
+    zero_outputs, zero_evidence = outputs["zero_copy"]
+    staged_outputs, staged_evidence = outputs["staged_copy"]
+    zero_exec = paired.distributions["zero_copy"]
+    staged_exec = paired.distributions["staged_copy"]
 
     # 5. Whole-chain XLA lowering/compilation/compiler memory evidence for both modes.
     chain_zero_out, chain_zero_record = _measure_composed_chain_compile(
@@ -350,11 +377,12 @@ def _benchmark_cell(
         repeats=config.repeats,
     )
 
-    sink_stage = f"stage_{stage_count - 1}"
     zero_sink = np.asarray(zero_outputs[sink_stage], dtype=np.float64)
     staged_sink = np.asarray(staged_outputs[sink_stage], dtype=np.float64)
     chain_zero_np = np.asarray(chain_zero_out, dtype=np.float64)
     chain_staged_np = np.asarray(chain_staged_out, dtype=np.float64)
+    np.testing.assert_allclose(chain_zero_np, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(chain_staged_np, expected, rtol=1e-12, atol=1e-12)
 
     zero_med_ms = zero_exec.to_milliseconds_dict()["median_ms"]
     staged_med_ms = staged_exec.to_milliseconds_dict()["median_ms"]
@@ -370,7 +398,10 @@ def _benchmark_cell(
         "preallocation_block_sizing": {
             "host_seconds": block_plan_seconds,
             "host_allocation_peak_bytes": block_plan_peak_bytes,
-            "admitted_block_size": block_plan.block_size,
+            "affine_model_block_size": block_plan.block_size,
+            "admitted_block_size": admitted.block_size,
+            "admitted_total_device_bytes": admitted.total_device_bytes,
+            "admitted_total_host_bytes": admitted.total_host_bytes,
             "total_device_bytes": block_plan.total_device_bytes,
             "total_host_bytes": block_plan.total_host_bytes,
             "estimated_step_latency_ns": block_plan.estimated_step_latency_ns,
@@ -384,7 +415,7 @@ def _benchmark_cell(
             "tier_bytes": {
                 tier: arena_plan.tier_size(tier) for tier in PIPELINE_ARENA_TIERS
             },
-            "dynamic_upload_bytes": arena_plan.dynamic_upload_bytes,
+            "dynamic_descriptor_capacity_bytes": arena_plan.dynamic_upload_bytes,
             "total_host_bytes": arena_plan.total_host_bytes,
             "total_device_bytes": arena_plan.total_device_bytes,
             "plan_id": arena_plan.plan_id,
@@ -394,6 +425,7 @@ def _benchmark_cell(
             "compilation_seconds": stage_compilation.compilation_seconds,
             "compiler": _compiler_record(compiled_stage),
         },
+        "paired_execution": paired.to_dict(unit="milliseconds"),
         "pipeline_routes": {
             "zero_copy": {
                 "prepared_id": zero_prepared.prepared_id,
@@ -404,7 +436,7 @@ def _benchmark_cell(
                 "last_step_status": zero_evidence.status,
                 "last_step_overrun": zero_evidence.overrun,
                 "dynamic_upload_bytes": zero_evidence.dynamic_upload_bytes,
-                "input_logical_bytes": logical_array_bytes(x),
+                "input_logical_bytes": logical_array_bytes((x, dynamic_params)),
                 "output_logical_bytes": logical_array_bytes(zero_outputs),
                 "composed_xla_chain": chain_zero_record,
             },
@@ -417,7 +449,7 @@ def _benchmark_cell(
                 "last_step_status": staged_evidence.status,
                 "last_step_overrun": staged_evidence.overrun,
                 "dynamic_upload_bytes": staged_evidence.dynamic_upload_bytes,
-                "input_logical_bytes": logical_array_bytes(x),
+                "input_logical_bytes": logical_array_bytes((x, dynamic_params)),
                 "output_logical_bytes": logical_array_bytes(staged_outputs),
                 "composed_xla_chain": chain_staged_record,
             },

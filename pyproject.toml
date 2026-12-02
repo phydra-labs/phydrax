@@ -286,9 +286,9 @@ sklearn-interop = [
   "scikit-learn>=1.9.1,<1.11",
 ]
 tensorrt = [
-  # MLIR-TensorRT compiler/runtime wheels are installed from NVIDIA's release
-  # channel alongside TensorRT on Linux/Windows CUDA hosts.
-  "tensorrt>=10.0.0,<11; sys_platform == 'linux' or sys_platform == 'win32'",
+  "mlir-tensorrt-compiler==0.4.9.dev20260218+cuda13.trt1013; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+  "mlir-tensorrt-runtime==0.4.9.dev20260218+cuda13.trt1013; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+  "tensorrt-cu13-libs==10.13.3.9.post1; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
 ]
 wandb = [
   "wandb>=0.30.0,<0.31",
@@ -342,12 +342,26 @@ conflicts = [
 ]
 
 [tool.uv.sources]
+mlir-tensorrt-compiler = [
+  { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+  { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+mlir-tensorrt-runtime = [
+  { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+  { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+tensorrt-cu13-libs = { index = "nvidia" }
 phydrax-meshcore = { path = "native/meshcore" }
 phydrax-cuda-major = { path = "packaging/cuda-major/13" }
 phydrax-cuda13 = { path = "native/cuda13", extra = "cuda13" }
 phydrax-cuda13-pjrt = { path = "native/cuda13_pjrt", extra = "cuda13" }
 phydrax-cuest = { path = "native/cuest_runtime", extra = "cuest" }
 phydrax-metal = { path = "native/metal", extra = "metal" }
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true
 
 [tool.uv.extra-build-variables]
 # Developer builds target only the local GPU; release wheels use tools/build_cuda_wheels.py.

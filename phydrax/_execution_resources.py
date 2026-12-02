@@ -1050,14 +1050,22 @@ def _evaluate_block_candidate(
     request: ResourceRequest,
     objective: BlockSizingObjective,
     block_size: int,
+    arena_overhead: Callable[[int], tuple[int, int]] | None,
     /,
 ) -> _CandidateEvaluation:
     estimates = tuple(stage.estimate(block_size) for stage in objective.stages)
-    device_bytes = objective.shared_overhead_device_bytes + sum(
-        stage.device_bytes for stage in estimates
+    extra_device, extra_host = (
+        (0, 0) if arena_overhead is None else arena_overhead(block_size)
     )
-    host_bytes = objective.shared_overhead_host_bytes + sum(
-        stage.host_bytes for stage in estimates
+    device_bytes = (
+        extra_device
+        + objective.shared_overhead_device_bytes
+        + sum(stage.device_bytes for stage in estimates)
+    )
+    host_bytes = (
+        extra_host
+        + objective.shared_overhead_host_bytes
+        + sum(stage.host_bytes for stage in estimates)
     )
     total_memory_bytes = device_bytes + host_bytes
     latency_ns = sum(stage.latency_ns for stage in estimates)
@@ -1147,8 +1155,18 @@ def plan_execution_block_size(
     :class:`ExecutionAdmissionError` when memory-feasible candidates all exceed
     the step latency budget, reporting exact per-stage breakdowns.
     """
+    return _plan_execution_block_size(request, objective)
+
+
+def _plan_execution_block_size(
+    request: ResourceRequest,
+    objective: BlockSizingObjective,
+    /,
+    *,
+    arena_overhead: Callable[[int], tuple[int, int]] | None = None,
+) -> BlockSizingPlan:
     evaluations = tuple(
-        _evaluate_block_candidate(request, objective, size)
+        _evaluate_block_candidate(request, objective, size, arena_overhead)
         for size in objective.candidate_block_sizes
     )
     feasible = tuple(item for item in evaluations if item.feasible)

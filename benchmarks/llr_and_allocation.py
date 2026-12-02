@@ -39,9 +39,9 @@ from benchmarks._runtime import (
     compiler_evidence,
     CompilerMemoryAnalysis,
     logical_array_bytes,
-    measure_host,
     measure_lower_and_compile,
     measure_repeated,
+    measure_synchronized,
 )
 from phydrax.combinatorial import (
     ContiguousPartitionSpace,
@@ -84,6 +84,7 @@ _QC_BASE_MATRIX = np.asarray(
     ],
     dtype=np.int32,
 )
+_LLR_ES_N0_DB = 0.0
 
 
 class _CompiledExecutable(Protocol):
@@ -128,6 +129,7 @@ def _compiler_record(compiled: _CompiledExecutable) -> dict[str, Any]:
         "output_bytes": evidence.output_bytes,
         "temporary_bytes": evidence.temporary_bytes,
         "generated_code_bytes": evidence.generated_code_bytes,
+        "source": evidence.source,
         "estimated_device_memory_bytes": evidence.estimated_device_memory_bytes,
         "unavailable_reason": evidence.unavailable_reason,
     }
@@ -173,7 +175,7 @@ def _benchmark_llr_section(config: BenchmarkConfig) -> list[dict[str, Any]]:
 
     for lifting in config.lifting_factors:
         spec = QuasiCyclicLiftingSpec(_QC_BASE_MATRIX, lifting)
-        graph, graph_build_seconds = measure_host(
+        graph, graph_build_seconds = measure_synchronized(
             lambda s=spec: build_quasi_cyclic_parity_graph(s)
         )
 
@@ -188,18 +190,20 @@ def _benchmark_llr_section(config: BenchmarkConfig) -> list[dict[str, Any]]:
                 normalization_factor=0.75,
                 stop_on_syndrome=True,
             )
-            prepared, prep_s = measure_host(
+            prepared, prep_s = measure_synchronized(
                 lambda g=graph, p=plan: prepare_llr_belief_propagation(g, p)
             )
             prepared_by_schedule[schedule] = (prepared, prep_s)
 
         for batch_size in config.llr_batch_sizes:
             rng = np.random.default_rng(config.seed + 73 * lifting + batch_size)
-            # All-zero codeword with AWGN LLR observations (SNR ~ 5.5 dB).
-            llrs_host = 3.2 + rng.normal(
-                0.0, 1.35, size=(batch_size, graph.num_variables)
+            # For all-zero BPSK over AWGN, L | bit=0 ~ N(mu, 2 * mu).
+            llr_mean = 4.0 * 10.0 ** (_LLR_ES_N0_DB / 10.0)
+            llrs_host = rng.normal(
+                llr_mean, np.sqrt(2.0 * llr_mean), size=(batch_size, graph.num_variables)
             )
             channel_llrs = jnp.asarray(llrs_host, dtype=jnp.float64)
+            channel_ber = float(np.mean(llrs_host < 0.0))
 
             schedule_records: dict[str, dict[str, Any]] = {}
             for schedule in schedules:
@@ -224,6 +228,10 @@ def _benchmark_llr_section(config: BenchmarkConfig) -> list[dict[str, Any]]:
                     warmup=config.warmup,
                     repeats=config.repeats,
                 )
+                host_post = np.asarray(post)
+                all_valid = bool(np.all(np.asarray(valid)))
+                all_finite = bool(np.all(np.isfinite(host_post)))
+                bit_errors = host_post < 0.0
                 med_ms = phase["execution"]["median_ms"]
                 bits_per_s = (
                     None
@@ -231,15 +239,21 @@ def _benchmark_llr_section(config: BenchmarkConfig) -> list[dict[str, Any]]:
                     else (batch_size * graph.num_variables) / (med_ms * 1.0e-3)
                 )
                 schedule_records[schedule] = {
-                    "host_prepare_seconds": prep_s,
+                    "prepare_seconds": prep_s,
                     "prepared_logical_bytes": logical_array_bytes(prepared),
                     "prepared_id": prepared.prepared_id,
                     "run": phase,
                     "bits_per_second": bits_per_s,
                     "diagnostics": {
-                        "all_valid": bool(np.all(np.asarray(valid, dtype=np.bool_))),
-                        "all_finite": bool(
-                            np.all(np.isfinite(np.asarray(post, dtype=np.float64)))
+                        "all_valid": all_valid,
+                        "all_finite": all_finite,
+                        "bit_error_rate": (
+                            float(np.mean(bit_errors)) if all_valid else None
+                        ),
+                        "frame_error_rate": (
+                            float(np.mean(np.any(bit_errors, axis=-1)))
+                            if all_valid
+                            else None
                         ),
                         "syndrome_satisfaction_rate": float(
                             np.mean(np.asarray(syn_ok, dtype=np.float64))
@@ -262,6 +276,7 @@ def _benchmark_llr_section(config: BenchmarkConfig) -> list[dict[str, Any]]:
                     "batch_size": batch_size,
                     "rule": config.llr_rule,
                     "max_iterations": config.llr_max_iterations,
+                    "channel_bit_error_rate": channel_ber,
                     "graph_build_seconds": graph_build_seconds,
                     "graph_id": graph.graph_id,
                     "schedules": schedule_records,
@@ -278,7 +293,7 @@ def _benchmark_llr_section(config: BenchmarkConfig) -> list[dict[str, Any]]:
 def _benchmark_combinatorial_section(config: BenchmarkConfig) -> dict[str, Any]:
     partition_records: list[dict[str, Any]] = []
     num_agents = config.partition_agents
-    exact_method = ExactContiguousPartition()
+    exact_method = ExactContiguousPartition(max_agents=config.max_exact_agents)
     hybrid_method = HybridRidingPeaks(refinement_sweeps=2)
 
     for num_blocks in config.partition_blocks:
@@ -306,6 +321,7 @@ def _benchmark_combinatorial_section(config: BenchmarkConfig) -> dict[str, Any]:
             repeats=config.repeats,
         )
         hyb_obj_val = float(np.asarray(hyb_obj))
+        hyb_ok = bool(np.asarray(hyb_valid & hyb_feas))
 
         exact_entry: dict[str, Any]
         exact_obj_val: float | None = None
@@ -325,15 +341,18 @@ def _benchmark_combinatorial_section(config: BenchmarkConfig) -> dict[str, Any]:
                 repeats=config.repeats,
             )
             exact_obj_val = float(np.asarray(ex_obj))
+            exact_ok = bool(np.asarray(ex_ok & ex_feas))
             exact_entry = {
                 "skipped": False,
                 "run": ex_phase,
                 "diagnostics": {
-                    "objective_value": exact_obj_val,
+                    "objective_value": exact_obj_val if exact_ok else None,
                     "success": bool(np.asarray(ex_ok)),
                     "feasible": bool(np.asarray(ex_feas)),
                 },
             }
+            if not exact_ok:
+                exact_obj_val = None
         else:
             exact_entry = {
                 "skipped": True,
@@ -344,7 +363,7 @@ def _benchmark_combinatorial_section(config: BenchmarkConfig) -> dict[str, Any]:
 
         rel_gap: float | None = None
         speedup: float | None = None
-        if exact_obj_val is not None:
+        if exact_obj_val is not None and hyb_ok:
             rel_gap = (hyb_obj_val - exact_obj_val) / max(1.0, abs(exact_obj_val))
             ex_ms = exact_entry["run"]["execution"]["median_ms"]
             hyb_ms = hyb_phase["execution"]["median_ms"]
@@ -360,7 +379,7 @@ def _benchmark_combinatorial_section(config: BenchmarkConfig) -> dict[str, Any]:
                 "hybrid_riding_peaks": {
                     "run": hyb_phase,
                     "diagnostics": {
-                        "objective_value": hyb_obj_val,
+                        "objective_value": hyb_obj_val if hyb_ok else None,
                         "valid": bool(np.asarray(hyb_valid)),
                         "feasible": bool(np.asarray(hyb_feas)),
                     },
@@ -682,6 +701,16 @@ def _parse_args(argv: list[str] | None = None) -> BenchmarkConfig:
         else tuple(args.alpha_fair_users)
     )
     repeats = (2 if args.smoke else 5) if args.repeats is None else args.repeats
+    if not 1 <= args.max_exact_agents <= 18:
+        raise ValueError("max_exact_agents must be in [1, 18].")
+    for name, values in (
+        ("lifting_factors", lifting_factors),
+        ("llr_batch_sizes", llr_batch_sizes),
+        ("alpha_fair_batches", alpha_fair_batches),
+        ("alpha_fair_users", alpha_fair_users),
+    ):
+        if len(set(values)) != len(values):
+            raise ValueError(f"{name} must be distinct for scaling analysis.")
     if any(z < 4 for z in lifting_factors):
         raise ValueError("lifting_factors must be >= 4 for the base protograph.")
     if (
@@ -738,6 +767,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
             "llr_batch_sizes": list(config.llr_batch_sizes),
             "llr_rule": config.llr_rule,
             "llr_max_iterations": config.llr_max_iterations,
+            "llr_bpsk_es_n0_db": _LLR_ES_N0_DB,
             "partition_blocks": list(config.partition_blocks),
             "partition_agents": config.partition_agents,
             "max_exact_agents": config.max_exact_agents,
@@ -746,6 +776,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
             "alpha_fair_batches": list(config.alpha_fair_batches),
             "alpha_fair_users": list(config.alpha_fair_users),
             "warmup": config.warmup,
+            "seed": config.seed,
             "repeats": config.repeats,
         },
         "capacity_scaling": _capacity_scaling_summary(sections_output, config),
@@ -759,7 +790,7 @@ def main(argv: list[str] | None = None) -> None:
     if config.output_json is not None:
         write_json_atomic(config.output_json, payload)
     else:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        print(json.dumps(payload, allow_nan=False, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

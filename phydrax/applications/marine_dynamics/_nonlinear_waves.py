@@ -40,6 +40,7 @@ from jax.typing import ArrayLike
 from ..._fingerprint import array_bytes_digest, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ..._validation import finite_real_scalar
 from ...ein import contract
 from ...linalg import (
     DenseLinearOperator,
@@ -47,7 +48,6 @@ from ...linalg import (
     LinearSolvePolicy,
     LinearSystem,
     matrix_exponential_action,
-    matrix_phi1_action,
     MatrixFunctionPolicy,
     MatrixFunctionStatus,
     OperatorProperties,
@@ -90,41 +90,22 @@ _SEAKEEPING_DOF: int = 6
 _SEAKEEPING_STATE_DIM: int = 12
 
 
-def _positive_finite_scalar(value: object, name: str, /) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value, (int, float, np.integer, np.floating)
-    ):
-        raise TypeError(f"{name} must be a real scalar.")
-    scalar = float(value)
-    if not math.isfinite(scalar) or scalar <= 0.0:
+def _positive_finite_scalar(value: float, name: str, /) -> float:
+    scalar = finite_real_scalar(value, name)
+    if scalar <= 0.0:
         raise ValueError(f"{name} must be finite and strictly positive.")
     return scalar
 
 
-def _nonnegative_finite_scalar(value: object, name: str, /) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value, (int, float, np.integer, np.floating)
-    ):
-        raise TypeError(f"{name} must be a real scalar.")
-    scalar = float(value)
-    if not math.isfinite(scalar) or scalar < 0.0:
+def _nonnegative_finite_scalar(value: float, name: str, /) -> float:
+    scalar = finite_real_scalar(value, name)
+    if scalar < 0.0:
         raise ValueError(f"{name} must be finite and nonnegative.")
     return scalar
 
 
-def _finite_scalar(value: object, name: str, /) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value, (int, float, np.integer, np.floating)
-    ):
-        raise TypeError(f"{name} must be a real scalar.")
-    scalar = float(value)
-    if not math.isfinite(scalar):
-        raise ValueError(f"{name} must be finite.")
-    return scalar
-
-
 def _jonswap_unnormalized_integral(
-    omega_p: float, gamma: float, sigma_low: float, sigma_high: float, /
+    gamma: float, sigma_low: float, sigma_high: float, /
 ) -> float:
     """Compute ``∫_0^∞ (ω_p^4 / ω^5) exp(-1.25 (ω_p/ω)^4) γ^{r(ω)} dω`` to ~1e-14.
 
@@ -150,8 +131,7 @@ def _jonswap_unnormalized_integral(
     # Below x = 0.25, exp(-1.25 / x^4) < 1e-139.
     low_part = _integrate_low(0.25, 0.75) + _integrate_low(0.75, 1.0)
     high_part = _integrate_high_u(0.0, 0.6) + _integrate_high_u(0.6, 1.0)
-    # Dimensionless integral multiplied by 1.0 (since dω = ω_p dx cancels ω_p^4 / (ω_p^5) = 1/ω_p).
-    _ = omega_p
+    # The change to dimensionless frequency cancels omega_p from the integral.
     return low_part + high_part
 
 
@@ -189,8 +169,7 @@ class JONSWAPWaveSpectrum(StrictModule, NonTrainableState):
         s_lo = _positive_finite_scalar(sigma_low, "sigma_low")
         s_hi = _positive_finite_scalar(sigma_high, "sigma_high")
         grav = _positive_finite_scalar(gravity_m_s2, "gravity_m_s2")
-        omega_p = 2.0 * math.pi / tp
-        raw_int = _jonswap_unnormalized_integral(omega_p, gam, s_lo, s_hi)
+        raw_int = _jonswap_unnormalized_integral(gam, s_lo, s_hi)
         target_m0 = (hs / 4.0) ** 2
         norm_scale = target_m0 / raw_int
         self.significant_wave_height_m = hs
@@ -224,16 +203,18 @@ class JONSWAPWaveSpectrum(StrictModule, NonTrainableState):
         """Evaluate ``S(ω)`` in ``m^2 s / rad`` with ``∫_0^∞ S(ω) dω = (H_s / 4)^2``."""
         omega = jnp.asarray(omega_rad_s, dtype=jnp.float64)
         omega_p = jnp.asarray(self.peak_angular_frequency_rad_s, dtype=jnp.float64)
-        pos = omega > 0.0
-        omega_safe = jnp.where(pos, omega, omega_p)
+        # At ω_p/ω >= 8 exponential suppression makes the density unrepresentable.
+        active = omega > omega_p / 8.0
+        omega_safe = jnp.where(active, omega, omega_p)
         ratio = omega_p / omega_safe
         sigma = jnp.where(omega_safe <= omega_p, self.sigma_low, self.sigma_high)
-        peak_arg = (omega_safe - omega_p) / (sigma * omega_p)
+        peak_arg = jnp.clip((omega_safe - omega_p) / (sigma * omega_p), -40.0, 40.0)
         peak_exp = jnp.exp(-0.5 * peak_arg * peak_arg)
         gamma_factor = jnp.exp(math.log(self.gamma) * peak_exp)
-        base = (ratio**4) / omega_safe * jnp.exp(-1.25 * (ratio**4))
+        ratio4 = ratio**4
+        base = ratio4 * jnp.exp(-1.25 * ratio4) / omega_safe
         density = self.normalization_scale * base * gamma_factor
-        return jnp.where(pos, density, 0.0)
+        return jnp.where(active, density, 0.0)
 
     def dispersion_omega(
         self, wavenumber_rad_m: ArrayLike, /, *, water_depth_m: float | None = None
@@ -274,15 +255,15 @@ class MitsuyasuGodaSpreading(StrictModule, NonTrainableState):
         min_exponent: float = 0.5,
         max_exponent: float = 200.0,
     ) -> None:
-        mean_dir = _finite_scalar(mean_direction_rad, "mean_direction_rad")
+        mean_dir = finite_real_scalar(mean_direction_rad, "mean_direction_rad")
         s_max = _positive_finite_scalar(
             peak_spreading_exponent, "peak_spreading_exponent"
         )
         omega_p = _positive_finite_scalar(
             peak_angular_frequency_rad_s, "peak_angular_frequency_rad_s"
         )
-        lo_slope = _finite_scalar(low_frequency_slope, "low_frequency_slope")
-        hi_slope = _finite_scalar(high_frequency_slope, "high_frequency_slope")
+        lo_slope = finite_real_scalar(low_frequency_slope, "low_frequency_slope")
+        hi_slope = finite_real_scalar(high_frequency_slope, "high_frequency_slope")
         s_min = _positive_finite_scalar(min_exponent, "min_exponent")
         s_hi_cap = _positive_finite_scalar(max_exponent, "max_exponent")
         if s_min > s_hi_cap:
@@ -767,7 +748,8 @@ class NonlinearOceanSurfacePlan(StrictModule, NonTrainableState):
             cg_over_k = omega_safe / (2.0 * k_safe * k_safe)
         else:
             two_kh = 2.0 * k_safe * self.water_depth_m
-            group_factor = 0.5 * (1.0 + two_kh / jnp.sinh(jnp.minimum(two_kh, 50.0)))
+            bounded_kh = jnp.minimum(two_kh, 50.0)
+            group_factor = 0.5 * (1.0 + bounded_kh / jnp.sinh(bounded_kh))
             cg_over_k = group_factor * omega_safe / (k_safe * k_safe)
         s_omega = self.spectrum.spectral_density(omega_safe)
         d_theta = self.spreading.directional_density(theta, omega_safe)
@@ -1225,7 +1207,7 @@ class RigidBodySeakeepingPlan(StrictModule, NonTrainableState):
         """Construct a 6-DOF seakeeping plan at one frequency of ``MarineFrequencySystem``."""
         if not isinstance(system, MarineFrequencySystem):
             raise TypeError("system must be a MarineFrequencySystem.")
-        n_freq = int(system.angular_frequency_rad_s.shape[0])
+        n_freq = system.angular_frequency_rad_s.shape[0]
         if (
             isinstance(frequency_index, bool)
             or not isinstance(frequency_index, int)
@@ -1251,37 +1233,50 @@ class RigidBodySeakeepingPlan(StrictModule, NonTrainableState):
         )
         return kinetic + potential
 
+    def _transition(self, dt: Array, with_forcing: bool, /) -> tuple[Array, Array]:
+        # Exponentiate the constant system once, independently of the initial state.
+        # For zero-order-held forcing, the upper-right block maps acceleration
+        # into the state, including when A is singular (e.g. a free rigid body).
+        matrix = self.state_matrix
+        if with_forcing:
+            dof = _SEAKEEPING_DOF
+            driving = jnp.concatenate(
+                (
+                    jnp.zeros((dof, dof), dtype=matrix.dtype),
+                    jnp.eye(dof, dtype=matrix.dtype),
+                )
+            )
+            matrix = jnp.concatenate((matrix, driving), axis=1)
+            matrix = jnp.concatenate(
+                (matrix, jnp.zeros((dof, matrix.shape[-1]), dtype=matrix.dtype)), axis=0
+            )
+        transition = matrix_exponential_action(
+            DenseLinearOperator(matrix[None, :, :]),
+            jnp.eye(matrix.shape[-1], dtype=matrix.dtype)[None, :, :],
+            dt,
+            policy=MatrixFunctionPolicy("dense"),
+        )
+        ok = transition.status[0] == int(MatrixFunctionStatus.SUCCESS)
+        return transition.value[0, :_SEAKEEPING_STATE_DIM, :], ok
+
     def _advance_state(
         self,
+        transition: Array,
         state: Array,
-        dt: Array,
         forcing: Array | None,
         /,
     ) -> tuple[Array, Array]:
-        op_a = DenseLinearOperator(self.state_matrix)
-        policy = MatrixFunctionPolicy(
-            "arnoldi", max_dimension=_SEAKEEPING_STATE_DIM, error_tolerance=1.0e-13
-        )
-        hom = matrix_exponential_action(op_a, state, dt, policy=policy)
-        ok = hom.status == int(MatrixFunctionStatus.SUCCESS)
-        next_state = jnp.asarray(hom.value, dtype=jnp.float64)
+        ok = jnp.asarray(True)
         if forcing is not None:
             accel_sol = solve(
                 LinearSystem(DenseLinearOperator(self.effective_mass)),
                 forcing,
                 policy=LinearSolvePolicy(DenseLU()),
             )
-            b_vec = jnp.concatenate(
-                (jnp.zeros((_SEAKEEPING_DOF,), dtype=jnp.float64), accel_sol.value)
-            )
-            forced = matrix_phi1_action(op_a, b_vec, dt, policy=policy)
-            next_state = next_state + dt * jnp.asarray(forced.value, dtype=jnp.float64)
-            ok = (
-                ok
-                & jnp.all(accel_sol.successful)
-                & (forced.status == int(MatrixFunctionStatus.SUCCESS))
-            )
-        return next_state, ok
+            state = jnp.concatenate((state, accel_sol.value))
+            ok = jnp.all(accel_sol.successful)
+        next_state = transition @ state
+        return next_state, ok & jnp.all(jnp.isfinite(next_state))
 
     def step(
         self,
@@ -1303,7 +1298,8 @@ class RigidBodySeakeepingPlan(StrictModule, NonTrainableState):
             else as_array(forcing_n, Float64[Literal[6]], "forcing_n", scope=scope)
         )
         state = jnp.concatenate((q, v), axis=0)
-        next_state, ok = self._advance_state(state, dt, f_vec)
+        transition, transition_ok = self._transition(dt, f_vec is not None)
+        next_state, ok = self._advance_state(transition, state, f_vec)
         next_q = next_state[:_SEAKEEPING_DOF]
         next_v = next_state[_SEAKEEPING_DOF:]
         energy = self.mechanical_energy(next_q, next_v)
@@ -1311,7 +1307,7 @@ class RigidBodySeakeepingPlan(StrictModule, NonTrainableState):
             position=next_q,
             velocity=next_v,
             mechanical_energy_j=energy,
-            successful=ok,
+            successful=transition_ok & ok,
         )
 
     def integrate(
@@ -1337,36 +1333,36 @@ class RigidBodySeakeepingPlan(StrictModule, NonTrainableState):
         )
         dt = jnp.asarray(dt_scalar, dtype=jnp.float64)
         state0 = jnp.concatenate((q0, v0), axis=0)
-        has_forcing = forcing_history_n is not None
-        if has_forcing:
+        forces = None
+        if forcing_history_n is not None:
             forces = jnp.asarray(forcing_history_n, dtype=jnp.float64)
             if forces.shape != (num_steps, _SEAKEEPING_DOF):
                 raise ValueError(
                     f"forcing_history_n must have shape ({num_steps}, 6); "
                     f"got {forces.shape}."
                 )
-        else:
-            forces = jnp.zeros((num_steps, _SEAKEEPING_DOF), dtype=jnp.float64)
+        has_forcing = forces is not None
+        transition, transition_ok = self._transition(dt, has_forcing)
 
         def _scan_body(
-            carry: Array, force_k: Array
+            carry: Array, force_k: Array | None
         ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
-            next_state, ok = self._advance_state(
-                carry, dt, force_k if has_forcing else None
-            )
+            next_state, ok = self._advance_state(transition, carry, force_k)
             nq = next_state[:_SEAKEEPING_DOF]
             nv = next_state[_SEAKEEPING_DOF:]
             en = self.mechanical_energy(nq, nv)
             return next_state, (nq, nv, en, ok)
 
-        _, (qs, vs, energies, oks) = jax.lax.scan(_scan_body, state0, forces)
+        _, (qs, vs, energies, oks) = jax.lax.scan(
+            _scan_body, state0, forces, length=num_steps
+        )
         times = jnp.arange(1, num_steps + 1, dtype=jnp.float64) * dt
         return RigidBodySeakeepingTrajectoryResult(
             times_s=times,
             positions=qs,
             velocities=vs,
             mechanical_energy_j=energies,
-            all_successful=jnp.all(oks),
+            all_successful=transition_ok & jnp.all(oks),
         )
 
 

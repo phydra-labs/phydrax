@@ -704,6 +704,15 @@ class UsdaParser:
                 self._skip_reorder()
             else:
                 self._parse_property(prim)
+        for name in tuple(prim.attributes):
+            if name.endswith(".timeSamples"):
+                sample_entry = prim.attributes.pop(name)
+                actual_name = name.removesuffix(".timeSamples")
+                if (
+                    actual_name not in prim.attributes
+                    or prim.attributes[actual_name][1] is None
+                ):
+                    prim.attributes[actual_name] = sample_entry
 
     def _skip_variant_set(self, prim_path: str, /) -> None:
         self.advance()
@@ -736,6 +745,11 @@ class UsdaParser:
                 )
             if tok.kind == UsdTokKind.PUNCT and tok.value == "{":
                 nest += 1
+                if nest > self.limits.max_depth:
+                    self.fail(
+                        AdapterStatus.MALFORMED_SOURCE,
+                        f"USD variant nesting exceeds configured depth limit {self.limits.max_depth}.",
+                    )
             elif tok.kind == UsdTokKind.PUNCT and tok.value == "}":
                 nest -= 1
 
@@ -766,6 +780,11 @@ class UsdaParser:
                 f"Expected relationship name at line {name_tok.line}.",
             )
         targets: list[str] = []
+        if name_tok.value in prim.relationships or name_tok.value in prim.attributes:
+            self.fail(
+                AdapterStatus.MALFORMED_SOURCE,
+                f"Duplicate USD property {prim.path}.{name_tok.value}.",
+            )
         if self.match_punct("="):
             val = self._parse_value(depth=1)
             targets = extract_path_targets(val)
@@ -802,11 +821,18 @@ class UsdaParser:
         if self.peek().kind == UsdTokKind.PUNCT and self.peek().value == "(":
             _, extra_refs = self._parse_metadata_block(f"{prim.path}.{attr_name}")
             prim.asset_refs.extend(extra_refs)
+        if is_time_samples:
+            attr_name = f"{attr_name}.timeSamples"
+        if attr_name in prim.attributes or attr_name in prim.relationships:
+            self.fail(
+                AdapterStatus.MALFORMED_SOURCE,
+                f"Duplicate USD property {prim.path}.{attr_name}.",
+            )
         prim.attributes[attr_name] = (type_name, val)
 
     def _parse_time_samples(self, prim_path: str, attr_name: str, /) -> Any:
         self.expect_punct("{")
-        samples: list[tuple[float, Any]] = []
+        samples: dict[float, Any] = {}
         while not self.match_punct("}"):
             if self.match_punct(","):
                 continue
@@ -831,16 +857,21 @@ class UsdaParser:
                 )
             self.expect_punct(":")
             sample_val = self._parse_value(depth=1)
-            samples.append((t_float, sample_val))
-        if len(samples) > 1 and self.on_loss is not None:
+            if t_float in samples:
+                self.fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    f"Duplicate USD time sample {t_float} on {prim_path}.{attr_name}.",
+                )
+            samples[t_float] = sample_val
+        if samples and self.on_loss is not None:
             self.on_loss(
                 f"{prim_path}.{attr_name}.timeSamples",
-                "Time-varying USD attribute samples were collapsed to the first time sample.",
+                "USD time samples were reduced to a static value.",
                 "transformed",
                 True,
                 "time-samples",
             )
-        return samples[0][1] if samples else None
+        return samples[min(samples)] if samples else None
 
     def _parse_value(self, *, depth: int) -> Any:
         if depth > self.limits.max_depth:
@@ -949,6 +980,11 @@ class UsdaParser:
         )
 
     def _parse_dict(self, *, depth: int) -> dict[str, Any]:
+        if depth > self.limits.max_depth:
+            self.fail(
+                AdapterStatus.MALFORMED_SOURCE,
+                f"USD dictionary nesting exceeds configured depth limit {self.limits.max_depth}.",
+            )
         self.expect_punct("{")
         out: dict[str, Any] = {}
         while not self.match_punct("}"):
@@ -957,6 +993,11 @@ class UsdaParser:
             if self.peek().kind == UsdTokKind.EOF:
                 self.fail(AdapterStatus.MALFORMED_SOURCE, "Unterminated dictionary '{'.")
             key = self._parse_dict_key(self.advance())
+            if key in out:
+                self.fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    f"Duplicate USD dictionary key {key!r}.",
+                )
             if self.match_punct("=") or self.match_punct(":"):
                 out[key] = self._parse_value(depth=depth + 1)
             elif self.peek().kind == UsdTokKind.PUNCT and self.peek().value == "{":
@@ -1182,6 +1223,12 @@ class PxrQuaternion(Protocol):
     def GetImaginary(self) -> Sequence[float]: ...
 
 
+@runtime_checkable
+class _PxrIndexedValue(Protocol):
+    def __len__(self) -> int: ...
+    def __getitem__(self, index: int, /) -> Any: ...
+
+
 def iter_pxr_prim_specs(container: Any, /) -> Iterable[Any]:
     if isinstance(container, Mapping):
         return container.values()
@@ -1272,6 +1319,11 @@ def scan_pxr_external_arcs(
                     f"USD prim count exceeds limit {limits.max_nodes}.",
                 )
         prim_path = str(spec.path)
+        if spec.variantSets or spec.HasInfo("clips"):
+            fail(
+                AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                f"Binary USD variants and value clips are outside the admitted composition profile ({prim_path!r}).",
+            )
         collect_pxr_list_op_refs(spec.referenceList, "references", prim_path, refs)
         collect_pxr_list_op_refs(spec.payloadList, "payload", prim_path, refs)
         for child in iter_pxr_prim_specs(spec.nameChildren):
@@ -1303,6 +1355,10 @@ def pxr_convert_value(value: Any, sdf_mod: Any, /) -> Any:
         return [pxr_convert_value(item, sdf_mod) for item in value]
     if isinstance(value, Iterable):
         return tuple(pxr_convert_value(item, sdf_mod) for item in value)
+    if isinstance(value, _PxrIndexedValue):
+        return tuple(
+            pxr_convert_value(value[index], sdf_mod) for index in range(len(value))
+        )
     return str(value)
 
 
@@ -1411,10 +1467,9 @@ def parse_pxr_binary_stage(
             meta: dict[str, Any] = {}
             if stage.HasDefaultPrim():
                 meta["defaultPrim"] = str(stage.GetDefaultPrim().GetName())
-            if layer.HasMetadata("metersPerUnit"):
-                meta["metersPerUnit"] = float(layer.GetMetadata("metersPerUnit"))
-            if layer.HasMetadata("upAxis"):
-                meta["upAxis"] = str(layer.GetMetadata("upAxis"))
+            for key in ("metersPerUnit", "upAxis", "customLayerData"):
+                if stage.HasAuthoredMetadata(key):
+                    meta[key] = stage.GetMetadata(key)
             counters = [0, 0, 0]
             roots = [
                 extract_pxr_prim(
@@ -1502,8 +1557,17 @@ def fmt_usda_tet_list(rows: Sequence[tuple[int, int, int, int]], /) -> str:
     return "[" + ", ".join(f"({a}, {b}, {c}, {d})" for a, b, c, d in rows) + "]"
 
 
+_USDA_STRING_ESCAPES = str.maketrans(
+    {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+)
+
+
+def fmt_usda_string(value: str, /) -> str:
+    return '"' + value.translate(_USDA_STRING_ESCAPES) + '"'
+
+
 def fmt_usda_str_list(values: Sequence[str], /) -> str:
-    return "[" + ", ".join(f'"{v}"' for v in values) + "]"
+    return "[" + ", ".join(fmt_usda_string(v) for v in values) + "]"
 
 
 @dataclass(slots=True)
@@ -1634,6 +1698,7 @@ __all__ = [
     "fmt_usda_float",
     "fmt_usda_int_list",
     "fmt_usda_str_list",
+    "fmt_usda_string",
     "fmt_usda_tet_list",
     "fmt_usda_tuple",
     "fmt_usda_vec_list",

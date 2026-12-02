@@ -148,6 +148,18 @@ def test_polar_bp_fast_ssc_and_crc_scl_correctness_and_fusion_parity() -> None:
     )
 
 
+def test_polar_crc_matches_gf2_polynomial_remainder() -> None:
+    spec = phx.pgm.PolarCodeSpec(
+        jnp.asarray([True, True, False, False, False, False, False, False]),
+        crc_polynomial=(1, 0, 1, 1),
+    )
+    payload = jnp.asarray([1, 0, 1], dtype=jnp.int32)
+    # x^3 * (x^2 + 1) mod (x^3 + x + 1) = x^2.
+    encoded = phx.pgm.polar_encode(spec, payload)
+    unfolded = phx.pgm.polar_transform(encoded, spec.stage_count)
+    np.testing.assert_array_equal(unfolded[spec.info_indices], [1, 0, 1, 1, 0, 0])
+
+
 def test_trellis_bcjr_viterbi_exact_match_and_iterative_turbo() -> None:
     spec = phx.pgm.convolutional_trellis((0o7, 0o5), terminated=True)
     rng = np.random.default_rng(19)
@@ -219,6 +231,27 @@ def test_trellis_bcjr_viterbi_exact_match_and_iterative_turbo() -> None:
     turbo_res = turbo.decode(sys_llr, p1_llr, p2_llr)
     assert bool(turbo_res.valid)
     assert jnp.array_equal(turbo_res.hard_bits, msg)
+
+    # Swapping each constituent's declared systematic and parity columns
+    # leaves the Turbo posterior invariant.
+    pfirst = phx.pgm.convolutional_trellis((0o5, 0o7), feedback=0o7, terminated=False)
+    flipped = phx.pgm.TrellisBCJRPlan(pfirst, mode="log-map")
+    reordered = phx.pgm.IterativeTurboPlan(flipped, flipped, perm, num_iterations=6)
+    reordered_result = reordered.decode(sys_llr, p1_llr, p2_llr)
+    np.testing.assert_allclose(reordered_result.posterior_llrs, turbo_res.posterior_llrs)
+
+
+def test_trellis_empty_frames_have_unit_path_metric() -> None:
+    spec = phx.pgm.convolutional_trellis((0o7, 0o5))
+    frames = jnp.zeros((2, 0), dtype=jnp.int32)
+    coded, states = jax.jit(phx.pgm.trellis_encode)(spec, frames)
+    np.testing.assert_array_equal(states, [0, 0])
+    observations = coded.astype(jnp.float64)
+    bcjr = phx.pgm.TrellisBCJRPlan(spec).decode(observations)
+    viterbi = phx.pgm.TrellisViterbiPlan(spec).decode(observations)
+    assert bcjr.posterior_llrs.shape == viterbi.decoded_bits.shape == frames.shape
+    np.testing.assert_array_equal(bcjr.valid & viterbi.valid, [True, True])
+    np.testing.assert_array_equal(viterbi.path_metric, [0.0, 0.0])
 
 
 def test_ep_and_mmse_pic_recovery_cavity_guard_and_ber_advantage() -> None:
@@ -310,3 +343,18 @@ def test_ep_and_mmse_pic_recovery_cavity_guard_and_ber_advantage() -> None:
     mmse_err = int(jnp.sum(jnp.sign(mmse_res.equalized_mean) != x_batch))
     ep_err = int(jnp.sum(jnp.sign(ep_res.posterior_mean) != x_batch))
     assert ep_err <= mmse_err
+
+
+def test_discrete_detection_reports_impossible_prior() -> None:
+    h = jnp.eye(1)
+    y = jnp.zeros((1,))
+    support = jnp.asarray([-1.0, 1.0])
+    prior = jnp.asarray([[-jnp.inf, -jnp.inf]])
+    for plan in (phx.pgm.ExpectationPropagationPlan(), phx.pgm.MMSEPICPlan()):
+        result = plan.solve(h, y, 1.0, support=support, prior_log_weights=prior)
+        assert not bool(result.valid)
+        allowed = plan.solve(
+            h, y, 1.0, support=support, prior_log_weights=prior.at[0, 1].set(0)
+        )
+        assert bool(allowed.valid)
+        np.testing.assert_array_equal(allowed.symbol_probabilities, [[0.0, 1.0]])

@@ -30,6 +30,7 @@ from phydrax.execution import (
     PipelineArenaTier,
     PipelineBufferPlan,
     PipelineEdgeSpec,
+    PipelineExecutionMode,
     PipelineStageSpec,
     PipelineStepEvidence,
     plan_execution_block_size,
@@ -38,6 +39,7 @@ from phydrax.execution import (
     resolve_pipeline_buffer_plan,
     ResourceRequest,
     StageBufferRequirement,
+    StageBufferSlice,
     StageResourceModel,
 )
 from phydrax.solver.coupling import (
@@ -224,6 +226,9 @@ def test_five_tier_arena_zero_sized_tiers_stay_zero_bytes() -> None:
             StageBufferRequirement(
                 "s0", "tensor", "device-tensors", 256, alignment_bytes=256
             ),
+            StageBufferRequirement(
+                "s0", "empty-after-tensor", "device-tensors", 0, alignment_bytes=1024
+            ),
         ),
         default_alignment_bytes=128,
     )
@@ -232,6 +237,7 @@ def test_five_tier_arena_zero_sized_tiers_stay_zero_bytes() -> None:
     assert plan.tier_size("dynamic-desc-host") == 0
     assert plan.tier_size("dynamic-desc-device") == 0
     assert plan.dynamic_upload_bytes == 0
+    assert plan.slice_for("s0", "empty-after-tensor").end_bytes <= 256
     assert plan.tier_size("device-tensors") == 256
     assert plan.slice_for("s0", "empty-dyn", tier="dynamic-desc-host").size_bytes == 0
 
@@ -242,6 +248,15 @@ def test_five_tier_arena_zero_sized_tiers_stay_zero_bytes() -> None:
                 StageBufferRequirement("s0", "dup", "device-tensors", 64),
             )
         )
+
+
+def test_arena_refuses_overlapping_or_out_of_tier_slices() -> None:
+    first = StageBufferSlice("s0", "a", "device-tensors", 0, 144, 128)
+    second = StageBufferSlice("s0", "b", "device-tensors", 128, 64, 128)
+    with pytest.raises(ValueError, match="Overlapping buffer slices"):
+        PipelineBufferPlan({"device-tensors": 256}, (first, second))
+    with pytest.raises(ValueError, match="outside the aligned tier layout"):
+        PipelineBufferPlan({"device-tensors": 128}, (first,))
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +486,7 @@ def test_eager_jax_pipeline_zero_copy_vs_staged_copy_parity_and_identity() -> No
     assert zero_ev.staged_copy_edge_count == 0
     assert staged_ev.zero_copy_edge_count == 0
     assert staged_ev.staged_copy_edge_count == 1
-    assert zero_ev.dynamic_upload_bytes == zero_prepared.buffer_plan.dynamic_upload_bytes
+    assert zero_ev.dynamic_upload_bytes == 0
     assert zero_ev.stage_order == ("scale", "square")
 
     np.testing.assert_allclose(
@@ -553,7 +568,7 @@ def test_compiled_pipeline_cycle_refused() -> None:
 @pytest.mark.parametrize("mode", ["cuda-stream", "cuda-graph"])
 def test_cuda_pipeline_modes_fail_closed_when_companion_absent(
     monkeypatch: pytest.MonkeyPatch,
-    mode: str,
+    mode: PipelineExecutionMode,
 ) -> None:
     def refuse_load(name: str) -> Any:
         raise CudaNativeUnavailableError(
@@ -567,20 +582,89 @@ def test_cuda_pipeline_modes_fail_closed_when_companion_absent(
     monkeypatch.setattr("phydrax._execution_pipeline.load_cuda_component", refuse_load)
     plan = CompiledPipelinePlan(
         f"cuda-{mode}",
-        (
-            PipelineStageSpec(
-                "kernel",
-                stage_kind="cuda-kernel",
-                device_tensor_bytes=1024,
-                dynamic_descriptor_bytes=128,
-            ),
-        ),
-        execution_mode=mode,  # ty: ignore[invalid-argument-type]
+        (PipelineStageSpec("copy", stage_kind="cuda-kernel", ffi_target="memcpy"),),
+        execution_mode=mode,
     )
     with pytest.raises(
         ExecutionAdmissionError, match="graph_pipeline.*companion is absent"
     ):
         prepare_compiled_pipeline(plan)
+
+
+@pytest.mark.parametrize("mode", ["cuda-stream", "cuda-graph"])
+def test_native_pipeline_refuses_unbound_operations_before_loading(
+    mode: PipelineExecutionMode,
+) -> None:
+    stages = (
+        (PipelineStageSpec("jax", fn=lambda x, _: x + 1), "callbacks"),
+        (PipelineStageSpec("missing", stage_kind="cuda-kernel"), "ffi_target='memcpy'"),
+        (
+            PipelineStageSpec(
+                "external", stage_kind="cuda-kernel", ffi_target="arbitrary"
+            ),
+            "ffi_target='memcpy'",
+        ),
+        (
+            PipelineStageSpec(
+                "capture",
+                stage_kind="captured-child-graph",
+                ffi_target="memcpy",
+                child_capture_fn=lambda stream: stream,
+            ),
+            "callbacks",
+        ),
+    )
+    for stage, message in stages:
+        plan = CompiledPipelinePlan("unbound", (stage,), execution_mode=mode)
+        with pytest.raises(ExecutionAdmissionError, match=message):
+            prepare_compiled_pipeline(plan)
+
+
+def test_pipeline_selects_smaller_block_when_alignment_breaks_budget() -> None:
+    plan = CompiledPipelinePlan.sequential(
+        "aligned-budgets",
+        (
+            PipelineStageSpec("first", device_tensor_bytes=1, fn=lambda x, _: x),
+            PipelineStageSpec("second", per_item_device_bytes=65, fn=lambda x, _: x),
+        ),
+        resources=ResourceRequest(
+            cpu_cores=1, memory_bytes=256, maximum_device_bytes=256
+        ),
+        candidate_block_sizes=(1, 3),
+    )
+    prepared = prepare_compiled_pipeline(plan)
+    assert prepared.admitted_block_size == 1
+    sizing = prepared.block_sizing_plan
+    assert sizing is not None
+    assert sizing.total_device_bytes == prepared.buffer_plan.total_device_bytes == 256
+    assert [size for size, _ in sizing.rejected_candidates] == [3]
+
+
+def test_pipeline_routes_named_ports_and_refuses_unknown_inputs() -> None:
+    plan = CompiledPipelinePlan(
+        "named-ports",
+        (
+            PipelineStageSpec(
+                "producer", fn=lambda x, _: {"double": x * 2, "triple": x * 3}
+            ),
+            PipelineStageSpec(
+                "consumer", fn=lambda ports, params: ports["data"] + params
+            ),
+        ),
+        (
+            PipelineEdgeSpec(
+                "route", "producer", "consumer", source_port="triple", target_port="data"
+            ),
+        ),
+    )
+    prepared = prepare_compiled_pipeline(plan)
+    value = jnp.asarray(7, dtype=jnp.int32)
+    outputs, _ = execute_compiled_pipeline(
+        prepared, {"producer": value}, dynamic_params={"consumer": value}
+    )
+    np.testing.assert_equal(np.asarray(outputs["consumer"]), 28)
+    with pytest.raises(KeyError, match="Unknown pipeline input stage"):
+        execute_compiled_pipeline(prepared, {"producer": value, "typo": value})
 
 
 def test_prepare_compiled_pipeline_refuses_budget_before_warmup() -> None:

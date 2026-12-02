@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from math import isfinite
+from math import isfinite, prod
 from typing import assert_never, final, Literal
 
 import equinox as eqx
@@ -21,6 +21,7 @@ from jax.typing import ArrayLike
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
+from ..graph import segment_max, segment_min, segment_sum
 from ..typing import checked, Dim, Int32, parse, Size
 
 
@@ -84,6 +85,10 @@ class BinaryTrellisSpec(StrictModule, NonTrainableState):
                 raise TypeError("systematic_output_index must be an int or None.")
             if not 0 <= systematic_output_index < ob.shape[2]:
                 raise ValueError("systematic_output_index is out of bounds.")
+            if not np.all(bits_host[:, :, systematic_output_index] == np.arange(2)):
+                raise ValueError(
+                    "The systematic output must equal the input bit on every transition."
+                )
             sys_idx = systematic_output_index
         self.next_state = jnp.asarray(ns, dtype=jnp.int32)
         self.output_bits = jnp.asarray(bits_host, dtype=jnp.int32)
@@ -190,7 +195,7 @@ def trellis_encode(
     if bits.ndim < 1:
         raise ValueError("info_bits must have at least one time axis.")
     batch_shape = bits.shape[:-1]
-    flat = bits.reshape((-1, bits.shape[-1]))
+    flat = bits.reshape((prod(batch_shape), bits.shape[-1]))
     ns = spec.next_state
     ob = spec.output_bits
 
@@ -307,18 +312,29 @@ class TrellisBCJRPlan(StrictModule, NonTrainableState):
         safe_pr = jnp.where(jnp.isfinite(prior_llrs), prior_llrs, zero)
         gamma = _branch_metrics(spec, safe_ch, safe_pr)  # (T, S, 2)
         ns = spec.next_state  # (S, 2)
-        state_ids = jnp.arange(num_states, dtype=jnp.int32)
-        trans_mask = ns[None, :, :] == state_ids[:, None, None]  # (S', S, 2)
+        destinations = ns.reshape((-1,))
 
         alpha_init = jnp.full((num_states,), neg_inf, dtype=dtype).at[0].set(zero)
 
         def fwd_step(alpha_prev: Array, gamma_t: Array) -> tuple[Array, Array]:
-            # score(s, u) = alpha_prev[s] + gamma_t[s, u]
-            scores = alpha_prev[:, None] + gamma_t  # (S, 2)
-            masked = jnp.where(trans_mask, scores[None, :, :], neg_inf)
-            raw = _safe_reduce(
-                masked.reshape((num_states, num_states * 2)), self.mode, axis=-1
-            )
+            scores = (alpha_prev[:, None] + gamma_t).reshape((-1,))
+            maxima = segment_max(scores, destinations, num_states)
+            if self.mode == "log-map":
+                # Impossible destinations must not differentiate log(0) or
+                # subtract -inf from -inf.
+                offsets = jax.lax.stop_gradient(
+                    jnp.where(jnp.isfinite(maxima), maxima, zero)
+                )
+                totals = segment_sum(
+                    jnp.exp(scores - offsets[destinations]), destinations, num_states
+                )
+                raw = jnp.where(
+                    totals > zero,
+                    offsets + jnp.log(jnp.where(totals > zero, totals, 1)),
+                    neg_inf,
+                )
+            else:
+                raw = maxima
             norm = jnp.max(raw)
             alpha_next = jnp.where(jnp.isfinite(norm), raw - norm, neg_inf)
             return alpha_next, alpha_prev
@@ -356,14 +372,14 @@ class TrellisBCJRPlan(StrictModule, NonTrainableState):
             is_zero = spec.output_bits[:, :, out_idx] == 0
             s0 = _safe_reduce(
                 jnp.where(is_zero[None, :, :], sigma, neg_inf).reshape(
-                    (sigma.shape[0], -1)
+                    (sigma.shape[0], num_states * 2)
                 ),
                 self.mode,
                 axis=-1,
             )
             s1 = _safe_reduce(
                 jnp.where(~is_zero[None, :, :], sigma, neg_inf).reshape(
-                    (sigma.shape[0], -1)
+                    (sigma.shape[0], num_states * 2)
                 ),
                 self.mode,
                 axis=-1,
@@ -416,8 +432,9 @@ class TrellisBCJRPlan(StrictModule, NonTrainableState):
             )
         if not batch_shape:
             return self._decode_single(ch, pr)
-        flat_ch = ch.reshape((-1, time_steps, self.spec.output_bits_per_step))
-        flat_pr = pr.reshape((-1, time_steps))
+        batch_size = prod(batch_shape)
+        flat_ch = ch.reshape((batch_size, time_steps, self.spec.output_bits_per_step))
+        flat_pr = pr.reshape((batch_size, time_steps))
         res = jax.vmap(self._decode_single)(flat_ch, flat_pr)
         return TrellisBCJRResult(
             posterior_llrs=res.posterior_llrs.reshape(batch_shape + (time_steps,)),
@@ -470,19 +487,23 @@ class TrellisViterbiPlan(StrictModule, NonTrainableState):
         safe_ch = jnp.where(jnp.isfinite(channel_llrs), channel_llrs, zero)
         safe_pr = jnp.where(jnp.isfinite(prior_llrs), prior_llrs, zero)
         gamma = _branch_metrics(spec, safe_ch, safe_pr)  # (T, S, 2)
-        ns = spec.next_state
-        state_ids = jnp.arange(num_states, dtype=jnp.int32)
-        trans_mask = ns[None, :, :] == state_ids[:, None, None]  # (S', S, 2)
+        destinations = spec.next_state.reshape((-1,))
+        transition_ids = jnp.arange(2 * num_states, dtype=jnp.int32)
+        no_transition = jnp.asarray(2 * num_states, dtype=jnp.int32)
         metric_init = jnp.full((num_states,), neg_inf, dtype=dtype).at[0].set(zero)
 
         def fwd_step(metric: Array, gamma_t: Array) -> tuple[Array, tuple[Array, Array]]:
-            scores = metric[:, None] + gamma_t  # (S, 2)
-            masked = jnp.where(trans_mask, scores[None, :, :], neg_inf)
-            flat = masked.reshape((num_states, num_states * 2))
-            best_flat = jnp.argmax(flat, axis=-1).astype(jnp.int32)
-            best_metric = jnp.take_along_axis(flat, best_flat[:, None], axis=-1)[..., 0]
-            prev_state = best_flat // 2
-            prev_input = best_flat % 2
+            scores = (metric[:, None] + gamma_t).reshape((-1,))
+            best_metric = segment_max(scores, destinations, num_states)
+            best_flat = segment_min(
+                jnp.where(
+                    scores == best_metric[destinations], transition_ids, no_transition
+                ),
+                destinations,
+                num_states,
+            )
+            best_flat = jnp.where(best_flat < no_transition, best_flat, 0)
+            prev_state, prev_input = best_flat // 2, best_flat % 2
             return best_metric, (prev_state, prev_input)
 
         final_metric, (prev_states, prev_inputs) = jax.lax.scan(
@@ -545,8 +566,9 @@ class TrellisViterbiPlan(StrictModule, NonTrainableState):
             )
         if not batch_shape:
             return self._decode_single(ch, pr)
-        flat_ch = ch.reshape((-1, time_steps, self.spec.output_bits_per_step))
-        flat_pr = pr.reshape((-1, time_steps))
+        batch_size = prod(batch_shape)
+        flat_ch = ch.reshape((batch_size, time_steps, self.spec.output_bits_per_step))
+        flat_pr = pr.reshape((batch_size, time_steps))
         res = jax.vmap(self._decode_single)(flat_ch, flat_pr)
         return TrellisViterbiResult(
             decoded_bits=res.decoded_bits.reshape(batch_shape + (time_steps,)),
@@ -594,9 +616,13 @@ class IterativeTurboPlan(StrictModule, NonTrainableState):
         num_iterations: int = 6,
         extrinsic_scaling: float = 0.75,
     ) -> None:
-        if upper.spec.output_bits_per_step != 2 or lower.spec.output_bits_per_step != 2:
+        if any(
+            component.spec.output_bits_per_step != 2
+            or component.spec.systematic_output_index is None
+            for component in (upper, lower)
+        ):
             raise ValueError(
-                "IterativeTurboPlan component trellises must have 2 outputs (systematic, parity)."
+                "Each Turbo component must have one systematic and one parity output."
             )
         perm = np.asarray(interleaver)
         if perm.ndim != 1 or not np.issubdtype(perm.dtype, np.integer):
@@ -644,14 +670,14 @@ class IterativeTurboPlan(StrictModule, NonTrainableState):
     ) -> IterativeTurboResult:
         """Run coupled iterative turbo decoding over systematic and two parity LLR streams."""
         sys_l = jnp.asarray(systematic_llrs)
-        p1_l = jnp.asarray(parity1_llrs, dtype=sys_l.dtype)
-        p2_l = jnp.asarray(parity2_llrs, dtype=sys_l.dtype)
-        if jnp.iscomplexobj(sys_l):
+        p1_l = jnp.asarray(parity1_llrs)
+        p2_l = jnp.asarray(parity2_llrs)
+        if jnp.iscomplexobj(sys_l) or jnp.iscomplexobj(p1_l) or jnp.iscomplexobj(p2_l):
             raise TypeError("Turbo channel LLRs must be real-valued.")
-        if not jnp.issubdtype(sys_l.dtype, jnp.inexact):
-            sys_l = sys_l.astype(jnp.float64)
-            p1_l = p1_l.astype(jnp.float64)
-            p2_l = p2_l.astype(jnp.float64)
+        dtype = jnp.result_type(sys_l, p1_l, p2_l)
+        if not jnp.issubdtype(dtype, jnp.inexact):
+            dtype = jnp.dtype(jnp.float64)
+        sys_l, p1_l, p2_l = (llrs.astype(dtype) for llrs in (sys_l, p1_l, p2_l))
         if sys_l.ndim < 1 or sys_l.shape[-1] != self.frame_length:
             raise ValueError(
                 f"systematic_llrs must end with length {self.frame_length}; got {sys_l.shape}."
@@ -660,9 +686,19 @@ class IterativeTurboPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 "parity1_llrs and parity2_llrs must match systematic_llrs shape."
             )
-        dtype = sys_l.dtype
-        ch1 = jnp.stack([sys_l, p1_l], axis=-1)
-        ch2 = jnp.stack([sys_l[..., self.interleaver], p2_l], axis=-1)
+        interleaved_sys = sys_l[..., self.interleaver]
+        ch1 = jnp.stack(
+            [p1_l, sys_l]
+            if self.upper.spec.systematic_output_index == 1
+            else [sys_l, p1_l],
+            axis=-1,
+        )
+        ch2 = jnp.stack(
+            [p2_l, interleaved_sys]
+            if self.lower.spec.systematic_output_index == 1
+            else [interleaved_sys, p2_l],
+            axis=-1,
+        )
         scale = jnp.asarray(self.extrinsic_scaling, dtype=dtype)
         prior1_init = jnp.zeros_like(sys_l)
 
@@ -670,11 +706,9 @@ class IterativeTurboPlan(StrictModule, NonTrainableState):
             prior1: Array, _: None
         ) -> tuple[Array, tuple[Array, Array, Array]]:
             res1 = self.upper.decode(ch1, prior_llrs=prior1)
-            ext1 = res1.posterior_llrs - prior1 - sys_l
-            prior2 = scale * ext1[..., self.interleaver]
+            prior2 = scale * res1.extrinsic_llrs[..., self.interleaver]
             res2 = self.lower.decode(ch2, prior_llrs=prior2)
-            ext2 = res2.posterior_llrs - prior2 - sys_l[..., self.interleaver]
-            next_prior1 = scale * ext2[..., self.deinterleaver]
+            next_prior1 = scale * res2.extrinsic_llrs[..., self.deinterleaver]
             post_deint = res2.posterior_llrs[..., self.deinterleaver]
             residual = jnp.max(jnp.abs(next_prior1 - prior1), axis=-1)
             return next_prior1, (post_deint, residual, res1.valid & res2.valid)

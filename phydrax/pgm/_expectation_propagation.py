@@ -82,6 +82,14 @@ def _cholesky_mean_and_diag_cov(
     return mean, diag_cov, solve_ok
 
 
+def _valid_discrete_prior(support: Array, log_weights: Array) -> Array:
+    return (
+        jnp.all(jnp.isfinite(support))
+        & jnp.all(jnp.isfinite(log_weights) | jnp.isneginf(log_weights))
+        & jnp.all(jnp.any(jnp.isfinite(log_weights), axis=-1))
+    )
+
+
 def _discrete_tilted_moments(
     cavity_mean: Array,
     cavity_var: Array,
@@ -291,6 +299,12 @@ class ExpectationPropagationPlan(StrictModule, NonTrainableState):
             & jnp.isfinite(noise_variance)
             & (noise_variance > jnp.asarray(0.0, dtype=real_dtype))
         )
+        if support is not None and prior_log_weights is not None:
+            input_finite = input_finite & _valid_discrete_prior(
+                support, prior_log_weights
+            )
+        if initial_site_precision is not None:
+            input_finite = input_finite & jnp.all(jnp.isfinite(initial_site_precision))
         safe_h = jnp.where(jnp.isfinite(design), design, jnp.asarray(0.0, dtype=dtype))
         safe_y = jnp.where(
             jnp.isfinite(observations), observations, jnp.asarray(0.0, dtype=dtype)
@@ -305,7 +319,10 @@ class ExpectationPropagationPlan(StrictModule, NonTrainableState):
         hty = inv_nv * (jnp.conj(jnp.swapaxes(safe_h, -1, -2)) @ safe_y)
 
         if initial_site_precision is None:
-            lam_init = jnp.full((n_dim,), self.initial_precision, dtype=real_dtype)
+            init_precision = min(
+                max(self.initial_precision, self.min_precision), self.max_precision
+            )
+            lam_init = jnp.full((n_dim,), init_precision, dtype=real_dtype)
         else:
             lam_init = jnp.clip(
                 initial_site_precision.astype(real_dtype),
@@ -323,6 +340,13 @@ class ExpectationPropagationPlan(StrictModule, NonTrainableState):
         max_p = jnp.asarray(self.max_precision, dtype=real_dtype)
         min_v = jnp.asarray(self.min_variance, dtype=real_dtype)
         tol = jnp.asarray(self.tolerance, dtype=real_dtype)
+
+        # Sites and reported posterior/cavity moments advance together only for
+        # an active, successful solve; guard counts and residuals describe that
+        # same accepted step. A failed attempt advances only iteration/status
+        # bookkeeping. Keep this transition with its invariant model terms in
+        # one fixed-length scan so forward and reverse differentiation see the
+        # same commit masks and no iteration history is returned.
 
         def ep_step(
             carry: tuple[
@@ -426,7 +450,10 @@ class ExpectationPropagationPlan(StrictModule, NonTrainableState):
                 one_minus * lam + damp * jnp.clip(lam_prop, min_p, max_p),
             )
             gam_cand = jnp.where(site_bad, gam, one_minus * gam + damp * gam_prop)
-            res = jnp.max(jnp.abs(tilt_mu - prev_mu))
+            res = jnp.maximum(
+                jnp.max(jnp.abs(tilt_mu - prev_mu)),
+                jnp.max(jnp.abs(tilt_var - prev_var)),
+            )
             do_update = active & step_ok
             next_gam = jnp.where(do_update, gam_cand, gam)
             next_lam = jnp.where(do_update, lam_cand, lam)
@@ -505,6 +532,7 @@ class ExpectationPropagationPlan(StrictModule, NonTrainableState):
             & f_solve_ok
             & jnp.all(jnp.isfinite(f_mu))
             & jnp.all(jnp.isfinite(f_var))
+            & jnp.all(jnp.isfinite(f_probs))
         )
         status = jnp.where(
             ~input_finite,
@@ -715,7 +743,12 @@ class MMSEPICPlan(StrictModule, NonTrainableState):
             & (noise_variance > 0.0)
             & jnp.all(jnp.isfinite(prior_mean))
             & jnp.all(jnp.isfinite(prior_variance))
+            & jnp.all(prior_variance >= 0)
         )
+        if support is not None and prior_log_weights is not None:
+            input_finite = input_finite & _valid_discrete_prior(
+                support, prior_log_weights
+            )
         safe_h = jnp.where(jnp.isfinite(design), design, jnp.asarray(0.0, dtype=dtype))
         safe_y = jnp.where(
             jnp.isfinite(observations), observations, jnp.asarray(0.0, dtype=dtype)
@@ -796,7 +829,14 @@ class MMSEPICPlan(StrictModule, NonTrainableState):
         final_eq_m = eq_ms[-1]
         final_eq_v = eq_vs[-1]
         final_probs = None if probs_hist is None else probs_hist[-1]
-        valid = input_finite & solve_ok & jnp.all(jnp.isfinite(final_eq_m))
+        valid = (
+            input_finite
+            & solve_ok
+            & jnp.all(jnp.isfinite(final_eq_m))
+            & jnp.all(jnp.isfinite(final_eq_v))
+            & jnp.all(jnp.isfinite(final_pm))
+            & jnp.all(jnp.isfinite(final_pv))
+        )
         return MMSEPICResult(
             equalized_mean=final_eq_m,
             equalized_variance=final_eq_v,

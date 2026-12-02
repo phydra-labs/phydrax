@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import math
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import pytest
+from scipy import special
 
 from phydrax.stochastic import (
     BinaryErasureChannel,
@@ -151,7 +153,7 @@ def test_jakes_autocorrelation_kronecker_tdl_and_cdl() -> None:
 
 
 def test_differentiable_discrete_channels_statistics_and_ste_gradients() -> None:
-    # 1. BSC empirical crossover rate, capacity, Gumbel-Softmax & custom-VJP STE gradients.
+    # 1. BSC empirical crossover rate, capacity, and straight-through gradients.
     bsc = BinarySymmetricChannel(0.15, temperature=0.4, straight_through=True)
     bits = jnp.zeros((20000,), dtype=jnp.float64)
     out_hard = bsc.sample(jr.key(1), bits)
@@ -160,7 +162,7 @@ def test_differentiable_discrete_channels_statistics_and_ste_gradients() -> None
     expected_cap = 1.0 + 0.15 * math.log2(0.15) + 0.85 * math.log2(0.85)
     assert math.isclose(bsc.capacity_bits, expected_cap, rel_tol=1.0e-12)
 
-    # Custom-VJP STE gradient wrt soft input probabilities and crossover_prob is finite & nonzero.
+    # Straight-through gradients agree with the relaxed Gumbel-Softmax gradients.
     key_g = jr.key(2)
     soft_x = jnp.asarray([0.2, 0.7, 0.4, 0.8], dtype=jnp.float64)
     grad_ste = jax.grad(lambda x: jnp.sum(bsc.sample(key_g, x, straight_through=True)))(
@@ -205,3 +207,50 @@ def test_differentiable_discrete_channels_statistics_and_ste_gradients() -> None
         lambda p: jnp.sum(dmc.sample(jr.key(8), p) * jnp.asarray([1.0, 2.0, 3.0]))
     )(simplex)
     assert bool(jnp.all(jnp.isfinite(g_dmc))) and float(jnp.linalg.norm(g_dmc)) > 0.0
+
+
+@pytest.mark.strict_jax
+def test_jakes_theoretical_autocorrelation_matches_bessel_value_and_derivative() -> None:
+    fd = 10.0
+    mean_power = 2.0
+    process = JakesDopplerProcess(max_doppler_hz=fd, mean_power=mean_power)
+    omega = 2.0 * math.pi * fd
+    arguments = np.asarray([-1000.0, -70.0, 0.0, 1.0e-8, 0.99, 1.01, 10.0, 24.1, 200.0])
+    lags = arguments / omega
+    query = jnp.asarray(lags)
+    value, derivative = jax.jit(
+        lambda t: jax.jvp(process.theoretical_autocorrelation, (t,), (jnp.ones_like(t),))
+    )(query)
+    np.testing.assert_allclose(value, mean_power * special.j0(omega * lags), atol=1.0e-13)
+    np.testing.assert_allclose(
+        derivative, -mean_power * omega * special.j1(omega * lags), atol=1.0e-11
+    )
+
+
+def test_discrete_channel_rejects_invalid_indices_and_probability_mass() -> None:
+    channel = DiscreteMemorylessChannel(np.eye(2))
+    with pytest.raises(eqx.EquinoxRuntimeError, match="within the input alphabet"):
+        channel.output_probabilities(jnp.asarray([-1, 2], dtype=jnp.int32))
+    with pytest.raises(eqx.EquinoxRuntimeError, match="sum to one"):
+        channel.output_probabilities(jnp.asarray([0.1, 0.2]))
+    with pytest.raises(eqx.EquinoxRuntimeError, match="sum to one"):
+        channel.mutual_information_bits(jnp.asarray([0.1, 0.2]))
+
+
+@pytest.mark.strict_jax
+def test_discrete_straight_through_jvp_preserves_support_and_relaxed_tangent() -> None:
+    channel = BinaryZChannel(0.2)
+    key = jr.key(1)
+    # Even very high relaxation temperature cannot give weight to impossible events.
+    impossible = channel.sample(
+        key, jnp.zeros(()), temperature=1000.0, straight_through=False
+    )
+    np.testing.assert_equal(float(impossible), 0.0)
+    bits = jnp.asarray([0.2, 0.7], dtype=jnp.float64)
+    tangent = jnp.asarray([0.5, -0.25], dtype=jnp.float64)
+    hard, hard_dot = jax.jvp(lambda x: channel.sample(key, x), (bits,), (tangent,))
+    _, soft_dot = jax.jvp(
+        lambda x: channel.sample(key, x, straight_through=False), (bits,), (tangent,)
+    )
+    np.testing.assert_array_equal(hard, np.round(hard))
+    np.testing.assert_allclose(hard_dot, soft_dot, atol=1.0e-14)

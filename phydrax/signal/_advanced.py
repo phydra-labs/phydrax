@@ -21,7 +21,7 @@ from jax.typing import ArrayLike
 
 from .._fingerprint import canonical_fingerprint
 from .._interpolation import linear_interpolate
-from .._numerics._error_free import compensated_phasor, PhasorSign
+from .._numerics._error_free import PhasorSign, reduced_product_cycles, two_product_fma
 from .._strict import StrictModule
 from .._validation import nonnegative_integer
 from ..typing import parse
@@ -212,6 +212,8 @@ def design_fir(
 
 @dataclass(frozen=True, slots=True)
 class STFTPlan:
+    """Framed Fourier analysis and weighted overlap-add synthesis."""
+
     window: Array
     hop_size: int
     fft_size: int
@@ -264,6 +266,11 @@ class STFTPlan:
                 "STFTPlan with complex_input=False requires a real-valued signal."
             )
         use_complex = self.complex_input is True or is_complex_signal
+        if self.complex_input is None and use_complex and self.fft_size <= 2:
+            raise ValueError(
+                "Complex STFTs at fft_size <= 2 require complex_input=True "
+                "to distinguish their spectrum from one-sided real spectra."
+            )
         if not jnp.issubdtype(signal.dtype, jnp.inexact):
             signal = signal.astype(self.window.dtype)
         frame_count = 1 + (signal.size - self.window.size) // self.hop_size
@@ -312,9 +319,9 @@ class STFTPlan:
             (real_window * real_window)[None, :], (frames.shape[0], self.window.size)
         )
         normalization = overlap_add(window_sq, self.hop_size, frame_axis=0, sample_axis=1)
-        eps = jnp.asarray(jnp.finfo(normalization.dtype).eps, dtype=normalization.dtype)
+        zero = jnp.asarray(0.0, dtype=normalization.dtype)
         one = jnp.asarray(1.0, dtype=normalization.dtype)
-        safe = jnp.where(normalization > eps, normalization, one)
+        safe = jnp.where(normalization > zero, normalization, one)
         reconstructed = output / safe.astype(output.dtype)
         if length is None:
             return reconstructed
@@ -556,9 +563,8 @@ def nco_mix(
     """Digitally mix ``values`` with a complex NCO carrier along ``axis``.
 
     Computes ``values[..., n] * exp(sign * i * (2*pi*f*(t0 + n/fs) + phi0))``.
-    When ``error_free=True`` (default), carrier phase reduction routes through
-    `compensated_phasor` to prevent phase loss at high carrier frequencies and
-    large initial timestamps.
+    When ``error_free=True`` (default), uses a compensated phase increment
+    per sample and separates the initial timestamp to avoid losing phase.
     """
     if not isinstance(error_free, bool):
         raise TypeError("error_free must be a bool.")
@@ -583,7 +589,7 @@ def nco_mix(
     if length <= 0:
         raise ValueError("nco_mix requires a nonempty signal axis.")
 
-    real_dtype = canonical.real.dtype
+    real_dtype = jnp.promote_types(canonical.real.dtype, jnp.dtype(jnp.float32))
     freq = jnp.asarray(frequency_hz, dtype=real_dtype)
     fs = jnp.asarray(sample_rate_hz, dtype=real_dtype)
     t0 = jnp.asarray(initial_time_s, dtype=real_dtype)
@@ -597,15 +603,21 @@ def nco_mix(
         ~jnp.isfinite(fs) | (fs <= jnp.asarray(0.0, dtype=real_dtype)),
         "sample_rate_hz must be finite and positive.",
     )
-    sample_times = jnp.arange(length, dtype=real_dtype) / fs
+    indices = jnp.arange(length, dtype=real_dtype)
+    two_pi_sign = jnp.asarray(2.0 * math.pi * resolved_sign, dtype=real_dtype)
     if error_free:
-        carrier = compensated_phasor(freq, sample_times, sign=resolved_sign)
-        t0_phasor = compensated_phasor(freq, t0, sign=resolved_sign)
-        carrier = carrier * t0_phasor
+        # Refine f / fs before multiplying by the sample index. Computing n / fs
+        # first rounds every sample timestamp independently, producing phase noise.
+        increment = freq / fs
+        prod_hi, prod_lo = two_product_fma(increment, fs)
+        increment_lo = ((freq - prod_hi) - prod_lo) / fs
+        relative_cycles = reduced_product_cycles(
+            increment, indices
+        ) + reduced_product_cycles(increment_lo, indices)
+        angle = two_pi_sign * (relative_cycles + reduced_product_cycles(freq, t0))
     else:
-        two_pi_sign = jnp.asarray(2.0 * math.pi * resolved_sign, dtype=real_dtype)
-        angle = two_pi_sign * freq * (t0 + sample_times)
-        carrier = jax.lax.complex(jnp.cos(angle), jnp.sin(angle))
+        angle = two_pi_sign * freq * (t0 + indices / fs)
+    carrier = jax.lax.complex(jnp.cos(angle), jnp.sin(angle))
 
     phase_angle = jnp.asarray(float(resolved_sign), dtype=real_dtype) * phi0
     phase_phasor = jax.lax.complex(jnp.cos(phase_angle), jnp.sin(phase_angle))
@@ -705,19 +717,24 @@ def sample_covariance_matrix(
     weight_sum = jnp.sum(weights, axis=-1, keepdims=True)
     positive = weight_sum > zero
     safe_sum = jnp.where(positive, weight_sum, one)
-
-    centered = data
+    if mask is not None:
+        # Zero weights exclude snapshots, including missing (NaN) samples.
+        missing = (weights == zero) & ~jnp.isfinite(data)
+        data = jnp.where(missing, jnp.zeros_like(data), data)
     if center:
         weighted_mean = jnp.sum(
             data * weights.astype(data.dtype), axis=-1, keepdims=True
         ) / safe_sum.astype(data.dtype)
-        centered = jnp.where(positive, data - weighted_mean, jnp.zeros_like(data))
+        data = data - weighted_mean
 
-    sqrt_w = jnp.sqrt(weights).astype(centered.dtype)
-    weighted = centered * sqrt_w
-    gram = weighted @ jnp.swapaxes(jnp.conj(weighted), -1, -2)
-    denom = safe_sum.astype(gram.dtype)
-    covariance = jnp.where(positive, gram / denom, jnp.zeros_like(gram))
+    # Apply each weight once, avoiding sqrt's undefined derivative at zero weight.
+    weighted = data * weights.astype(data.dtype)
+    gram = weighted @ jnp.swapaxes(jnp.conj(data), -1, -2)
+    # A weighted product rounds each triangle independently; restore Hermitian symmetry.
+    gram = 0.5 * gram + 0.5 * jnp.swapaxes(jnp.conj(gram), -1, -2)
+    covariance = jnp.where(
+        positive, gram / safe_sum.astype(gram.dtype), jnp.zeros_like(gram)
+    )
 
     if subarray_size is not None:
         sub = _positive_int(subarray_size, "subarray_size")

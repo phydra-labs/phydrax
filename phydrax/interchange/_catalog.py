@@ -1247,7 +1247,7 @@ _ADDITIONAL_CAPABILITIES = (
         "apache-parquet",
         "tabular",
         (".parquet", ".pq"),
-        CarrierKind.SEEKABLE_FILE,
+        CarrierKind.RESIDENT_FILE,
         ("read", "write"),
         revision="arrow-columnar",
         dependency="pyarrow",
@@ -1257,15 +1257,18 @@ _ADDITIONAL_CAPABILITIES = (
         "cphd",
         "radar",
         (".cphd",),
-        CarrierKind.SEEKABLE_FILE,
+        CarrierKind.RESIDENT_FILE,
         ("read", "write"),
         revision="cphd-1.1.0-uncompressed",
         capabilities=(
             "fx-and-toa-domains",
-            "per-vector-parameters",
+            "float64-per-vector-parameters",
             "cf8-ci4-ci2-signals",
         ),
-        losses=("compressed-signal-blocks-unsupported",),
+        losses=(
+            "compressed-signal-blocks-unsupported",
+            "source-metadata-must-match-canonical-export",
+        ),
     ),
     _capability(
         "sigmf",
@@ -1275,6 +1278,7 @@ _ADDITIONAL_CAPABILITIES = (
         ("read", "write"),
         revision="sigmf-1.x-core",
         capabilities=("iq-recordings", "captures-and-annotations", "sha512-integrity"),
+        losses=("noncontiguous-datasets-unsupported", "exclusive-pair-publication"),
     ),
     _capability(
         "openusd-rf",
@@ -1333,6 +1337,7 @@ _ADDITIONAL_CAPABILITIES = (
             "wave-mesh-conditioning",
             "spatial-surface-hash",
         ),
+        losses=("interior-rings-and-shells-unsupported",),
     ),
 )
 

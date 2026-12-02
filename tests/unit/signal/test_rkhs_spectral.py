@@ -168,3 +168,15 @@ def test_rkhs_validation_rejects_invalid_shapes_and_types() -> None:
     with pytest.raises(TypeError, match="PreparedRKHSSpectral"):
         # ty: ignore[invalid-argument-type]
         estimate_rkhs_spectrum("bad", jnp.zeros((8,), dtype=jnp.complex128))
+
+
+@pytest.mark.strict_jax
+def test_rkhs_does_not_count_atoms_with_zero_wiener_gain() -> None:
+    prepared = prepare_rkhs_spectral(
+        RKHSSpectralPlan((8,), max_atoms=2, stopping_snr=0.0)
+    )
+    observation = jnp.ones((8,), dtype=jnp.complex128)
+    result = estimate_rkhs_spectrum(prepared, observation, noise_variance=10.0)
+    assert bool(result.successful)
+    assert int(result.active_atom_count) == 0
+    np.testing.assert_allclose(result.relative_residual, 1.0)

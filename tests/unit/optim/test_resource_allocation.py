@@ -1,3 +1,5 @@
+from typing import cast
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -80,6 +82,25 @@ def test_alpha_fair_allocation_limits_box_bounds_and_implicit_derivatives() -> N
     )
 
 
+def test_alpha_fair_allocation_tiny_budget_and_active_lower_bounds() -> None:
+    plan = phx.optim.AlphaFairAllocationPlan(alpha=1.0)
+    weights = jnp.asarray([1.0, 4.0])
+    budget = jnp.asarray(1e-14)
+    solve = jax.jit(lambda b: phx.optim.solve_alpha_fair_allocation(plan, weights, b))
+    tiny = solve(budget)
+    assert bool(tiny.valid)
+    assert bool(tiny.budget_active)
+    np.testing.assert_allclose(tiny.allocation, [2e-15, 8e-15], rtol=1e-12, atol=0)
+
+    pinned = phx.optim.solve_alpha_fair_allocation(
+        plan, weights, 3.0, lower_bounds=jnp.asarray([1.0, 2.0])
+    )
+    assert bool(pinned.valid)
+    assert bool(pinned.budget_active)
+    np.testing.assert_array_equal(pinned.allocation, [1.0, 2.0])
+    assert float(pinned.dual_multiplier) == pytest.approx(2.0)
+
+
 def test_wmmse_beamforming_monotonic_ascent_power_constraint_and_single_user_capacity() -> (
     None
 ):
@@ -131,3 +152,86 @@ def test_wmmse_beamforming_monotonic_ascent_power_constraint_and_single_user_cap
     assert float(res.power_violation) <= 1e-7
     assert jnp.all(res.power_used <= budgets + 1e-7)
     assert float(res.objective_history[-1]) > float(res.objective_history[0])
+
+
+def test_wmmse_regularization_preserves_rate_and_small_power_budget() -> None:
+    plan = phx.optim.WMMSEBeamformingPlan(max_iterations=3, regularization=0.1)
+    power = 1e-14
+    result = phx.optim.solve_wmmse_beamforming(
+        plan,
+        jnp.asarray([[[1e7]]]),
+        power,
+        1.0,
+        initial_beamformers=jnp.ones((1, 1, 1)),
+    )
+    assert bool(result.valid & result.monotonic)
+    assert float(result.power_used[0]) == pytest.approx(power, rel=1e-8, abs=0)
+    np.testing.assert_allclose(result.objective_history, np.log(2.0), rtol=1e-8)
+
+    # At high SNR the MSE itself rounds to zero if evaluated by subtraction.
+    high_snr = phx.optim.solve_wmmse_beamforming(plan, jnp.asarray([[[1e9]]]), 1.0, 1.0)
+    assert bool(high_snr.valid)
+    assert float(high_snr.weighted_sum_rate) == pytest.approx(np.log1p(1e18))
+
+
+def test_wmmse_preserves_weak_interference_next_to_strong_desired_signal() -> None:
+    plan = phx.optim.WMMSEBeamformingPlan(max_iterations=1)
+    cell_ids = jnp.asarray([1, 0], dtype=jnp.int32)
+    noise = jnp.asarray([1.0, 0.5])
+    initial = jnp.ones((2, 1, 1), dtype=jnp.float64)
+
+    def solve(cross: jax.Array) -> phx.optim.WMMSEBeamformingResult:
+        channels = jnp.asarray([[0.0, 1e9], [2.0, 0.75]]).at[0, 0].set(cross)
+        return phx.optim.solve_wmmse_beamforming(
+            plan,
+            channels[..., None, None],
+            1.0,
+            noise,
+            user_cells=cell_ids,
+            initial_beamformers=initial,
+        )
+
+    cross = jnp.asarray(0.5)
+    result = jax.jit(solve)(cross)
+    assert bool(result.valid)
+    init_interf = 1 + float(cross) ** 2
+    expected_init = np.log1p(1e18 / init_interf) + np.log1p(4 / (0.5 + 0.75**2))
+    assert float(result.objective_history[0]) == pytest.approx(expected_init, abs=1e-12)
+
+    powers = np.square(np.abs(np.asarray(result.beamformers)[:, 0, 0]))
+    desired = np.asarray([1e18, 4.0]) * powers
+    interf = np.asarray(noise) + np.asarray([float(cross) ** 2, 0.75**2]) * powers[::-1]
+    np.testing.assert_allclose(result.user_rates, np.log1p(desired / interf), rtol=1e-12)
+
+    grad = jax.grad(lambda gain: solve(gain).objective_history[0])(cross)
+    expected_grad = -1e18 * 2 * float(cross) / (init_interf * (init_interf + 1e18))
+    assert float(grad) == pytest.approx(expected_grad, abs=1e-12)
+
+
+def test_wmmse_rejects_lossy_user_labels_and_stream_counts() -> None:
+    plan = phx.optim.WMMSEBeamformingPlan(max_iterations=1)
+    channels = jnp.ones((2, 2, 1, 1))
+
+    with pytest.raises(TypeError):
+        phx.optim.solve_wmmse_beamforming(
+            plan, channels, 1.0, 1.0, user_cells=jnp.asarray([0.5, 1.0])
+        )
+    for invalid_streams in (True, cast(int, 1.5)):
+        with pytest.raises(TypeError):
+            phx.optim.solve_wmmse_beamforming(
+                plan,
+                channels,
+                1.0,
+                1.0,
+                user_cells=jnp.asarray([0, 1]),
+                num_streams=invalid_streams,
+            )
+
+    solve = jax.jit(
+        lambda cells: phx.optim.solve_wmmse_beamforming(
+            plan, channels, 1.0, 1.0, user_cells=cells
+        )
+    )
+    wrapped = solve(jnp.asarray([2**32, 1], dtype=jnp.int64))
+    assert not bool(wrapped.valid)
+    assert int(wrapped.iterations_used) == 0

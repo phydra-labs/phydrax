@@ -106,6 +106,16 @@ def test_reduced_product_cycles_matches_exact_fraction_at_thz_delays() -> None:
 
 
 @pytest.mark.strict_jax
+def test_reduced_cycles_preserve_the_side_of_the_half_open_cut() -> None:
+    # The exact product is 0.5 - 2**-105, although its rounded high part is 0.5.
+    a = jnp.asarray(1.0 + 2.0**-52, dtype=jnp.float64)
+    b = jnp.asarray(0.5 - 2.0**-53, dtype=jnp.float64)
+    actual = jax.jit(reduced_product_cycles)(a, b)
+    np.testing.assert_equal(float(actual), np.nextafter(0.5, 0.0))
+    np.testing.assert_equal(float(reduced_product_cycles(1.0, 0.5)), -0.5)
+
+
+@pytest.mark.strict_jax
 def test_reduced_product_cycles_handles_nonfinite_and_exact_jvp_vjp() -> None:
     nonfinite = reduced_product_cycles(
         jnp.asarray([300.0e9, jnp.nan, jnp.inf, 0.0], dtype=jnp.float64),
@@ -172,6 +182,12 @@ def test_compensated_phasor_preserves_precision_reference_delay_and_dtypes() -> 
     )
     assert phasor_f32.dtype == jnp.dtype(jnp.complex64)
     np.testing.assert_allclose(phasor_f32, -1.0j, atol=1.0e-6)
+
+    low_precision = compensated_phasor(
+        jnp.asarray(1.0, dtype=jnp.float16), jnp.asarray(0.25, dtype=jnp.float16)
+    )
+    assert low_precision.dtype == jnp.dtype(jnp.complex64)
+    np.testing.assert_allclose(low_precision, -1.0j, atol=1.0e-6)
 
     # Differentiability wrt delay_s.
     def real_part(t: jax.Array) -> jax.Array:

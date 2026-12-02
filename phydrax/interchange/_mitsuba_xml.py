@@ -535,14 +535,14 @@ class MitsubaShapeEntry(StrictModule, NonTrainableState):
             raw_tris.dtype, np.integer
         ):
             raise TypeError("triangles must be an integer array.")
+        if np.any(raw_tris < 0) or np.any(raw_tris >= min(verts.shape[0], 2**31)):
+            raise ValueError("triangles contains out-of-range vertex indices.")
         tris = as_host_array(
             np.array(raw_tris, dtype=np.int32, copy=True),
             HostInt32[MitsubaTriangleDim, Literal[3]],
             "triangles",
             scope=scope,
         )
-        if np.any(tris < 0) or np.any(tris >= verts.shape[0]):
-            raise ValueError("triangles contains out-of-range vertex indices.")
         verts.setflags(write=False)
         tris.setflags(write=False)
         xform = MitsubaTransform() if to_world is None else to_world
@@ -1597,7 +1597,7 @@ def write_mitsuba_scene(
     mode: PublicationMode = "exclusive",
     limits: ResourceLimits | None = None,
 ) -> tuple[PublicationReceipt, AdapterReport]:
-    """Serialize one ``MitsubaSceneDocument`` and publish mesh assets + XML atomically."""
+    """Publish immutable mesh assets, then atomically commit the scene XML."""
     resolved_limits = _resolve_limits(limits)
     mfmt = parse(mesh_format, MitsubaMeshFormat, "mesh_format")
     pub_mode = parse(mode, PublicationMode, "mode")
@@ -1606,15 +1606,30 @@ def write_mitsuba_scene(
     safe_subdir = _safe_relative_posix(mesh_subdir, "mesh_subdir")
 
     xml_path = Path(os.fspath(destination))
+    if pub_mode == "exclusive" and os.path.lexists(xml_path):
+        raise FileExistsError(xml_path)
     scene_dir = xml_path.parent
     root = ET.Element("scene", {"version": document.version})
 
     for mat in document.materials:
         _append_material_xml(root, mat)
 
-    written_bytes = 0
+    assets: dict[str, tuple[str, bytes]] = {}
+    referenced_bytes = 0
     for shape in document.shapes:
         if shape.shape_kind in ("rectangle", "cube"):
+            vertices, triangles = (
+                _canonical_rectangle_mesh()
+                if shape.shape_kind == "rectangle"
+                else _canonical_cube_mesh()
+            )
+            if not np.array_equal(vertices, shape.vertices) or not np.array_equal(
+                triangles, shape.triangles
+            ):
+                _fail(
+                    AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                    f"Mitsuba analytic shape {shape.shape_id!r} does not use its canonical mesh.",
+                )
             s_elem = ET.SubElement(
                 root, "shape", {"type": shape.shape_kind, "id": shape.shape_id}
             )
@@ -1630,7 +1645,6 @@ def write_mitsuba_scene(
             ET.SubElement(s_elem, "ref", {"name": "bsdf", "id": shape.material_ref})
             continue
 
-        rel_file = f"{safe_subdir}/{shape.shape_id}.{mfmt}"
         native_mesh = NativeMeshData(
             points=shape.vertices,
             cells=(NativeCellBlock("triangle", shape.triangles.astype(np.int64)),),
@@ -1640,18 +1654,15 @@ def write_mitsuba_scene(
             if mfmt == "ply"
             else encode_obj_bytes(native_mesh)
         )
-        written_bytes += len(mesh_bytes)
-        if written_bytes > resolved_limits.max_bytes:
+        digest = hashlib.sha256(mesh_bytes).hexdigest()
+        rel_file = f"{safe_subdir}/{digest}.{mfmt}"
+        assets.setdefault(rel_file, (digest, mesh_bytes))
+        referenced_bytes += len(mesh_bytes)
+        if referenced_bytes > resolved_limits.max_bytes:
             _fail(
                 AdapterStatus.MALFORMED_SOURCE,
                 f"Serialized Mitsuba mesh payloads exceed max_bytes={resolved_limits.max_bytes}.",
             )
-        publish_bytes(
-            scene_dir / rel_file,
-            mesh_bytes,
-            maximum_bytes=resolved_limits.max_bytes,
-            mode=pub_mode,
-        )
         s_elem = ET.SubElement(root, "shape", {"type": mfmt, "id": shape.shape_id})
         ET.SubElement(s_elem, "string", {"name": "filename", "value": rel_file})
         ET.SubElement(
@@ -1673,11 +1684,29 @@ def write_mitsuba_scene(
         + ET.tostring(root, encoding="unicode")
         + "\n"
     ).encode("utf-8")
-    if written_bytes + len(xml_bytes) > resolved_limits.max_bytes:
+    if referenced_bytes + len(xml_bytes) > resolved_limits.max_bytes:
         _fail(
             AdapterStatus.MALFORMED_SOURCE,
             f"Serialized Mitsuba XML scene exceeds max_bytes={resolved_limits.max_bytes}.",
         )
+    # Never rewrite a file an earlier scene generation may still reference.
+    for rel_file, (digest, payload) in assets.items():
+        try:
+            publish_bytes(
+                scene_dir / rel_file, payload, maximum_bytes=resolved_limits.max_bytes
+            )
+        except FileExistsError:
+            try:
+                existing = read_bounded_resource(
+                    rel_file, trusted_root=scene_dir, limits=resolved_limits
+                )
+            except ResourceReadError as error:
+                _resource_failure(error)
+            if existing.manifest.content_sha256 != digest:
+                _fail(
+                    AdapterStatus.INCONSISTENT_SOURCE,
+                    f"Existing Mitsuba mesh asset {rel_file!r} disagrees with its content address.",
+                )
     receipt = publish_bytes(
         xml_path, xml_bytes, maximum_bytes=resolved_limits.max_bytes, mode=pub_mode
     )
@@ -1708,7 +1737,7 @@ def write_mitsuba_scene(
             "<emitter> and <sensor> endpoint metadata",
         ),
         assumptions=(
-            "Atomic publication of mesh assets and scene XML via publish_bytes",
+            "Immutable, content-addressed mesh assets are published before the XML commit",
         ),
         requirements=(AdapterRequirement(_CAP_MITSUBA_SCENE.semantic_id, required=True),),
         capabilities=(_CAP_MITSUBA_SCENE, _CAP_MITSUBA_RADIO_MAT, _CAP_MITSUBA_MESH),

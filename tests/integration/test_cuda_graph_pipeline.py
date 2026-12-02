@@ -2,11 +2,11 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Live CUDA 13 integration tests for the native graph_pipeline component."""
+"""Live CUDA integration tests for stream copies and captured graph replay."""
 
 from __future__ import annotations
 
-import jax.numpy as jnp
+import jax
 import numpy as np
 import pytest
 
@@ -14,106 +14,98 @@ from phydrax._cuda_native import (
     cuda_native_resources,
     CudaNativeUnavailableError,
     load_cuda_component,
-    release_cuda_component,
 )
+from phydrax._execution_device import device_platform
 from phydrax.execution import (
-    BufferAddressContract,
     CompiledPipelinePlan,
     execute_compiled_pipeline,
+    ExecutionAdmissionError,
+    MemoryBudgetError,
     PipelineStageSpec,
     prepare_compiled_pipeline,
+    ResourceRequest,
 )
 
 
-def _require_graph_pipeline() -> None:
-    try:
-        load_cuda_component("graph_pipeline")
-    except CudaNativeUnavailableError as error:
-        pytest.skip(str(error))
+def _live_pipelines() -> int:
+    return sum(
+        part.live
+        for part in cuda_native_resources().partitions
+        if part.component == "graph_pipeline"
+    )
 
 
 @pytest.mark.cuda_native
 def test_cuda_stream_vs_graph_parity_and_child_capture() -> None:
-    _require_graph_pipeline()
-    fixed_dev = BufferAddressContract(
-        provides_fixed_address=True,
-        requires_fixed_address=True,
-        alignment_bytes=128,
-        memory_space="device",
+    try:
+        load_cuda_component("graph_pipeline")
+    except CudaNativeUnavailableError as error:
+        pytest.skip(str(error))
+    device = next(
+        device for device in jax.local_devices() if device_platform(device) == "cuda"
     )
-    stages = (
-        PipelineStageSpec(
-            "stage_a",
-            stage_kind="cuda-kernel",
-            input_contract=fixed_dev,
-            output_contract=fixed_dev,
-            static_descriptor_bytes=128,
-            dynamic_descriptor_bytes=64,
-            device_tensor_bytes=1024,
-        ),
-        PipelineStageSpec(
-            "child_engine",
-            stage_kind="captured-child-graph",
-            input_contract=fixed_dev,
-            output_contract=fixed_dev,
-            device_tensor_bytes=1024,
-        ),
+    expected = np.array([3 - 6j, 0, 1 + 4j, -9, 5j], dtype=np.complex64)
+    payload = jax.device_put(expected, device)
+    baseline = _live_pipelines()
+    copy = PipelineStageSpec("copy", stage_kind="cuda-kernel", ffi_target="memcpy")
+    sink = PipelineStageSpec("sink", stage_kind="cuda-kernel", ffi_target="memcpy")
+    child = PipelineStageSpec(
+        "sink", stage_kind="captured-child-graph", ffi_target="memcpy"
     )
-    payload = jnp.linspace(0.0, 1.0, 128, dtype=jnp.float64)
-    dyn_desc = jnp.arange(16, dtype=jnp.int32)
-
     stream_plan = CompiledPipelinePlan.sequential(
-        "parity-stream", stages, execution_mode="cuda-stream"
+        "stream-copies", (copy, sink), execution_mode="cuda-stream"
     )
     graph_plan = CompiledPipelinePlan.sequential(
-        "parity-graph",
-        stages,
-        execution_mode="cuda-graph",
-        green_context_sm_count=2,
-        enable_gdrcopy_status=True,
+        "captured-copies", (copy, child), execution_mode="cuda-graph"
     )
-    try:
-        prepared_stream = prepare_compiled_pipeline(
-            stream_plan,
-            warmup_inputs={"stage_a": payload},
-            warmup_params={"stage_a": dyn_desc},
-        )
-        prepared_graph = prepare_compiled_pipeline(
-            graph_plan,
-            warmup_inputs={"stage_a": payload},
-            warmup_params={"stage_a": dyn_desc},
-        )
+    too_small = CompiledPipelinePlan.sequential(
+        "budget-copies",
+        (copy, child),
+        execution_mode="cuda-graph",
+        resources=ResourceRequest(
+            cpu_cores=1, memory_bytes=1024, maximum_device_bytes=383
+        ),
+    )
+    with pytest.raises(MemoryBudgetError, match="maximum_device_bytes"):
+        prepare_compiled_pipeline(too_small, warmup_inputs={"copy": payload})
+    assert _live_pipelines() == baseline
 
-        out_stream, ev_stream = execute_compiled_pipeline(
-            prepared_stream,
-            {"stage_a": payload},
-            dynamic_params={"stage_a": dyn_desc},
-            step_index=0,
-        )
-        for step in range(100):
-            step_desc = dyn_desc + jnp.asarray(step, dtype=jnp.int32)
-            out_graph, ev_graph = execute_compiled_pipeline(
-                prepared_graph,
-                {"stage_a": payload},
-                dynamic_params={"stage_a": step_desc},
-                step_index=step,
-            )
-            np.testing.assert_array_equal(
-                np.asarray(out_graph["child_engine"]),
-                np.asarray(out_stream["child_engine"]),
-            )
-            assert ev_graph.graph_replay_count == step + 1
-            assert ev_graph.captured_child_graph_count == 1
-        assert ev_stream.execution_mode == "cuda-stream"
-        assert ev_graph.execution_mode == "cuda-graph"
-        assert isinstance(ev_graph.green_context_active, bool)
-        assert isinstance(ev_graph.gdrcopy_status_active, bool)
-    finally:
-        release_cuda_component("graph_pipeline")
-        resources = cuda_native_resources()
-        live = sum(
-            part.live
-            for part in resources.partitions
-            if part.component == "graph_pipeline"
-        )
-        assert live == 0
+    with prepare_compiled_pipeline(
+        stream_plan, warmup_inputs={"copy": payload}
+    ) as stream:
+        with prepare_compiled_pipeline(
+            graph_plan, warmup_inputs={"copy": payload}
+        ) as graph:
+            assert _live_pipelines() == baseline + 2
+            assert (
+                graph.buffer_plan.total_device_bytes == 384
+            )  # Three aligned tensor slots.
+            assert graph.warmed_up
+            wrong_shape = jax.device_put(expected.reshape(1, -1), device)
+            with pytest.raises(ValueError, match="prepared device, shape, and dtype"):
+                execute_compiled_pipeline(graph, {"copy": wrong_shape})
+            for step in range(1, 4):
+                step_value = expected + np.complex64(step * (1 - 2j))
+                # A distinct XLA input and output on every replay exercise the arena boundaries.
+                step_payload = jax.device_put(step_value, device)
+                out_stream, ev_stream = execute_compiled_pipeline(
+                    stream, {"copy": step_payload}
+                )
+                out_graph, ev_graph = execute_compiled_pipeline(
+                    graph, {"copy": step_payload}
+                )
+                assert tuple(out_stream) == tuple(out_graph) == ("sink",)
+                np.testing.assert_array_equal(np.asarray(out_stream["sink"]), step_value)
+                np.testing.assert_array_equal(np.asarray(out_graph["sink"]), step_value)
+                assert ev_stream.graph_replay_count == 0
+                assert ev_stream.captured_child_graph_count == 0
+                assert ev_graph.graph_replay_count == step
+                assert ev_graph.captured_child_graph_count == 1
+                assert ev_graph.zero_copy_edge_count == 1
+                assert ev_graph.dynamic_upload_bytes == 0
+        with pytest.raises(ExecutionAdmissionError, match="closed"):
+            execute_compiled_pipeline(graph, {"copy": payload})
+        assert _live_pipelines() == baseline + 1
+        out_stream, _ = execute_compiled_pipeline(stream, {"copy": payload})
+        np.testing.assert_array_equal(np.asarray(out_stream["sink"]), expected)
+    assert _live_pipelines() == baseline

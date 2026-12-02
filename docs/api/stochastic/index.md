@@ -387,6 +387,12 @@ and differentiable discrete memoryless channels.
 
 ## Differentiable discrete memoryless channels
 
+Integer inputs to a `DiscreteMemorylessChannel` must be valid alphabet indices;
+soft inputs and mutual-information priors must sum to one. Relaxed and
+straight-through samples preserve zero-probability outputs as impossible
+events. Straight-through values are hard samples with the forward- and
+reverse-mode derivatives of the corresponding relaxed sample.
+
 ::: phydrax.stochastic.BinarySymmetricChannel
 
 ---

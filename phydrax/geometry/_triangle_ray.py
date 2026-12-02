@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from enum import IntEnum
-from typing import Any, assert_never, cast, final, Literal
+from typing import assert_never, final, Literal, NamedTuple
 
 import equinox as eqx
 import jax
@@ -44,7 +44,7 @@ _PROJECTION_AXES = ((1, 2), (2, 0), (0, 1))
 
 
 def _projected_areas(
-    triangle_vertices: Any, mode: PredicateMode, /
+    triangle_vertices: np.ndarray | Array, mode: PredicateMode, /
 ) -> tuple[PredicateResult, ...]:
     return tuple(
         orient2d(
@@ -95,6 +95,8 @@ def _validate_plan_mesh(
         raise TypeError("triangles must contain integer vertex indices.")
     if np.any(triangles_host < 0) or np.any(triangles_host >= vertices_host.shape[0]):
         raise ValueError("triangles contains an out-of-range vertex index.")
+    if np.any(triangles_host > np.iinfo(np.int32).max):
+        raise ValueError("triangles contains a vertex index outside the int32 range.")
     areas = _projected_areas(
         vertices_host[triangles_host],
         resolve_host_predicate_mode(PredicateMode.EXACT),
@@ -109,18 +111,18 @@ def _validate_plan_mesh(
             "exact predicates require the optional phydrax-meshcore library."
         )
     count = triangles_host.shape[0]
+    if count > np.iinfo(np.int32).max:
+        raise ValueError("The triangle count must fit in int32.")
     if entity_ids is None:
         entity_host = np.arange(count, dtype=np.int32)
     else:
         entity_host = np.asarray(entity_ids)
-        if (
-            entity_host.shape != (count,)
-            or np.issubdtype(entity_host.dtype, np.bool_)
-            or not np.issubdtype(entity_host.dtype, np.integer)
-        ):
-            raise ValueError("entity_ids must be an integer (n_triangles,) array.")
-        if np.any(entity_host < 0):
-            raise ValueError("entity_ids must be non-negative.")
+        if not np.issubdtype(entity_host.dtype, np.integer):
+            raise TypeError("entity_ids must contain integer labels.")
+        if entity_host.shape != (count,):
+            raise ValueError("entity_ids must have shape (n_triangles,).")
+        if np.any(entity_host < 0) or np.any(entity_host > np.iinfo(np.int32).max):
+            raise ValueError("entity_ids must lie in [0, int32.max].")
         entity_host = entity_host.astype(np.int32, copy=False)
     return vertices_host, triangles_host, entity_host
 
@@ -210,6 +212,8 @@ class TriangleRayQueryPlan(StrictModule, NonTrainableState):
             traversal_stack_capacity, "traversal_stack_capacity"
         )
         acceleration_ = parse(acceleration, TriangleRayAcceleration, "acceleration")
+        if acceleration_ == "native-cuda" and stack_capacity_ > 128:
+            raise ValueError("native-cuda traversal_stack_capacity must not exceed 128.")
         precision_mode_ = parse(
             precision_mode, TriangleRayPrecisionMode, "precision_mode"
         )
@@ -220,6 +224,10 @@ class TriangleRayQueryPlan(StrictModule, NonTrainableState):
             if max_traversal_steps is None
             else positive_integer(max_traversal_steps, "max_traversal_steps")
         )
+        if stack_capacity_ > np.iinfo(np.int32).max or (
+            max_steps_ is not None and max_steps_ > np.iinfo(np.int32).max
+        ):
+            raise ValueError("Triangle ray traversal capacities must fit in int32.")
         det_tol, bary_tol, fwd_tol, tie_tol = _validate_tolerances(
             determinant_tolerance,
             barycentric_tolerance,
@@ -231,7 +239,15 @@ class TriangleRayQueryPlan(StrictModule, NonTrainableState):
             dtype = jnp.dtype(vertices_host.dtype)
         else:
             dtype = jnp.dtype(jnp.float64 if x64_enabled() else jnp.float32)
-        self.vertices = jnp.asarray(vertices_host, dtype=dtype)
+        vertices_ = jnp.asarray(vertices_host, dtype=dtype)
+        if acceleration_ == "native-cuda" and vertices_.dtype not in (
+            jnp.float32,
+            jnp.float64,
+        ):
+            raise ValueError(
+                "native-cuda triangle rays require float32 or float64 geometry."
+            )
+        self.vertices = vertices_
         self.triangles = jnp.asarray(triangles_host, dtype=jnp.int32)
         self.entity_ids = jnp.asarray(entity_host, dtype=jnp.int32)
         self.leaf_size = leaf_size_
@@ -345,9 +361,12 @@ def prepare_triangle_ray_query(
     bbox_min = np.minimum.reduce(triangle_vertices, axis=1)
     bbox_max = np.maximum.reduce(triangle_vertices, axis=1)
     scale = np.maximum(1.0, np.max(np.abs(triangle_vertices), axis=(1, 2)))
-    padding = np.finfo(vertices_host.dtype).eps * 16.0 * scale
-    bbox_min = bbox_min - padding[:, None]
-    bbox_max = bbox_max + padding[:, None]
+    # Each barycentric weight may be negative by at most the stated tolerance.
+    padding = np.finfo(vertices_host.dtype).eps * 16.0 * scale[:, None] + (
+        2.0 * plan.barycentric_tolerance
+    ) * (bbox_max - bbox_min)
+    bbox_min = bbox_min - padding
+    bbox_max = bbox_max + padding
     bvh = prepare_bvh(
         bbox_min,
         bbox_max,
@@ -385,14 +404,22 @@ def prepare_triangle_ray_query(
     storage_bytes = sum(value.nbytes for value in arrays)
     node_count = bvh.left.shape[0]
     required_stack_capacity = bvh.max_depth + 1
-    max_steps = (
-        node_count if plan.max_traversal_steps is None else plan.max_traversal_steps
+    passes = (
+        2
+        if plan.acceleration != "exhaustive"
+        and plan.hit_mode == "closest"
+        and plan.tie_tolerance > 0.0
+        else 1
     )
+    max_steps = plan.max_traversal_steps
+    if max_steps is None:
+        max_steps = min(passes * node_count, np.iinfo(np.int32).max)
     prepared_id = canonical_fingerprint(
         {
             "kind": "prepared-triangle-ray-query",
             "plan": plan.plan_id,
             "node_count": node_count,
+            "max_traversal_steps": max_steps,
             "required_stack_capacity": required_stack_capacity,
         }
     )
@@ -461,9 +488,13 @@ def refit_triangle_ray_geometry(
     item_min = jnp.min(triangle_vertices, axis=1)
     item_max = jnp.max(triangle_vertices, axis=1)
     scale = jnp.maximum(one, jnp.max(jnp.abs(triangle_vertices), axis=(1, 2)))
-    padding = jnp.asarray(jnp.finfo(dtype).eps * 16.0, dtype=dtype) * scale
-    item_min = item_min - padding[:, None]
-    item_max = item_max + padding[:, None]
+    padding = jnp.asarray(jnp.finfo(dtype).eps * 16.0, dtype=dtype) * scale[
+        :, None
+    ] + jnp.asarray(2.0 * prepared.barycentric_tolerance, dtype=dtype) * (
+        item_max - item_min
+    )
+    item_min = item_min - padding
+    item_max = item_max + padding
     refitted = refit_packed_bvh_bounds(prepared.bvh, item_min, item_max)
     return TriangleRayGeometryState(
         triangle_vertices,
@@ -485,7 +516,7 @@ def _intersect_triangles(
     direction: Array,
     max_distance: Array,
     triangle_indices: Array,
-) -> tuple[Array, Array, Array, Array, Array]:
+) -> tuple[Array, Array]:
     dtype = origin.dtype
     one = jnp.asarray(1.0, dtype=dtype)
     det_tol = jnp.asarray(prepared.determinant_tolerance, dtype=dtype)
@@ -519,9 +550,7 @@ def _intersect_triangles(
         & (distance <= max_distance)
         & jnp.isfinite(distance)
     )
-    barycentric = jnp.stack((one - u - v, u, v), axis=-1)
-    entities = prepared.entity_ids[safe_indices]
-    return hit, distance, barycentric, safe_indices, entities
+    return hit, distance
 
 
 def _ray_box_hit(
@@ -559,16 +588,27 @@ def _ray_box_hit(
     return hit, near
 
 
-def _empty_candidate(dtype: jnp.dtype) -> tuple[Array, ...]:
-    return (
+class _RayCandidate(NamedTuple):
+    distance: Array
+    triangle: Array
+    tie_count: Array
+    ambiguous: Array
+    second_distance: Array
+
+
+def _empty_candidate(dtype: jnp.dtype) -> _RayCandidate:
+    return _RayCandidate(
         jnp.asarray(jnp.inf, dtype=dtype),
-        jnp.asarray(-1, dtype=jnp.int32),
-        jnp.asarray(-1, dtype=jnp.int32),
-        jnp.zeros((3,), dtype=dtype),
-        jnp.zeros((3,), dtype=dtype),
-        jnp.asarray(0, dtype=jnp.int32),
+        jnp.int32(-1),
+        jnp.int32(0),
         jnp.asarray(False),
         jnp.asarray(jnp.inf, dtype=dtype),
+    )
+
+
+def _in_tie_band(distance: Array, nearest: Array, tolerance: float) -> Array:
+    return jnp.isfinite(distance) & (
+        distance - nearest <= tolerance * jnp.maximum(1.0, nearest)
     )
 
 
@@ -578,105 +618,74 @@ def _merge_for_ray(
     origin: Array,
     direction: Array,
     max_distance: Array,
-    candidate: tuple[Array, ...],
+    candidate: _RayCandidate,
     indices: Array,
-) -> tuple[tuple[Array, ...], Array]:
-    hit, distances, barycentric, triangle_indices, entities = _intersect_triangles(
+    *,
+    tie_anchor: Array | None = None,
+    exhaustive: bool = False,
+) -> tuple[_RayCandidate, Array]:
+    hit, distances = _intersect_triangles(
         prepared, geometry, origin, direction, max_distance, indices
     )
-    (
-        best_distance,
-        best_triangle,
-        best_entity,
-        best_barycentric,
-        best_normal,
-        tie_count,
-        ambiguous,
-        second_distance,
-    ) = candidate
-    dtype = distances.dtype
-    one = jnp.asarray(1.0, dtype=dtype)
-    inf = jnp.asarray(jnp.inf, dtype=dtype)
-    tie_tol = jnp.asarray(prepared.tie_tolerance, dtype=dtype)
-
-    nearest = jnp.min(jnp.where(hit, distances, inf))
-    has_hit = jnp.isfinite(nearest)
-    local_scale = jnp.maximum(one, jnp.abs(nearest))
-    local_tied = hit & (jnp.abs(distances - nearest) <= tie_tol * local_scale)
-    local_second = jnp.min(jnp.where(hit & ~local_tied, distances, inf))
-    sentinel = jnp.asarray(prepared.triangle_count, dtype=jnp.int32)
-    winner_triangle = jnp.min(jnp.where(local_tied, triangle_indices, sentinel))
-    winner_triangle = jnp.where(has_hit, winner_triangle, jnp.int32(-1))
-    winner_position = jnp.argmin(
-        jnp.where(
-            local_tied & (triangle_indices == winner_triangle), triangle_indices, sentinel
-        )
-    )
-    winner_entity = jnp.where(has_hit, entities[winner_position], jnp.int32(-1))
-    winner_barycentric = barycentric[winner_position]
-    winner_normal = geometry.normals[jnp.maximum(winner_triangle, jnp.int32(0))]
+    inf = jnp.asarray(jnp.inf, dtype=distances.dtype)
+    tests = jnp.sum(indices >= 0, dtype=jnp.int32)
     if prepared.hit_mode == "any":
-        use_local = has_hit & (~jnp.isfinite(best_distance))
-        merged = (
-            jnp.where(use_local, nearest, best_distance),
-            jnp.where(use_local, winner_triangle, best_triangle),
-            jnp.where(use_local, winner_entity, best_entity),
-            jnp.where(use_local, winner_barycentric, best_barycentric),
-            jnp.where(use_local, winner_normal, best_normal),
-            jnp.where(use_local, jnp.int32(1), tie_count),
-            jnp.asarray(False),
-            inf,
+        position = jnp.argmax(hit)
+        found = hit[position]
+        return (
+            _RayCandidate(
+                jnp.where(found, distances[position], inf),
+                jnp.where(found, indices[position], jnp.int32(-1)),
+                found.astype(jnp.int32),
+                jnp.asarray(False),
+                inf,
+            ),
+            tests,
         )
-        return merged, jnp.sum(indices >= 0, dtype=jnp.int32)
 
-    local_count = jnp.sum(local_tied, dtype=jnp.int32)
-    local_ambiguous = has_hit & jnp.any(local_tied & (entities != winner_entity))
-    finite_best = jnp.isfinite(best_distance)
-    safe_best = jnp.where(finite_best, best_distance, jnp.asarray(0.0, dtype=dtype))
-    safe_nearest = jnp.where(has_hit, nearest, jnp.asarray(0.0, dtype=dtype))
-    comparison_scale = jnp.maximum(
-        one, jnp.maximum(jnp.abs(safe_best), jnp.abs(safe_nearest))
+    nearest = jnp.minimum(candidate.distance, jnp.min(jnp.where(hit, distances, inf)))
+    if tie_anchor is None:
+        reset = nearest < candidate.distance
+        within_band = (
+            _in_tie_band(distances, nearest, prepared.tie_tolerance)
+            if exhaustive
+            else distances == nearest
+        )
+    else:
+        reset = jnp.asarray(False)
+        within_band = _in_tie_band(distances, tie_anchor, prepared.tie_tolerance)
+    tied = hit & within_band
+    second_local = jnp.min(jnp.where(hit & ~within_band, distances, inf))
+    second_previous = jnp.where(
+        reset,
+        jnp.minimum(candidate.distance, candidate.second_distance),
+        candidate.second_distance,
     )
-    close = (
-        has_hit
-        & finite_best
-        & (jnp.abs(safe_nearest - safe_best) <= tie_tol * comparison_scale)
+
+    sentinel = jnp.int32(prepared.triangle_count)
+    local_triangle = jnp.min(jnp.where(tied, indices, sentinel))
+    previous_triangle = jnp.where(
+        reset | (candidate.triangle < 0), sentinel, candidate.triangle
     )
-    better = has_hit & ~close & (nearest < best_distance)
-    use_local = better | (close & (winner_triangle < best_triangle))
-    merged = (
-        jnp.where(use_local, nearest, best_distance),
-        jnp.where(use_local, winner_triangle, best_triangle),
-        jnp.where(use_local, winner_entity, best_entity),
-        jnp.where(use_local, winner_barycentric, best_barycentric),
-        jnp.where(use_local, winner_normal, best_normal),
-        jnp.where(
-            better, local_count, jnp.where(close, tie_count + local_count, tie_count)
-        ),
-        jnp.where(
-            better,
-            local_ambiguous,
-            jnp.where(
-                close,
-                ambiguous | local_ambiguous | (winner_entity != best_entity),
-                ambiguous,
-            ),
-        ),
-        jnp.where(
-            better,
-            jnp.minimum(jnp.minimum(best_distance, second_distance), local_second),
-            jnp.where(
-                close,
-                jnp.minimum(second_distance, local_second),
-                jnp.where(
-                    has_hit,
-                    jnp.minimum(jnp.minimum(second_distance, nearest), local_second),
-                    second_distance,
-                ),
-            ),
-        ),
+    winner = jnp.minimum(local_triangle, previous_triangle)
+    winner_entity = prepared.entity_ids[jnp.where(winner < sentinel, winner, 0)]
+    local_entities = prepared.entity_ids[jnp.maximum(indices, 0)]
+    previous_entity = prepared.entity_ids[jnp.maximum(candidate.triangle, 0)]
+    ambiguous = jnp.any(tied & (local_entities != winner_entity)) | (
+        (previous_triangle < sentinel)
+        & (candidate.ambiguous | (previous_entity != winner_entity))
     )
-    return merged, jnp.sum(indices >= 0, dtype=jnp.int32)
+    return (
+        _RayCandidate(
+            nearest,
+            jnp.where(winner < sentinel, winner, jnp.int32(-1)),
+            jnp.where(reset, jnp.int32(0), candidate.tie_count)
+            + jnp.sum(tied, dtype=jnp.int32),
+            ambiguous,
+            jnp.minimum(second_previous, second_local),
+        ),
+        tests,
+    )
 
 
 def _query_exhaustive_one(
@@ -685,7 +694,7 @@ def _query_exhaustive_one(
     origin: Array,
     direction: Array,
     max_distance: Array,
-) -> tuple[tuple[Array, ...], Array, Array, Array]:
+) -> tuple[_RayCandidate, Array, Array, Array]:
     candidate, tests = _merge_for_ray(
         prepared,
         geometry,
@@ -694,6 +703,7 @@ def _query_exhaustive_one(
         max_distance,
         _empty_candidate(origin.dtype),
         jnp.arange(prepared.triangle_count, dtype=jnp.int32),
+        exhaustive=True,
     )
     return (
         candidate,
@@ -704,9 +714,9 @@ def _query_exhaustive_one(
 
 
 # (stack, stack size, candidate, steps, tests, exhausted)
-type _RayTraversalState = tuple[Array, Array, tuple[Array, ...], Array, Array, Array]
+type _RayTraversalState = tuple[Array, Array, _RayCandidate, Array, Array, Array]
 # (stack, stack size, candidate, tests, exhausted)
-type _RayNodeState = tuple[Array, Array, tuple[Array, ...], Array, Array]
+type _RayNodeState = tuple[Array, Array, _RayCandidate, Array, Array]
 
 
 def _push_bvh_children(
@@ -764,14 +774,18 @@ def _push_bvh_children(
     )
 
 
-def _query_bvh_one(
+def _traverse_bvh_pass(
     prepared: PreparedTriangleRayQuery,
     geometry: TriangleRayGeometryState,
     origin: Array,
     direction: Array,
     max_distance: Array,
     active_ray: Array,
-) -> tuple[tuple[Array, ...], Array, Array, Array]:
+    steps: Array,
+    tests: Array,
+    *,
+    tie_anchor: Array | None = None,
+) -> tuple[_RayCandidate, Array, Array, Array]:
     stack = jnp.full((prepared.traversal_stack_capacity,), -1, dtype=jnp.int32)
     stack = stack.at[0].set(jnp.int32(0))
     initial_size = jnp.where(active_ray, jnp.int32(1), jnp.int32(0))
@@ -779,8 +793,8 @@ def _query_bvh_one(
         stack,
         initial_size,
         _empty_candidate(origin.dtype),
-        jnp.int32(0),
-        jnp.int32(0),
+        steps,
+        tests,
         jnp.asarray(False),
     )
     step_limit = jnp.int32(prepared.max_traversal_steps)
@@ -798,7 +812,7 @@ def _query_bvh_one(
         next_size = size_ - jnp.int32(1)
         node = stack_[next_size]
         stack_ = stack_.at[next_size].set(jnp.int32(-1))
-        search_limit = jnp.minimum(max_distance, candidate_[0])
+        search_limit = jnp.minimum(max_distance, candidate_.second_distance)
         node_hit, _ = _ray_box_hit(
             origin,
             direction,
@@ -821,8 +835,16 @@ def _query_bvh_one(
                     max_distance,
                     cand,
                     prepared.bvh.leaf_items[leaf],
+                    tie_anchor=tie_anchor,
                 )
-                return st, sz, merged, ts + tested, ex
+                remaining = jnp.int32(np.iinfo(np.int32).max) - ts
+                return (
+                    st,
+                    sz,
+                    merged,
+                    ts + jnp.minimum(tested, remaining),
+                    ex | (tested > remaining),
+                )
 
             return jax.lax.cond(
                 leaf >= jnp.int32(0),
@@ -855,6 +877,51 @@ def _query_bvh_one(
     return candidate, steps, tests, exhausted
 
 
+def _query_bvh_one(
+    prepared: PreparedTriangleRayQuery,
+    geometry: TriangleRayGeometryState,
+    origin: Array,
+    direction: Array,
+    max_distance: Array,
+    active_ray: Array,
+) -> tuple[_RayCandidate, Array, Array, Array]:
+    candidate, steps, tests, exhausted = _traverse_bvh_pass(
+        prepared,
+        geometry,
+        origin,
+        direction,
+        max_distance,
+        active_ray,
+        jnp.int32(0),
+        jnp.int32(0),
+    )
+    if prepared.hit_mode == "any" or prepared.tie_tolerance == 0.0:
+        return candidate, steps, tests, exhausted
+
+    # Exact-depth ties are already resolved. Distinct near depths require a
+    # fixed global anchor; relative tie groups cannot be merged independently.
+    replay = ~exhausted & _in_tie_band(
+        candidate.second_distance, candidate.distance, prepared.tie_tolerance
+    )
+    tied, steps, tests, replay_exhausted = _traverse_bvh_pass(
+        prepared,
+        geometry,
+        origin,
+        direction,
+        max_distance,
+        replay,
+        steps,
+        tests,
+        tie_anchor=candidate.distance,
+    )
+    return (
+        jax.tree.map(lambda new, old: jnp.where(replay, new, old), tied, candidate),
+        steps,
+        tests,
+        exhausted | replay_exhausted,
+    )
+
+
 def _stop_geometry_gradients(
     geometry: TriangleRayGeometryState, /
 ) -> TriangleRayGeometryState:
@@ -884,8 +951,8 @@ def _refine_winning_hit(
     v0 = geometry.triangle_vertices[safe_idx, 0].astype(eval_dtype)
     e1 = geometry.edge_one[safe_idx].astype(eval_dtype)
     e2 = geometry.edge_two[safe_idx].astype(eval_dtype)
-    orig_e = origin.astype(eval_dtype)
-    dir_e = unit_direction.astype(eval_dtype)
+    orig_e = jnp.where(successful, origin.astype(eval_dtype), zero)
+    dir_e = jnp.where(successful, unit_direction.astype(eval_dtype), zero)
 
     rel = orig_e - v0
     p_vec = jnp.cross(dir_e, e2)
@@ -900,14 +967,40 @@ def _refine_winning_hit(
     barycentric = jnp.stack((one - u - v, u, v))
 
     area_vec = jnp.cross(e1, e2)
-    area_norm = jnp.sqrt(jnp.sum(area_vec * area_vec))
-    normal = area_vec / jnp.where(area_norm > zero, area_norm, one)
+    area_norm_sq = jnp.sum(area_vec * area_vec)
+    area_norm = jnp.sqrt(jnp.where(successful & (area_norm_sq > zero), area_norm_sq, one))
+    normal = area_vec / area_norm
 
     safe_distance = jnp.where(successful, distance, zero)
-    point = jnp.where(successful, orig_e + safe_distance * dir_e, orig_e)
+    point = jnp.where(
+        successful, orig_e + safe_distance * dir_e, origin.astype(eval_dtype)
+    )
     safe_barycentric = jnp.where(successful, barycentric, zero)
     safe_normal = jnp.where(successful, normal, zero)
     return point, safe_distance, safe_barycentric, safe_normal
+
+
+def _normalize_ray(
+    origin: Array,
+    direction: Array,
+    max_distance: Array,
+) -> tuple[Array, Array, Array, Array]:
+    zero = jnp.asarray(0.0, dtype=origin.dtype)
+    one = jnp.asarray(1.0, dtype=origin.dtype)
+    max_d_valid = jnp.isfinite(max_distance) | (
+        jnp.isinf(max_distance) & (max_distance > zero)
+    )
+    finite = (
+        jnp.all(jnp.isfinite(origin)) & jnp.all(jnp.isfinite(direction)) & max_d_valid
+    )
+    safe_origin = jnp.where(finite, origin, zero)
+    safe_direction = jnp.where(finite, direction, zero)
+    scale = jnp.max(jnp.abs(safe_direction))
+    direction_ok = scale > zero
+    scaled_direction = safe_direction / jnp.where(direction_ok, scale, one)
+    norm_sq = jnp.sum(scaled_direction * scaled_direction)
+    norm = jnp.sqrt(jnp.where(direction_ok, norm_sq, one))
+    return safe_origin, scaled_direction / norm, finite, direction_ok
 
 
 def _query_one(
@@ -918,26 +1011,17 @@ def _query_one(
     max_distance: Array,
 ) -> tuple[Array, ...]:
     geom_dtype = geometry.triangle_vertices.dtype
-    eval_dtype = origin.dtype
-    zero = jnp.asarray(0.0, dtype=eval_dtype)
-    one = jnp.asarray(1.0, dtype=eval_dtype)
-    fwd_tol = jnp.asarray(prepared.forward_tolerance, dtype=eval_dtype)
-
-    max_d_valid = jnp.isfinite(max_distance) | (
-        jnp.isinf(max_distance) & (max_distance > zero)
+    safe_origin, unit_direction, finite, direction_ok = _normalize_ray(
+        origin, direction, max_distance
     )
-    finite = (
-        jnp.all(jnp.isfinite(origin)) & jnp.all(jnp.isfinite(direction)) & max_d_valid
+    active_ray = (
+        geometry.successful
+        & finite
+        & direction_ok
+        & (max_distance > jnp.asarray(prepared.forward_tolerance, dtype=origin.dtype))
     )
-    safe_origin = jnp.where(finite, origin, zero)
-    safe_direction = jnp.where(finite, direction, zero)
-    norm_sq = jnp.sum(safe_direction * safe_direction)
-    direction_ok = norm_sq > zero
-    norm = jnp.sqrt(jnp.where(direction_ok, norm_sq, one))
-    unit_direction = safe_direction / norm
-    active_ray = geometry.successful & finite & direction_ok & (max_distance > fwd_tol)
 
-    # Stage 1: nondifferentiable O(log N) BVH traversal (or exhaustive search).
+    # Hit selection is discrete; differentiation starts at the winning face.
     sg_geom = _stop_geometry_gradients(geometry)
     sg_orig = jax.lax.stop_gradient(safe_origin.astype(geom_dtype))
     sg_dir = jax.lax.stop_gradient(unit_direction.astype(geom_dtype))
@@ -946,8 +1030,17 @@ def _query_one(
 
     match prepared.acceleration:
         case "exhaustive":
-            candidate, steps, tests, exhausted = _query_exhaustive_one(
-                prepared, sg_geom, sg_orig, sg_dir, sg_max_d
+            candidate, steps, tests, exhausted = jax.lax.cond(
+                sg_active,
+                lambda: _query_exhaustive_one(
+                    prepared, sg_geom, sg_orig, sg_dir, sg_max_d
+                ),
+                lambda: (
+                    _empty_candidate(geom_dtype),
+                    jnp.int32(0),
+                    jnp.int32(0),
+                    jnp.asarray(False),
+                ),
             )
         case "bvh":
             candidate, steps, tests, exhausted = _query_bvh_one(
@@ -960,17 +1053,41 @@ def _query_one(
         case _ as unreachable:
             assert_never(unreachable)
 
-    (
-        distance,
+    distance, triangle, tie_count, ambiguous, second_distance = candidate
+    return _refine_ray_result(
+        prepared,
+        geometry,
+        origin,
+        unit_direction,
+        finite,
+        direction_ok,
         triangle,
-        entity,
-        _barycentric,
-        _normal,
         tie_count,
-        ambiguous,
         second_distance,
-    ) = candidate
-    hit = jnp.isfinite(distance)
+        steps,
+        tests,
+        jnp.isfinite(distance),
+        ambiguous,
+        exhausted,
+    )
+
+
+def _refine_ray_result(
+    prepared: PreparedTriangleRayQuery,
+    geometry: TriangleRayGeometryState,
+    origin: Array,
+    unit_direction: Array,
+    finite: Array,
+    direction_ok: Array,
+    triangle: Array,
+    tie_count: Array,
+    second_distance: Array,
+    steps: Array,
+    tests: Array,
+    hit: Array,
+    ambiguous: Array,
+    exhausted: Array,
+) -> tuple[Array, ...]:
     status = jnp.where(
         ~geometry.successful,
         jnp.int32(int(TriangleRayIntersectionStatus.INVALID_GEOMETRY)),
@@ -1000,7 +1117,11 @@ def _query_one(
     )
     successful = status == jnp.int32(int(TriangleRayIntersectionStatus.SUCCESS))
     safe_triangle = jnp.where(successful, triangle, jnp.int32(-1))
-    safe_entity = jnp.where(successful, entity, jnp.int32(-1))
+    safe_entity = jnp.where(
+        successful,
+        prepared.entity_ids[jnp.maximum(triangle, jnp.int32(0))],
+        jnp.int32(-1),
+    )
 
     # Stage 2: single-triangle differentiable Möller–Trumbore evaluation.
     point, safe_distance, safe_barycentric, safe_normal = _refine_winning_hit(
@@ -1041,14 +1162,13 @@ def _query_one(
         point,
         safe_distance,
         denominator_margin,
-        successful,
         base_status,
         safe_triangle,
         safe_entity,
         safe_barycentric,
         safe_normal,
         front_facing,
-        tie_count,
+        jnp.where(exhausted, jnp.int32(0), tie_count),
         uniqueness_margin,
         steps,
         tests,
@@ -1104,9 +1224,11 @@ def _intersect_native_bvh(
         tie_tolerance=prepared.tie_tolerance,
     )
     successful_host = hits.status == int(TriangleRayIntersectionStatus.SUCCESS)
-    dir_norms = np.linalg.norm(directions_host, axis=-1, keepdims=True)
-    safe_norms = np.where(dir_norms > 0.0, dir_norms, 1.0)
-    unit_dirs = np.where(np.isfinite(directions_host), directions_host, 0.0) / safe_norms
+    valid_directions = np.where(successful_host[:, None], directions_host, 0.0)
+    scales = np.max(np.abs(valid_directions), axis=-1, keepdims=True)
+    scaled = valid_directions / np.where(scales > 0.0, scales, 1.0)
+    norms = np.linalg.norm(scaled, axis=-1, keepdims=True)
+    unit_dirs = scaled / np.where(norms > 0.0, norms, 1.0)
     denom_margin = np.where(
         successful_host,
         np.abs(np.sum(unit_dirs * hits.normals, axis=-1))
@@ -1156,114 +1278,68 @@ def _intersect_native_cuda(
     flat_origins: Array,
     flat_directions: Array,
     flat_max_distances: Array,
-    batch_shape: tuple[int, ...],
-) -> TriangleRayIntersectionResult:
-    if "ray_trace" not in _cuda_native.CUDA_NATIVE_HANDLERS:
-        raise ExecutionAdmissionError(
-            "acceleration='native-cuda' requires the optional CUDA 'ray_trace' "
-            "companion component, which is not registered in this build."
-        )
+) -> tuple[Array, ...]:
     available, reason, _issues, _versions = _cuda_native.cuda_component_status(
-        cast(Any, "ray_trace")
+        "ray_trace"
     )
     if not available:
         raise ExecutionAdmissionError(
             f"acceleration='native-cuda' is unavailable: {reason}"
         )
     count = flat_origins.shape[0]
-    dtype = flat_origins.dtype
-    out_specs = (
-        jax.ShapeDtypeStruct((count, 3), dtype),
-        jax.ShapeDtypeStruct((count,), dtype),
-        jax.ShapeDtypeStruct((count,), jnp.int32),
-        jax.ShapeDtypeStruct((count,), jnp.int32),
-        jax.ShapeDtypeStruct((count, 3), dtype),
-        jax.ShapeDtypeStruct((count, 3), dtype),
-        jax.ShapeDtypeStruct((count,), jnp.bool_),
-        jax.ShapeDtypeStruct((count,), jnp.int32),
-        jax.ShapeDtypeStruct((count,), dtype),
-        jax.ShapeDtypeStruct((count,), jnp.int32),
-        jax.ShapeDtypeStruct((count,), jnp.int32),
-        jax.ShapeDtypeStruct((count,), jnp.int32),
+    dtype = geometry.triangle_vertices.dtype
+    origins, directions, finite, direction_ok = jax.vmap(_normalize_ray)(
+        flat_origins, flat_directions, flat_max_distances
     )
-    call = jax.ffi.ffi_call("phydrax_ray_trace_triangles", out_specs)
-    (
-        points,
-        distances,
-        triangles,
-        entities,
-        barycentric,
-        normals,
-        front_facing,
-        tie_count,
-        uniqueness_margin,
-        steps,
-        tests,
-        status,
-    ) = call(
-        geometry.triangle_vertices,
-        geometry.bbox_min,
-        geometry.bbox_max,
+    active = (
+        geometry.successful
+        & finite
+        & direction_ok
+        & (flat_max_distances > prepared.forward_tolerance)
+    )
+    int_result = jax.ShapeDtypeStruct((count,), jnp.int32)
+    real_result = jax.ShapeDtypeStruct((count,), dtype)
+    call = jax.ffi.ffi_call(
+        "phydrax_ray_trace_triangles",
+        (int_result, int_result, real_result, int_result, int_result, int_result),
+        vmap_method="sequential",
+    )
+    triangles, tie_count, second_distance, steps, tests, status = call(
+        jax.lax.stop_gradient(geometry.triangle_vertices.reshape((-1, 3))),
+        jax.lax.stop_gradient(geometry.bbox_min),
+        jax.lax.stop_gradient(geometry.bbox_max),
         prepared.bvh.left,
         prepared.bvh.right,
         prepared.bvh.leaf_id,
         prepared.bvh.leaf_items,
         prepared.entity_ids,
+        jax.lax.stop_gradient(origins.astype(dtype)),
+        jax.lax.stop_gradient(directions.astype(dtype)),
+        jax.lax.stop_gradient(flat_max_distances.astype(dtype)),
+        active,
+        any_hit=np.int64(prepared.hit_mode == "any"),
+        stack_capacity=np.int64(prepared.traversal_stack_capacity),
+        max_traversal_steps=np.int64(prepared.max_traversal_steps),
+        determinant_tolerance=np.float64(prepared.determinant_tolerance),
+        barycentric_tolerance=np.float64(prepared.barycentric_tolerance),
+        forward_tolerance=np.float64(prepared.forward_tolerance),
+        tie_tolerance=np.float64(prepared.tie_tolerance),
+    )
+    return jax.vmap(_refine_ray_result, in_axes=(None, None) + (0,) * 12)(
+        prepared,
+        geometry,
         flat_origins,
-        flat_directions,
-        flat_max_distances,
-        any_hit=int(prepared.hit_mode == "any"),
-        stack_capacity=prepared.traversal_stack_capacity,
-        max_traversal_steps=prepared.max_traversal_steps,
-        determinant_tolerance=prepared.determinant_tolerance,
-        barycentric_tolerance=prepared.barycentric_tolerance,
-        forward_tolerance=prepared.forward_tolerance,
-        tie_tolerance=prepared.tie_tolerance,
-    )
-    successful = status == jnp.int32(int(TriangleRayIntersectionStatus.SUCCESS))
-    norm = jnp.sqrt(jnp.sum(flat_directions * flat_directions, axis=-1, keepdims=True))
-    unit_dir = flat_directions / jnp.where(
-        norm > jnp.asarray(0.0, dtype=dtype), norm, jnp.asarray(1.0, dtype=dtype)
-    )
-    denom_margin = jnp.where(
-        successful,
-        jnp.abs(jnp.sum(unit_dir * normals, axis=-1))
-        - jnp.asarray(prepared.determinant_tolerance, dtype=dtype),
-        jnp.asarray(0.0, dtype=dtype),
-    )
-    base_status = jnp.where(
-        status == jnp.int32(int(TriangleRayIntersectionStatus.NONFINITE_INPUT)),
-        jnp.int32(int(RayIntersectionStatus.NONFINITE_INPUT)),
-        jnp.where(
-            status == jnp.int32(int(TriangleRayIntersectionStatus.DEGENERATE_DIRECTION)),
-            jnp.int32(int(RayIntersectionStatus.DEGENERATE_DIRECTION)),
-            jnp.where(
-                successful,
-                jnp.int32(int(RayIntersectionStatus.SUCCESS)),
-                jnp.int32(int(RayIntersectionStatus.PARALLEL)),
-            ),
-        ),
-    )
-    base = RayIntersectionResult(
-        points.reshape((*batch_shape, 3)),
-        distances.reshape(batch_shape),
-        denom_margin.reshape(batch_shape),
-        successful.reshape(batch_shape),
-        base_status.reshape(batch_shape),
-    )
-    return TriangleRayIntersectionResult(
-        base,
-        triangles.reshape(batch_shape),
-        entities.reshape(batch_shape),
-        barycentric.reshape((*batch_shape, 3)),
-        normals.reshape((*batch_shape, 3)),
-        front_facing.reshape(batch_shape),
-        tie_count.reshape(batch_shape),
-        uniqueness_margin.reshape(batch_shape),
-        steps.reshape(batch_shape),
-        tests.reshape(batch_shape),
-        status.reshape(batch_shape),
-        successful.reshape(batch_shape),
+        directions,
+        finite,
+        direction_ok,
+        triangles,
+        tie_count,
+        second_distance,
+        steps,
+        tests,
+        status == int(TriangleRayIntersectionStatus.SUCCESS),
+        status == int(TriangleRayIntersectionStatus.AMBIGUOUS_HIT),
+        status == int(TriangleRayIntersectionStatus.TRAVERSAL_CAPACITY_EXHAUSTED),
     )
 
 
@@ -1277,12 +1353,20 @@ def intersect_triangle_rays(
     geometry: TriangleRayGeometryState | None = None,
     max_distances: ArrayLike | None = None,
 ) -> TriangleRayIntersectionResult:
-    """Return exact nearest oriented-triangle hits for a fixed ray batch.
+    """Return oriented-triangle hits and traversal evidence for a fixed ray batch.
 
-    A successful BVH result has exhaustive semantics: every node that can
-    contain an equal or nearer hit has been visited. Insufficient stack or step
-    capacity never falls back or returns a possibly incomplete hit; it reports
-    ``TRAVERSAL_CAPACITY_EXHAUSTED``. No positional ray-origin nudge is used.
+    In closest mode, depths within ``tie_tolerance * max(1, nearest)`` of the
+    global nearest depth form a tie band. The lowest triangle index wins
+    unless the band spans different entities. The uniqueness margin measures
+    the gap from the selected hit to the nearest hit outside that band, or
+    infinity if there is none within ``max_distances``.
+
+    Distinct depths inside the tie band require a second BVH pass. Both passes
+    count against the same ``max_traversal_steps`` and record their work. The
+    automatic step budget is twice the node count for BVH closest mode with
+    nonzero tie tolerance, otherwise the node count, capped at ``int32.max``.
+    Any-hit can exit after its first valid hit. An incomplete traversal reports
+    ``TRAVERSAL_CAPACITY_EXHAUSTED``, not a hit or a miss.
     """
     _require_x64_for_precision(prepared.precision_mode)
     geometry_ = prepared.reference_geometry if geometry is None else geometry
@@ -1311,19 +1395,9 @@ def intersect_triangle_rays(
         flat_max_distances = max_d_arr.reshape((-1,))
         flat_max_distances_opt = flat_max_distances
 
-    if prepared.acceleration == "native-cuda":
-        return _intersect_native_cuda(
-            prepared,
-            geometry_,
-            flat_origins,
-            flat_directions,
-            flat_max_distances,
-            batch_shape,
-        )
-
     if (
         prepared.acceleration == "bvh"
-        and eval_dtype == jnp.float64
+        and geom_dtype == jnp.float64
         and native_point_queries(
             prepared, geometry_, flat_origins, flat_directions, flat_max_distances_opt
         )
@@ -1338,16 +1412,20 @@ def intersect_triangle_rays(
             batch_shape,
         )
 
-    values = jax.vmap(
-        lambda origin, direction, max_d: _query_one(
-            prepared, geometry_, origin, direction, max_d
+    if prepared.acceleration == "native-cuda":
+        values = _intersect_native_cuda(
+            prepared, geometry_, flat_origins, flat_directions, flat_max_distances
         )
-    )(flat_origins, flat_directions, flat_max_distances)
+    else:
+        values = jax.vmap(
+            lambda origin, direction, max_d: _query_one(
+                prepared, geometry_, origin, direction, max_d
+            )
+        )(flat_origins, flat_directions, flat_max_distances)
     (
         points,
         distances,
         margins,
-        valid,
         base_status,
         triangles,
         entities,
@@ -1365,7 +1443,7 @@ def intersect_triangle_rays(
         points.reshape((*batch_shape, 3)),
         distances.reshape(batch_shape),
         margins.reshape(batch_shape),
-        valid.reshape(batch_shape),
+        successful.reshape(batch_shape),
         base_status.reshape(batch_shape),
     )
     return TriangleRayIntersectionResult(

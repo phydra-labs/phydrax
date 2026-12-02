@@ -296,7 +296,7 @@ def prepare_rkhs_spectral(plan: RKHSSpectralPlan, /) -> PreparedRKHSSpectral:
             * noise_axes[1][None, :, None]
             * noise_axes[2][None, None, :]
         )
-    total_modes = int(mode_evals.shape[0])
+    total_modes = mode_evals.shape[0]
     prepared_id = canonical_fingerprint(
         {
             "kind": "prepared-rkhs-spectral",
@@ -417,9 +417,10 @@ def _estimate_noise_floor(
                 f"quiet_mask must have shape {prepared.plan.grid_shape}; got {mask.shape}."
             )
         count = jnp.sum(mask).astype(real_dtype)
-        safe_count = jnp.where(count > zero, count, jnp.asarray(1.0, dtype=real_dtype))
-        quiet_mean = jnp.sum(jnp.where(mask, quiet_power, zero)) / safe_count
-        return jnp.where(count > zero, quiet_mean, zero)
+        count = eqx.error_if(
+            count, count == zero, "quiet_mask must select at least one bin."
+        )
+        return jnp.sum(jnp.where(mask, quiet_power, zero)) / count
     median_power = jnp.median(quiet_power).astype(real_dtype)
     ln2 = jnp.asarray(math.log(2.0), dtype=real_dtype)
     return jnp.maximum(median_power / ln2, zero)
@@ -443,8 +444,12 @@ def _run_matching_pursuit(
     initial_peak = jnp.max(
         jnp.sum(jnp.real(projection * jnp.conj(projection)), axis=0)
     ).astype(real_dtype)
+    # Below the noise contribution every Wiener gain is zero, regardless of the
+    # user-selected stopping SNR, so no atom can reduce the residual.
     noise_stop = (
-        jnp.asarray(plan.stopping_snr, dtype=real_dtype) * total_modes_f * noise_floor
+        jnp.asarray(max(plan.stopping_snr, 1.0), dtype=real_dtype)
+        * total_modes_f
+        * noise_floor
     )
     rel_stop = jnp.asarray(plan.relative_tolerance, dtype=real_dtype) * initial_peak
     threshold = jnp.maximum(noise_stop, rel_stop)

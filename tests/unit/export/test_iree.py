@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
+import os
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import jax
@@ -16,6 +17,8 @@ from phydrax._numerics._checkpointed_scan import (
     checkpointed_scan,
     CheckpointedScanMode,
 )
+from phydrax.backends import BackendUnavailableError
+from phydrax.backends.iree import import_iree, iree_availability
 
 
 def _manifest() -> Any:
@@ -131,12 +134,8 @@ def test_iree_load_requires_an_out_of_band_module_pin(tmp_path: Any) -> None:
         )
 
 
-_HAS_IREE = importlib.util.find_spec("iree") is not None
-if _HAS_IREE:
-    _HAS_IREE = (
-        importlib.util.find_spec("iree.compiler") is not None
-        and importlib.util.find_spec("iree.runtime") is not None
-    )
+_IREE = iree_availability()
+_HAS_IREE = _IREE.available
 
 
 @pytest.mark.skipif(not _HAS_IREE, reason="IREE optional packages are not installed")
@@ -492,66 +491,106 @@ def test_iree_policy_refuses_unknown_target_backend_and_runtime_driver() -> None
         )
 
 
-def test_iree_executable_sets_truthful_host_only_capabilities_per_driver(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import phydrax.export._iree as iree_mod
+def test_iree_manifest_refuses_an_incompatible_backend_driver() -> None:
+    invalid = _manifest().to_dict()
+    invalid["runtime_driver"] = "cuda"
+    with pytest.raises(ValueError, match="incompatible"):
+        phx.export.IREEArtifactManifest.from_dict(invalid)
 
-    class _FakeFunction:
-        reflection = {
-            "iree.abi.declaration": (
-                "sync func @main(%input0: tensor<2xf32>) -> (%output0: tensor<2xf32>)"
-            )
-        }
 
-    class _FakeVmModule:
-        @staticmethod
-        def copy_buffer(_instance: Any, _data: bytes) -> _FakeVmModule:
-            return _FakeVmModule()
+def test_iree_save_refuses_disabled_input_precision(tmp_path: Path) -> None:
+    x = np.array([1.0, 2.0], dtype=np.float64)
+    with phx.config.context(phx.config.NumericsConfig(enable_x64=False)):
+        with pytest.raises(ValueError, match=r"float64.*silent narrowing"):
+            phx.export.save_iree(lambda x: x + x, tmp_path / "no-narrowing", inputs=(x,))
+    assert not (tmp_path / "no-narrowing").exists()
 
-        def lookup_function(self, _name: str) -> _FakeFunction:
-            return _FakeFunction()
 
-    class _FakeConfig:
-        def __init__(self, driver: str) -> None:
-            self.driver = driver
-            self.device = object()
-
-    class _FakeSystemContext:
-        def __init__(self, *, config: _FakeConfig) -> None:
-            self.config = config
-            self.instance = object()
-
-        def add_vm_module(self, _module: Any) -> None:
-            return None
-
-    class _FakeHalElementType:
-        FLOAT_32 = 1
-
-    class _FakeRuntime:
-        Config = _FakeConfig
-        SystemContext = _FakeSystemContext
-        VmModule = _FakeVmModule
-        HalElementType = _FakeHalElementType
-
-    monkeypatch.setattr(iree_mod, "import_iree", lambda: (object(), _FakeRuntime()))
-
-    cpu_manifest = _manifest()
-    cpu_exec = phx.export.IREEExecutable(cpu_manifest, b"vmfb")
-    assert cpu_exec.capabilities.tier == "compiled-inference"
-    assert cpu_exec.capabilities.host_only is True
-
-    gpu_manifest = replace(
-        cpu_manifest,
-        target_backend="cuda",
-        runtime_driver="cuda",
-        executable_platform="cuda-linux-x86_64",
+@pytest.mark.skipif(not _HAS_IREE, reason=_IREE.reason)
+def test_iree_deployment_keeps_declared_unused_input(tmp_path: Path) -> None:
+    x = np.asarray([-0.25, 0.5], dtype=np.float32)
+    ignored = np.asarray(3, dtype=np.int32)
+    artifact = phx.export.save_iree(
+        lambda values, unused: values + values,
+        tmp_path / "unused-input",
+        inputs=(x, ignored),
     )
-    gpu_exec = phx.export.IREEExecutable(gpu_manifest, b"vmfb")
-    assert gpu_exec.capabilities.tier == "compiled-inference"
-    assert gpu_exec.capabilities.host_only is False
-    assert gpu_exec.capabilities.jit is False
-    assert gpu_exec.capabilities.vmap is False
-    # Calling inside jax.jit still fails closed even when host_only=False.
+    model = phx.export.load_iree(
+        artifact.path, trusted_module_sha256=artifact.manifest.module_sha256
+    )
+    np.testing.assert_array_equal(model(x, ignored), 2 * x)
+    with pytest.raises(TypeError, match="input 1 must have dtype"):
+        model(x, ignored.astype(np.float32))
+
+
+@pytest.mark.skipif(not _HAS_IREE, reason=_IREE.reason)
+def test_iree_rejects_unregistered_hal_driver(tmp_path: Path) -> None:
+    _, runtime = import_iree()
+    if "metal" in runtime.HalDriver.query():
+        pytest.skip("The installed runtime does register the Metal HAL driver.")
+    destination = tmp_path / "unavailable"
+    with pytest.raises(BackendUnavailableError, match="no HAL runtime driver 'metal'"):
+        phx.export.save_iree(
+            lambda x: x + x,
+            destination,
+            inputs=(np.ones(4, dtype=np.float32),),
+            policy=phx.export.IREEExportPolicy(
+                target_backend="metal-spirv", runtime_driver="metal"
+            ),
+            validate=False,
+        )
+    assert not destination.exists()
+
+
+@pytest.mark.skipif(not _HAS_IREE, reason=_IREE.reason)
+def test_iree_cuda_compiles_without_opening_a_device(tmp_path: Path) -> None:
+    compiler, runtime = import_iree()
+    if (
+        "cuda" not in compiler.query_available_targets()
+        or "cuda" not in runtime.HalDriver.query()
+    ):
+        pytest.skip("The installed IREE provider lacks CUDA compile/deployment support.")
+    result = phx.export.save_iree(
+        lambda x: x + x,
+        tmp_path / "cuda-compile-only",
+        inputs=(np.arange(4, dtype=np.float32),),
+        policy=phx.export.IREEExportPolicy(
+            target_backend="cuda", runtime_driver="cuda", target_arch="sm_80"
+        ),
+        validate=False,
+    )
+    assert result.manifest.validation_ok is None
+    assert result.manifest.target_arch == "sm_80"
+    assert (result.path / result.manifest.module_file).stat().st_size > 0
+
+
+@pytest.mark.skipif(
+    os.environ.get("PHYDRAX_TEST_IREE_CUDA") != "1",
+    reason="Set PHYDRAX_TEST_IREE_CUDA=1 to require live CUDA roundtrip.",
+)
+def test_iree_cuda_live_roundtrip(tmp_path: Path) -> None:
+    x = np.linspace(-0.5, 0.5, 64, dtype=np.float32)
+
+    def model(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        y = x * jnp.float32(1.25) + jnp.float32(0.75)
+        return y, y > jnp.float32(0.75)
+
+    result = phx.export.save_iree(
+        model,
+        tmp_path / "cuda-live",
+        inputs=(x,),
+        policy=phx.export.IREEExportPolicy(
+            target_backend="cuda", runtime_driver="cuda", target_arch="sm_80"
+        ),
+    )
+    assert result.manifest.validation_ok is True
+    executable = phx.export.load_iree(
+        result.path, trusted_module_sha256=result.manifest.module_sha256
+    )
+    assert not executable.capabilities.host_only
+    y, mask = executable(-x)
+    expected = -x * np.float32(1.25) + np.float32(0.75)
+    np.testing.assert_allclose(y, expected, rtol=1e-6, atol=0)
+    np.testing.assert_array_equal(mask, expected > np.float32(0.75))
     with pytest.raises(TypeError, match="JAX transformations"):
-        jax.jit(lambda x: gpu_exec(x))(jnp.ones((2,), dtype=jnp.float32))
+        jax.jit(executable)(jnp.asarray(x))

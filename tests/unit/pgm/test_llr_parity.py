@@ -137,6 +137,57 @@ def test_even_parity_high_degree_d24_avoids_dense_materialization(tmp_path: Path
 
 
 @pytest.mark.strict_jax
+@pytest.mark.parametrize(
+    "rule",
+    ["boxplus-tanh", "boxplus-phi", "min-sum", "normalized-min-sum", "offset-min-sum"],
+)
+def test_unary_parity_check_enforces_zero(rule: phx.pgm.LLRCheckUpdateRule) -> None:
+    # Include a wider check to exercise padded unary rows.
+    graph = phx.pgm.ParityCheckGraph(((0,), (1, 2)), 3)
+    plan = phx.pgm.LLRBeliefPropagationPlan(rule=rule, llr_clip=12, max_iterations=1)
+    prepared = phx.pgm.prepare_llr_belief_propagation(graph, plan)
+    result = jax.jit(phx.pgm.run_llr_belief_propagation)(
+        prepared, jnp.asarray([-5.0, 2.0, 2.0])
+    )
+    assert bool(result.syndrome_satisfied)
+    assert float(result.posterior_llrs[0]) == pytest.approx(7.0)
+
+
+@pytest.mark.strict_jax
+def test_weighted_layered_bp_applies_variable_edge_weights() -> None:
+    graph = phx.pgm.ParityCheckGraph(((0, 1), (1, 2)), 3)
+    plan = phx.pgm.LLRBeliefPropagationPlan(
+        rule="min-sum", schedule="layered", max_iterations=1, stop_on_syndrome=False
+    )
+    prepared = phx.pgm.prepare_llr_belief_propagation(graph, plan)
+    weighted = phx.pgm.WeightedLLRBeliefPropagation(
+        prepared, variable_edge_weights=jnp.asarray([[0.5, 2.0, 3.0, 4.0]])
+    )
+    result = jax.jit(lambda llrs: weighted(llrs))(jnp.asarray([1.0, 2.0, 3.0]))
+    # First check adds [1, 2] to nodes 0, 1. The second sees [4, 3]
+    # and adds [9, 16] to nodes 1, 2.
+    np.testing.assert_allclose(result.posterior_llrs, [2.0, 13.0, 19.0])
+
+
+@pytest.mark.strict_jax
+def test_boxplus_phi_preserves_large_messages_and_zero_input_derivative() -> None:
+    graph = phx.pgm.ParityCheckGraph(((0, 1, 2),), 3)
+    plan = phx.pgm.LLRBeliefPropagationPlan(rule="boxplus-phi", max_iterations=1)
+    prepared = phx.pgm.prepare_llr_belief_propagation(graph, plan)
+
+    def check_messages(llrs: jax.Array) -> jax.Array:
+        return phx.pgm.run_llr_belief_propagation(prepared, llrs).c2v_messages
+
+    llrs = jnp.asarray([0.0, 20.0, 20.0], dtype=jnp.float32)
+    direction = jnp.asarray([1.0, 0.0, 0.0], dtype=llrs.dtype)
+    messages, tangent = jax.jvp(check_messages, (llrs,), (direction,))
+    np.testing.assert_allclose(messages, [20 - np.log(2), 0, 0], atol=2e-6)
+    np.testing.assert_allclose(tangent, [0, np.tanh(10), np.tanh(10)], atol=2e-6)
+    gradient = jax.grad(lambda x: jnp.sum(check_messages(x)))(llrs)
+    np.testing.assert_allclose(gradient, [2 * np.tanh(10), 0.5, 0.5], atol=2e-6)
+
+
+@pytest.mark.strict_jax
 @pytest.mark.parametrize("rule", ["boxplus-tanh", "boxplus-phi"])
 def test_llr_bp_exact_match_with_sum_product_on_tree_code(
     rule: phx.pgm.LLRCheckUpdateRule,
@@ -407,3 +458,22 @@ def test_weighted_and_implicit_llr_bp_jvp_vjp_match_finite_differences() -> None
     assert float(jnp.sum(imp_grad * d_llrs)) == pytest.approx(
         float(imp_fd), rel=1e-5, abs=1e-6
     )
+
+
+@pytest.mark.strict_jax
+def test_implicit_layered_bp_on_repetition_tree() -> None:
+    graph = phx.pgm.ParityCheckGraph(((0, 1), (1, 2)), 3)
+    prepared = phx.pgm.prepare_llr_belief_propagation(
+        graph, phx.pgm.LLRBeliefPropagationPlan(schedule="layered", rule="boxplus-phi")
+    )
+    solve = jax.jit(
+        lambda llrs: phx.pgm.run_implicit_llr_belief_propagation(prepared, llrs).inference
+    )
+    llrs = jnp.asarray([1.0, 2.0, 3.0])
+    result = solve(llrs)
+    assert bool(result.valid)
+    np.testing.assert_allclose(result.posterior_llrs, [6.0, 6.0, 6.0], atol=1e-8)
+    _, tangent = jax.jvp(
+        lambda x: solve(x).posterior_llrs, (llrs,), (jnp.asarray([1.0, 0.0, 0.0]),)
+    )
+    np.testing.assert_allclose(tangent, [1.0, 1.0, 1.0], atol=1e-8)

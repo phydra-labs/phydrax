@@ -65,23 +65,33 @@ def _validate_covariance_array(sample_covariance: ArrayLike, /) -> Array:
     return matrix
 
 
-def _trace_invariants(matrix: Array, /) -> tuple[Array, Array, Array]:
-    """Return ``(tr(R), tr(R^2), tr(R)/N)`` with real dtype matching ``matrix.real``."""
-    real_dtype = matrix.real.dtype
-    dimension = matrix.shape[-1]
-    trace_r = jnp.real(jnp.trace(matrix, axis1=-2, axis2=-1)).astype(real_dtype)
-    # For Hermitian R, tr(R^2) = ||R||_F^2 = sum |R_ij|^2, differentiable everywhere.
-    trace_r2 = jnp.sum(jnp.real(matrix * jnp.conj(matrix)), axis=(-2, -1)).astype(
-        real_dtype
-    )
-    target_scale = trace_r / jnp.asarray(float(dimension), dtype=real_dtype)
-    return trace_r, trace_r2, target_scale
+def _covariance_mean_diagonal(matrix: Array, /) -> Array:
+    diagonal = jnp.real(jnp.diagonal(matrix, axis1=-2, axis2=-1))
+    return jnp.mean(diagonal, axis=-1)
+
+
+def _normalized_trace_invariants(matrix: Array, /) -> tuple[Array, Array, Array]:
+    """Return scale-free ``tr(R)^2``, ``tr(R^2)`` and trace-free energy."""
+    scale = jax.lax.stop_gradient(jnp.max(jnp.abs(matrix), axis=(-2, -1)))
+    safe_scale = jnp.where(scale > 0, scale, jnp.ones_like(scale))[..., None, None]
+    if jnp.issubdtype(matrix.dtype, jnp.complexfloating):
+        normalized = jax.lax.complex(matrix.real / safe_scale, matrix.imag / safe_scale)
+    else:
+        normalized = matrix / safe_scale
+    diagonal = jnp.real(jnp.diagonal(normalized, axis1=-2, axis2=-1))
+    trace = jnp.sum(diagonal, axis=-1)
+    trace_r2 = jnp.sum(jnp.real(normalized * jnp.conj(normalized)), axis=(-2, -1))
+    # Evaluate ||R - (tr(R)/p)I||_F^2 directly to avoid cancellation near sphericity.
+    centered = diagonal - jnp.mean(diagonal, axis=-1, keepdims=True)
+    indices = jnp.arange(matrix.shape[-1])
+    trace_free = normalized.at[..., indices, indices].set(centered.astype(matrix.dtype))
+    variance = jnp.sum(jnp.real(trace_free * jnp.conj(trace_free)), axis=(-2, -1))
+    return trace * trace, trace_r2, variance
 
 
 def _compute_intensity(
     method: ShrinkageEstimatorKind,
-    trace_r: Array,
-    trace_r2: Array,
+    matrix: Array,
     target_scale: Array,
     dimension: int,
     sample_count: int,
@@ -90,7 +100,7 @@ def _compute_intensity(
     /,
 ) -> Array:
     """Compute closed-form shrinkage intensity ``rho`` in ``[0, 1]``."""
-    real_dtype = trace_r.dtype
+    real_dtype = target_scale.dtype
     zero = jnp.asarray(0.0, dtype=real_dtype)
     one = jnp.asarray(1.0, dtype=real_dtype)
     p = jnp.asarray(float(dimension), dtype=real_dtype)
@@ -108,12 +118,8 @@ def _compute_intensity(
         case "rblw" | "oas":
             if dimension == 1:
                 return jnp.zeros_like(target_scale)
-            t1_sq = trace_r * trace_r
-            variance_term = trace_r2 - t1_sq / p
-            tol = jnp.asarray(jnp.finfo(real_dtype).eps, dtype=real_dtype) * jnp.maximum(
-                trace_r2, one
-            )
-            positive_var = variance_term > tol
+            t1_sq, trace_r2, variance_term = _normalized_trace_invariants(matrix)
+            positive_var = variance_term > zero
             safe_var = jnp.where(positive_var, variance_term, one)
             # Dyson index beta: 1 for real symmetric, 2 for complex circular Hermitian.
             beta_factor = jnp.asarray(1.0 if is_complex else 2.0, dtype=real_dtype)
@@ -128,13 +134,17 @@ def _compute_intensity(
                     denominator = (n + c_oas) * safe_var
                 case _:
                     assert_never(method)
-            safe_denominator = jnp.where(denominator > zero, denominator, one)
-            ratio = jnp.where(
-                positive_var,
-                numerator / safe_denominator,
-                jnp.where(trace_r > zero, one, zero),
+            # Select saturated intensities before division: the quotient can overflow
+            # close to sphericity, even though its clipped value is exactly one.
+            saturated = numerator >= denominator
+            interior = (
+                positive_var & (denominator > zero) & (numerator > zero) & ~saturated
             )
-            return jnp.clip(ratio, zero, one)
+            safe_denominator = jnp.where(interior, denominator, one)
+            bound = jnp.where(positive_var, saturated, target_scale > zero)
+            return jnp.where(
+                interior, numerator / safe_denominator, bound.astype(real_dtype)
+            )
         case _:
             assert_never(method)
 
@@ -231,11 +241,10 @@ class CovarianceShrinkagePlan(StrictModule, NonTrainableState):
                 require_positive_semidefinite=True,
             ),
         )
-        trace_r, trace_r2, target_scale = _trace_invariants(matrix)
+        target_scale = _covariance_mean_diagonal(matrix)
         rho = _compute_intensity(
             self.method,
-            trace_r,
-            trace_r2,
+            matrix,
             target_scale,
             dimension,
             count,

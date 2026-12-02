@@ -59,6 +59,7 @@ from ._triangle_ray import (
     prepare_triangle_ray_query,
     PreparedTriangleRayQuery,
     TriangleRayGeometryState,
+    TriangleRayIntersectionStatus,
     TriangleRayQueryPlan,
 )
 from ._wedges import WedgeTopology
@@ -94,6 +95,7 @@ class PathRejectionReason(IntEnum):
     OUTSIDE_SUPPORT = 3
     OCCLUDED = 4
     NONCONVERGED = 5
+    VISIBILITY_UNRESOLVED = 6
 
 
 class PathDim(Dim, minimum=1):
@@ -549,7 +551,14 @@ def _segments_clear_host(
     res = intersect_triangle_rays(
         any_query, origins, unit, geometry=geometry, max_distances=max_d
     )
-    return not bool(np.any(np.asarray(res.successful)))
+    status = np.asarray(res.status)
+    if np.any(status == TriangleRayIntersectionStatus.SUCCESS):
+        return False
+    incomplete = status[status != TriangleRayIntersectionStatus.MISS]
+    if incomplete.size:
+        reason = TriangleRayIntersectionStatus(int(incomplete[0])).name
+        raise RuntimeError(f"Path visibility could not be established: {reason}.")
+    return True
 
 
 def _seed_anchor_candidates(
@@ -629,19 +638,16 @@ def _seed_anchor_candidates(
             if not bool(vm_all[a_idx, slot]):
                 continue
             b = int(bc_all[a_idx, slot])
+            # Direct visibility must be established at the current endpoints.
+            if b == 0:
+                continue
             kinds = tuple(int(v) for v in ik_all[a_idx, slot, :b])
             faces = tuple(int(v) for v in fi_all[a_idx, slot, :b])
             edges = tuple(int(v) for v in ei_all[a_idx, slot, :b])
             key = (b, kinds, faces, edges)
             if key in candidates:
                 continue
-            if b == 0:
-                candidates[key] = (
-                    np.zeros((0, 3), dtype=np.float64),
-                    np.zeros((0, 3), dtype=np.float64),
-                    (),
-                )
-            elif all(k == int(PathInteractionKind.SPECULAR) for k in kinds):
+            if all(k == int(PathInteractionKind.SPECULAR) for k in kinds):
                 ok, pts, norms = _specular_image_chain_host(
                     tx, rx, tri_verts, tri_normals, faces, 1.0e-5
                 )
@@ -1446,8 +1452,8 @@ def _check_chain_visibility_batch(
     bounce_counts: Array,
     valid_in: Array,
     vis_tol: float,
-) -> Array:
-    """Verify every active path segment is unoccluded using ``hit_mode='any'``."""
+) -> tuple[Array, Array]:
+    """Verify that all active segments miss or record why visibility is unknown."""
     ms = chains.shape[1] - 1
     dtype = chains.dtype
     tol = jnp.asarray(vis_tol, dtype=dtype)
@@ -1475,8 +1481,12 @@ def _check_chain_visibility_batch(
     res = intersect_triangle_rays(
         any_query, origins, unit, geometry=sg_geom, max_distances=max_d
     )
-    seg_clear = (~seg_active) | (len_ok & (~res.successful))
-    return valid_in & jnp.all(seg_clear, axis=-1)
+    missed = res.status == int(TriangleRayIntersectionStatus.MISS)
+    blocked = res.status == int(TriangleRayIntersectionStatus.SUCCESS)
+    clear = valid_in & jnp.all(~seg_active | (len_ok & missed), axis=-1)
+    unresolved = jnp.any(seg_active & (~len_ok | (~missed & ~blocked)), axis=-1)
+    occluded = jnp.any(seg_active & len_ok & blocked, axis=-1)
+    return clear, unresolved & ~occluded
 
 
 @checked
@@ -1494,6 +1504,9 @@ def refine_fermat_paths(
     edge_end: ArrayLike | None = None,
 ) -> RefinedWavePaths:
     """Refine candidate paths to exact Fermat stationary points with visibility and AD."""
+    # Support and convergence gate visibility on the same padded path slots
+    # used by the stationarity solve. Keep one owner for those masks so path
+    # lengths and visibility weights cannot accept a slot rejected by evidence.
     if not x64_enabled():
         raise ValueError("Fermat path refinement requires JAX x64 (float64).")
     geom = mesh.reference_geometry if geometry is None else geometry
@@ -1673,7 +1686,7 @@ def refine_fermat_paths(
         probe_chains = probe_chains.at[:, 1 : mb + 1, :].add(diff_shift)
 
     any_query = _as_any_hit_query(mesh)
-    visible = _check_chain_visibility_batch(
+    visible, visibility_unresolved = _check_chain_visibility_batch(
         any_query,
         geom,
         probe_chains,
@@ -1694,7 +1707,11 @@ def refine_fermat_paths(
                 jnp.int32(int(PathRejectionReason.NONCONVERGED)),
                 jnp.where(
                     ~visible,
-                    jnp.int32(int(PathRejectionReason.OCCLUDED)),
+                    jnp.where(
+                        visibility_unresolved,
+                        jnp.int32(int(PathRejectionReason.VISIBILITY_UNRESOLVED)),
+                        jnp.int32(int(PathRejectionReason.OCCLUDED)),
+                    ),
                     jnp.int32(int(PathRejectionReason.VALID)),
                 ),
             ),

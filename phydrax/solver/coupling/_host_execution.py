@@ -275,6 +275,7 @@ class PreparedHostCoupling(StrictModule, NonTrainableState):
     exchange_copy_modes: tuple[tuple[str, ConnectionCopyMode], ...] = eqx.field(
         static=True, default=()
     )
+    _staged_exchange_indices: frozenset[int] = eqx.field(static=True, default=frozenset())
 
     @property
     def host_participants(self) -> tuple[AbstractHostCouplingParticipant, ...]:
@@ -283,7 +284,7 @@ class PreparedHostCoupling(StrictModule, NonTrainableState):
         )
 
     def copy_mode_for(self, exchange_id: str, /) -> ConnectionCopyMode:
-        """Resolved copy mode for one prepared coupling exchange."""
+        """Return whether the receiving participant gets a detached signal copy."""
         for candidate_id, mode in self.exchange_copy_modes:
             if candidate_id == exchange_id:
                 return mode
@@ -566,9 +567,10 @@ def negotiate_host_coupling_copy_modes(
 ) -> tuple[tuple[str, ConnectionCopyMode], ...]:
     """Negotiate zero-copy vs staged-copy across every exchange in a coupling graph.
 
-    Explicit ``port_address_contracts`` override the default memory-space
-    contracts (``"host"`` for host participants, ``"device"`` for compiled
-    native participants).
+    Explicit contracts override the default memory-space declarations (host
+    for host participants, device for native participants). Staging detaches
+    the canonical JAX signal; transport into a host runtime is the participant's
+    responsibility. Neither mode allocates pinned or fixed-address storage.
     """
     defaults: dict[str, BufferAddressContract] = {}
     for subsystem in graph.subsystems:
@@ -646,6 +648,9 @@ def prepare_host_coupling(
     if not isinstance(declaration, PartitionedCouplingDeclaration):
         raise TypeError("declaration must be PartitionedCouplingDeclaration.")
     graph = declaration.graph
+    exchange_copy_modes = negotiate_host_coupling_copy_modes(
+        graph, port_address_contracts
+    )
     host, native = _classify_participants(graph.subsystems)
     _refuse_host_derivatives(declaration.differentiation, host)
     _admit_host_policy(declaration, host)
@@ -709,9 +714,6 @@ def prepare_host_coupling(
         for index, subsystem in enumerate(prepared.subsystems)
         if isinstance(subsystem, AbstractHostCouplingParticipant)
     )
-    exchange_copy_modes = negotiate_host_coupling_copy_modes(
-        graph, port_address_contracts
-    )
     plan_payload: dict[str, object] = {
         "kind": "prepared-host-coupling",
         "plan": prepared.plan_id,
@@ -738,6 +740,11 @@ def prepare_host_coupling(
         host_indices=host_indices,
         plan_id=canonical_fingerprint(plan_payload),
         exchange_copy_modes=exchange_copy_modes,
+        _staged_exchange_indices=frozenset(
+            index
+            for index, (_, mode) in enumerate(exchange_copy_modes)
+            if mode == "staged-copy"
+        ),
     )
 
 
@@ -886,6 +893,8 @@ def _host_fixed_point(
     args: Any,
     restore: Callable[[], None],
     /,
+    *,
+    staged_exchanges: frozenset[int],
 ) -> _HostIterate:
     """Damped fixed-point interface sweep with host restore before every iterate.
 
@@ -904,7 +913,13 @@ def _host_fixed_point(
     def evaluate(coordinates: Array) -> tuple[_CouplingEvaluation, Array]:
         values = _unpack_interface(plan, coordinates, state.exchange_values)
         evaluation = _stagewise_evaluation(
-            plan, window, state, values, args, gauss_seidel_order=order
+            plan,
+            window,
+            state,
+            values,
+            args,
+            gauss_seidel_order=order,
+            staged_exchanges=staged_exchanges,
         )
         return evaluation, _pack_interface(plan, evaluation.exchange_values) - coordinates
 
@@ -956,11 +971,18 @@ def _explicit_window(
     window: CouplingWindow,
     args: Any,
     /,
+    *,
+    staged_exchanges: frozenset[int],
 ) -> CouplingWindowResult:
     match policy.sweep.kind:
         case "jacobi":
             evaluation = _global_jacobi_evaluation(
-                plan, window, state, state.exchange_values, args
+                plan,
+                window,
+                state,
+                state.exchange_values,
+                args,
+                staged_exchanges=staged_exchanges,
             )
         case "gauss-seidel":
             evaluation = _global_gauss_seidel_evaluation(
@@ -970,6 +992,7 @@ def _explicit_window(
                 state.exchange_values,
                 policy.sweep.subsystem_order,
                 args,
+                staged_exchanges=staged_exchanges,
             )
         case _:
             raise ValueError(f"Unknown coupling sweep {policy.sweep.kind!r}.")
@@ -993,8 +1016,12 @@ def _implicit_window(
     args: Any,
     restore: Callable[[], None],
     /,
+    *,
+    staged_exchanges: frozenset[int],
 ) -> tuple[CouplingWindowResult, int]:
-    iterate = _host_fixed_point(plan, policy, state, window, args, restore)
+    iterate = _host_fixed_point(
+        plan, policy, state, window, args, restore, staged_exchanges=staged_exchanges
+    )
     result = _window_result(
         plan,
         state,
@@ -1052,7 +1079,18 @@ def _execute_window(
     plan = prepared.execution
     policy = plan.policy
     if isinstance(policy, ExplicitCouplingPolicy):
-        return _explicit_window(plan, policy, state, window, args), 1, 0
+        return (
+            _explicit_window(
+                plan,
+                policy,
+                state,
+                window,
+                args,
+                staged_exchanges=prepared._staged_exchange_indices,
+            ),
+            1,
+            0,
+        )
     if not isinstance(policy, ImplicitCouplingPolicy):
         raise TypeError("Unsupported prepared coupling policy.")
     if len(captured) != len(prepared.host_indices):
@@ -1064,7 +1102,15 @@ def _execute_window(
         _restore(captured)
         restores += 1
 
-    result, evaluations = _implicit_window(plan, policy, state, window, args, restore)
+    result, evaluations = _implicit_window(
+        plan,
+        policy,
+        state,
+        window,
+        args,
+        restore,
+        staged_exchanges=prepared._staged_exchange_indices,
+    )
     return result, evaluations, restores
 
 

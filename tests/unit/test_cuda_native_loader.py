@@ -713,10 +713,7 @@ def test_windows_cleanup_drains_each_components_own_runtime(
     [
         (
             "graph_pipeline",
-            (
-                "phydrax_graph_pipeline_execute",
-                "phydrax_graph_pipeline_capture_child",
-            ),
+            ("phydrax_graph_pipeline_execute",),
             "PHYDRAX_CUDA_GRAPH_PIPELINE_LIBRARY",
         ),
         (

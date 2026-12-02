@@ -133,9 +133,9 @@ def _scaling_pair(
 def two_product_fma(a: ArrayLike, b: ArrayLike, /) -> tuple[Array, Array]:
     """Error-free floating-point product returning ``(p, e)`` with ``p + e == a * b``.
 
-    Implemented via overflow/underflow-protected Veltkamp–Dekker splitting with
-    explicit optimization barriers so IEEE-754 exactness holds portably across
-    CPU/GPU/TPU backends regardless of hardware FMA contraction behavior.
+    Uses scaled Veltkamp–Dekker splitting and optimization barriers to preserve
+    the separate rounding steps. Exactness requires no intermediate overflow
+    or underflow and a representable residual.
     """
     left, right = _promote_real_floating(a, b)
     dtype = left.dtype
@@ -167,7 +167,7 @@ def two_product_fma(a: ArrayLike, b: ArrayLike, /) -> tuple[Array, Array]:
     err3 = jax.lax.optimization_barrier(err2 - jax.lax.optimization_barrier(a_lo * b_hi))
     error_scaled = jax.lax.optimization_barrier(a_lo * b_lo) - err3
 
-    product = left * right
+    product = jax.lax.optimization_barrier(left * right)
     error = (error_scaled * inv_left) * inv_right
     return product, error
 
@@ -183,8 +183,10 @@ def _wrap_half_open_cycles(first: Array, second: Array, /) -> Array:
     shift_neg = (sum_hi < -half) | ((sum_hi == -half) & (sum_lo < zero))
     shift = jnp.where(shift_pos, one, jnp.where(shift_neg, -one, zero))
     reduced = (sum_hi - shift) + sum_lo
-    reduced = jnp.where(reduced >= half, reduced - one, reduced)
-    reduced = jnp.where(reduced < -half, reduced + one, reduced)
+    # If an in-range value just below +0.5 rounds up, keep the same side of the cut.
+    upper = jnp.nextafter(half, zero)
+    correction = jnp.where(reduced == half, upper - half, zero)
+    reduced = reduced + jax.lax.stop_gradient(correction)
     return reduced
 
 
@@ -212,7 +214,7 @@ def _reduced_product_cycles_jvp(
 
 
 def reduced_product_cycles(frequency_hz: ArrayLike, delay_s: ArrayLike, /) -> Array:
-    """Return exact fractional cycles ``frac(f * tau)`` in ``[-0.5, 0.5)``.
+    """Return compensated fractional cycles ``frac(f * tau)`` in ``[-0.5, 0.5)``.
 
     Avoids catastrophic phase cancellation at high carrier frequencies and long
     propagation delays (e.g. ``f = 300 GHz``, ``tau = 1e-2 s``). Preserves exact
@@ -234,15 +236,19 @@ def compensated_phasor(
 ) -> Array:
     """Evaluate ``exp(sign * i * 2 * pi * frequency_hz * (delay_s - reference_delay_s))``.
 
-    Uses error-free delay subtraction and cycle reduction prior to trigonometric
-    evaluation so carrier phase stays accurate at arbitrarily large time-bandwidth
-    or carrier-delay products.
+    Uses error-free delay subtraction and cycle reduction before trigonometric
+    evaluation to retain phase when a rounded carrier-delay product would lose it.
     """
     resolved_sign = _validate_phasor_sign(sign)
     freq, delay, ref_delay = _promote_real_floating(
         frequency_hz, delay_s, reference_delay_s
     )
     dtype = freq.dtype
+    if dtype in (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)):
+        dtype = jnp.dtype(jnp.float32)
+        freq, delay, ref_delay = (
+            value.astype(dtype) for value in (freq, delay, ref_delay)
+        )
     delay_b, ref_b = jnp.broadcast_arrays(delay, ref_delay)
     dt_hi, dt_lo = two_sum(delay_b, -ref_b)
     freq_b, dt_hi_b, dt_lo_b = jnp.broadcast_arrays(freq, dt_hi, dt_lo)

@@ -96,6 +96,7 @@ from ._usd_common import (
     fmt_usda_float,
     fmt_usda_int_list,
     fmt_usda_str_list,
+    fmt_usda_string,
     fmt_usda_tuple,
     fmt_usda_vec_list,
     parse_pxr_binary_stage,
@@ -535,14 +536,14 @@ class UsdRFMeshPrim(StrictModule, NonTrainableState):
             raw_tris.dtype, np.integer
         ):
             raise TypeError("triangles must be an integer array.")
+        if np.any(raw_tris < 0) or np.any(raw_tris >= min(verts.shape[0], 2**31)):
+            raise ValueError("triangles contains out-of-range vertex indices.")
         tris = as_host_array(
             np.array(raw_tris, dtype=np.int32, copy=True),
             HostInt32[UsdRFTriangleDim, Literal[3]],
             "triangles",
             scope=scope,
         )
-        if np.any(tris < 0) or np.any(tris >= verts.shape[0]):
-            raise ValueError("triangles contains out-of-range vertex indices.")
         verts.setflags(write=False)
         tris.setflags(write=False)
 
@@ -1456,112 +1457,120 @@ def _coerce_quat(val: Any, name: str, /) -> np.ndarray:
     return -q if q[0] < 0.0 else q
 
 
-def _eval_xform_op(
-    op_name: str,
-    val: Any,
-    t_cur: np.ndarray,
-    r_cur: np.ndarray,
-    s_cur: np.ndarray,
-    /,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    if op_name.startswith("xformOp:translate"):
-        vec = _coerce_vec3(val, op_name)
-        return t_cur + r_cur @ (s_cur * vec), r_cur, s_cur
-    if op_name.startswith("xformOp:orient"):
-        rot = _quat_to_rot(_coerce_quat(val, op_name))
-        return t_cur, r_cur @ rot, s_cur
-    if op_name.startswith("xformOp:scale"):
-        sc = _coerce_vec3(val, op_name)
-        return t_cur, r_cur, s_cur * sc
-    if op_name.startswith("xformOp:rotateXYZ"):
-        ang = _coerce_vec3(val, op_name)
-        rot = (
-            _rot_axis_deg(2, float(ang[2]))
-            @ _rot_axis_deg(1, float(ang[1]))
-            @ _rot_axis_deg(0, float(ang[0]))
-        )
-        return t_cur, r_cur @ rot, s_cur
-    if op_name.startswith("xformOp:rotateZYX"):
-        ang = _coerce_vec3(val, op_name)
-        rot = (
-            _rot_axis_deg(0, float(ang[0]))
-            @ _rot_axis_deg(1, float(ang[1]))
-            @ _rot_axis_deg(2, float(ang[2]))
-        )
-        return t_cur, r_cur @ rot, s_cur
-    if op_name.startswith("xformOp:rotateX"):
-        return t_cur, r_cur @ _rot_axis_deg(0, _coerce_float(val, op_name)), s_cur
-    if op_name.startswith("xformOp:rotateY"):
-        return t_cur, r_cur @ _rot_axis_deg(1, _coerce_float(val, op_name)), s_cur
-    if op_name.startswith("xformOp:rotateZ"):
-        return t_cur, r_cur @ _rot_axis_deg(2, _coerce_float(val, op_name)), s_cur
-    if op_name.startswith("xformOp:transform"):
-        return _eval_matrix4_op(val, t_cur, r_cur, s_cur)
-    return t_cur, r_cur, s_cur
-
-
-def _eval_matrix4_op(
-    val: Any,
-    t_cur: np.ndarray,
-    r_cur: np.ndarray,
-    s_cur: np.ndarray,
-    /,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    if not isinstance(val, (list, tuple)) or len(val) != 4:
-        _fail(AdapterStatus.MALFORMED_SOURCE, "xformOp:transform must be a 4x4 matrix.")
-    mat = np.asarray(
-        [[_coerce_float(c, "xformOp:transform") for c in row] for row in val],
-        dtype=np.float64,
-    )
-    if mat.shape != (4, 4):
-        _fail(AdapterStatus.MALFORMED_SOURCE, "xformOp:transform must have shape (4, 4).")
-    # USD matrices are row-vector: translation is row 3, linear columns are mat[:3, :3].T.
-    trans = mat[3, :3]
-    lin = mat[:3, :3].T
-    col_norms = np.linalg.norm(lin, axis=0)
-    safe = np.where(col_norms > 0.0, col_norms, 1.0)
-    rot = lin / safe[None, :]
-    if float(np.linalg.det(rot)) < 0.0:
-        rot[:, 0] = -rot[:, 0]
-        col_norms[0] = -col_norms[0]
-    return t_cur + r_cur @ (s_cur * trans), r_cur @ rot, s_cur * col_norms
-
-
-def _local_xform(prim: UsdPrimAst, /) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    order_entry = prim.attributes.get("xformOpOrder")
-    order_val = None if order_entry is None else order_entry[1]
-    if isinstance(order_val, (list, tuple)) and order_val:
-        ops = [str(item) for item in order_val]
-    else:
-        ops = [
-            name
-            for name in (
-                "xformOp:translate",
-                "xformOp:orient",
-                "xformOp:rotateXYZ",
-                "xformOp:rotateZYX",
-                "xformOp:rotateX",
-                "xformOp:rotateY",
-                "xformOp:rotateZ",
-                "xformOp:scale",
-                "xformOp:transform",
+def _xform_op_matrix(op: str, value: Any, /) -> np.ndarray:
+    mat = np.eye(4, dtype=np.float64)
+    _, kind, *_ = op.split(":")
+    match kind:
+        case "translate":
+            mat[:3, 3] = _coerce_vec3(value, op)
+        case "orient":
+            mat[:3, :3] = _quat_to_rot(_coerce_quat(value, op))
+        case "scale":
+            mat[:3, :3] = np.diag(_coerce_vec3(value, op))
+        case "rotateX" | "rotateY" | "rotateZ":
+            mat[:3, :3] = _rot_axis_deg("XYZ".index(kind[-1]), _coerce_float(value, op))
+        case (
+            "rotateXYZ"
+            | "rotateXZY"
+            | "rotateYXZ"
+            | "rotateYZX"
+            | "rotateZXY"
+            | "rotateZYX"
+        ):
+            angles = _coerce_vec3(value, op)
+            for axis_name in kind[6:]:
+                axis = "XYZ".index(axis_name)
+                mat[:3, :3] = _rot_axis_deg(axis, float(angles[axis])) @ mat[:3, :3]
+        case "transform":
+            if (
+                not isinstance(value, (list, tuple))
+                or len(value) != 4
+                or any(
+                    not isinstance(row, (list, tuple)) or len(row) != 4 for row in value
+                )
+            ):
+                _fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    "xformOp:transform must be a 4x4 matrix.",
+                )
+            mat = np.asarray(
+                [[_coerce_float(component, op) for component in row] for row in value],
+                dtype=np.float64,
+            ).T
+            if not np.array_equal(mat[3], (0.0, 0.0, 0.0, 1.0)):
+                _fail(
+                    AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                    "USD projective transforms are unsupported.",
+                )
+        case _:
+            _fail(
+                AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                f"Unsupported USD transform operation {op!r}.",
             )
-            if name in prim.attributes
-        ]
-    t = np.zeros((3,), dtype=np.float64)
-    r = np.eye(3, dtype=np.float64)
-    s = np.ones((3,), dtype=np.float64)
-    for op in ops:
-        if op.startswith("!invert!") or op not in prim.attributes:
+    return mat
+
+
+def _local_xform(prim: UsdPrimAst, /) -> tuple[np.ndarray, bool]:
+    order_entry = prim.attributes.get("xformOpOrder")
+    mat = np.eye(4, dtype=np.float64)
+    if order_entry is None:
+        return mat, False
+    order = order_entry[1]
+    if not isinstance(order, (list, tuple)) or any(
+        not isinstance(op, str) for op in order
+    ):
+        _fail(AdapterStatus.MALFORMED_SOURCE, f"Invalid xformOpOrder on {prim.path!r}.")
+    reset = False
+    for entry in order:
+        if entry == "!resetXformStack!":
+            mat = np.eye(4, dtype=np.float64)
+            reset = True
             continue
-        t, r, s = _eval_xform_op(op, prim.attributes[op][1], t, r, s)
-    return t, r, s
+        inverse = entry.startswith("!invert!")
+        op = entry.removeprefix("!invert!")
+        if not op.startswith("xformOp:") or op not in prim.attributes:
+            _fail(
+                AdapterStatus.MALFORMED_SOURCE,
+                f"Missing USD transform operation {op!r} on {prim.path!r}.",
+            )
+        step = _xform_op_matrix(op, prim.attributes[op][1])
+        if inverse:
+            try:
+                mat = np.linalg.solve(step.T, mat.T).T
+            except np.linalg.LinAlgError:
+                _fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    f"Singular inverse USD transform operation {op!r}.",
+                )
+        else:
+            mat = mat @ step
+    return mat, reset
+
+
+def _decompose_xform(linear: np.ndarray, path: str, /) -> tuple[np.ndarray, np.ndarray]:
+    scale = np.linalg.norm(linear, axis=0)
+    if not np.all(np.isfinite(scale)) or np.any(scale == 0.0):
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"Non-finite or singular USD transform on {path!r}.",
+        )
+    rot = linear / scale
+    if not np.allclose(rot.T @ rot, np.eye(3), rtol=0.0, atol=1.0e-12):
+        _fail(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            f"USD shear on {path!r} cannot be represented as rotation and scale.",
+        )
+    if np.linalg.det(rot) < 0.0:
+        rot[:, 0] = -rot[:, 0]
+        scale[0] = -scale[0]
+    return _rot_to_quat(rot), scale
 
 
 def _triangulate_faces(
     counts: Sequence[int],
     indices: Sequence[int],
     prim_path: str,
+    vertex_count: int,
     losses: _LossCollector,
     /,
 ) -> tuple[np.ndarray, list[int]]:
@@ -1572,13 +1581,21 @@ def _triangulate_faces(
     had_ngon = False
     total_idx = len(indices)
     for f_idx, raw_cnt in enumerate(counts):
-        cnt = int(raw_cnt)
-        if cnt < 3 or cursor + cnt > total_idx:
+        cnt = raw_cnt
+        if type(cnt) is not int or cnt < 3 or cursor + cnt > total_idx:
             _fail(
                 AdapterStatus.MALFORMED_SOURCE,
                 f"Invalid faceVertexCounts entry {cnt} on mesh {prim_path!r}.",
             )
-        poly = [int(indices[cursor + k]) for k in range(cnt)]
+        poly = list(indices[cursor : cursor + cnt])
+        if any(
+            type(index) is not int or not 0 <= index < min(vertex_count, 2**31)
+            for index in poly
+        ):
+            _fail(
+                AdapterStatus.MALFORMED_SOURCE,
+                f"Invalid face vertex index on {prim_path!r}.",
+            )
         cursor += cnt
         if cnt > 3:
             had_ngon = True
@@ -1661,15 +1678,13 @@ def _extract_georeference(
 
 def _extract_mesh_prim(
     prim: UsdPrimAst,
-    world_t: np.ndarray,
-    world_r: np.ndarray,
-    world_s: np.ndarray,
+    world_transform: np.ndarray,
     scale_m: float,
     losses: _LossCollector,
     /,
 ) -> UsdRFMeshPrim:
     for attr_name in sorted(prim.attributes):
-        if attr_name not in _KNOWN_MESH_ATTRS:
+        if attr_name not in _KNOWN_MESH_ATTRS and not attr_name.startswith("xformOp:"):
             losses.record(
                 f"{prim.path}.{attr_name}",
                 f"Unsupported USD Mesh attribute {attr_name!r} was ignored.",
@@ -1702,7 +1717,9 @@ def _extract_mesh_prim(
             AdapterStatus.MALFORMED_SOURCE,
             f"Mesh {prim.path!r} face topology must be integer arrays.",
         )
-    tris, face_map = _triangulate_faces(cnt_entry[1], idx_entry[1], prim.path, losses)
+    tris, face_map = _triangulate_faces(
+        cnt_entry[1], idx_entry[1], prim.path, verts.shape[0], losses
+    )
 
     mat_tag = "concrete"
     face_tags: list[str] = []
@@ -1777,7 +1794,8 @@ def _extract_mesh_prim(
         else _coerce_float(ds_entry[1], f"{prim.path}.AerialRFdS")
     )
 
-    quat = _rot_to_quat(world_r)
+    quat, world_s = _decompose_xform(world_transform[:3, :3], prim.path)
+    world_t = world_transform[:3, 3]
     return UsdRFMeshPrim(
         prim.path,
         verts,
@@ -1801,15 +1819,15 @@ def _extract_mesh_prim(
 
 def _extract_vegetation_prim(
     prim: UsdPrimAst,
-    world_t: np.ndarray,
-    world_r: np.ndarray,
-    world_s: np.ndarray,
+    world_transform: np.ndarray,
     scale_m: float,
     losses: _LossCollector,
     /,
 ) -> UsdRFVegetationInstance:
     for attr_name in sorted(prim.attributes):
-        if attr_name not in _KNOWN_INSTANCER_ATTRS:
+        if attr_name not in _KNOWN_INSTANCER_ATTRS and not attr_name.startswith(
+            "xformOp:"
+        ):
             losses.record(
                 f"{prim.path}.{attr_name}",
                 f"Unsupported USD PointInstancer attribute {attr_name!r} was ignored.",
@@ -1833,7 +1851,8 @@ def _extract_vegetation_prim(
         )
         * scale_m
     )
-    world_pos = (local_pos * world_s[None, :]) @ world_r.T + world_t[None, :]
+    world_linear = world_transform[:3, :3]
+    world_pos = local_pos @ world_linear.T + world_transform[:3, 3]
     count = world_pos.shape[0]
 
     sc_entry = prim.attributes.get("scales")
@@ -1853,6 +1872,23 @@ def _extract_vegetation_prim(
         )
     else:
         orientations = None
+    if not np.array_equal(world_linear, np.eye(3)):
+        if scales.shape != (count, 3) or (
+            orientations is not None and orientations.shape != (count, 4)
+        ):
+            _fail(
+                AdapterStatus.MALFORMED_SOURCE,
+                f"PointInstancer {prim.path!r} has inconsistent transform arrays.",
+            )
+        local_orientations = orientations
+        orientations = np.empty((count, 4), dtype=np.float64)
+        for index in range(count):
+            linear = world_linear
+            if local_orientations is not None:
+                linear = linear @ _quat_to_rot(local_orientations[index])
+            orientations[index], scales[index] = _decompose_xform(
+                linear * scales[index], prim.path
+            )
 
     pidx_entry = prim.attributes.get("protoIndices")
     if pidx_entry is not None and isinstance(pidx_entry[1], (list, tuple)):
@@ -1893,9 +1929,7 @@ def _extract_vegetation_prim(
 
 def _walk_prims_to_rf(
     prims: Sequence[UsdPrimAst],
-    parent_t: np.ndarray,
-    parent_r: np.ndarray,
-    parent_s: np.ndarray,
+    parent_transform: np.ndarray,
     scale_m: float,
     meshes: list[UsdRFMeshPrim],
     vegetation: list[UsdRFVegetationInstance],
@@ -1913,20 +1947,19 @@ def _walk_prims_to_rf(
                 "unsupported",
                 True,
             )
-        lt, lr, ls = _local_xform(prim)
-        wt = parent_t + parent_r @ (parent_s * (lt * scale_m))
-        wr = parent_r @ lr
-        ws = parent_s * ls
+        local, reset = _local_xform(prim)
+        local[:3, 3] *= scale_m
+        world = local if reset else parent_transform @ local
         if prim.type_name == "Mesh":
-            meshes.append(_extract_mesh_prim(prim, wt, wr, ws, scale_m, losses))
+            meshes.append(_extract_mesh_prim(prim, world, scale_m, losses))
         elif prim.type_name == "PointInstancer":
-            vegetation.append(_extract_vegetation_prim(prim, wt, wr, ws, scale_m, losses))
+            vegetation.append(_extract_vegetation_prim(prim, world, scale_m, losses))
         else:
             allowed = _KNOWN_XFORM_ATTRS | (
                 _KNOWN_GEOREF_ATTRS if is_root else frozenset()
             )
             for attr_name in sorted(prim.attributes):
-                if attr_name not in allowed:
+                if attr_name not in allowed and not attr_name.startswith("xformOp:"):
                     losses.record(
                         f"{prim.path}.{attr_name}",
                         f"Unsupported attribute {attr_name!r} on {prim.type_name or 'prim'} was ignored.",
@@ -1934,7 +1967,7 @@ def _walk_prims_to_rf(
                         False,
                     )
         _walk_prims_to_rf(
-            prim.children, wt, wr, ws, scale_m, meshes, vegetation, losses, False
+            prim.children, world, scale_m, meshes, vegetation, losses, False
         )
 
 
@@ -1951,7 +1984,8 @@ def _emit_xform_lines(
     inv_scale: float,
     /,
 ) -> None:
-    order: list[str] = []
+    # Every scene-document transform is already in world coordinates.
+    order = ["!resetXformStack!"]
     if pos != _ZERO_VEC3:
         scaled_pos = tuple(v * inv_scale for v in pos)
         node.lines.append(f"double3 xformOp:translate = {fmt_usda_tuple(scaled_pos)}")
@@ -1962,8 +1996,7 @@ def _emit_xform_lines(
     if scale != _ONE_VEC3:
         node.lines.append(f"float3 xformOp:scale = {fmt_usda_tuple(scale)}")
         order.append("xformOp:scale")
-    if order:
-        node.lines.append(f"uniform token[] xformOpOrder = {fmt_usda_str_list(order)}")
+    node.lines.append(f"uniform token[] xformOpOrder = {fmt_usda_str_list(order)}")
 
 
 def _format_georef_stage_metadata(georef: UsdRFGeoreference, /) -> tuple[str, ...]:
@@ -1971,17 +2004,19 @@ def _format_georef_stage_metadata(georef: UsdRFGeoreference, /) -> tuple[str, ..
         return ()
     entries: list[str] = []
     if georef.crs is not None:
-        entries.append(f'        string asim:crs = "{georef.crs}"')
+        entries.append(f'        string "asim:crs" = {fmt_usda_string(georef.crs)}')
     if georef.center_lat_deg is not None:
         entries.append(
-            f"        double asim:center_lat = {fmt_usda_float(georef.center_lat_deg)}"
+            f'        double "asim:center_lat" = {fmt_usda_float(georef.center_lat_deg)}'
         )
     if georef.center_lon_deg is not None:
         entries.append(
-            f"        double asim:center_lon = {fmt_usda_float(georef.center_lon_deg)}"
+            f'        double "asim:center_lon" = {fmt_usda_float(georef.center_lon_deg)}'
         )
     if georef.vertical_datum is not None:
-        entries.append(f'        string asim:vertical_datum = "{georef.vertical_datum}"')
+        entries.append(
+            f'        string "asim:vertical_datum" = {fmt_usda_string(georef.vertical_datum)}'
+        )
     return ("customLayerData = {", *entries, "    }")
 
 
@@ -1992,7 +2027,7 @@ def _emit_georef_root_attrs(
         return
     root_node = ensure_emit_node(roots, f"/{default_prim}", "Xform")
     if georef.crs is not None:
-        root_node.lines.append(f'custom string asim:crs = "{georef.crs}"')
+        root_node.lines.append(f"custom string asim:crs = {fmt_usda_string(georef.crs)}")
     if georef.center_lat_deg is not None:
         root_node.lines.append(
             f"custom double asim:center_lat = {fmt_usda_float(georef.center_lat_deg)}"
@@ -2003,7 +2038,7 @@ def _emit_georef_root_attrs(
         )
     if georef.vertical_datum is not None:
         root_node.lines.append(
-            f'custom string asim:vertical_datum = "{georef.vertical_datum}"'
+            f"custom string asim:vertical_datum = {fmt_usda_string(georef.vertical_datum)}"
         )
 
 
@@ -2026,9 +2061,13 @@ def _emit_mesh_prim(
             f"string[] primvars:MaterialTag = {fmt_usda_str_list(mesh.face_material_tags)}"
         )
     else:
-        node.lines.append(f'string primvars:MaterialTag = "{mesh.material_tag}"')
+        node.lines.append(
+            f"string primvars:MaterialTag = {fmt_usda_string(mesh.material_tag)}"
+        )
     if mesh.surface_tag is not None:
-        node.lines.append(f'string primvars:SurfaceTag = "{mesh.surface_tag}"')
+        node.lines.append(
+            f"string primvars:SurfaceTag = {fmt_usda_string(mesh.surface_tag)}"
+        )
     if mesh.face_surface_hashes is not None:
         node.lines.append(
             "uint64[] primvars:GlobalSurfaceHash = "
@@ -2038,13 +2077,13 @@ def _emit_mesh_prim(
         node.lines.append(
             f"uint64 primvars:GlobalSurfaceHash = {int(mesh.global_surface_hash)}"
         )
-    node.lines.append(f"custom bool AerialRFMesh = {1 if mesh.rf_mesh else 0}")
-    node.lines.append(f"custom bool AerialRFDiffuse = {1 if mesh.rf_diffuse else 0}")
+    node.lines.append(f"custom bool AerialRFMesh = {str(mesh.rf_mesh).lower()}")
+    node.lines.append(f"custom bool AerialRFDiffuse = {str(mesh.rf_diffuse).lower()}")
     node.lines.append(
-        f"custom bool AerialRFDiffraction = {1 if mesh.rf_diffraction else 0}"
+        f"custom bool AerialRFDiffraction = {str(mesh.rf_diffraction).lower()}"
     )
     node.lines.append(
-        f"custom bool AerialRFTransmission = {1 if mesh.rf_transmission else 0}"
+        f"custom bool AerialRFTransmission = {str(mesh.rf_transmission).lower()}"
     )
     if mesh.rf_ds is not None:
         node.lines.append(f"custom double AerialRFdS = {fmt_usda_float(mesh.rf_ds)}")
@@ -2055,6 +2094,7 @@ def _emit_vegetation_prim(
 ) -> None:
     node = ensure_emit_node(roots, veg.path, "PointInstancer")
     node.type_name = "PointInstancer"
+    node.lines.append('uniform token[] xformOpOrder = ["!resetXformStack!"]')
     scaled_pos = (veg.positions * inv_scale).tolist()
     node.lines.append(f"point3f[] positions = {fmt_usda_vec_list(scaled_pos)}")
     node.lines.append(f"float3[] scales = {fmt_usda_vec_list(veg.scales.tolist())}")
@@ -2068,7 +2108,9 @@ def _emit_vegetation_prim(
         node.lines.append(
             f"custom uint64 vegetation:MaterialHash = {int(veg.material_hash)}"
         )
-    node.lines.append(f'custom string vegetation:MaterialTag = "{veg.material_tag}"')
+    node.lines.append(
+        f"custom string vegetation:MaterialTag = {fmt_usda_string(veg.material_tag)}"
+    )
     node.lines.append(
         f"custom double vegetation:CanopyRadius = {fmt_usda_float(veg.canopy_radius_m * inv_scale)}"
     )
@@ -2160,9 +2202,7 @@ def read_usd_rf_scene(
     vegetation: list[UsdRFVegetationInstance] = []
     _walk_prims_to_rf(
         stage.root_prims,
-        np.zeros((3,), dtype=np.float64),
-        np.eye(3, dtype=np.float64),
-        np.ones((3,), dtype=np.float64),
+        np.eye(4, dtype=np.float64),
         mpu,
         meshes,
         vegetation,

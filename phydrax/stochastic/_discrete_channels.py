@@ -2,7 +2,7 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Differentiable discrete memoryless channels via Gumbel-Softmax and custom-VJP STE."""
+"""Differentiable discrete memoryless channels via Gumbel-Softmax and straight through."""
 
 from __future__ import annotations
 
@@ -54,40 +54,14 @@ def _validate_probability(value: ArrayLike, name: str, /) -> Array:
     )
 
 
-@jax.custom_vjp
-def _gumbel_softmax_ste(
-    log_probs: Array, gumbel_noise: Array, temperature: Array
-) -> Array:
-    """Hard one-hot sample in forward pass; smooth Gumbel-Softmax Jacobian in VJP."""
-    logits = (log_probs + gumbel_noise) / temperature
-    hard_idx = jnp.argmax(logits, axis=-1)
-    return jax.nn.one_hot(hard_idx, log_probs.shape[-1], dtype=log_probs.dtype)
-
-
-def _gumbel_softmax_ste_fwd(
-    log_probs: Array, gumbel_noise: Array, temperature: Array
-) -> tuple[Array, tuple[Array, Array]]:
-    logits = (log_probs + gumbel_noise) / temperature
-    soft = jax.nn.softmax(logits, axis=-1)
-    hard_idx = jnp.argmax(logits, axis=-1)
-    hard = jax.nn.one_hot(hard_idx, log_probs.shape[-1], dtype=log_probs.dtype)
-    return hard, (soft, temperature)
-
-
-def _gumbel_softmax_ste_bwd(
-    residuals: tuple[Array, Array], cotangent: Array
-) -> tuple[Array, Array, Array]:
-    soft, temperature = residuals
-    # Softmax VJP: s * (g - sum(s * g)) / temperature.
-    dot = jnp.sum(soft * cotangent, axis=-1, keepdims=True)
-    d_logits = soft * (cotangent - dot)
-    d_log_probs = d_logits / temperature
-    d_gumbel = d_log_probs
-    d_temp = jnp.zeros_like(temperature)
-    return d_log_probs, d_gumbel, d_temp
-
-
-_gumbel_softmax_ste.defvjp(_gumbel_softmax_ste_fwd, _gumbel_softmax_ste_bwd)
+def _validate_simplex(values: Array, name: str, /) -> Array:
+    one = jnp.asarray(1.0, dtype=values.dtype)
+    tolerance = jnp.asarray(max(1.0e-6, jnp.finfo(values.dtype).eps), dtype=values.dtype)
+    return eqx.error_if(
+        values,
+        jnp.any(jnp.abs(jnp.sum(values, axis=-1) - one) > tolerance),
+        f"{name} must sum to one along the input alphabet axis.",
+    )
 
 
 def _sample_categorical_relaxed(
@@ -97,27 +71,37 @@ def _sample_categorical_relaxed(
     straight_through: bool,
     /,
 ) -> Array:
-    """Sample categorical simplex/one-hot vectors via Gumbel-Softmax or custom-VJP STE."""
+    """Sample a relaxed categorical vector, optionally with a hard forward value."""
     temp_val = positive_finite_float(temperature, "temperature")
     if not isinstance(straight_through, bool):
         raise TypeError("straight_through must be a bool.")
     dtype = probs.dtype
+    one = jnp.asarray(1.0, dtype=dtype)
+    zero = jnp.asarray(0.0, dtype=dtype)
+    nonzero = probs > zero
+    log_probs = jnp.where(
+        nonzero,
+        jnp.log(jnp.where(nonzero, probs, one)),
+        jnp.asarray(-jnp.inf, dtype=dtype),
+    )
     eps = jnp.asarray(jnp.finfo(dtype).eps, dtype=dtype)
-    tiny = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
-    clipped_p = jnp.clip(probs, tiny, jnp.asarray(1.0, dtype=dtype))
-    log_probs = jnp.log(clipped_p)
     uniform = jr.uniform(
-        key,
-        shape=probs.shape,
-        minval=eps,
-        maxval=jnp.asarray(1.0, dtype=dtype) - eps,
-        dtype=dtype,
+        key, shape=probs.shape, minval=eps, maxval=one - eps, dtype=dtype
     )
     gumbel = -jnp.log(-jnp.log(uniform))
+    scores = log_probs + gumbel
     temp = jnp.asarray(temp_val, dtype=dtype)
+    temp = eqx.error_if(
+        temp,
+        ~jnp.isfinite(temp) | (temp <= zero),
+        "temperature must be finite and strictly positive in the probability dtype.",
+    )
+    peak = jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True))
+    soft = jax.nn.softmax((scores - peak) / temp, axis=-1)
     if straight_through:
-        return _gumbel_softmax_ste(log_probs, gumbel, temp)
-    return jax.nn.softmax((log_probs + gumbel) / temp, axis=-1)
+        hard = jax.nn.one_hot(jnp.argmax(scores, axis=-1), probs.shape[-1], dtype=dtype)
+        return hard + (soft - jax.lax.stop_gradient(soft))
+    return soft
 
 
 @final
@@ -409,13 +393,19 @@ class DiscreteMemorylessChannel(StrictModule, NonTrainableState):
         arr = jnp.asarray(inputs)
         m = self.transition_matrix.shape[0]
         if jnp.issubdtype(arr.dtype, jnp.integer):
-            one_hot = jax.nn.one_hot(arr, m, dtype=self.transition_matrix.dtype)
-            return one_hot @ self.transition_matrix
+            indices = eqx.error_if(
+                arr,
+                jnp.any((arr < 0) | (arr >= m)),
+                "inputs indices must lie within the input alphabet.",
+            )
+            return self.transition_matrix[indices]
         if arr.ndim < 1 or arr.shape[-1] != m:
             raise ValueError(
                 f"Floating inputs must end in input alphabet size {m}; got {arr.shape}."
             )
-        probs = _validate_probability(arr, "inputs").astype(self.transition_matrix.dtype)
+        probs = _validate_simplex(_validate_probability(arr, "inputs"), "inputs").astype(
+            self.transition_matrix.dtype
+        )
         return probs @ self.transition_matrix
 
     @checked
@@ -428,7 +418,7 @@ class DiscreteMemorylessChannel(StrictModule, NonTrainableState):
         temperature: float | None = None,
         straight_through: bool | None = None,
     ) -> Array:
-        """Sample ``(..., output_size)`` outputs via Gumbel-Softmax or custom-VJP STE."""
+        """Sample ``(..., output_size)`` relaxed or straight-through one-hot outputs."""
         probs = self.output_probabilities(inputs)
         temp = self.temperature if temperature is None else temperature
         ste = self.straight_through if straight_through is None else straight_through
@@ -436,13 +426,14 @@ class DiscreteMemorylessChannel(StrictModule, NonTrainableState):
 
     def mutual_information_bits(self, input_distribution: ArrayLike, /) -> Array:
         """Compute exact mutual information ``I(X; Y)`` in bits for prior ``p(x)``."""
-        px = _validate_probability(input_distribution, "input_distribution").astype(
-            self.transition_matrix.dtype
-        )
+        px = _validate_probability(input_distribution, "input_distribution")
         if px.shape != (self.transition_matrix.shape[0],):
             raise ValueError(
                 "input_distribution must be a 1D vector matching input alphabet."
             )
+        px = _validate_simplex(px, "input_distribution").astype(
+            self.transition_matrix.dtype
+        )
         dtype = px.dtype
         tiny = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
         py = px @ self.transition_matrix

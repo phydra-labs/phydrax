@@ -1337,6 +1337,25 @@ def test_identity_fingerprints_and_heightfield_slab_thickness() -> None:
 
 
 @pytest.mark.strict_jax
+def test_raycast_does_not_turn_an_ambiguous_triangle_hit_into_a_miss() -> None:
+    vertices = np.asarray([[0, 0, 0], [1, 0, 1], [0, 1, 0]], dtype=np.float64)
+    faces = np.asarray([[0, 1, 2], [0, 1, 2]], dtype=np.int32)
+    entry = SceneShapeEntry.from_triangle_mesh(
+        TriangleRayQueryPlan(vertices, faces), actor_index=0, shape_id=1
+    )
+    scene = prepare_scene_query(
+        SceneQueryPlan((entry,), initial_poses=_identity_pose()[None])
+    )
+    origins = jnp.asarray([[0.25, 0.25, 1.0], [0.25, 0.25, 1.0]], dtype=jnp.float64)
+    directions = jnp.asarray([[0, 0, -1], [0, 0, -1]], dtype=jnp.float64)
+    limits = jnp.asarray([0.5, 1.0], dtype=jnp.float64)
+    result = eqx.filter_jit(scene.raycast)(origins, directions, limits)
+    np.testing.assert_array_equal(
+        result.status, [SceneQueryStatus.MISS, SceneQueryStatus.NONCONVERGED]
+    )
+
+
+@pytest.mark.strict_jax
 def test_raycast_actor_velocities_and_inside_parity_guard() -> None:
     box_a = ConvexCoreParameters.box((0.5, 0.5, 0.5))
     box_b = ConvexCoreParameters.box((0.5, 0.5, 0.5))

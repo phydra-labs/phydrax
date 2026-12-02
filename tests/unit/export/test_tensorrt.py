@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 from pathlib import Path
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -12,14 +12,10 @@ import numpy as np
 import pytest
 
 import phydrax as phx
-import phydrax.export._tensorrt as trt_mod
 from phydrax.backends import BackendUnavailableError
 from phydrax.execution import (
-    BufferAddressContract,
     CompiledPipelinePlan,
     execute_compiled_pipeline,
-    negotiate_port_copy_mode,
-    PipelineStageSpec,
     prepare_compiled_pipeline,
 )
 from phydrax.export import (
@@ -31,10 +27,10 @@ from phydrax.export import (
     save_tensorrt,
     tensorrt_availability,
     TensorRTArtifactManifest,
-    TensorRTExecutable,
     TensorRTExportPolicy,
     TensorRTPluginBinding,
 )
+from phydrax.export._tensorrt import _require_executable_abi
 
 
 def _sha256(data: bytes) -> str:
@@ -43,7 +39,7 @@ def _sha256(data: bytes) -> str:
 
 def _fixture_manifest(
     *,
-    engine_bytes: bytes = b"fake-trt-plan-bytes",
+    engine_bytes: bytes = b"inert-executor-fixture",
     sm_arch: str = "sm_89",
     cpu_arch: str | None = None,
     plugin_digests: tuple[tuple[str, str], ...] = (),
@@ -92,7 +88,7 @@ def _fixture_manifest(
     )
     return TensorRTArtifactManifest(
         artifact_id="trt-fixture-artifact",
-        engine_file=f"engine-{engine_sha[:16]}.plan",
+        engine_file=f"program-{engine_sha[:16]}.rtexe",
         engine_sha256=engine_sha,
         sm_arch=sm_arch,
         cpu_arch=platform.machine().lower() if cpu_arch is None else cpu_arch,
@@ -156,7 +152,7 @@ def test_tensorrt_policy_and_plugin_binding_contracts(tmp_path: Path) -> None:
         workspace_limit_bytes=1024 * 1024,
         complex_boundary="split-real-imag",
         plugin_bindings=(binding,),
-        target_sm_arch="sm_90a",
+        target_sm_arch="sm_90",
     )
     assert "float32" in policy.allowed_dtypes()
     assert "float16" in policy.allowed_dtypes()
@@ -177,6 +173,8 @@ def test_tensorrt_policy_and_plugin_binding_contracts(tmp_path: Path) -> None:
         TensorRTExportPolicy(builder_opt_level=6)
     with pytest.raises(ValueError, match="positive"):
         TensorRTExportPolicy(workspace_limit_bytes=0)
+    with pytest.raises(ValueError, match="requires strongly_typed=True"):
+        TensorRTExportPolicy(strongly_typed=False)
     with pytest.raises(ValueError, match="SM architecture"):
         TensorRTExportPolicy(target_sm_arch="hopper")
     with pytest.raises(ValueError, match="expected one of"):
@@ -340,144 +338,122 @@ def test_save_tensorrt_fails_closed_when_provider_absent(tmp_path: Path) -> None
     assert not (tmp_path / "model.phxtrt").exists()
 
 
-def test_tensorrt_end_to_end_mocked_publication_complex64_and_pipeline_integration(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    def complex_rotator(iq: jax.Array, phase: jax.Array) -> jax.Array:
-        rot = jnp.cos(phase) + jnp.complex64(1j) * jnp.sin(phase)
-        return iq * rot
-
-    iq = jnp.asarray(
-        [1.0 - 0.5j, -2.0 + 1.5j, 0.25 + 0.75j, 0.0 - 1.0j], dtype=jnp.complex64
-    )
-    phase = jnp.asarray(0.4, dtype=jnp.float32)
-
-    fake_engine = b"mock-compiled-trt-engine-for-complex-rotator"
-    captured_streams: list[Any] = []
-
-    def fake_compile(prepared: Any, /) -> tuple[bytes, str, str, str | None]:
-        assert prepared.precision_envelope.admitted is True
-        assert prepared.complex_boundary.has_complex_inputs is True
-        return fake_engine, "sm_90", "10.8.0", "0.5.0"
-
-    def fake_deserialize(
-        manifest: TensorRTArtifactManifest, engine_bytes: bytes, /
-    ) -> tuple[Any, Any]:
-        assert engine_bytes == fake_engine
-
-        def runner(lowered: Any) -> tuple[np.ndarray, ...]:
-            re_in, im_in, ph = lowered
-            c = np.cos(ph, dtype=np.float32)
-            s = np.sin(ph, dtype=np.float32)
-            re_out = (re_in * c - im_in * s).astype(np.float32)
-            im_out = (re_in * s + im_in * c).astype(np.float32)
-            return (re_out, im_out)
-
-        def capturer(stream: Any) -> dict[str, Any]:
-            captured_streams.append(stream)
-            return {"captured_stream": stream, "engine_sha256": manifest.engine_sha256}
-
-        return runner, capturer
-
-    monkeypatch.setattr(trt_mod, "_compile_mlir_tensorrt", fake_compile)
-    monkeypatch.setattr(trt_mod, "_deserialize_tensorrt_engine", fake_deserialize)
-
-    destination = tmp_path / "rotator.phxtrt"
-    result = save_tensorrt(
-        complex_rotator,
-        destination,
-        inputs=(iq, phase),
-        input_names=("iq", "phase"),
-        output_names=("rotated",),
-        policy=TensorRTExportPolicy(
-            strongly_typed=True,
-            builder_opt_level=3,
-            target_sm_arch="sm_90",
-        ),
-        validate=True,
-        domain_contract={"domain": "rf-front-end", "op": "phase-rotate"},
-    )
-    assert result.manifest.validation_ok is True
-    assert result.manifest.sm_arch == "sm_90"
-    assert result.manifest.complex_boundary.mode == "split-real-imag"
-
-    executable = load_tensorrt(
-        destination,
-        trusted_manifest_sha256=result.manifest_sha256,
-        expected_sm_arch="sm_90",
-    )
-    assert isinstance(executable, TensorRTExecutable)
-    assert executable.capabilities.tier == "compiled-inference"
-    assert executable.capabilities.host_only is False
-    assert executable.capabilities.jit is False
-
-    # Execute & verify parity with JAX primal.
-    actual = executable.execute((np.asarray(iq), np.asarray(phase)))
-    expected = np.asarray(complex_rotator(iq, phase))
-    assert isinstance(actual, np.ndarray)
-    assert actual.dtype == np.dtype(np.complex64)
-    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
-
-    # Calling inside jax.jit must fail closed with TypeError.
-    with pytest.raises(TypeError, match="JAX transformations"):
-        jax.jit(lambda x: executable.execute((x, np.asarray(phase))))(iq)
-
-    # Child-graph capture hook integration.
-    capture_receipt = executable.capture_child_graph(0xCAFE)
-    assert capture_receipt["captured_stream"] == 0xCAFE
-    assert captured_streams == [0xCAFE]
-    with pytest.raises(ValueError, match="non-None"):
-        executable.capture_child_graph(None)
-
-    # Wave 3 CompiledPipelinePlan & BufferAddressContract zero-copy negotiation!
-    upstream_contract = BufferAddressContract(
-        provides_fixed_address=True,
-        requires_fixed_address=False,
-        alignment_bytes=256,
-        memory_space="device",
-    )
-    assert (
-        negotiate_port_copy_mode(upstream_contract, executable.address_contract)
-        == "zero-copy"
-    )
-    producer = PipelineStageSpec(
-        "prepare_iq",
-        output_contract=upstream_contract,
-        fn=lambda x, _: x,
-    )
-    trt_stage = executable.to_pipeline_stage("trt_rotate", estimated_latency_ns=5_000)
-    plan = CompiledPipelinePlan.sequential("rf_pipe", (producer, trt_stage))
-    prepared = prepare_compiled_pipeline(plan)
-    assert prepared.zero_copy_edge_count == 1
-    outputs, evidence = execute_compiled_pipeline(
-        prepared,
-        {"prepare_iq": (np.asarray(iq), np.asarray(phase))},
-    )
-    assert evidence.status == "ok"
-    np.testing.assert_allclose(outputs["trt_rotate"], expected, rtol=1e-6, atol=1e-6)
+def test_prepare_tensorrt_refuses_disabled_input_precision() -> None:
+    x = np.array([1.0, 2.0], dtype=np.float64)
+    with phx.config.context(phx.config.NumericsConfig(enable_x64=False)):
+        with pytest.raises(ValueError, match=r"float64.*silent narrowing"):
+            prepare_tensorrt_mlir(lambda x: x + x, inputs=(x,))
 
 
 @pytest.mark.skipif(
-    not tensorrt_availability().available,
-    reason="Optional phydrax[tensorrt] provider is not installed or no CUDA device.",
+    os.environ.get("PHYDRAX_TEST_TENSORRT_COMPILER") != "1",
+    reason="Set PHYDRAX_TEST_TENSORRT_COMPILER=1 to require the NVIDIA MLIR parser.",
+)
+def test_vendor_parser_accepts_the_opaque_plugin_dialect(tmp_path: Path) -> None:
+    from mlir_tensorrt.compiler import ir
+
+    def model(x: jax.Array) -> jax.Array:
+        return jax.ffi.ffi_call(
+            "test_affine_plugin", jax.ShapeDtypeStruct(x.shape, x.dtype)
+        )(x)
+
+    prepared = prepare_tensorrt_mlir(
+        model,
+        inputs=(jax.ShapeDtypeStruct((4,), np.float32),),
+        policy=TensorRTExportPolicy(
+            plugin_bindings=(
+                TensorRTPluginBinding(
+                    custom_call_target="test_affine_plugin",
+                    dso_path=tmp_path / "plugin.so",
+                    dso_sha256="a" * 64,
+                    plugin_name="TestAffine",
+                    plugin_version="2",
+                ),
+            ),
+        ),
+    )
+    with ir.Context():
+        module = ir.Module.parse(prepared.mlir_text)
+        assert module.operation.verify()
+
+
+@pytest.mark.skipif(
+    os.environ.get("PHYDRAX_TEST_TENSORRT_COMPILER") != "1",
+    reason="Set PHYDRAX_TEST_TENSORRT_COMPILER=1 to require the NVIDIA MLIR compiler.",
+)
+def test_vendor_executor_reflects_returned_memrefs_after_serialization() -> None:
+    from mlir_tensorrt.compiler import api, ir
+
+    def model(x: jax.Array, shift: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return x + shift, x - shift
+
+    given = (
+        jax.ShapeDtypeStruct((4,), np.float32),
+        jax.ShapeDtypeStruct((), np.float32),
+    )
+    prepared = prepare_tensorrt_mlir(model, inputs=given)
+    with ir.Context() as context:
+        module = ir.Module.parse(prepared.mlir_text)
+        client = api.CompilerClient(context)
+        client.get_pipeline(
+            [
+                "--device-infer-from-host=false",
+                "--force-entrypoints-return-allocs",
+                "--disable-all-extensions",
+                "--backends=#plan.host_backend<benefit=1>",
+                "--default-memory-space=#plan.memory_space<host>",
+            ]
+        ).run(module.operation)
+        serialized = api.translate_mlir_to_executable(module.operation).serialize()
+
+    persisted = api.Executable(serialized)
+    spaces, outputs = _require_executable_abi(api, persisted, prepared.complex_boundary)
+    assert spaces == ("host", "host")
+    assert outputs == (((4,), "f32"), ((4,), "f32"))
+
+    wrong = prepare_tensorrt_mlir(
+        model, inputs=(jax.ShapeDtypeStruct((5,), np.float32), given[1])
+    )
+    with pytest.raises(ValueError, match="input 0 shape or dtype"):
+        _require_executable_abi(api, persisted, wrong.complex_boundary)
+
+
+@pytest.mark.skipif(
+    os.environ.get("PHYDRAX_TEST_TENSORRT") != "1",
+    reason="Set PHYDRAX_TEST_TENSORRT=1 to require live MLIR-TensorRT qualification.",
 )
 def test_tensorrt_live_compile_and_execute_parity(tmp_path: Path) -> None:
-    def affine(x: jax.Array) -> jax.Array:
-        return jnp.tanh(
-            x * jnp.asarray(1.5, dtype=jnp.float32) + jnp.asarray(0.25, dtype=jnp.float32)
-        )
+    def affine(x: jax.Array, bias: jax.Array) -> tuple[jax.Array, jax.Array]:
+        y = jnp.tanh(x * jnp.float32(1.5) + bias)
+        return y, -y
 
-    x = jnp.asarray([0.1, -0.4, 0.8, -1.2], dtype=jnp.float32)
+    x = np.asarray([0.1, -0.4, 0.8, -1.2], dtype=np.float32)
+    bias = np.asarray(0.25, dtype=np.float32)
     result = phx.export.save_tensorrt(
         affine,
         tmp_path / "live.phxtrt",
-        inputs=(x,),
+        inputs=(x, bias),
+        policy=TensorRTExportPolicy(workspace_limit_bytes=64 << 20),
         validate=True,
     )
+    assert result.manifest.validation_ok is True
+    assert result.manifest.engine_file.endswith(".rtexe")
     loaded = phx.export.load_tensorrt(
         result.path,
         trusted_manifest_sha256=result.manifest_sha256,
         expected_sm_arch=result.manifest.sm_arch,
     )
-    out = loaded.execute((np.asarray(x),))
-    np.testing.assert_allclose(out, np.asarray(affine(x)), rtol=1e-2, atol=1e-3)
+    expected = tuple(np.asarray(y) for y in affine(jnp.asarray(-x), jnp.asarray(bias)))
+    actual = loaded.execute((-x, bias))
+    assert isinstance(actual, tuple)
+    for observed, reference in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(observed, reference, rtol=1e-5, atol=1e-6)
+    with pytest.raises(TypeError, match="JAX transformations"):
+        jax.jit(lambda values: loaded(values, bias))(x)
+
+    stage = loaded.to_pipeline_stage("affine")
+    plan = prepare_compiled_pipeline(CompiledPipelinePlan.sequential("p", (stage,)))
+    outputs, evidence = execute_compiled_pipeline(plan, {"affine": (-x, bias)})
+    assert evidence.status == "ok"
+    for observed, reference in zip(outputs["affine"], expected, strict=True):
+        np.testing.assert_allclose(observed, reference, rtol=1e-5, atol=1e-6)

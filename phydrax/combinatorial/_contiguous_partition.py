@@ -202,6 +202,10 @@ def _exact_dp_single(
     """Exact O(R * U * 2^U) DP minimizing sum_r costs[a_r, r] with contiguous intervals."""
     dtype = costs.dtype
     inf = jnp.asarray(jnp.inf, dtype=dtype)
+    if num_blocks == 1:
+        best_u = jnp.argmin(costs[:, 0]).astype(jnp.int32)
+        return best_u[None], costs[best_u, 0]
+
     num_masks = 1 << num_agents
     masks = np.arange(num_masks, dtype=np.int32)
     popcounts = np.asarray([int(m).bit_count() for m in masks], dtype=np.int32)
@@ -221,10 +225,6 @@ def _exact_dp_single(
     dp_init = dp_init.at[single_masks, jnp.arange(num_agents, dtype=jnp.int32)].set(
         costs[:, 0]
     )
-
-    if num_blocks == 1:
-        best_u = jnp.argmin(costs[:, 0]).astype(jnp.int32)
-        return best_u[None], costs[best_u, 0]
 
     def fwd_step(dp_prev: Array, cost_col: Array) -> tuple[Array, tuple[Array, Array]]:
         # For each mask m, best previous agent v and its value:
@@ -288,6 +288,7 @@ def _build_result(
     plan: CombinatorialPlan,
     method_id: str,
     assignments: Array,
+    incumbent_objective: Array,
     exact: bool,
     iterations: Array,
     work: Array,
@@ -300,9 +301,13 @@ def _build_result(
     features = space.encode(decision).astype(costs.dtype)
     objective = problem.objective(features)
     feasibility = space.audit(decision)
-    recomputed = jnp.sum(costs * features, axis=(-2, -1))
-    obj_consistent = jnp.abs(objective - recomputed) <= plan.certification.threshold(
-        objective, recomputed
+    obj_consistent = (
+        jnp.isfinite(objective)
+        & jnp.isfinite(incumbent_objective)
+        & (
+            jnp.abs(objective - incumbent_objective)
+            <= plan.certification.threshold(objective, incumbent_objective)
+        )
     )
     ok = finite & feasibility.feasible & obj_consistent
     if exact:
@@ -344,11 +349,11 @@ def _build_result(
         optimality_proven=opt_proven,
         primal_residual=feasibility.residual.astype(costs.dtype),
         dual_residual=zero,
-        absolute_gap=zero if exact else nan,
-        relative_gap=zero if exact else nan,
+        absolute_gap=jnp.where(opt_proven, zero, nan),
+        relative_gap=jnp.where(opt_proven, zero, nan),
         tie_margin=nan,
         dual_available=false_arr,
-        gap_available=jnp.full(batch_shape, exact, dtype=jnp.bool_),
+        gap_available=opt_proven,
         tie_available=false_arr,
     )
     provenance = CombinatorialProvenance(
@@ -357,7 +362,11 @@ def _build_result(
         method_id=method_id,
         plan_id=plan.plan_id,
         implementation="phydrax-native-jax",
-        tie_policy="stay-then-lowest-agent-index",
+        tie_policy=(
+            "stay-then-lowest-mask-and-agent"
+            if exact
+            else "lowest-anchor-index-then-leftmost-boundary"
+        ),
         certificate_kind=plan.certificate_kind,
         exact=exact,
         signed_costs=True,
@@ -366,7 +375,8 @@ def _build_result(
     masked_assign = jnp.where(
         valid[..., None], decision.assignments, jnp.asarray(-1, dtype=jnp.int32)
     )
-    m_starts, m_ends = _derive_intervals(masked_assign, space.num_agents)
+    m_starts = jnp.where(valid[..., None], starts, -1)
+    m_ends = jnp.where(valid[..., None], ends, -1)
     final_decision = ContiguousPartitionDecision(masked_assign, m_starts, m_ends)
     final_features = jnp.where(valid[..., None, None], features, jnp.zeros_like(features))
     return CombinatorialResult(
@@ -432,13 +442,15 @@ class ExactContiguousPartition(AbstractLinearCombinatorialMethod):
             raise ValueError(
                 f"num_agents={space.num_agents} exceeds exact DP cap max_agents={self.max_agents}."
             )
-        work = (
-            problem.batch_size
-            * space.num_blocks
-            * space.num_agents
-            * (1 << space.num_agents)
+        state_count = space.num_agents * (1 << space.num_agents)
+        work = problem.batch_size * (
+            space.num_agents if space.num_blocks == 1 else space.num_blocks * state_count
         )
-        workspace = problem.batch_size * space.num_agents * (1 << space.num_agents)
+        workspace = (
+            problem.batch_size * state_count * (1 + 2 * (space.num_blocks - 1))
+            if space.num_blocks > 1
+            else 0
+        )
         return make_combinatorial_plan(
             problem,
             self,
@@ -460,25 +472,26 @@ class ExactContiguousPartition(AbstractLinearCombinatorialMethod):
         costs = jax.tree_util.tree_leaves(problem.costs)[0]
         batch_shape = problem.batch_shape
         if not batch_shape:
-            assign, _ = _exact_dp_single(
+            assign, incumbent = _exact_dp_single(
                 costs, space.num_agents, space.num_blocks, space.max_active_agents
             )
         else:
             flat = costs.reshape((-1, space.num_agents, space.num_blocks))
-            assign, _ = jax.vmap(
+            assign, incumbent = jax.vmap(
                 lambda c: _exact_dp_single(
                     c, space.num_agents, space.num_blocks, space.max_active_agents
                 )
             )(flat)
             assign = assign.reshape(batch_shape + (space.num_blocks,))
+            incumbent = incumbent.reshape(batch_shape)
         work = jnp.full(
             batch_shape,
-            space.num_blocks * space.num_agents * (1 << space.num_agents),
+            plan.work_estimate // max(problem.batch_size, 1),
             dtype=jnp.int64,
         )
         iters = jnp.full(batch_shape, space.num_blocks, dtype=jnp.int32)
         return _build_result(
-            problem, space, plan, self.method_id, assign, True, iters, work
+            problem, space, plan, self.method_id, assign, incumbent, True, iters, work
         )
 
 
@@ -497,6 +510,10 @@ def _riding_peaks_single(
         return jnp.zeros((num_blocks,), dtype=jnp.int32)
     if num_blocks == 1:
         return jnp.argmin(costs[:, 0]).astype(jnp.int32)[None]
+
+    if max_active == 1:
+        best = jnp.argmin(jnp.sum(costs, axis=-1)).astype(jnp.int32)
+        return jnp.full((num_blocks,), best, dtype=jnp.int32)
 
     # Compute per-agent advantage over best competitor at each block:
     # advantage[u, r] = min_{v != u} C[v, r] - C[u, r]
@@ -551,8 +568,6 @@ def _riding_peaks_single(
 
     # Phase 2: Parallel per-gap boundary marching between every adjacent anchor pair
     # boundaries has length k_len + 1: b[0] = 0, b[k_len] = R, internal b[1..k_len-1]
-    if k_len == 1:
-        return jnp.full((num_blocks,), ordered_u[0], dtype=jnp.int32)
 
     def gap_opt(k_idx: Array) -> Array:
         u_l = ordered_u[k_idx]
@@ -711,8 +726,12 @@ class HybridRidingPeaks(AbstractLinearCombinatorialMethod):
             dtype=jnp.int64,
         )
         iters = jnp.full(batch_shape, 1 + self.refinement_sweeps, dtype=jnp.int32)
+        incumbent = jnp.sum(
+            jnp.take_along_axis(costs, assign[..., None, :], axis=-2)[..., 0, :],
+            axis=-1,
+        )
         return _build_result(
-            problem, space, plan, self.method_id, assign, False, iters, work
+            problem, space, plan, self.method_id, assign, incumbent, False, iters, work
         )
 
 

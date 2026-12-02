@@ -18,6 +18,7 @@ with zero mandatory third-party GIS dependencies under explicit `ResourceLimits`
   `"RoofSurface"`, `"GroundSurface"`, `"ClosureSurface"`, `"OuterCeilingSurface"`,
   `"OuterFloorSurface"`, `"Window"`, `"Door"`, `"GenericSurface"`), mapped to canonical
   ITU-R P.2040 RF materials via `citygml_surface_to_itu_material`.
+  Mixed coordinate systems and interior rings or shells are refused.
 - `read_osm_xml_buildings`: Reads bounded OpenStreetMap `.osm` XML building ways.
 
 `UrbanSceneBuilderPlan` combines an `UrbanSceneDocument` with an optional terrain
@@ -33,10 +34,11 @@ directly to `SurfaceModel` (`.surface`), `.to_scene_query()`, and
 `CoordinateTransformPlan` supports `vertical_datum_mode="preserve" | "wgs84-ellipsoidal"`
 (`VerticalDatumMode`) and `reject_ballpark_transforms=True` (default):
 
-- Under `"wgs84-ellipsoidal"`, converting orthometric or non-WGS84 vertical datums
-  requires an explicit `+proj=vgridshift`, `+geoidgrids=`, or `+zoff=` step in the
-  pinned PROJ pipeline; ballpark height passthroughs and `,null` grid fallbacks are
-  refused before execution.
+- In strict `"wgs84-ellipsoidal"` mode, the target must name WGS84 and input
+  coordinates must include height. Orthometric or non-WGS84 heights require a
+  forward vertical grid shift or nonzero affine z offset. Null grid fallbacks
+  are refused. The urban builder transforms building geometry, not the DEM;
+  supply terrain already in the target coordinate system and datum.
 - All required local PROJ grids and `proj.db` remain SHA-256 pinned with PROJ network
   access disabled.
 
@@ -53,7 +55,9 @@ surface, and spatial-hash primvars), `UsdGeom.PointInstancer` vegetation canopie
   `write_usd_rf_scene`, and `encode_usd_rf_usda` use Phydrax's bounded ASCII USD parser
   and canonical emitter with external-layer confinement beneath `trusted_root`.
 - **Tier 2 (optional binary `.usdc` / `.usd`)**: Capability-gated through optional
-  `pxr.Usd` with external-arc stripping before stage open.
+  `pxr.Usd` with external-arc stripping before stage open. Binary variant
+  sets and value clips are refused, as are mesh transforms with shear that
+  cannot be represented by the scene document.
 - `UsdRFSceneDocument.to_propagation_scene()` builds a conditioned `PropagationScene`
   with ITU-R P.2040 materials, vegetation canopies, and spatial surface hashes.
 
@@ -62,8 +66,9 @@ surface, and spatial-hash primvars), `UsdGeom.PointInstancer` vegetation canopie
 `MitsubaSceneDocument` exchanges RF and optical scenes with Mitsuba XML without external
 XML/mesh dependencies:
 
-- `read_mitsuba_scene` and `write_mitsuba_scene` parse and atomically publish bounded
-  Mitsuba XML scenes together with referenced `.ply` or `.obj` meshes (`MitsubaMeshFormat`),
+- `read_mitsuba_scene` reads bounded XML and referenced `.ply` or `.obj` meshes.
+  `write_mitsuba_scene` publishes immutable mesh assets before committing the XML.
+  Older XML files keep referencing their original assets. The API also exposes
   `MitsubaTransform`, `MitsubaRadioMaterial` (`bsdf_kind="itu-radio-material" |
   "radio-material" | "twosided" | "diffuse" | "conductor" | "dielectric" | "custom"`),
   and `MitsubaEndpointMetadata` emitters/sensors.
@@ -76,15 +81,15 @@ XML/mesh dependencies:
   `read_parquet_table`, and `write_parquet_table` exchange bounded columnar tables with
   explicit compression (`ParquetCompression`: `"none"`, `"snappy"`, `"gzip"`, `"zstd"`,
   `"lz4"`, `"brotli"`) through optional `pyarrow` under `DEFAULT_PARQUET_LIMITS`.
-- **CPHD 1.1.0 SAR phase history (`CPHDRecord`, `CPHDChannelData`)**: Zero-dependency
-  bounded `encode_cphd_bytes`, `decode_cphd_bytes`, `read_cphd`, and `write_cphd`
-  exchange `"FX"` and `"TOA"` domain phase histories in `"CF8"`, `"CI4"`, or `"CI2"`
-  signal formats with full per-vector transmit/receive/SRP kinematics and frequency
-  parameters.
-- **SigMF RF recordings (`SigMFRecord`, `SigMFCapture`, `SigMFAnnotation`)**:
-  Zero-dependency bounded `read_sigmf` and `write_sigmf` read and atomically publish
-  paired `.sigmf-meta` + `.sigmf-data` files across 14 standard complex and real integer/
-  floating-point `SigMFDatatype` formats with optional SHA-512 verification.
+- **CPHD 1.1.0 phase history (`CPHDRecord`, `CPHDChannelData`)**: The bounded
+  profile supports uncompressed `"CF8"`, `"CI4"`, and `"CI2"` signals with
+  float64 per-vector parameters. Canonical export refuses source header or XML
+  metadata it cannot retain.
+- **SigMF recordings (`SigMFRecord`, `SigMFCapture`, `SigMFAnnotation`)**:
+  The contiguous-IQ profile supports 14 complex and real formats with optional
+  verification against a declared SHA-512 digest. The writer publishes a new pair
+  exclusively, with metadata last; atomic replacement of two sibling files
+  is not supported.
 
 ## Navmesh-free pure-JAX GPU BVH RRT mobility
 
@@ -109,13 +114,14 @@ fail-closed through `ExternalTransportNegotiationPolicy` and
 
 | Tier | Transport (`ExternalTransport`) | Admission condition |
 |---|---|---|
-| Tier 1 (zero-copy local) | `"dlpack"` or `"cuda-ipc"` | Same host and same CUDA device UUID (`"dlpack"` in-process, `"cuda-ipc"` cross-process when permitted), or same-host CPU with DLPack enabled. |
-| Tier 2 (cross-device / remote fabric) | `"ucx"` | Distinct device UUIDs or remote hosts when UCX is available and permitted by policy. |
-| Tier 3 (bounded streaming fallback) | `"chunked-stream"` or `"copy"` | Remote/cross-device fallback carrying explicit `max_chunk_bytes` and `managed_spillover_allowed` evidence, or detached CPU host copy. |
+| Tier 1 (zero-copy local) | `"dlpack"` or `"cuda-ipc"` | In-process endpoints on the same CPU or GPU device for DLPack; same-host processes with a matching CUDA UUID and an available CUDA IPC provider for IPC. |
+| Tier 2 (fabric) | `"ucx"` | Available and permitted UCX route. Zero-copy is reported only if explicitly guaranteed for that route. |
+| Tier 3 (bounded fallback) | `"chunked-stream"` or `"copy"` | Available and permitted chunked-stream provider with explicit `max_chunk_bytes` and spillover permission, or a detached in-process CPU copy. |
 
-When a policy forbids every viable tier, `negotiate_external_transport` raises `ValueError`
-rather than silently degrading to an unrecorded host copy. `HostInferenceAdapter`
-strictly enforces host-local `"copy"` or `"dlpack"` and rejects device/remote tiers.
+Negotiation selects a route using the supplied capabilities; it does not discover
+providers, open connections, or move data. If no available route is permitted,
+it raises `ValueError`. `HostInferenceAdapter` accepts only in-process host
+`"copy"` or `"dlpack"`; OVPhysX accepts only its in-process DLPack bridge.
 
 ## Nonlinear spectral ocean waves and 6-DOF seakeeping
 

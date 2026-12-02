@@ -367,13 +367,14 @@ class UrbanBoundingWindow(StrictModule, NonTrainableState):
         y0 = _finite_float(y_min, "y_min")
         x1 = _finite_float(x_max, "x_max")
         y1 = _finite_float(y_max, "y_max")
-        if x0 >= x1 or y0 >= y1:
-            raise ValueError(
-                "UrbanBoundingWindow requires x_min < x_max and y_min < y_max."
-            )
         ckind = parse(coordinate_kind, UrbanWindowCoordinateKind, "coordinate_kind")
+        if x0 == x1 or y0 >= y1 or (ckind == "projected" and x0 > x1):
+            raise ValueError("Invalid projected or geographic bounding window extent.")
         if ckind == "geographic" and (
-            y0 < -90.0 or y1 > 90.0 or x0 < -180.0 or x1 > 180.0
+            y0 < -90.0
+            or y1 > 90.0
+            or not -180.0 <= x0 <= 180.0
+            or not -180.0 <= x1 <= 180.0
         ):
             raise ValueError(
                 "Geographic UrbanBoundingWindow must satisfy lon in [-180, 180] and lat in [-90, 90]."
@@ -405,7 +406,7 @@ class UrbanBoundingWindow(StrictModule, NonTrainableState):
         *,
         tile_label: str | None = None,
     ) -> UrbanBoundingWindow:
-        """Construct a geographic S2-style latitude/longitude tile window."""
+        """Construct a geographic box; reversed longitude bounds cross the antimeridian."""
         return cls(
             lon_min_deg,
             lat_min_deg,
@@ -416,7 +417,12 @@ class UrbanBoundingWindow(StrictModule, NonTrainableState):
         )
 
     def contains_centroid(self, cx: float, cy: float, /) -> bool:
-        return self.x_min <= cx <= self.x_max and self.y_min <= cy <= self.y_max
+        in_x = (
+            self.x_min <= cx <= self.x_max
+            if self.x_min < self.x_max
+            else cx >= self.x_min or cx <= self.x_max
+        )
+        return in_x and self.y_min <= cy <= self.y_max
 
 
 @final
@@ -1098,6 +1104,11 @@ def _terrain_grid_to_surface(
     )
 
 
+def _mean_longitude_degrees(values: np.ndarray, /) -> float:
+    angles = np.radians(values)
+    return math.degrees(math.atan2(np.mean(np.sin(angles)), np.mean(np.cos(angles))))
+
+
 def _geographic_to_local_enu(
     lonlat: np.ndarray, ref_lat_deg: float, ref_lon_deg: float, /
 ) -> np.ndarray:
@@ -1108,7 +1119,7 @@ def _geographic_to_local_enu(
     denom = math.sqrt(1.0 - _WGS84_E2 * sin_p * sin_p)
     n_rad = _WGS84_A / denom
     m_rad = _WGS84_A * (1.0 - _WGS84_E2) / (denom**3)
-    d_lon = np.radians(lonlat[:, 0] - ref_lon_deg)
+    d_lon = np.radians((lonlat[:, 0] - ref_lon_deg + 180.0) % 360.0 - 180.0)
     d_lat = np.radians(lonlat[:, 1] - ref_lat_deg)
     east = d_lon * n_rad * cos_p
     north = d_lat * m_rad
@@ -1250,20 +1261,12 @@ def _validate_vertical_datum_admission(
 ) -> None:
     if policy.vertical_datum_mode == "preserve":
         return
-    # Strict 'wgs84-ellipsoidal' mode refuses ballpark passthrough of orthometric heights.
-    if coord_plan is not None:
-        if coord_plan.vertical_datum_mode != "wgs84-ellipsoidal":
-            raise ValueError(
-                "UrbanSceneBuilderPolicy vertical_datum_mode='wgs84-ellipsoidal' requires "
-                "CoordinateTransformPlan.vertical_datum_mode='wgs84-ellipsoidal'."
-            )
-        return
     if not policy.reject_ballpark_transforms:
         return
     doc_vd = (
         "" if document.vertical_datum is None else document.vertical_datum.strip().lower()
     )
-    if doc_vd and doc_vd not in _WGS84_VERTICAL_DATUMS:
+    if coord_plan is None and doc_vd and doc_vd not in _WGS84_VERTICAL_DATUMS:
         raise ValueError(
             f"Strict vertical_datum_mode='wgs84-ellipsoidal' refuses ballpark passthrough "
             f"from document vertical_datum={document.vertical_datum!r}; supply an explicit "
@@ -1276,13 +1279,11 @@ def _validate_vertical_datum_admission(
             if terrain_grid.contract.vertical_datum is None
             else terrain_grid.contract.vertical_datum.strip().lower()
         )
-        if t_kind == "orthometric_height" or (
-            t_vd and t_vd not in _WGS84_VERTICAL_DATUMS and not t_vd.startswith("local")
-        ):
+        if t_kind != "ellipsoidal_height" or t_vd not in _WGS84_VERTICAL_DATUMS:
             raise ValueError(
                 f"Strict vertical_datum_mode='wgs84-ellipsoidal' refuses ballpark passthrough "
                 f"from terrain vertical_kind={t_kind!r} / vertical_datum={terrain_grid.contract.vertical_datum!r}; "
-                "supply an explicit CoordinateTransformPlan with geoid shift grids."
+                "supply a terrain grid already in the target vertical datum."
             )
 
 
@@ -1292,66 +1293,144 @@ def _prepare_building_coords(
     coord_plan: CoordinateTransformPlan | None,
     /,
 ) -> tuple[
-    list[np.ndarray],
+    list[UrbanBuildingFootprint],
     float | None,
     float | None,
     GeospatialTransform | None,
 ]:
     if coord_plan is not None:
-        all_xy = np.vstack([b.polygon_xy for b in buildings])
-        arity = 2 if coord_plan.source_bounds is None else len(coord_plan.source_bounds)
-        if arity == 3:
-            zs = np.concatenate(
-                [
-                    np.full(
-                        (b.polygon_xy.shape[0], 1),
-                        0.0 if b.base_elevation_m is None else b.base_elevation_m,
-                        dtype=np.float64,
-                    )
-                    for b in buildings
-                ],
-                axis=0,
-            )
-            coords_in = np.hstack((all_xy, zs))
-        else:
-            coords_in = all_xy
-        res = execute_coordinate_transform(coord_plan, coords_in)
-        transformed = np.asarray(res.coordinates, dtype=np.float64)
-        projected: list[np.ndarray] = []
-        cursor = 0
-        for b in buildings:
-            n = b.polygon_xy.shape[0]
-            projected.append(transformed[cursor : cursor + n, :2])
-            cursor += n
-        return (
-            projected,
-            document.reference_lat_deg,
-            document.reference_lon_deg,
-            res.transform,
-        )
+        projected, transform = _transform_building_geometry(buildings, coord_plan)
+        # An arbitrary projected frame is not invertible as a local ENU tangent plane.
+        return projected, None, None, transform
 
     if document.is_geographic_lonlat:
         all_ll = np.vstack([b.polygon_xy for b in buildings])
-        ref_lon = (
-            float(np.mean(all_ll[:, 0]))
-            if document.reference_lon_deg is None
-            else document.reference_lon_deg
-        )
+        ref_lon = document.reference_lon_deg
+        if ref_lon is None:
+            ref_lon = _mean_longitude_degrees(all_ll[:, 0])
         ref_lat = (
             float(np.mean(all_ll[:, 1]))
             if document.reference_lat_deg is None
             else document.reference_lat_deg
         )
-        projected = [
-            _geographic_to_local_enu(b.polygon_xy, ref_lat, ref_lon) for b in buildings
-        ]
+        projected = []
+        for building in buildings:
+            footprint = _geographic_to_local_enu(building.polygon_xy, ref_lat, ref_lon)
+            rings = [
+                _geographic_to_local_enu(s.ring_xyz[:, :2], ref_lat, ref_lon)
+                for s in building.semantic_surfaces
+            ]
+            projected.append(_project_building(building, footprint, rings))
         return projected, ref_lat, ref_lon, None
 
     return (
-        [b.polygon_xy.copy() for b in buildings],
+        list(buildings),
         document.reference_lat_deg,
         document.reference_lon_deg,
         None,
+    )
+
+
+def _transform_building_geometry(
+    buildings: Sequence[UrbanBuildingFootprint], plan: CoordinateTransformPlan, /
+) -> tuple[list[UrbanBuildingFootprint], GeospatialTransform]:
+    arity = (
+        len(plan.source_bounds)
+        if plan.source_bounds is not None
+        else (3 if plan.vertical_datum_mode == "wgs84-ellipsoidal" else 2)
+    )
+    if arity not in (2, 3):
+        raise ValueError("Urban building transforms require two or three coordinates.")
+    batches: list[np.ndarray] = []
+    for building in buildings:
+        xy = building.polygon_xy
+        if arity == 3:
+            if building.base_elevation_m is None:
+                raise ValueError(
+                    "Three-dimensional urban transforms require explicit base elevations."
+                )
+            batches.append(_ring_at_height(xy, building.base_elevation_m))
+            if building.roof_elevation_m is not None and not building.semantic_surfaces:
+                batches.append(_ring_at_height(xy, building.roof_elevation_m))
+        else:
+            batches.append(xy)
+        batches.extend(
+            surface.ring_xyz[:, :arity] for surface in building.semantic_surfaces
+        )
+    result = execute_coordinate_transform(plan, np.vstack(batches))
+    ends = np.cumsum([batch.shape[0] for batch in batches[:-1]], dtype=np.int64)
+    parts = iter(np.split(np.asarray(result.coordinates, dtype=np.float64), ends))
+    projected: list[UrbanBuildingFootprint] = []
+    for building in buildings:
+        footprint = next(parts)
+        roof = (
+            next(parts)
+            if arity == 3
+            and building.roof_elevation_m is not None
+            and not building.semantic_surfaces
+            else None
+        )
+        rings = [next(parts) for _ in building.semantic_surfaces]
+        projected.append(_project_building(building, footprint, rings, roof))
+    return projected, result.transform
+
+
+def _ring_at_height(xy: np.ndarray, height: float, /) -> np.ndarray:
+    return np.column_stack((xy, np.full(xy.shape[0], height, dtype=np.float64)))
+
+
+def _flat_height(values: np.ndarray, /) -> float:
+    if not np.allclose(values, values[0], rtol=0.0, atol=1.0e-8):
+        raise ValueError(
+            "Urban extrusion cannot represent varying transformed elevations."
+        )
+    return float(values[0])
+
+
+def _project_building(
+    building: UrbanBuildingFootprint,
+    footprint: np.ndarray,
+    rings: Sequence[np.ndarray],
+    roof: np.ndarray | None = None,
+    /,
+) -> UrbanBuildingFootprint:
+    surfaces = tuple(
+        UrbanSemanticSurface(
+            surface.surface_id,
+            surface.surface_kind,
+            ring
+            if ring.shape[1] == 3
+            else np.column_stack((ring, surface.ring_xyz[:, 2])),
+            material_tag=surface.material_tag,
+        )
+        for surface, ring in zip(building.semantic_surfaces, rings, strict=True)
+    )
+    base_z, roof_z = building.base_elevation_m, building.roof_elevation_m
+    if footprint.shape[1] == 3:
+        if surfaces:
+            base_z = min(float(s.ring_xyz[:, 2].min()) for s in surfaces)
+            roof_z = max(float(s.ring_xyz[:, 2].max()) for s in surfaces)
+            if roof_z <= base_z:
+                roof_z = None
+        else:
+            base_z = _flat_height(footprint[:, 2])
+            if roof is not None:
+                roof_z = _flat_height(roof[:, 2])
+                if not np.allclose(roof[:, :2], footprint[:, :2], rtol=0.0, atol=1.0e-8):
+                    raise ValueError(
+                        "Urban extrusion cannot represent shifted roof coordinates."
+                    )
+    return UrbanBuildingFootprint(
+        building.building_id,
+        footprint[:, :2],
+        height_m=building.height_m,
+        levels=building.levels,
+        base_elevation_m=base_z,
+        roof_elevation_m=roof_z,
+        wall_material_tag=building.wall_material_tag,
+        roof_material_tag=building.roof_material_tag,
+        ground_material_tag=building.ground_material_tag,
+        semantic_surfaces=surfaces,
     )
 
 
@@ -1475,8 +1554,9 @@ def _filter_by_window(
             )
         kept: list[UrbanBuildingFootprint] = []
         for b in active:
-            centroid = np.mean(b.polygon_xy, axis=0)
-            if window.contains_centroid(float(centroid[0]), float(centroid[1])):
+            lon = _mean_longitude_degrees(b.polygon_xy[:, 0])
+            lat = float(np.mean(b.polygon_xy[:, 1]))
+            if window.contains_centroid(lon, lat):
                 kept.append(b)
             else:
                 excluded += 1
@@ -1486,19 +1566,20 @@ def _filter_by_window(
             "No urban buildings remain inside the configured s2_bbox_window."
         )
 
-    projected_polys, ref_lat, ref_lon, geo_xform = _prepare_building_coords(
+    projected, ref_lat, ref_lon, geo_xform = _prepare_building_coords(
         active, document, coord_plan
     )
     if window is not None and window.coordinate_kind == "projected":
         filtered_pairs: list[tuple[UrbanBuildingFootprint, np.ndarray]] = []
-        for b, poly in zip(active, projected_polys, strict=True):
+        for b in projected:
+            poly = b.polygon_xy
             centroid = np.mean(poly, axis=0)
             if window.contains_centroid(float(centroid[0]), float(centroid[1])):
                 filtered_pairs.append((b, poly))
             else:
                 excluded += 1
     else:
-        filtered_pairs = list(zip(active, projected_polys, strict=True))
+        filtered_pairs = [(b, b.polygon_xy) for b in projected]
     if not filtered_pairs:
         raise ValueError(
             "No urban buildings remain inside the configured s2_bbox_window."
@@ -1646,6 +1727,25 @@ class UrbanSceneBuilderPlan(StrictModule, NonTrainableState):
         _validate_vertical_datum_admission(
             self.policy, document, terrain_grid, self.coordinate_transform
         )
+        if self.coordinate_transform is not None:
+            plan = self.coordinate_transform
+            dimensions = 3 if plan.vertical_datum_mode == "wgs84-ellipsoidal" else 2
+            plan.target.require_cartesian(self.coordinate_contract, dimensions=dimensions)
+            if document.crs is not None and plan.source.horizontal_crs != document.crs:
+                raise ValueError(
+                    "Urban source CRS differs from the coordinate transform's source CRS."
+                )
+            if (
+                document.vertical_datum is not None
+                and plan.source.vertical_datum != document.vertical_datum
+            ):
+                raise ValueError(
+                    "Urban source datum differs from the coordinate transform's source datum."
+                )
+            if terrain_grid is not None:
+                plan.target.require_compatible(
+                    terrain_grid.contract, dimensions=dimensions
+                )
 
         filtered_pairs, ref_lat, ref_lon, geo_xform, excluded_count = _filter_by_window(
             document.buildings,
@@ -1867,12 +1967,16 @@ def _admit_gis_source(
         _resource_failure(error)
 
 
-def _extract_geojson_ring_xy(ring_raw: object, owner: str, /) -> np.ndarray:
-    if not isinstance(ring_raw, list) or len(ring_raw) < 3:
+def _extract_geojson_ring_xy(
+    ring_raw: object, owner: str, losses: _LossCollector, /
+) -> np.ndarray:
+    if not isinstance(ring_raw, list) or len(ring_raw) < 4 or ring_raw[0] != ring_raw[-1]:
         _fail(
-            AdapterStatus.MALFORMED_SOURCE, f"{owner} ring must contain >= 3 positions."
+            AdapterStatus.MALFORMED_SOURCE,
+            f"{owner} must be a closed ring of >= 4 positions.",
         )
     coords: list[tuple[float, float]] = []
+    dropped_coordinates = False
     for pt in ring_raw:
         if not isinstance(pt, list) or len(pt) < 2:
             _fail(
@@ -1881,6 +1985,14 @@ def _extract_geojson_ring_xy(ring_raw: object, owner: str, /) -> np.ndarray:
         x = _finite_float(pt[0], f"{owner}.x")
         y = _finite_float(pt[1], f"{owner}.y")
         coords.append((x, y))
+        dropped_coordinates = dropped_coordinates or len(pt) > 2
+    if dropped_coordinates:
+        losses.record(
+            owner,
+            "GeoJSON positions contain ordinates beyond the two-dimensional footprint.",
+            "dropped",
+            True,
+        )
     return np.asarray(coords, dtype=np.float64)
 
 
@@ -1909,7 +2021,8 @@ def _parse_geojson_feature(
     raw_coords = geom.get("coordinates")
     raw_props = feature.get("properties")
     props: dict[str, object] = raw_props if isinstance(raw_props, dict) else {}
-    base_id = str(feature.get("id") or props.get("id") or f"building_{idx}")
+    raw_id = feature.get("id", props.get("id"))
+    base_id = f"building_{idx}" if raw_id is None else str(raw_id)
 
     height = _parse_height_value(
         props.get("height", props.get("building:height", props.get("height_m")))
@@ -1944,7 +2057,7 @@ def _parse_geojson_feature(
                 "dropped",
                 True,
             )
-        ring = _extract_geojson_ring_xy(raw_coords[0], f"Polygon({base_id})")
+        ring = _extract_geojson_ring_xy(raw_coords[0], f"Polygon({base_id})", losses)
         buildings.append(
             UrbanBuildingFootprint(
                 base_id,
@@ -1973,7 +2086,9 @@ def _parse_geojson_feature(
                     "dropped",
                     True,
                 )
-            ring = _extract_geojson_ring_xy(poly_rings[0], f"MultiPolygon({base_id})")
+            ring = _extract_geojson_ring_xy(
+                poly_rings[0], f"MultiPolygon({base_id})/{p_idx}", losses
+            )
             buildings.append(
                 UrbanBuildingFootprint(
                     f"{base_id}_part_{p_idx}",
@@ -2079,41 +2194,49 @@ def _local_tag(tag: str, /) -> str:
 
 
 def _parse_gml_ring_xyz(ring_elem: ET.Element, owner: str, /) -> np.ndarray:
-    pos_list_el = next(
-        (el for el in ring_elem.iter() if _local_tag(el.tag) == "posList"), None
-    )
-    if pos_list_el is not None and pos_list_el.text:
-        nums = [float(tok) for tok in pos_list_el.text.strip().split()]
-        dim_attr = pos_list_el.get("srsDimension")
-        stride = (
-            int(dim_attr) if dim_attr is not None else (3 if len(nums) % 3 == 0 else 2)
+    positions = [el for el in ring_elem if _local_tag(el.tag) in ("posList", "pos")]
+    lists = [el for el in positions if _local_tag(el.tag) == "posList"]
+    if not positions or (lists and len(positions) != 1):
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE, f"Invalid CityGML ring positions in {owner}."
         )
-        if stride not in (2, 3) or len(nums) % stride != 0:
-            _fail(
-                AdapterStatus.MALFORMED_SOURCE,
-                f"Malformed CityGML posList length ({len(nums)}) in {owner}.",
-            )
-        arr = np.asarray(nums, dtype=np.float64).reshape((-1, stride))
-        if stride == 2:
-            arr = np.column_stack((arr, np.zeros((arr.shape[0],), dtype=np.float64)))
-        return arr
-
-    pos_elems = [el for el in ring_elem.iter() if _local_tag(el.tag) == "pos" and el.text]
-    if not pos_elems:
+    dimensions = {
+        value
+        for el in (ring_elem, *positions)
+        if (value := el.get("srsDimension")) is not None
+    }
+    if len(dimensions) > 1 or not dimensions <= {"2", "3"}:
+        _fail(AdapterStatus.MALFORMED_SOURCE, f"Invalid CityGML srsDimension in {owner}.")
+    strides = tuple(int(value) for value in dimensions) if dimensions else (2, 3)
+    try:
+        rows = [[float(token) for token in (el.text or "").split()] for el in positions]
+    except ValueError:
+        _fail(AdapterStatus.MALFORMED_SOURCE, f"Invalid CityGML coordinate in {owner}.")
+    candidates: list[np.ndarray] = []
+    for stride in strides:
+        if lists:
+            if len(rows[0]) % stride:
+                continue
+            array = np.asarray(rows[0], dtype=np.float64).reshape((-1, stride))
+        else:
+            if any(len(row) != stride for row in rows):
+                continue
+            array = np.asarray(rows, dtype=np.float64)
+        if (
+            array.shape[0] >= 4
+            and np.all(np.isfinite(array))
+            and np.array_equal(array[0], array[-1])
+        ):
+            candidates.append(array)
+    if len(candidates) != 1:
         _fail(
             AdapterStatus.MALFORMED_SOURCE,
-            f"CityGML LinearRing {owner} has no coordinates.",
+            f"CityGML LinearRing {owner} must have unambiguous finite coordinates and be closed.",
         )
-    rows: list[tuple[float, float, float]] = []
-    for el in pos_elems:
-        vals = [float(tok) for tok in (el.text or "").strip().split()]
-        if len(vals) == 2:
-            rows.append((vals[0], vals[1], 0.0))
-        elif len(vals) >= 3:
-            rows.append((vals[0], vals[1], vals[2]))
-        else:
-            _fail(AdapterStatus.MALFORMED_SOURCE, f"Malformed CityGML <pos> in {owner}.")
-    return np.asarray(rows, dtype=np.float64)
+    ring = candidates[0]
+    if ring.shape[1] == 2:
+        ring = _ring_at_height(ring, 0.0)
+    return ring
 
 
 def _collect_citygml_bounded_by(
@@ -2214,6 +2337,12 @@ def _extract_citygml_building(
     storeys: int | None = None
     semantic_surfaces: list[UrbanSemanticSurface] = []
     footprint_ring: np.ndarray | None = None
+    if any(_local_tag(element.tag) == "interior" for element in b_elem.iter()):
+        _fail(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            f"CityGML building {bid!r} contains an interior ring or shell outside this profile.",
+        )
+    solids: list[tuple[str, ET.Element]] = []
 
     for child in b_elem:
         ctag = _local_tag(child.tag)
@@ -2232,7 +2361,7 @@ def _extract_citygml_building(
             if ring_el is not None:
                 footprint_ring = _parse_gml_ring_xyz(ring_el, f"{bid}/{ctag}")[:, :2]
         elif ctag in ("lod1Solid", "lod2Solid"):
-            _collect_citygml_solid(child, bid, ctag, semantic_surfaces)
+            solids.append((ctag, child))
         elif ctag not in (
             "name",
             "description",
@@ -2247,6 +2376,10 @@ def _extract_citygml_building(
                 "dropped",
                 False,
             )
+
+    if not semantic_surfaces and solids:
+        ctag, solid = max(solids, key=lambda pair: pair[0])
+        _collect_citygml_solid(solid, bid, ctag, semantic_surfaces)
 
     if footprint_ring is None:
         footprint_ring = _derive_citygml_footprint(semantic_surfaces)
@@ -2300,13 +2433,17 @@ def read_citygml_buildings(
         _resource_failure(error)
 
     root = decoded.root
-    inferred_crs = crs
-    if inferred_crs is None:
-        for el in root.iter():
-            srs = el.get("srsName")
-            if srs and srs.strip():
-                inferred_crs = srs.strip()
-                break
+    declared_crs = {
+        srs.strip() for el in root.iter() if (srs := el.get("srsName")) and srs.strip()
+    }
+    if len(declared_crs) > 1 or (
+        crs is not None and declared_crs and crs not in declared_crs
+    ):
+        _fail(
+            AdapterStatus.INCONSISTENT_SOURCE,
+            "CityGML coordinate systems disagree; this adapter does not reproject geometry.",
+        )
+    inferred_crs = crs if crs is not None else next(iter(declared_crs), None)
 
     buildings: list[UrbanBuildingFootprint] = []
     losses = _LossCollector(resolved_limits.max_losses, [])
@@ -2382,20 +2519,33 @@ def read_osm_xml_buildings(
     buildings: list[UrbanBuildingFootprint] = []
     losses = _LossCollector(resolved_limits.max_losses, [])
 
+    ways: list[ET.Element] = []
     for child in root:
         tag = _local_tag(child.tag)
         if tag == "node":
             nid = child.get("id")
             lat_s = child.get("lat")
             lon_s = child.get("lon")
-            if nid is None or lat_s is None or lon_s is None:
-                _fail(AdapterStatus.MALFORMED_SOURCE, "OSM <node> missing id/lat/lon.")
-            nodes[nid] = (
-                _finite_float(float(lon_s), f"node({nid}).lon"),
-                _finite_float(float(lat_s), f"node({nid}).lat"),
-            )
+            if not nid or lat_s is None or lon_s is None or nid in nodes:
+                _fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    "OSM <node> has missing or duplicate id/lat/lon.",
+                )
+            try:
+                lat, lon = float(lat_s), float(lon_s)
+            except ValueError:
+                _fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    f"Invalid OSM coordinates for node {nid!r}.",
+                )
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                _fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    f"OSM node {nid!r} is outside longitude/latitude bounds.",
+                )
+            nodes[nid] = (lon, lat)
         elif tag == "way":
-            _parse_osm_way(child, nodes, buildings, losses)
+            ways.append(child)
         elif tag not in ("bounds", "meta", "note"):
             losses.record(
                 f"/osm/{tag}",
@@ -2403,6 +2553,8 @@ def read_osm_xml_buildings(
                 "dropped",
                 False,
             )
+    for way in ways:
+        _parse_osm_way(way, nodes, buildings, losses)
 
     try:
         accounted = account_bounded_resource(

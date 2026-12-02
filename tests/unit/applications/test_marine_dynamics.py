@@ -113,6 +113,17 @@ def test_jonswap_spectrum_integrates_to_target_variance(
 
 
 @pytest.mark.strict_jax
+def test_jonswap_low_frequency_tail_has_zero_density_and_gradient() -> None:
+    spectrum = JONSWAPWaveSpectrum(1.0, 10.0)
+    frequencies = jnp.asarray([-1.0e-100, 0.0, 1.0e-100], dtype=jnp.float64)
+    values, derivative = jax.jit(jax.vmap(jax.value_and_grad(spectrum.spectral_density)))(
+        frequencies
+    )
+    np.testing.assert_array_equal(values, np.zeros(3))
+    np.testing.assert_array_equal(derivative, np.zeros(3))
+
+
+@pytest.mark.strict_jax
 @pytest.mark.parametrize(
     ("mean_dir", "omega_ratio"),
     [
@@ -299,6 +310,32 @@ def test_rigid_body_seakeeping_expm_energy_and_differentiability() -> None:
         e = jnp.zeros(6, dtype=jnp.float64).at[idx].set(eps)
         fd[idx] = (float(_loss(q0 + e)) - float(_loss(q0 - e))) / (2.0 * eps)
     np.testing.assert_allclose(grad_val, fd, rtol=1.0e-6, atol=1.0e-7)
+
+
+@pytest.mark.strict_jax
+def test_seakeeping_linearization_at_rest_and_constant_forcing() -> None:
+    mass = np.diag([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    zero = jnp.zeros((6,), dtype=jnp.float64)
+    matrix_zero = np.zeros((6, 6))
+    plan = RigidBodySeakeepingPlan(mass, matrix_zero, matrix_zero)
+    dt = jnp.asarray(0.25, dtype=jnp.float64)
+    force = jnp.arange(1.0, 7.0, dtype=jnp.float64)
+
+    def advance(v: jax.Array, f: jax.Array) -> jax.Array:
+        step = plan.step(zero, v, dt, forcing_n=f)
+        return jnp.concatenate((step.position, step.velocity))
+
+    derivative = jax.jit(jax.jacrev(advance, argnums=(0, 1)))(zero, zero)
+    identity = np.eye(6)
+    accel = np.diag(1.0 / np.diag(mass))
+    np.testing.assert_allclose(derivative[0], np.concatenate((0.25 * identity, identity)))
+    np.testing.assert_allclose(
+        derivative[1], np.concatenate((0.03125 * accel, 0.25 * accel))
+    )
+    state = plan.step(zero, zero, dt, forcing_n=force)
+    assert bool(state.successful)
+    np.testing.assert_allclose(state.position, 0.03125)
+    np.testing.assert_allclose(state.velocity, 0.25)
 
 
 def test_rigid_body_seakeeping_composes_with_marine_frequency_system() -> None:

@@ -568,6 +568,8 @@ class SceneShapeEntry(StrictModule, NonTrainableState):
                 if isinstance(triangle_mesh, TriangleRayQueryPlan)
                 else triangle_mesh
             )
+            if prep_mesh.hit_mode != "closest":
+                raise ValueError("Scene triangle meshes require hit_mode='closest'.")
         payload_id = _validate_scene_shape_payload(
             kind_, convex_core, prep_mesh, heightfield, subgrid_sdf
         )
@@ -4463,7 +4465,10 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
                         if entry.triangle_mesh is None:
                             raise ValueError("Missing triangle_mesh payload.")
                         res = intersect_triangle_rays(
-                            entry.triangle_mesh, o_loc[None, :], d_loc[None, :]
+                            entry.triangle_mesh,
+                            o_loc[None, :],
+                            d_loc[None, :],
+                            max_distances=max_distance[None],
                         )
                         dist = res.intersection.distances[0].astype(dtype)
                         tri_ok = (
@@ -4473,6 +4478,11 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
                             int(
                                 TriangleRayIntersectionStatus.TRAVERSAL_CAPACITY_EXHAUSTED
                             )
+                        )
+                        tri_unresolved = ~(
+                            res.successful[0]
+                            | tri_ov
+                            | (res.status[0] == int(TriangleRayIntersectionStatus.MISS))
                         )
                         pos_w = w_pos + w_rot @ res.intersection.points[0].astype(dtype)
                         n_loc = res.oriented_normals[0].astype(dtype)
@@ -4484,7 +4494,7 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
                             w_rot @ n_loc,
                             false,
                             tri_ov,
-                            false,
+                            tri_unresolved,
                         )
                     case "heightfield":
                         if entry.heightfield is None:
@@ -4657,6 +4667,10 @@ class PreparedSceneQuery(StrictModule, NonTrainableState):
         actor_velocities: SceneActorVelocities | None = None,
     ) -> SceneRaycastResult:
         """Pure-JAX raycast against all admitted shapes in the scene."""
+        # The scalar kernel keeps both hierarchy levels, touch ordering, parity
+        # filtering, and failure masking in one vmap. Their intermediate
+        # buffers have fixed capacity; exposing them as separate batched phases
+        # would materialize one full candidate bank per ray.
         mode_ = parse(mode, SceneQueryMode, "mode")
         orig = jnp.asarray(origins)
         if not jnp.issubdtype(orig.dtype, jnp.floating):
