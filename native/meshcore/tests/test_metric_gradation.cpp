@@ -20,8 +20,8 @@ void test_scalar() {
   std::array<double, initial.size()> graded{};
   int64_t stats[4];
   double violation;
-  PHX_CHECK(phx_mc_metric_grade_physical(initial.size(), 1, initial.data(), std::size(steps),
-                                         edges, steps, nullptr, graded.data(), stats,
+  PHX_CHECK(phx_mc_metric_grade_physical(initial.size(), 1, initial.data(), std::size(steps), edges,
+                                         steps, nullptr, graded.data(), stats,
                                          &violation) == PHX_MC_OK);
   // Row 0 wins the tie with row 1, and its first-endpoint incidences precede
   // the reversed parallel edge. These choices matter to update counts.
@@ -53,8 +53,8 @@ void test_diagonal() {
   int64_t stats[4];
   double violation;
   const double bounds[] = {1.0, 16.0, 10.0};
-  PHX_CHECK(phx_mc_metric_grade_physical(3, 3, initial, 2, edges, steps, bounds, graded,
-                                         stats, &violation) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_metric_grade_physical(3, 3, initial, 2, edges, steps, bounds, graded, stats,
+                                         &violation) == PHX_MC_OK);
   PHX_CHECK(stats[0] == 9 && stats[1] == 2 && stats[2] == 2 && stats[3] == 1);
   PHX_CHECK(violation <= 4 * std::numeric_limits<double>::epsilon());
   PHX_CHECK(graded[0] == initial[0] && graded[3] == 4.0 && graded[6] == 16.0 / 9.0);
@@ -63,8 +63,8 @@ void test_diagonal() {
     PHX_CHECK(graded[3 * row + 2] == initial[3 * row + 2]);
   }
   const double too_narrow[] = {1.0, 16.0, 1.1};
-  PHX_CHECK(phx_mc_metric_grade_physical(3, 3, initial, 2, edges, steps, too_narrow, graded,
-                                         stats, &violation) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_metric_grade_physical(3, 3, initial, 2, edges, steps, too_narrow, graded, stats,
+                                         &violation) == PHX_MC_OK);
   PHX_CHECK(stats[3] == 0);
 }
 
@@ -91,8 +91,8 @@ void test_invalid() {
                                          stats, &violation) == PHX_MC_INVALID_INPUT);
   PHX_CHECK(phx_mc_metric_grade_physical(2, 1, nonfinite, 0, nullptr, nullptr, nullptr, graded,
                                          stats, &violation) == PHX_MC_NONFINITE_INPUT);
-  PHX_CHECK(phx_mc_metric_grade_physical(2, 1, nullptr, 0, nullptr, nullptr, nullptr, graded,
-                                         stats, &violation) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_metric_grade_physical(2, 1, nullptr, 0, nullptr, nullptr, nullptr, graded, stats,
+                                         &violation) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_metric_grade_physical(1, 2, initial, 0, nullptr, nullptr, bad_bounds, graded,
                                          stats, &violation) == PHX_MC_INVALID_INPUT);
   PHX_CHECK(phx_mc_metric_grade_physical(-1, 3, nullptr, 0, nullptr, nullptr, bad_bounds, nullptr,

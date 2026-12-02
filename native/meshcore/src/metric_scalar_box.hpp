@@ -29,6 +29,7 @@ class ScalarBoxField {
   // Extremes of the source vertex log rates. The log-P1 field interpolates
   // them, so every sample lies in this closed interval.
   double minimum_log_rate = 0.0, maximum_log_rate = 0.0;
+
  private:
   struct Element {
     BoxPoint origin;
@@ -74,8 +75,8 @@ bool fill_scalar_wall_gaps(const ScalarBoxField& field, ScalarBoxSites& sites);
 // first, each at least `separation` in metric length from every site.
 // Returns the number appended, or -1 when the field, cells or site budget
 // refuse the proposal. sites.cells is left as given.
-std::int64_t split_scalar_edges(const ScalarBoxField& field, ScalarBoxSites& sites, double separation,
-                                double threshold);
+std::int64_t split_scalar_edges(const ScalarBoxField& field, ScalarBoxSites& sites,
+                                double separation, double threshold);
 
 // Fraction of the distinct edges of sites.cells longer than `threshold` in
 // metric length; -1 for malformed cells or rates.

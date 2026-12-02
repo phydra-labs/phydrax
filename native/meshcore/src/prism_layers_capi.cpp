@@ -81,14 +81,20 @@ int32_t phx_mc_prism_layers(const phx_mc_prism_layers_request* request,
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const int32_t status = validate(request, result);
     if (status != PHX_MC_OK) return status;
-    const phx::mc::prism_layers::Input input{
-        request->vertex_count,  request->vertices,      request->triangle_count,
-        request->triangles,     request->layer_count,   request->heights,
-        request->feature_angle_degrees, request->minimum_scale, request->prove,
-        request->source_normals, request->source_shape_operators};
-    const phx::mc::prism_layers::Output output{result->points, result->prisms,
+    const phx::mc::prism_layers::Input input{request->vertex_count,
+                                             request->vertices,
+                                             request->triangle_count,
+                                             request->triangles,
+                                             request->layer_count,
+                                             request->heights,
+                                             request->feature_angle_degrees,
+                                             request->minimum_scale,
+                                             request->prove,
+                                             request->source_normals,
+                                             request->source_shape_operators};
+    const phx::mc::prism_layers::Output output{result->points,       result->prisms,
                                                result->displacement, result->scale,
-                                               result->vertex_kind, result->stats};
+                                               result->vertex_kind,  result->stats};
     return phx::mc::prism_layers::grow(input, output);
   });
 }

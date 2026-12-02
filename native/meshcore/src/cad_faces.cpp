@@ -22,7 +22,8 @@
 namespace phx::mc {
 
 static_assert(static_cast<int32_t>(CadRefine2DRefusal::none) == PHX_MC_CAD_REFUSAL_NONE);
-static_assert(static_cast<int32_t>(CadRefine2DRefusal::encroachment) == PHX_MC_CAD_REFUSAL_ENCROACHMENT);
+static_assert(static_cast<int32_t>(CadRefine2DRefusal::encroachment) ==
+              PHX_MC_CAD_REFUSAL_ENCROACHMENT);
 static_assert(static_cast<int32_t>(CadRefine2DRefusal::outside) == PHX_MC_CAD_REFUSAL_OUTSIDE);
 static_assert(static_cast<int32_t>(CadRefine2DRefusal::proximity) == PHX_MC_CAD_REFUSAL_PROXIMITY);
 static_assert(static_cast<int32_t>(CadRefine2DRefusal::nonstar) == PHX_MC_CAD_REFUSAL_NONSTAR);
@@ -30,16 +31,15 @@ static_assert(static_cast<int32_t>(CadRefine2DRefusal::excluded) == PHX_MC_CAD_R
 
 int32_t validate_cad_curve_discretization(const phx_mc_cad_model& model,
                                           const CadCurveDiscretization& curves) {
-  if (model.curve_count < 0 || !curves.offsets ||
-      (model.curve_count != 0 && !curves.parameters)) {
+  if (model.curve_count < 0 || !curves.offsets || (model.curve_count != 0 && !curves.parameters)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   if (curves.offsets[0] != 0) return PHX_MC_INVALID_INPUT;
   for (int64_t c = 0; c < model.curve_count; ++c) {
     const int64_t begin = curves.offsets[c];
     const int64_t end = curves.offsets[c + 1];
-    if (begin < 0 || end < begin || end - begin < 2 ||
-        curves.parameters[begin] != 0.0 || curves.parameters[end - 1] != 1.0) {
+    if (begin < 0 || end < begin || end - begin < 2 || curves.parameters[begin] != 0.0 ||
+        curves.parameters[end - 1] != 1.0) {
       return PHX_MC_INVALID_INPUT;
     }
     for (int64_t i = begin + 1; i < end; ++i) {
@@ -49,7 +49,6 @@ int32_t validate_cad_curve_discretization(const phx_mc_cad_model& model,
   return PHX_MC_OK;
 }
 namespace {
-
 
 struct PoleBoundary {
   int64_t use;
@@ -73,11 +72,10 @@ double use_parameter(const phx_mc_cad_model& model, int64_t use, double s) {
   return first + s * (last - first);
 }
 
-bool chart_point(const cad::CadGeometry& geometry, int64_t use, double parameter,
-                 double interior, cad::EvaluationWorkspace& workspace,
-                 std::array<double, 2>& uv) {
-  return geometry.jets_in_span(geometry.pcurve_node(use), parameter, interior, 0,
-                               uv.data(), workspace) &&
+bool chart_point(const cad::CadGeometry& geometry, int64_t use, double parameter, double interior,
+                 cad::EvaluationWorkspace& workspace, std::array<double, 2>& uv) {
+  return geometry.jets_in_span(geometry.pcurve_node(use), parameter, interior, 0, uv.data(),
+                               workspace) &&
          std::isfinite(uv[0]) && std::isfinite(uv[1]);
 }
 bool chart_point(const cad::CadGeometry& geometry, int64_t use, double parameter,
@@ -85,7 +83,6 @@ bool chart_point(const cad::CadGeometry& geometry, int64_t use, double parameter
   return geometry.jets(geometry.pcurve_node(use), &parameter, 0, uv.data(), workspace) &&
          std::isfinite(uv[0]) && std::isfinite(uv[1]);
 }
-
 
 uint64_t ulp_gap(double a, double b) {
   const auto ordered = [](double value) {
@@ -120,10 +117,23 @@ int32_t check_loop_closure(const phx_mc_cad_model& model, int32_t face, int32_t 
     int64_t turns = 0;
     const int decision = exact_turn(first[axis], last[axis], period, turns);
     if (decision != 0) {
-      result.failure = {face, loop, -1, axis,
-                        decision > 0 ? PHX_MC_CAD_FACE_PERIODIC_WRAP
-                                     : PHX_MC_CAD_FACE_SHIFT_UNREPRESENTABLE,
-                        turns, 0.0, -1, 0, 0, 0, -1, -1, {}, {}, {}};
+      result.failure = {
+          face,
+          loop,
+          -1,
+          axis,
+          decision > 0 ? PHX_MC_CAD_FACE_PERIODIC_WRAP : PHX_MC_CAD_FACE_SHIFT_UNREPRESENTABLE,
+          turns,
+          0.0,
+          -1,
+          0,
+          0,
+          0,
+          -1,
+          -1,
+          {},
+          {},
+          {}};
       return PHX_MC_UNRESOLVED;
     }
     ++result.periodic_corner_gaps;
@@ -156,20 +166,23 @@ int32_t make_boundary(const cad::CadGeometry& geometry, const CadCurveDiscretiza
       const int64_t begin = pole ? 0 : curves.offsets[entity];
       const int64_t count = pole ? 9 : curves.offsets[entity + 1] - begin;
       const bool forward = model.use_senses[use] > 0;
-      const int32_t start_corner = pole ? entity : model.curve_corners[2 * entity + (forward ? 0 : 1)];
-      const int32_t end_corner = pole ? entity : model.curve_corners[2 * entity + (forward ? 1 : 0)];
-      if (pole) boundary.poles.push_back({use, static_cast<int32_t>(boundary.vertices.size()),
-                                          static_cast<int32_t>(count - 1)});
+      const int32_t start_corner =
+          pole ? entity : model.curve_corners[2 * entity + (forward ? 0 : 1)];
+      const int32_t end_corner =
+          pole ? entity : model.curve_corners[2 * entity + (forward ? 1 : 0)];
+      if (pole)
+        boundary.poles.push_back(
+            {use, static_cast<int32_t>(boundary.vertices.size()), static_cast<int32_t>(count - 1)});
       if (use != first_use && start_corner != previous_corner) return PHX_MC_INVALID_INPUT;
       std::array<Expansion, 2> shift;
       std::array<double, 2> previous_raw{};
       for (int64_t j = 0; j <= count - 1; ++j) {
         const int64_t index = forward ? j : count - 1 - j;
-        const double s = pole ? static_cast<double>(index) / (count - 1)
-                              : curves.parameters[begin + index];
+        const double s =
+            pole ? static_cast<double>(index) / (count - 1) : curves.parameters[begin + index];
         const double parameter = use_parameter(model, use, s);
-        const int64_t adjacent = j == count - 1 ? (forward ? index - 1 : index + 1)
-                                                : (forward ? index + 1 : index - 1);
+        const int64_t adjacent =
+            j == count - 1 ? (forward ? index - 1 : index + 1) : (forward ? index + 1 : index - 1);
         const double adjacent_s = pole ? static_cast<double>(adjacent) / (count - 1)
                                        : curves.parameters[begin + adjacent];
         const double adjacent_parameter = use_parameter(model, use, adjacent_s);
@@ -184,10 +197,23 @@ int32_t make_boundary(const cad::CadGeometry& geometry, const CadCurveDiscretiza
             int64_t turns = 0;
             const int decision = exact_turn(previous_raw[axis], uv[axis], period, turns);
             if (decision != 1) {
-              result.failure = {face, static_cast<int32_t>(loop), static_cast<int32_t>(use), axis,
+              result.failure = {face,
+                                static_cast<int32_t>(loop),
+                                static_cast<int32_t>(use),
+                                axis,
                                 decision < 0 ? PHX_MC_CAD_FACE_SHIFT_UNREPRESENTABLE
                                              : PHX_MC_CAD_FACE_SHEET_MISMATCH,
-                                turns, parameter, -1, 0, 0, 0, -1, -1, {}, {}, {}};
+                                turns,
+                                parameter,
+                                -1,
+                                0,
+                                0,
+                                0,
+                                -1,
+                                -1,
+                                {},
+                                {},
+                                {}};
               return PHX_MC_UNRESOLVED;
             }
             shift[axis] = shift[axis] - Expansion::product(static_cast<double>(turns), period);
@@ -197,9 +223,22 @@ int32_t make_boundary(const cad::CadGeometry& geometry, const CadCurveDiscretiza
           const Expansion exact = Expansion(uv[axis]) + shift[axis];
           const double shifted = exact.estimate();
           if (!std::isfinite(shifted) || !(exact - Expansion(shifted)).is_zero()) {
-            result.failure = {face, static_cast<int32_t>(loop), static_cast<int32_t>(use), axis,
-                              PHX_MC_CAD_FACE_SHIFT_UNREPRESENTABLE, 0, parameter,
-                              -1, 0, 0, 0, -1, -1, {}, {}, {}};
+            result.failure = {face,
+                              static_cast<int32_t>(loop),
+                              static_cast<int32_t>(use),
+                              axis,
+                              PHX_MC_CAD_FACE_SHIFT_UNREPRESENTABLE,
+                              0,
+                              parameter,
+                              -1,
+                              0,
+                              0,
+                              0,
+                              -1,
+                              -1,
+                              {},
+                              {},
+                              {}};
             return PHX_MC_UNRESOLVED;
           }
           uv[axis] = shifted;
@@ -221,13 +260,13 @@ int32_t make_boundary(const cad::CadGeometry& geometry, const CadCurveDiscretiza
         const int64_t next_index = forward ? index + 1 : index - 1;
         const double next_s = pole ? static_cast<double>(next_index) / (count - 1)
                                    : curves.parameters[begin + next_index];
-        boundary.edges.push_back({{rows.back(), -1}, static_cast<int32_t>(use),
-                                  pole ? -1 : entity, {s, next_s}});
+        boundary.edges.push_back(
+            {{rows.back(), -1}, static_cast<int32_t>(use), pole ? -1 : entity, {s, next_s}});
       }
     }
     if (previous_corner != boundary.vertices[rows.front()].entity) return PHX_MC_INVALID_INPUT;
-    const int32_t closure = check_loop_closure(model, face, static_cast<int32_t>(loop),
-                                               first_uv, previous_uv, result);
+    const int32_t closure =
+        check_loop_closure(model, face, static_cast<int32_t>(loop), first_uv, previous_uv, result);
     if (closure != PHX_MC_OK) return closure;
     for (std::size_t j = 0; j < rows.size(); ++j) {
       boundary.segments.push_back(rows[j]);
@@ -275,7 +314,6 @@ struct BoundaryNode {
   int32_t left;
   int32_t right;
 };
-
 
 struct PoleZone {
   int axis;
@@ -356,12 +394,12 @@ int32_t build_boundary_tree(FaceMetric& context, int32_t begin, int32_t end) {
     for (int k = 1; k < 3; ++k)
       if (node.high[k] - node.low[k] > node.high[axis] - node.low[axis]) axis = k;
     const int32_t middle = begin + (end - begin) / 2;
-    std::nth_element(context.boundary_order.begin() + begin,
-                     context.boundary_order.begin() + middle,
-                     context.boundary_order.begin() + end, [&](int32_t a, int32_t b) {
-      const double x = context.boundary[a].xyz[axis], y = context.boundary[b].xyz[axis];
-      return x != y ? x < y : a < b;
-    });
+    std::nth_element(
+        context.boundary_order.begin() + begin, context.boundary_order.begin() + middle,
+        context.boundary_order.begin() + end, [&](int32_t a, int32_t b) {
+          const double x = context.boundary[a].xyz[axis], y = context.boundary[b].xyz[axis];
+          return x != y ? x < y : a < b;
+        });
     const int32_t left = build_boundary_tree(context, begin, middle);
     const int32_t right = build_boundary_tree(context, middle, end);
     context.boundary_tree[index].left = left;
@@ -377,7 +415,8 @@ void finalize_boundary_tree(FaceMetric& context) {
   build_boundary_tree(context, 0, static_cast<int32_t>(context.boundary_order.size()));
   context.boundary_sorted.resize(context.boundary_order.size());
   for (std::size_t i = 0; i < context.boundary_order.size(); ++i)
-    context.boundary_sorted[i] = context.boundary[static_cast<std::size_t>(context.boundary_order[i])];
+    context.boundary_sorted[i] =
+        context.boundary[static_cast<std::size_t>(context.boundary_order[i])];
 }
 
 inline double box_distance_squared(const BoundaryNode& node, const double* point) noexcept {
@@ -471,11 +510,11 @@ int32_t build_chord_tree(FaceMetric& context, int32_t begin, int32_t end) {
     const int32_t middle = begin + (end - begin) / 2;
     std::nth_element(context.chord_order.begin() + begin, context.chord_order.begin() + middle,
                      context.chord_order.begin() + end, [&](int32_t a, int32_t b) {
-      const auto& p = context.chords[a];
-      const auto& q = context.chords[b];
-      const double x = p.a[axis] + p.b[axis], y = q.a[axis] + q.b[axis];
-      return x != y ? x < y : a < b;
-    });
+                       const auto& p = context.chords[a];
+                       const auto& q = context.chords[b];
+                       const double x = p.a[axis] + p.b[axis], y = q.a[axis] + q.b[axis];
+                       return x != y ? x < y : a < b;
+                     });
     const int32_t left = build_chord_tree(context, begin, middle);
     const int32_t right = build_chord_tree(context, middle, end);
     context.chord_tree[index].left = left;
@@ -594,10 +633,9 @@ GradedSize graded_size(const FaceMetric& context, const double* jet) {
 }
 
 double chord_floor(double h, double ungraded, const ChordSearch& search) {
-  return search.nearest
-      ? std::max(h, std::min(ungraded,
-                            search.nearest->length - kBoundaryGrading * search.distance))
-      : h;
+  return search.nearest ? std::max(h, std::min(ungraded, search.nearest->length -
+                                                             kBoundaryGrading * search.distance))
+                        : h;
 }
 
 double base_size(const FaceMetric& context, const double* jet) {
@@ -622,8 +660,8 @@ double local_theta(const FaceMetric& context, double kappa, double outer,
                    const ChordSearch& search) {
   const ChordLeaf* nearest = search.nearest;
   if (!nearest || !(nearest->lens > 0.0)) return context.theta;
-  const double layer = context.theta -
-      std::min(nearest->lens / context.tolerance, kLensShare * context.theta);
+  const double layer =
+      context.theta - std::min(nearest->lens / context.tolerance, kLensShare * context.theta);
   const double inner = std::sqrt(4.0 * layer * context.tolerance / kappa);
   const double size = inner + kBoundaryGrading * std::max(0.0, search.distance - inner);
   return size >= outer ? context.theta : context.theta * (size * size) / (outer * outer);
@@ -639,8 +677,8 @@ MetricSizes metric_sizes(const FaceMetric& context, const double* jet,
   const auto [h, ungraded] = graded_size(context, jet);
   if (context.chord_tree.empty()) return {h, context.theta};
   const double length = context.chord_tree[0].spacing;
-  const double kappa = std::max(std::abs(differential.curvatures[0]),
-                                std::abs(differential.curvatures[1]));
+  const double kappa =
+      std::max(std::abs(differential.curvatures[0]), std::abs(differential.curvatures[1]));
   const bool needs_floor = length > h;
   const bool needs_theta = kappa > 0.0 && context.max_chord_lens > 0.0;
   if (!needs_theta) {
@@ -709,7 +747,8 @@ bool vertex_metric(FaceMetric& context, const double chart[2], double tensor[9])
   const auto [h, theta] = metric_sizes(context, jet, differential);
   cad::fidelity_metric(differential, h, theta, context.tolerance, m, lambda);
   for (int i = 0; i < 3; ++i)
-    for (int j = 0; j < 3; ++j) tensor[3 * i + j] = i == j ? lambda[0] : 0.0;
+    for (int j = 0; j < 3; ++j)
+      tensor[3 * i + j] = i == j ? lambda[0] : 0.0;
   const double base = 1.0 / (h * h);
   if (lambda[0] == lambda[1]) return lambda[0] != base;
   // Eigenvector of W = I^-1 II for k_2: a column of W - k_1 Id (the range of
@@ -728,12 +767,15 @@ bool vertex_metric(FaceMetric& context, const double chart[2], double tensor[9])
     direction[1] = d - k1;
   }
   double e[3];
-  for (int i = 0; i < 3; ++i) e[i] = jet[3 + i] * direction[0] + jet[6 + i] * direction[1];
+  for (int i = 0; i < 3; ++i)
+    e[i] = jet[3 + i] * direction[0] + jet[6 + i] * direction[1];
   const double length = std::sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
   if (!(length > 0.0) || !std::isfinite(length)) return false;
-  for (double& x : e) x /= length;
+  for (double& x : e)
+    x /= length;
   for (int i = 0; i < 3; ++i)
-    for (int j = 0; j < 3; ++j) tensor[3 * i + j] += (lambda[1] - lambda[0]) * e[i] * e[j];
+    for (int j = 0; j < 3; ++j)
+      tensor[3 * i + j] += (lambda[1] - lambda[0]) * e[i] * e[j];
   return true;
 }
 
@@ -773,8 +815,8 @@ int32_t interior_position(FaceMetric& context, const double chart[2], double xyz
   }
   return context.geometry->jets(context.geometry->surface_node(context.face), uv, 0, xyz,
                                 context.workspace)
-      ? 1
-      : 0;
+             ? 1
+             : 0;
 }
 
 int loop_orientation(const FaceBoundary& boundary, const std::vector<int32_t>& loop) {
@@ -802,9 +844,10 @@ bool contains(const FaceBoundary& boundary, const std::vector<int32_t>& loop,
     const auto& b = boundary.vertices[loop[(i + 1) % loop.size()]].uv;
     const int side = orient2d(a.data(), b.data(), p.data());
     if (side == 0 && p[0] >= std::min(a[0], b[0]) && p[0] <= std::max(a[0], b[0]) &&
-        p[1] >= std::min(a[1], b[1]) && p[1] <= std::max(a[1], b[1])) return false;
-    if ((a[1] <= p[1] && p[1] < b[1] && side > 0) ||
-        (b[1] <= p[1] && p[1] < a[1] && side < 0)) inside = !inside;
+        p[1] >= std::min(a[1], b[1]) && p[1] <= std::max(a[1], b[1]))
+      return false;
+    if ((a[1] <= p[1] && p[1] < b[1] && side > 0) || (b[1] <= p[1] && p[1] < a[1] && side < 0))
+      inside = !inside;
   }
   return inside;
 }
@@ -853,7 +896,6 @@ bool classified_position(const cad::CadGeometry& geometry, const CadCurveDiscret
   return evaluate_position(geometry, face, vertex.uv, workspace, point);
 }
 
-
 double distance(const std::array<double, 3>& a, const std::array<double, 3>& b) {
   return std::hypot(std::hypot(a[0] - b[0], a[1] - b[1]), a[2] - b[2]);
 }
@@ -871,11 +913,13 @@ bool chord_lens(const cad::CadGeometry& geometry, const FaceBoundary& boundary, 
   std::array<double, 2> arc;
   const std::array<double, 2> chord{0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])};
   std::array<double, 3> x, y;
-  if (!chart_point(geometry, e.use,
-                   use_parameter(geometry.model(), e.use, 0.5 * (e.parameters[0] + e.parameters[1])),
-                   workspace, arc) ||
+  if (!chart_point(
+          geometry, e.use,
+          use_parameter(geometry.model(), e.use, 0.5 * (e.parameters[0] + e.parameters[1])),
+          workspace, arc) ||
       !evaluate_position(geometry, face, arc, workspace, x) ||
-      !evaluate_position(geometry, face, chord, workspace, y)) return false;
+      !evaluate_position(geometry, face, chord, workspace, y))
+    return false;
   lens = distance(x, y);
   return std::isfinite(lens);
 }
@@ -892,7 +936,8 @@ int32_t prepare_metric(const cad::CadGeometry& geometry, const CadCurveDiscretiz
       high[axis] = std::max(high[axis], uv[axis]);
     }
     if (!classified_position(geometry, curves, face, boundary.vertices[i], metric.workspace,
-                             metric.boundary[i].xyz)) return PHX_MC_INVALID_INPUT;
+                             metric.boundary[i].xyz))
+      return PHX_MC_INVALID_INPUT;
     metric.boundary[i].spacing = std::numeric_limits<double>::infinity();
   }
   for (const auto& loop : boundary.loops) {
@@ -901,7 +946,8 @@ int32_t prepare_metric(const cad::CadGeometry& geometry, const CadCurveDiscretiz
       const double length = distance(metric.boundary[a].xyz, metric.boundary[b].xyz);
       if (!(length > 0.0)) {
         if (boundary.vertices[a].dimension == 0 && boundary.vertices[b].dimension == 0 &&
-            boundary.vertices[a].entity == boundary.vertices[b].entity) continue;
+            boundary.vertices[a].entity == boundary.vertices[b].entity)
+          continue;
         return PHX_MC_INVALID_INPUT;
       }
       metric.boundary[a].spacing = std::min(metric.boundary[a].spacing, length);
@@ -937,8 +983,7 @@ int32_t prepare_metric(const cad::CadGeometry& geometry, const CadCurveDiscretiz
   for (std::size_t i = 0; i < metric.chords.size(); ++i)
     metric.chord_order[i] = static_cast<int32_t>(i);
   finalize_chord_tree(metric);
-  const double center[2] = {low[0] + 0.5 * (high[0] - low[0]),
-                            low[1] + 0.5 * (high[1] - low[1])};
+  const double center[2] = {low[0] + 0.5 * (high[0] - low[0]), low[1] + 0.5 * (high[1] - low[1])};
   double jet[18];
   cad::SurfaceDifferential differential;
   if (!surface_jet(metric, center, jet) || !cad::surface_differential(jet, differential))
@@ -958,9 +1003,6 @@ int32_t prepare_metric(const cad::CadGeometry& geometry, const CadCurveDiscretiz
   metric.scale_v = 1.0;
   return PHX_MC_OK;
 }
-
-
-
 
 bool in_pole_zone(const FaceMetric& metric, const double uv[2]) {
   for (const PoleZone& zone : metric.poles) {
@@ -1089,8 +1131,7 @@ double pole_seam_cap(const SphereChart& chart, double sigma, const double* p, co
   }
   const double radial = rho * g2 * cosine2 + g1 * (1.0 + cosine2);
   // c s over c^2 in [0, cosine2]: largest at c^2 = min(cosine2, 1/2).
-  const double normal =
-      2.0 * g1 * (cosine2 < 0.5 ? std::sqrt(cosine2 * (1.0 - cosine2)) : 0.5);
+  const double normal = 2.0 * g1 * (cosine2 < 0.5 ? std::sqrt(cosine2 * (1.0 - cosine2)) : 0.5);
   const double axial = std::max({std::abs(std::cos(rho0)), std::abs(std::cos(rho)),
                                  rho0 > 0.0 ? std::sin(rho0) / rho0 : 1.0});
   const double directional = chart.radius * chart.frame * std::hypot(radial, normal, axial);
@@ -1156,8 +1197,7 @@ int32_t pole_boundary_edge(const FaceMetric& metric, const double a[2], const do
 // theta tol, the face stage's design budget; only those edges are split,
 // not the rows (measured with whole-row refinement: +3.0-3.6 % triangles,
 // cases UNRESOLVED). Kernel edges carry no trim lens.
-int32_t pole_boundary_split(void* opaque, const double a[2], const double b[2],
-                            const double c[2]) {
+int32_t pole_boundary_split(void* opaque, const double a[2], const double b[2], const double c[2]) {
   const auto& metric = *static_cast<FaceMetric*>(opaque);
   return pole_boundary_edge(metric, a, b, c, metric.theta * metric.tolerance);
 }
@@ -1177,16 +1217,16 @@ int32_t pole_boundary_overruns(const FaceMetric& metric, const SurfaceTriangulat
   return overruns;
 }
 
-bool in_trim(const FaceBoundary& boundary, std::size_t outer,
-             const std::array<double, 2>& uv) {
+bool in_trim(const FaceBoundary& boundary, std::size_t outer, const std::array<double, 2>& uv) {
   if (!contains(boundary, boundary.loops[outer], uv)) return false;
   for (const auto& loop : boundary.loops) {
     for (std::size_t j = 0; j < loop.size(); ++j) {
       const auto& a = boundary.vertices[loop[j]].uv;
       const auto& b = boundary.vertices[loop[(j + 1) % loop.size()]].uv;
-      if (orient2d(a.data(), b.data(), uv.data()) == 0 &&
-          uv[0] >= std::min(a[0], b[0]) && uv[0] <= std::max(a[0], b[0]) &&
-          uv[1] >= std::min(a[1], b[1]) && uv[1] <= std::max(a[1], b[1])) return false;
+      if (orient2d(a.data(), b.data(), uv.data()) == 0 && uv[0] >= std::min(a[0], b[0]) &&
+          uv[0] <= std::max(a[0], b[0]) && uv[1] >= std::min(a[1], b[1]) &&
+          uv[1] <= std::max(a[1], b[1]))
+        return false;
     }
   }
   for (std::size_t i = 0; i < boundary.loops.size(); ++i)
@@ -1227,9 +1267,9 @@ int near_boundary(const FaceBoundary& boundary, FaceMetric& metric,
 
 bool point_on_segment(const std::array<double, 2>& p, const std::array<double, 2>& a,
                       const std::array<double, 2>& b) {
-  return orient2d(a.data(), b.data(), p.data()) == 0 &&
-         p[0] >= std::min(a[0], b[0]) && p[0] <= std::max(a[0], b[0]) &&
-         p[1] >= std::min(a[1], b[1]) && p[1] <= std::max(a[1], b[1]);
+  return orient2d(a.data(), b.data(), p.data()) == 0 && p[0] >= std::min(a[0], b[0]) &&
+         p[0] <= std::max(a[0], b[0]) && p[1] >= std::min(a[1], b[1]) &&
+         p[1] <= std::max(a[1], b[1]);
 }
 
 bool segments_meet(const std::array<double, 2>& a, const std::array<double, 2>& b,
@@ -1285,10 +1325,10 @@ bool chord_meets_triangle(const FaceBoundary& boundary, const std::array<int32_t
       const int j = (i + 1) % 3;
       if (cad_face_segments_conflict(ids[i], ids[j], uv[i], uv[j], p, q, puv, quv)) return true;
     }
-    if (p != ids[0] && p != ids[1] && p != ids[2] &&
-        point_in_triangle(puv, uv[0], uv[1], uv[2])) return true;
-    if (q != ids[0] && q != ids[1] && q != ids[2] &&
-        point_in_triangle(quv, uv[0], uv[1], uv[2])) return true;
+    if (p != ids[0] && p != ids[1] && p != ids[2] && point_in_triangle(puv, uv[0], uv[1], uv[2]))
+      return true;
+    if (q != ids[0] && q != ids[1] && q != ids[2] && point_in_triangle(quv, uv[0], uv[1], uv[2]))
+      return true;
   }
   return false;
 }
@@ -1299,7 +1339,8 @@ bool chord_meets_segment(const FaceBoundary& boundary, int32_t a, int32_t b,
     if (edge.curve < 0) continue;
     const int32_t p = edge.vertices[0], q = edge.vertices[1];
     if (cad_face_segments_conflict(a, b, auv, buv, p, q, boundary.vertices[p].uv,
-                                   boundary.vertices[q].uv)) return true;
+                                   boundary.vertices[q].uv))
+      return true;
   }
   return false;
 }
@@ -1307,8 +1348,8 @@ bool chord_meets_segment(const FaceBoundary& boundary, int32_t a, int32_t b,
 // `upper` bounds the snap offset (the zone spacing on the surface route; on
 // the solid route the ungraded spacing, see seed_poles).
 bool pole_snap_latitude(const FaceBoundary& boundary, const PoleBoundary& pole, int axis,
-                        double origin, double direction, double spacing, double upper,
-                        double width, double& latitude) {
+                        double origin, double direction, double spacing, double upper, double width,
+                        double& latitude) {
   const int32_t corner = boundary.vertices[pole.first_vertex].entity;
   bool found = false;
   Expansion common;
@@ -1317,7 +1358,7 @@ bool pole_snap_latitude(const FaceBoundary& boundary, const PoleBoundary& pole, 
     for (int k = 0; k < 2; ++k) {
       const auto& endpoint = boundary.vertices[edge.vertices[k]];
       if (endpoint.dimension != 0 || endpoint.entity != corner) continue;
-      const double adjacent = boundary.vertices[edge.vertices[1-k]].uv[axis];
+      const double adjacent = boundary.vertices[edge.vertices[1 - k]].uv[axis];
       const double offset = direction * (adjacent - origin);
       if (!(offset >= 0.5 * spacing && offset <= upper && offset <= width)) return false;
       const Expansion exact = Expansion::difference(adjacent, origin);
@@ -1389,16 +1430,18 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
   for (const PoleBoundary& pole : boundary.poles) {
     const auto& start = boundary.vertices[pole.first_vertex].uv;
     const auto& almost_end = boundary.vertices[pole.first_vertex + pole.count - 1].uv;
-    const int axis = std::abs(start[0] - almost_end[0]) <
-                             std::abs(start[1] - almost_end[1]) ? 0 : 1;
+    const int axis =
+        std::abs(start[0] - almost_end[0]) < std::abs(start[1] - almost_end[1]) ? 0 : 1;
     anchors.push_back({&pole, axis, start, start, {}});
   }
   const auto& model = geometry.model();
   for (int axis = 0; axis < 2; ++axis) {
     const int free_axis = 1 - axis;
     int64_t turns = 0;
-    if (exact_turn(low[free_axis], high[free_axis], model.surface_periods[2 * metric.face + free_axis],
-                   turns) != 1 || turns != 1) continue;
+    if (exact_turn(low[free_axis], high[free_axis],
+                   model.surface_periods[2 * metric.face + free_axis], turns) != 1 ||
+        turns != 1)
+      continue;
     for (const double line : {low[axis], high[axis]}) {
       std::vector<std::array<double, 2>> spans;
       for (const CadFaceEdge& edge : boundary.edges) {
@@ -1406,7 +1449,8 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
         const auto& a = boundary.vertices[static_cast<std::size_t>(edge.vertices[0])].uv;
         const auto& b = boundary.vertices[static_cast<std::size_t>(edge.vertices[1])].uv;
         if (a[axis] != line || b[axis] != line) continue;
-        spans.push_back({std::min(a[free_axis], b[free_axis]), std::max(a[free_axis], b[free_axis])});
+        spans.push_back(
+            {std::min(a[free_axis], b[free_axis]), std::max(a[free_axis], b[free_axis])});
       }
       std::sort(spans.begin(), spans.end());
       double reach = low[free_axis];
@@ -1454,8 +1498,8 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
     double jet[18];
     if (!surface_jet(metric, middle, jet)) return PHX_MC_INVALID_INPUT;
     const int derivative = axis == 0 ? 3 : 6;
-    const double speed = std::hypot(std::hypot(jet[derivative], jet[derivative + 1]),
-                                    jet[derivative + 2]);
+    const double speed =
+        std::hypot(std::hypot(jet[derivative], jet[derivative + 1]), jet[derivative + 2]);
     if (!(speed > 0.0)) return PHX_MC_INVALID_INPUT;
     // The rings are isotropic: their spacing is the face metric's smallest
     // size, the request h or the boundary layer's fidelity size
@@ -1475,18 +1519,20 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
       for (const int32_t v : edge.vertices) {
         const CadFaceVertex& vertex = boundary.vertices[static_cast<std::size_t>(v)];
         if (anchor.pole)
-          at_anchor = at_anchor || (vertex.dimension == 0 &&
-                                    vertex.entity == boundary.vertices[anchor.pole->first_vertex].entity);
+          at_anchor =
+              at_anchor || (vertex.dimension == 0 &&
+                            vertex.entity == boundary.vertices[anchor.pole->first_vertex].entity);
         else
           at_anchor = at_anchor && vertex.uv[axis] == start[axis];
       }
       double edge_lens = 0.0;
       if (at_anchor && !chord_lens(geometry, boundary, metric.face, static_cast<int32_t>(e),
-                                   metric.workspace, edge_lens)) return PHX_MC_INVALID_INPUT;
+                                   metric.workspace, edge_lens))
+        return PHX_MC_INVALID_INPUT;
       lens = std::max(lens, edge_lens);
     }
-    const double layer = metric.theta - std::min(lens / metric.tolerance,
-                                                 kLensShare * metric.theta);
+    const double layer =
+        metric.theta - std::min(lens / metric.tolerance, kLensShare * metric.theta);
     double curvature = 0.0;
     if (!pole_zone_curvature(geometry, metric.face, metric.workspace, curvature))
       return PHX_MC_INVALID_INPUT;
@@ -1555,7 +1601,8 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
     SphereChart sphere;
     if (!anchor.pole && direction * start[axis] < 0.0 && axis == 1 &&
         sphere_chart(geometry, metric.face, sphere)) {
-      for (const auto& span : anchor.spans) extent = std::max(extent, span[1] - span[0]);
+      for (const auto& span : anchor.spans)
+        extent = std::max(extent, span[1] - span[0]);
       band = polar_trim_band(sphere, start[axis], direction, extent, budget);
     }
     // Whether the chart is isotropic within a factor 2 at uv[axis] = at (the
@@ -1566,8 +1613,8 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
       if (!surface_jet(metric, uv, jet)) return false;
       const double e = jet[3] * jet[3] + jet[4] * jet[4] + jet[5] * jet[5];
       const double g = jet[6] * jet[6] + jet[7] * jet[7] + jet[8] * jet[8];
-      const double ratio = (e / (metric.scale_u * metric.scale_u)) /
-                           (g / (metric.scale_v * metric.scale_v));
+      const double ratio =
+          (e / (metric.scale_u * metric.scale_u)) / (g / (metric.scale_v * metric.scale_v));
       result = ratio >= 0.5 && ratio <= 2.0;
       return true;
     };
@@ -1620,12 +1667,12 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
     // 12 random seeds of 400 caps UNRESOLVED, encroachment refusals).
     const bool chart_band = band < spacing;
     double latitude = 0.0;
-    const bool snapped = anchor.pole
-        ? pole_snap_latitude(boundary, *anchor.pole, axis, start[axis], direction, spacing,
-                             metric.graded_pole_rings ? ungraded_spacing : spacing, width,
-                             latitude)
-        : !chart_band &&
-              trim_snap_latitude(boundary, axis, start[axis], direction, spacing, width, latitude);
+    const bool snapped =
+        anchor.pole ? pole_snap_latitude(
+                          boundary, *anchor.pole, axis, start[axis], direction, spacing,
+                          metric.graded_pole_rings ? ungraded_spacing : spacing, width, latitude)
+                    : !chart_band && trim_snap_latitude(boundary, axis, start[axis], direction,
+                                                        spacing, width, latitude);
     if (snapped) spacing = direction * (latitude - start[axis]);
     // The band ring's latitude, one ulp outward when rounding left it short.
     double ring = start[axis] + direction * band;
@@ -1633,15 +1680,15 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
       ring = std::nextafter(ring, direction > 0.0 ? std::numeric_limits<double>::infinity()
                                                   : -std::numeric_limits<double>::infinity());
     double seam_latitude = 0.0;
-    bool band_snapped =
-        chart_band && trim_snap_latitude(boundary, axis, start[axis], direction, spacing, width,
-                                         seam_latitude);
+    bool band_snapped = chart_band && trim_snap_latitude(boundary, axis, start[axis], direction,
+                                                         spacing, width, seam_latitude);
     if (band_snapped) {
       const double offset = direction * (seam_latitude - start[axis]);
       double bound[3];
       sphere_chart_hessian(sphere, start[axis], seam_latitude, bound);
       band_snapped = bound[0] * extent * extent + 2.0 * bound[1] * extent * offset +
-                         bound[2] * offset * offset <= budget;
+                         bound[2] * offset * offset <=
+                     budget;
     }
     if (band_snapped) ring = seam_latitude;
     // Chart band: the zone's ring latitudes, the band ring first, then the
@@ -1681,7 +1728,8 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
       const double first = model.use_ranges[2 * pole.use];
       const double last = model.use_ranges[2 * pole.use + 1];
       if (!chart_point(geometry, pole.use, model.use_senses[pole.use] > 0 ? last : first,
-                       metric.workspace, end)) return PHX_MC_INVALID_INPUT;
+                       metric.workspace, end))
+        return PHX_MC_INVALID_INPUT;
     }
     // Solid route: each ring's point count and the step to the next ring
     // follow the graded base size at the ring, at most the zone's spacing:
@@ -1704,9 +1752,9 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
       } else {
         uv[axis] = snapped && offset == spacing ? latitude : start[axis] + direction * offset;
         if (!snapped && offset == spacing && direction * (uv[axis] - start[axis]) < spacing)
-          uv[axis] = std::nextafter(uv[axis], direction > 0.0
-                                    ? std::numeric_limits<double>::infinity()
-                                    : -std::numeric_limits<double>::infinity());
+          uv[axis] =
+              std::nextafter(uv[axis], direction > 0.0 ? std::numeric_limits<double>::infinity()
+                                                       : -std::numeric_limits<double>::infinity());
       }
       if (metric.graded_pole_rings) {
         double ring_middle[2];
@@ -1772,15 +1820,15 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
       } else {
         stops.clear();
         for (int i = 0; i <= uniform; ++i)
-          stops.push_back(i == uniform ? end[free_axis] :
-              start[free_axis] + (end[free_axis] - start[free_axis]) * i / uniform);
+          stops.push_back(i == uniform ? end[free_axis]
+                                       : start[free_axis] +
+                                             (end[free_axis] - start[free_axis]) * i / uniform);
       }
       const int count = static_cast<int>(stops.size()) - 1;
       // The ring chain closes the band nearest the anchor: the band ring's
       // when there is one.
       const bool first_ring = band_ring || (!chart_band && offset == spacing);
-      const bool snapped_ring =
-          band_ring ? band_snapped : snapped && offset == spacing;
+      const bool snapped_ring = band_ring ? band_snapped : snapped && offset == spacing;
       std::vector<std::array<double, 2>> ring_uv;
       std::vector<int32_t> ring_rows;
       if (first_ring) {
@@ -1811,7 +1859,8 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
           ++omitted;
           continue;
         }
-        if (first_ring) ring_rows[static_cast<std::size_t>(i)] = static_cast<int32_t>(points.size()/2);
+        if (first_ring)
+          ring_rows[static_cast<std::size_t>(i)] = static_cast<int32_t>(points.size() / 2);
         points.push_back(uv[0] * metric.scale_u);
         points.push_back(uv[1] * metric.scale_v);
         fixed.push_back(1);
@@ -1846,8 +1895,8 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
         // asked for points in the band, which admission refuses.
         for (int i = 0; i < count; ++i) {
           const int32_t a = ring_rows[static_cast<std::size_t>(i)];
-          const int32_t b = ring_rows[static_cast<std::size_t>(i+1)];
-          if (a < 0 || b < 0 || chord_meets_segment(boundary, a, b, ring_uv[i], ring_uv[i+1]))
+          const int32_t b = ring_rows[static_cast<std::size_t>(i + 1)];
+          if (a < 0 || b < 0 || chord_meets_segment(boundary, a, b, ring_uv[i], ring_uv[i + 1]))
             continue;
           segments.push_back(a);
           segments.push_back(b);
@@ -1858,29 +1907,31 @@ int32_t seed_poles(const cad::CadGeometry& geometry, const FaceBoundary& boundar
         CadPoleSectors counts{static_cast<int32_t>(pole.use), 0, 0};
         const auto add_segment = [&](int32_t a, int32_t b) {
           for (std::size_t j = 0; j < segments.size(); j += 2)
-            if ((segments[j] == a && segments[j+1] == b) ||
-                (segments[j] == b && segments[j+1] == a)) return;
+            if ((segments[j] == a && segments[j + 1] == b) ||
+                (segments[j] == b && segments[j + 1] == a))
+              return;
           segments.push_back(a);
           segments.push_back(b);
         };
         const auto pole_row = [&](int i) {
           if (i == count)
-            return boundary.edges[static_cast<std::size_t>(pole.first_vertex + pole.count - 1)].vertices[1];
+            return boundary.edges[static_cast<std::size_t>(pole.first_vertex + pole.count - 1)]
+                .vertices[1];
           return pole.first_vertex + i * pole.count / count;
         };
         for (int i = 0; i < count; ++i) {
           const int32_t a = ring_rows[static_cast<std::size_t>(i)];
-          const int32_t b = ring_rows[static_cast<std::size_t>(i+1)];
-          if (a < 0 || b < 0 || chord_meets_segment(boundary, a, b, ring_uv[i], ring_uv[i+1])) {
+          const int32_t b = ring_rows[static_cast<std::size_t>(i + 1)];
+          if (a < 0 || b < 0 || chord_meets_segment(boundary, a, b, ring_uv[i], ring_uv[i + 1])) {
             ++counts.free;
             continue;
           }
           add_segment(a, b);
-          const int32_t p = pole_row(i), q = pole_row(i+1);
+          const int32_t p = pole_row(i), q = pole_row(i + 1);
           const auto& puv = boundary.vertices[p].uv;
           const auto& quv = boundary.vertices[q].uv;
-          if (chord_meets_triangle(boundary, {p, a, b}, {puv, ring_uv[i], ring_uv[i+1]}) ||
-              (p != q && chord_meets_triangle(boundary, {p, b, q}, {puv, ring_uv[i+1], quv}))) {
+          if (chord_meets_triangle(boundary, {p, a, b}, {puv, ring_uv[i], ring_uv[i + 1]}) ||
+              (p != q && chord_meets_triangle(boundary, {p, b, q}, {puv, ring_uv[i + 1], quv}))) {
             ++counts.free;
             continue;
           }
@@ -1919,8 +1970,8 @@ struct SmoothStarCell {
 // rest of the star; skips sqrt/division outside a narrow guard band around
 // `limit` and `maximum` while returning the exact same binary64 value whenever
 // the star passes.
-double maximum_cosine_star(const std::vector<SmoothStarCell>& star, const double p[3],
-                           double limit, std::size_t& hint) {
+double maximum_cosine_star(const std::vector<SmoothStarCell>& star, const double p[3], double limit,
+                           std::size_t& hint) {
   const std::size_t count = star.size();
   if (count == 0) return -1.0;
   const double inf = std::numeric_limits<double>::infinity();
@@ -1983,8 +2034,8 @@ double maximum_cosine_star(const std::vector<SmoothStarCell>& star, const double
 // Cells among `cells` whose stored triangle fails the kernel's stored size
 // test (cad_refine2d.hpp, stored_size: half the rounding allowance, a
 // constrained side of length >= sqrt(2) h exempt).
-int32_t stored_size_failures(const SurfaceTriangulation& surface,
-                             const std::vector<int32_t>& cells, double h) {
+int32_t stored_size_failures(const SurfaceTriangulation& surface, const std::vector<int32_t>& cells,
+                             double h) {
   int32_t failures = 0;
   for (const int32_t cell : cells) {
     const auto& t = surface.cells[cell];
@@ -1996,7 +2047,8 @@ int32_t stored_size_failures(const SurfaceTriangulation& surface,
       const double* a = p[(k + 1) % 3];
       const double* b = p[(k + 2) % 3];
       double length2 = 0.0;
-      for (int i = 0; i < 3; ++i) length2 += (b[i] - a[i]) * (b[i] - a[i]);
+      for (int i = 0; i < 3; ++i)
+        length2 += (b[i] - a[i]) * (b[i] - a[i]);
       exempt = length2 >= 2 * h * h;
     }
     if (exempt) continue;
@@ -2009,8 +2061,7 @@ int32_t stored_size_failures(const SurfaceTriangulation& surface,
 // kernel's size test); infinity on a degenerate or invalid cell. Stops at the
 // first cell past `bound`, returning that cell's radius.
 double maximum_metric_radius(FaceMetric& metric, const SurfaceTriangulation& surface,
-                             const std::vector<int32_t>& cells, double bound,
-                             std::size_t& hint) {
+                             const std::vector<int32_t>& cells, double bound, std::size_t& hint) {
   const std::size_t count = cells.size();
   if (count == 0) return 0.0;
   const bool bounded = std::isfinite(bound);
@@ -2070,7 +2121,8 @@ void smooth(FaceMetric& metric, const std::vector<uint8_t>& fixed, double min_an
             std::vector<double>& tensors) {
   std::vector<std::vector<int32_t>> incident(vertices.size());
   for (std::size_t cell = 0; cell < surface.cells.size(); ++cell) {
-    for (const int32_t v : surface.cells[cell]) incident[v].push_back(static_cast<int32_t>(cell));
+    for (const int32_t v : surface.cells[cell])
+      incident[v].push_back(static_cast<int32_t>(cell));
   }
   // Precompute sorted unique neighbors once (topology never changes in smooth).
   std::vector<uint32_t> neighbor_offsets(vertices.size() + 1, 0U);
@@ -2090,8 +2142,7 @@ void smooth(FaceMetric& metric, const std::vector<uint8_t>& fixed, double min_an
     }
     neighbor_offsets[vertices.size()] = static_cast<uint32_t>(neighbor_ids.size());
   }
-  const double target_cos =
-      std::cos((min_angle_degrees + 60.0) * 3.14159265358979323846 / 360.0);
+  const double target_cos = std::cos((min_angle_degrees + 60.0) * 3.14159265358979323846 / 360.0);
   // The visited vertex's chart at the visit's start.
   std::array<double, 2> visit_start{};
   // The visited star's pole_boundary_overruns at the visit's start (-1: not
@@ -2182,7 +2233,8 @@ void smooth(FaceMetric& metric, const std::vector<uint8_t>& fixed, double min_an
   const auto refresh = [&](std::size_t v) {
     double* tensor = tensors.data() + 9 * v;
     const double isotropic = 1.0 / (metric.size * metric.size);
-    for (int k = 0; k < 9; ++k) tensor[k] = k % 4 == 0 ? isotropic : 0.0;
+    for (int k = 0; k < 9; ++k)
+      tensor[k] = k % 4 == 0 ? isotropic : 0.0;
     vertex_metric(metric, surface.chart(static_cast<int32_t>(v)), tensor);
   };
   // A vertex is visited while it or a neighbor moved in the previous pass.
@@ -2205,8 +2257,10 @@ void smooth(FaceMetric& metric, const std::vector<uint8_t>& fixed, double min_an
       for (const int32_t cell : incident[v]) {
         const auto& t = surface.cells[cell];
         int slot = 0;
-        if (t[1] == vi) slot = 1;
-        else if (t[2] == vi) slot = 2;
+        if (t[1] == vi)
+          slot = 1;
+        else if (t[2] == vi)
+          slot = 2;
         const int32_t u = t[(slot + 1) % 3];
         const int32_t w = t[(slot + 2) % 3];
         const double* cu = surface.chart(u);
@@ -2223,135 +2277,138 @@ void smooth(FaceMetric& metric, const std::vector<uint8_t>& fixed, double min_an
                         uw0 * uw0 + uw1 * uw1 + uw2 * uw2});
       }
       [&] {
-      const auto p = surface.point(vi);
-      double sum = 0.0, chart[2] = {}, step = std::numeric_limits<double>::infinity();
-      const double* own = surface.chart(vi);
-      for (uint32_t ni = nb_begin; ni < nb_end; ++ni) {
-        const int32_t u = neighbor_ids[ni];
-        const auto d = surface.point(u) - p;
-        const double length = std::sqrt(geometry::dot(d, d));
-        const double* q = surface.chart(u);
-        step = std::min(step, std::hypot(q[0] - own[0], q[1] - own[1]));
-        if (!(length > 0.0)) continue;
-        const double weight = 1.0 / length;
-        chart[0] += weight * q[0];
-        chart[1] += weight * q[1];
-        sum += weight;
-      }
-      if (!(sum > 0.0)) return;
-      chart[0] /= sum;
-      chart[1] /= sum;
-      double quality = maximum_cosine_star(
-          star, surface.points.data() + 3 * v, std::numeric_limits<double>::infinity(), cosine_hint);
-      double previous_radius = -1.0;
-      // The first two passes smooth every vertex; later passes only search.
-      if (pass < 2) {
-        const double after = attempt(v, chart, quality, previous_radius, true);
-        if (after <= quality) quality = after;
-      }
-      // Compass search on the star's worst cosine from a quarter of the
-      // shortest incident chart edge, halved four times, over moves whose
-      // worst cosine stays <= `limit`; v returns to its saved state between
-      // probes.
-      const double initial_step = 0.25 * step;
-      double limit = std::numeric_limits<double>::infinity();
-      std::array<double, 2> saved_chart{}, saved_uv{};
-      std::array<double, 3> saved_point{};
-      const auto save = [&] {
-        saved_chart = {surface.charts[2 * v], surface.charts[2 * v + 1]};
-        saved_point = {surface.points[3 * v], surface.points[3 * v + 1], surface.points[3 * v + 2]};
-        saved_uv = vertices[v].uv;
-      };
-      const auto restore = [&] {
-        std::copy(saved_chart.begin(), saved_chart.end(), surface.charts.begin() + 2 * v);
-        std::copy(saved_point.begin(), saved_point.end(), surface.points.begin() + 3 * v);
-        vertices[v].uv = saved_uv;
-      };
-      const auto search = [&] {
-        double current = quality;
-        double width = initial_step;
-        for (int level = 0; level < 5; ++level, width *= 0.5) {
-          // The move just made at this width: probing back along it returns
-          // to the worse previous position.
-          int back_x = 0, back_y = 0;
-          for (;;) {
-            save();
-            double best = current;
-            double best_limit =
-                std::min(limit, std::nextafter(best, -std::numeric_limits<double>::infinity()));
-            std::array<double, 2> best_chart{}, best_uv{};
-            std::array<double, 3> best_point{};
-            int best_x = 0, best_y = 0;
-            for (int dx = -1; dx <= 1; ++dx)
-              for (int dy = -1; dy <= 1; ++dy) {
-                if ((dx == 0 && dy == 0) || (dx == back_x && dy == back_y && (dx || dy)))
-                  continue;
-                const double probe[2] = {saved_chart[0] + dx * width, saved_chart[1] + dy * width};
-                // Only a strictly better probe can be kept, so the costlier
-                // size guard runs only for those.
-                const double after = attempt(v, probe, best_limit, previous_radius, true);
-                if (!std::isfinite(after)) continue;
-                best = after;
-                best_limit =
-                    std::min(limit, std::nextafter(best, -std::numeric_limits<double>::infinity()));
-                best_chart = {probe[0], probe[1]};
-                best_point = {surface.points[3 * v], surface.points[3 * v + 1],
-                              surface.points[3 * v + 2]};
-                best_uv = vertices[v].uv;
-                best_x = dx;
-                best_y = dy;
-                restore();
-              }
-            if (!(best < current)) break;
-            std::copy(best_chart.begin(), best_chart.end(), surface.charts.begin() + 2 * v);
-            std::copy(best_point.begin(), best_point.end(), surface.points.begin() + 3 * v);
-            vertices[v].uv = best_uv;
-            current = best;
-            back_x = -best_x;
-            back_y = -best_y;
-          }
-        }
-        return current;
-      };
-      if (!(step > 0.0) || !std::isfinite(step)) return;
-      // First the worst 3D angle, while it is below the target.
-      if (quality > target_cos) quality = search();
-      // Then the longest incident edge in the face metric while it exceeds
-      // one (the size h): its sag is what the distance row measures. The
-      // worst angle may not drop below the target or its current value.
-      int32_t far = -1;
-      const auto longest = [&] {
-        double maximum = 0.0;
-        const auto here = surface.point(vi);
-        const double* s = tensors.data() + 9 * v;
+        const auto p = surface.point(vi);
+        double sum = 0.0, chart[2] = {}, step = std::numeric_limits<double>::infinity();
+        const double* own = surface.chart(vi);
         for (uint32_t ni = nb_begin; ni < nb_end; ++ni) {
           const int32_t u = neighbor_ids[ni];
-          const auto e = surface.point(u) - here;
-          const double d[3] = {e.x, e.y, e.z};
-          const double* t = tensors.data() + 9 * static_cast<std::size_t>(u);
-          double length2 = 0.0;
-          for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 3; ++j) length2 += 0.5 * (s[3 * i + j] + t[3 * i + j]) * d[i] * d[j];
-          if (!std::isfinite(length2)) length2 = std::numeric_limits<double>::infinity();
-          if (length2 > maximum) maximum = length2, far = u;
+          const auto d = surface.point(u) - p;
+          const double length = std::sqrt(geometry::dot(d, d));
+          const double* q = surface.chart(u);
+          step = std::min(step, std::hypot(q[0] - own[0], q[1] - own[1]));
+          if (!(length > 0.0)) continue;
+          const double weight = 1.0 / length;
+          chart[0] += weight * q[0];
+          chart[1] += weight * q[1];
+          sum += weight;
         }
-        return maximum;
-      };
-      // A step toward the far end of the longest edge (1/4, 1/8, 1/16 of
-      // it), the first that shortens the longest edge (checked before the
-      // costlier size guard).
-      const double current = longest();
-      if (!(current > 1.0) || far < 0) return;
-      limit = std::max(quality, target_cos);
-      save();
-      const double* target = surface.chart(far);
-      for (double fraction = 0.25; fraction >= 0.0625; fraction *= 0.5) {
-        const double probe[2] = {saved_chart[0] + fraction * (target[0] - saved_chart[0]),
-                                 saved_chart[1] + fraction * (target[1] - saved_chart[1])};
-        if (!std::isfinite(attempt(v, probe, limit, previous_radius, false))) continue;
-        if (longest() < current && fits(v, previous_radius)) break;
-        restore();
-      }
+        if (!(sum > 0.0)) return;
+        chart[0] /= sum;
+        chart[1] /= sum;
+        double quality = maximum_cosine_star(star, surface.points.data() + 3 * v,
+                                             std::numeric_limits<double>::infinity(), cosine_hint);
+        double previous_radius = -1.0;
+        // The first two passes smooth every vertex; later passes only search.
+        if (pass < 2) {
+          const double after = attempt(v, chart, quality, previous_radius, true);
+          if (after <= quality) quality = after;
+        }
+        // Compass search on the star's worst cosine from a quarter of the
+        // shortest incident chart edge, halved four times, over moves whose
+        // worst cosine stays <= `limit`; v returns to its saved state between
+        // probes.
+        const double initial_step = 0.25 * step;
+        double limit = std::numeric_limits<double>::infinity();
+        std::array<double, 2> saved_chart{}, saved_uv{};
+        std::array<double, 3> saved_point{};
+        const auto save = [&] {
+          saved_chart = {surface.charts[2 * v], surface.charts[2 * v + 1]};
+          saved_point = {surface.points[3 * v], surface.points[3 * v + 1],
+                         surface.points[3 * v + 2]};
+          saved_uv = vertices[v].uv;
+        };
+        const auto restore = [&] {
+          std::copy(saved_chart.begin(), saved_chart.end(), surface.charts.begin() + 2 * v);
+          std::copy(saved_point.begin(), saved_point.end(), surface.points.begin() + 3 * v);
+          vertices[v].uv = saved_uv;
+        };
+        const auto search = [&] {
+          double current = quality;
+          double width = initial_step;
+          for (int level = 0; level < 5; ++level, width *= 0.5) {
+            // The move just made at this width: probing back along it returns
+            // to the worse previous position.
+            int back_x = 0, back_y = 0;
+            for (;;) {
+              save();
+              double best = current;
+              double best_limit =
+                  std::min(limit, std::nextafter(best, -std::numeric_limits<double>::infinity()));
+              std::array<double, 2> best_chart{}, best_uv{};
+              std::array<double, 3> best_point{};
+              int best_x = 0, best_y = 0;
+              for (int dx = -1; dx <= 1; ++dx)
+                for (int dy = -1; dy <= 1; ++dy) {
+                  if ((dx == 0 && dy == 0) || (dx == back_x && dy == back_y && (dx || dy)))
+                    continue;
+                  const double probe[2] = {saved_chart[0] + dx * width,
+                                           saved_chart[1] + dy * width};
+                  // Only a strictly better probe can be kept, so the costlier
+                  // size guard runs only for those.
+                  const double after = attempt(v, probe, best_limit, previous_radius, true);
+                  if (!std::isfinite(after)) continue;
+                  best = after;
+                  best_limit = std::min(
+                      limit, std::nextafter(best, -std::numeric_limits<double>::infinity()));
+                  best_chart = {probe[0], probe[1]};
+                  best_point = {surface.points[3 * v], surface.points[3 * v + 1],
+                                surface.points[3 * v + 2]};
+                  best_uv = vertices[v].uv;
+                  best_x = dx;
+                  best_y = dy;
+                  restore();
+                }
+              if (!(best < current)) break;
+              std::copy(best_chart.begin(), best_chart.end(), surface.charts.begin() + 2 * v);
+              std::copy(best_point.begin(), best_point.end(), surface.points.begin() + 3 * v);
+              vertices[v].uv = best_uv;
+              current = best;
+              back_x = -best_x;
+              back_y = -best_y;
+            }
+          }
+          return current;
+        };
+        if (!(step > 0.0) || !std::isfinite(step)) return;
+        // First the worst 3D angle, while it is below the target.
+        if (quality > target_cos) quality = search();
+        // Then the longest incident edge in the face metric while it exceeds
+        // one (the size h): its sag is what the distance row measures. The
+        // worst angle may not drop below the target or its current value.
+        int32_t far = -1;
+        const auto longest = [&] {
+          double maximum = 0.0;
+          const auto here = surface.point(vi);
+          const double* s = tensors.data() + 9 * v;
+          for (uint32_t ni = nb_begin; ni < nb_end; ++ni) {
+            const int32_t u = neighbor_ids[ni];
+            const auto e = surface.point(u) - here;
+            const double d[3] = {e.x, e.y, e.z};
+            const double* t = tensors.data() + 9 * static_cast<std::size_t>(u);
+            double length2 = 0.0;
+            for (int i = 0; i < 3; ++i)
+              for (int j = 0; j < 3; ++j)
+                length2 += 0.5 * (s[3 * i + j] + t[3 * i + j]) * d[i] * d[j];
+            if (!std::isfinite(length2)) length2 = std::numeric_limits<double>::infinity();
+            if (length2 > maximum) maximum = length2, far = u;
+          }
+          return maximum;
+        };
+        // A step toward the far end of the longest edge (1/4, 1/8, 1/16 of
+        // it), the first that shortens the longest edge (checked before the
+        // costlier size guard).
+        const double current = longest();
+        if (!(current > 1.0) || far < 0) return;
+        limit = std::max(quality, target_cos);
+        save();
+        const double* target = surface.chart(far);
+        for (double fraction = 0.25; fraction >= 0.0625; fraction *= 0.5) {
+          const double probe[2] = {saved_chart[0] + fraction * (target[0] - saved_chart[0]),
+                                   saved_chart[1] + fraction * (target[1] - saved_chart[1])};
+          if (!std::isfinite(attempt(v, probe, limit, previous_radius, false))) continue;
+          if (longest() < current && fits(v, previous_radius)) break;
+          restore();
+        }
       }();
       if (surface.charts[2 * v] == start[0] && surface.charts[2 * v + 1] == start[1]) continue;
       moved = true;
@@ -2362,8 +2419,10 @@ void smooth(FaceMetric& metric, const std::vector<uint8_t>& fixed, double min_an
     }
     if (!moved && pass >= 1) break;
     // The second pass smooths every vertex again.
-    if (pass == 0) std::fill(active.begin(), active.end(), 1);
-    else active.swap(next);
+    if (pass == 0)
+      std::fill(active.begin(), active.end(), 1);
+    else
+      active.swap(next);
   }
 }
 
@@ -2390,7 +2449,8 @@ bool pole_zone_curvature(const cad::CadGeometry& geometry, int32_t face,
   double jet[18];
   cad::SurfaceDifferential differential;
   if (!geometry.jets(geometry.surface_node(face), middle, 2, jet, workspace) ||
-      !cad::surface_differential(jet, differential)) return false;
+      !cad::surface_differential(jet, differential))
+    return false;
   kappa = std::max(std::abs(differential.curvatures[0]), std::abs(differential.curvatures[1]));
   return std::isfinite(kappa);
 }
@@ -2463,10 +2523,10 @@ bool sphere_chart(const cad::CadGeometry& geometry, int32_t face, SphereChart& c
   chart.equator = std::sqrt(0.5 * (g11 + g22) + std::hypot(0.5 * (g11 - g22), g12));
   chart.pole = std::sqrt(dot(a, a));
   const double g13 = std::abs(dot(e1, a)), g23 = std::abs(dot(e2, a));
-  chart.frame = std::sqrt(std::max({g11 + std::abs(g12) + g13, std::abs(g12) + g22 + g23,
-                                    g13 + g23 + dot(a, a)}));
-  return std::isfinite(chart.radius) && std::isfinite(chart.equator) &&
-         std::isfinite(chart.pole) && std::isfinite(chart.frame) && chart.radius > 0.0;
+  chart.frame = std::sqrt(
+      std::max({g11 + std::abs(g12) + g13, std::abs(g12) + g22 + g23, g13 + g23 + dot(a, a)}));
+  return std::isfinite(chart.radius) && std::isfinite(chart.equator) && std::isfinite(chart.pole) &&
+         std::isfinite(chart.frame) && chart.radius > 0.0;
 }
 
 void sphere_chart_hessian(const SphereChart& chart, double v0, double v1, double bound[3]) {
@@ -2507,8 +2567,7 @@ double polar_trim_span(const SphereChart& chart, double line, double direction, 
   double bound[3];
   // The span with D_v = aspect D_u at the bound.
   const auto span = [&]() {
-    return std::sqrt(budget /
-                     (bound[0] + 2.0 * bound[1] * aspect + bound[2] * aspect * aspect));
+    return std::sqrt(budget / (bound[0] + 2.0 * bound[1] * aspect + bound[2] * aspect * aspect));
   };
   sphere_chart_hessian(chart, line, line, bound);
   if (!(bound[0] > 0.0) || !(aspect > 0.0)) return std::numeric_limits<double>::infinity();
@@ -2518,8 +2577,7 @@ double polar_trim_span(const SphereChart& chart, double line, double direction, 
 }
 
 bool polar_trim_line(const cad::CadGeometry& geometry, int32_t face, double line,
-                     cad::EvaluationWorkspace& workspace, SphereChart& chart,
-                     double& direction) {
+                     cad::EvaluationWorkspace& workspace, SphereChart& chart, double& direction) {
   if (!sphere_chart(geometry, face, chart)) return false;
   const auto& model = geometry.model();
   const double inf = std::numeric_limits<double>::infinity();
@@ -2532,8 +2590,7 @@ bool polar_trim_line(const cad::CadGeometry& geometry, int32_t face, double line
       if (model.use_kinds[use] == 1) poles.push_back(use);
       for (int k = 0; k < 2; ++k) {
         std::array<double, 2> uv;
-        if (!chart_point(geometry, use, model.use_ranges[2 * use + k], workspace, uv))
-          return false;
+        if (!chart_point(geometry, use, model.use_ranges[2 * use + k], workspace, uv)) return false;
         for (int axis = 0; axis < 2; ++axis) {
           low[axis] = std::min(low[axis], uv[axis]);
           high[axis] = std::max(high[axis], uv[axis]);
@@ -2562,8 +2619,8 @@ bool polar_trim_line(const cad::CadGeometry& geometry, int32_t face, double line
   if (!geometry.jets(geometry.surface_node(face), middle, 2, jet, workspace) ||
       !cad::surface_differential(jet, differential))
     return false;
-  const int exponent = static_cast<int>(
-      std::nearbyint(std::log2(std::sqrt(differential.first_form[0] / differential.first_form[2]))));
+  const int exponent = static_cast<int>(std::nearbyint(
+      std::log2(std::sqrt(differential.first_form[0] / differential.first_form[2]))));
   const double scale = std::ldexp(1.0, exponent);
   const double at[2] = {middle[0], line};
   if (!geometry.jets(geometry.surface_node(face), at, 1, jet, workspace)) return false;
@@ -2630,8 +2687,7 @@ int32_t collect_refinement_failures(const cad::CadGeometry& geometry,
       record.triangle_uv[2 * k] = point[0] / metric.scale_u;
       record.triangle_uv[2 * k + 1] = point[1] / metric.scale_v;
     }
-    if (failure.segment >= 0 &&
-        static_cast<std::size_t>(failure.segment) < boundary.edges.size()) {
+    if (failure.segment >= 0 && static_cast<std::size_t>(failure.segment) < boundary.edges.size()) {
       const auto& edge = boundary.edges[static_cast<std::size_t>(failure.segment)];
       record.use = edge.use;
       record.curve = edge.curve;
@@ -2647,7 +2703,8 @@ int32_t collect_refinement_failures(const cad::CadGeometry& geometry,
         const int64_t first = curves.offsets[edge.curve];
         const int64_t last = curves.offsets[edge.curve + 1];
         const double s = std::min(edge.parameters[0], edge.parameters[1]);
-        const double* found = std::lower_bound(curves.parameters + first, curves.parameters + last, s);
+        const double* found =
+            std::lower_bound(curves.parameters + first, curves.parameters + last, s);
         if (found == curves.parameters + last || *found != s ||
             found - curves.parameters - first >= last - first - 1)
           return PHX_MC_INTERNAL_ERROR;
@@ -2686,8 +2743,7 @@ CadRefine2DInput make_refine_input(CadFaceStage& stage, bool split) {
 }
 
 int32_t postprocess_refined(CadFaceStage& stage, double min_angle_degrees,
-                            SurfaceTriangulation& surface,
-                            std::vector<CadFaceVertex>& vertices,
+                            SurfaceTriangulation& surface, std::vector<CadFaceVertex>& vertices,
                             std::vector<uint8_t>& mapped_fixed) {
   const auto& tri = stage.refined.triangulation;
   auto& metric = stage.metric;
@@ -2721,9 +2777,10 @@ int32_t postprocess_refined(CadFaceStage& stage, double min_angle_degrees,
     if (!tri.live[t] || !tri.region[t] || tri.is_ghost(static_cast<int32_t>(t))) continue;
     const auto& cell = tri.triangles[t];
     surface.cells.push_back({cell.v[0], cell.v[1], cell.v[2]});
-    surface.constrained.push_back({static_cast<int8_t>(tri.constraint(static_cast<int32_t>(t), 0) != -1),
-                                   static_cast<int8_t>(tri.constraint(static_cast<int32_t>(t), 1) != -1),
-                                   static_cast<int8_t>(tri.constraint(static_cast<int32_t>(t), 2) != -1)});
+    surface.constrained.push_back(
+        {static_cast<int8_t>(tri.constraint(static_cast<int32_t>(t), 0) != -1),
+         static_cast<int8_t>(tri.constraint(static_cast<int32_t>(t), 1) != -1),
+         static_cast<int8_t>(tri.constraint(static_cast<int32_t>(t), 2) != -1)});
   }
   const int32_t prepare_status = surface.prepare();
   if (prepare_status != PHX_MC_OK) return prepare_status;
@@ -2738,7 +2795,8 @@ int32_t postprocess_refined(CadFaceStage& stage, double min_angle_degrees,
     const double isotropic = 1.0 / (metric.size * metric.size);
     for (int32_t i = 0; i < tri.vertex_count(); ++i) {
       double* tensor = tensors.data() + 9 * static_cast<std::size_t>(i);
-      for (int k = 0; k < 9; ++k) tensor[k] = k % 4 == 0 ? isotropic : 0.0;
+      for (int k = 0; k < 9; ++k)
+        tensor[k] = k % 4 == 0 ? isotropic : 0.0;
       binding |= vertex_metric(metric, tri.point(i), tensor);
     }
     if (binding) surface.metrics = std::move(tensors);
@@ -2750,8 +2808,8 @@ int32_t postprocess_refined(CadFaceStage& stage, double min_angle_degrees,
 }
 
 int32_t refine_face_stage_impl(const cad::CadGeometry& geometry,
-                               const CadCurveDiscretization& curves, int32_t face,
-                               double size, double tolerance, double theta,
+                               const CadCurveDiscretization& curves, int32_t face, double size,
+                               double tolerance, double theta,
                                std::vector<std::array<double, 2>>* metric_points,
                                std::vector<std::array<double, 5>>* position_calls,
                                bool graded_pole_rings, const cad::ProximityField* proximity,
@@ -2760,9 +2818,8 @@ int32_t refine_face_stage_impl(const cad::CadGeometry& geometry,
   out_stage.reset();
   early_result = CadFaceMesh{};
   has_curve_encroachment = false;
-  if (face < 0 || face >= geometry.surface_count() || !(size > 0.0) ||
-      !(tolerance > 0.0) || !(theta > 0.0) || !std::isfinite(size) ||
-      !std::isfinite(tolerance) || !std::isfinite(theta))
+  if (face < 0 || face >= geometry.surface_count() || !(size > 0.0) || !(tolerance > 0.0) ||
+      !(theta > 0.0) || !std::isfinite(size) || !std::isfinite(tolerance) || !std::isfinite(theta))
     return PHX_MC_INVALID_ARGUMENT;
   CadFaceStagePtr stage(new CadFaceStage{});
   stage->geometry = &geometry;
@@ -2773,8 +2830,25 @@ int32_t refine_face_stage_impl(const cad::CadGeometry& geometry,
   if (status != PHX_MC_OK) return status;
   stage->periodic_corner_gaps = early_result.periodic_corner_gaps;
   stage->max_periodic_corner_gap_ulps = early_result.max_periodic_corner_gap_ulps;
-  stage->metric = FaceMetric{&geometry, face, size, tolerance, theta, 1.0, 1.0, {}, {}, {}, {}, {},
-                             {}, {}, {}, metric_points, {}, position_calls, graded_pole_rings,
+  stage->metric = FaceMetric{&geometry,
+                             face,
+                             size,
+                             tolerance,
+                             theta,
+                             1.0,
+                             1.0,
+                             {},
+                             {},
+                             {},
+                             {},
+                             {},
+                             {},
+                             {},
+                             {},
+                             metric_points,
+                             {},
+                             position_calls,
+                             graded_pole_rings,
                              proximity};
   if (position_calls) position_calls->clear();
   if (metric_points) metric_points->clear();
@@ -2822,9 +2896,9 @@ int32_t refine_face_stage_impl(const cad::CadGeometry& geometry,
   }
   stage->fixed.assign(boundary.vertices.size(), 0);
   stage->segments = boundary.segments;
-  status = seed_poles(geometry, boundary, outer, metric, stage->points, stage->fixed,
-                      stage->segments, stage->pole_sectors, stage->protected_pole_edges,
-                      stage->omitted_pole_points);
+  status =
+      seed_poles(geometry, boundary, outer, metric, stage->points, stage->fixed, stage->segments,
+                 stage->pole_sectors, stage->protected_pole_edges, stage->omitted_pole_points);
   if (status != PHX_MC_OK) return status;
   if (stage->points.size() / 2 > static_cast<std::size_t>(kMaxMeshPoints) ||
       stage->segments.size() / 2 > static_cast<std::size_t>(kMaxMeshPoints) ||
@@ -2850,8 +2924,7 @@ int32_t refine_face_stage_impl(const cad::CadGeometry& geometry,
     const double period = geometry.model().surface_periods[2 * face];
     if (period > 0.0 && exact_turn(low, high, period, turns) == 1 && turns == 1)
       for (const PoleBoundary& pole : boundary.poles)
-        metric.cap_sigmas.push_back(boundary.vertices[pole.first_vertex].uv[1] > 0.0 ? 1.0
-                                                                                     : -1.0);
+        metric.cap_sigmas.push_back(boundary.vertices[pole.first_vertex].uv[1] > 0.0 ? 1.0 : -1.0);
   }
   CadRefine2DInput input = make_refine_input(*stage, false);
   metric.pole_guard = false;
@@ -2871,10 +2944,9 @@ int32_t refine_face_stage_impl(const cad::CadGeometry& geometry,
 }  // namespace
 
 int32_t cad_refine_face_stage(const cad::CadGeometry& geometry,
-                              const CadCurveDiscretization& curves, int32_t face,
-                              double size, double tolerance, double theta,
-                              CadFaceStagePtr& stage, CadFaceMesh& early_result,
-                              bool& has_curve_encroachment,
+                              const CadCurveDiscretization& curves, int32_t face, double size,
+                              double tolerance, double theta, CadFaceStagePtr& stage,
+                              CadFaceMesh& early_result, bool& has_curve_encroachment,
                               bool graded_pole_rings, const cad::ProximityField* proximity) {
   return refine_face_stage_impl(geometry, curves, face, size, tolerance, theta, nullptr, nullptr,
                                 graded_pole_rings, proximity, stage, early_result,
@@ -2951,10 +3023,13 @@ int32_t cad_finish_face_stage(CadFaceStage& stage, const CadCurveDiscretization&
     for (int i = 0; i < 3; ++i) {
       const int32_t a = cell[i], b = cell[(i + 1) % 3];
       if (std::binary_search(pole_edges.begin(), pole_edges.end(),
-                             std::make_pair(std::min(a, b), std::max(a, b)))) sliver = true;
+                             std::make_pair(std::min(a, b), std::max(a, b))))
+        sliver = true;
     }
-    if (sliver) result.slivers.push_back(cell);
-    else result.triangles.push_back(cell);
+    if (sliver)
+      result.slivers.push_back(cell);
+    else
+      result.triangles.push_back(cell);
   }
   if (rebuilt_split) {
     bool dummy_encroachment = false;
@@ -2978,8 +3053,7 @@ int32_t cad_finish_face_stage(CadFaceStage& stage, const CadCurveDiscretization&
       sliver |= std::binary_search(pole_edges.begin(), pole_edges.end(),
                                    std::make_pair(std::min(a, b), std::max(a, b)));
     }
-    if (sliver ||
-        stored_size_failures(surface, {static_cast<int32_t>(c)}, stage.metric.size) == 0)
+    if (sliver || stored_size_failures(surface, {static_cast<int32_t>(c)}, stage.metric.size) == 0)
       continue;
     phx_mc_cad_face_failure record{};
     record.face = stage.face;
@@ -3013,21 +3087,18 @@ int32_t cad_finish_face_stage(CadFaceStage& stage, const CadCurveDiscretization&
   return status;
 }
 
-int32_t cad_mesh_face(const cad::CadGeometry& geometry,
-                      const CadCurveDiscretization& curves, int32_t face,
-                      double size, double tolerance, double theta,
+int32_t cad_mesh_face(const cad::CadGeometry& geometry, const CadCurveDiscretization& curves,
+                      int32_t face, double size, double tolerance, double theta,
                       CadFaceMesh& result, std::vector<std::array<double, 2>>* metric_points,
-                      std::vector<std::array<double, 5>>* position_calls,
-                      bool graded_pole_rings, const cad::ProximityField* proximity) {
+                      std::vector<std::array<double, 5>>* position_calls, bool graded_pole_rings,
+                      const cad::ProximityField* proximity) {
   CadFaceStagePtr stage;
   bool has_curve_encroachment = false;
-  const int32_t status =
-      refine_face_stage_impl(geometry, curves, face, size, tolerance, theta, metric_points,
-                             position_calls, graded_pole_rings, proximity, stage, result,
-                             has_curve_encroachment);
+  const int32_t status = refine_face_stage_impl(geometry, curves, face, size, tolerance, theta,
+                                                metric_points, position_calls, graded_pole_rings,
+                                                proximity, stage, result, has_curve_encroachment);
   if (!stage) return status;
   return cad_finish_face_stage(*stage, curves, result);
 }
-
 
 }  // namespace phx::mc

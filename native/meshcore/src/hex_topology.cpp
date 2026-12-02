@@ -8,9 +8,10 @@
 #include "capi_guard.hpp"
 #include "phydrax_meshcore.h"
 
-extern "C" PHX_MC_API int32_t phx_mc_tetrahedron_dual_hexes(
-    int64_t tetrahedron_count, int64_t vertex_count, const int64_t* nodes,
-    int64_t hex_capacity, int64_t* hexes) {
+extern "C" PHX_MC_API int32_t phx_mc_tetrahedron_dual_hexes(int64_t tetrahedron_count,
+                                                            int64_t vertex_count,
+                                                            const int64_t* nodes,
+                                                            int64_t hex_capacity, int64_t* hexes) {
   return phx::mc::guarded([&]() -> int32_t {
     if (vertex_count < 0 || hex_capacity < 0 ||
         !phx::mc::addressable(tetrahedron_count, 15, sizeof(int64_t)) ||

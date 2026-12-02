@@ -15,7 +15,8 @@ namespace phx::mc::metric {
 
 bool scalar_topology_accepted(std::int32_t status) {
   if (status == PHX_MC_ALLOCATION_FAILURE) throw std::bad_alloc();
-  if (status == PHX_MC_INDEX_RANGE_ERROR) throw std::length_error("Scalar box site index overflow.");
+  if (status == PHX_MC_INDEX_RANGE_ERROR)
+    throw std::length_error("Scalar box site index overflow.");
   if (status == PHX_MC_INTERNAL_ERROR) throw std::logic_error("Scalar box triangulation failed.");
   return status == PHX_MC_OK;
 }
@@ -28,12 +29,14 @@ bool ScalarBoxField::prepare(const AdaptInput& input, const BoxPoint& minimum,
   if (vertices == 0 || cells == 0 || vertices > 4 * cells ||
       cells > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ||
       3 * vertices != input.source_points.size() || 4 * cells != input.source_cells.size() ||
-      input.source_logarithms.size() != 9 * vertices || input.source_metrics.size() != 9 * vertices) {
+      input.source_logarithms.size() != 9 * vertices ||
+      input.source_metrics.size() != 9 * vertices) {
     return false;
   }
   low = minimum;
   high = maximum;
-  for (int k = 0; k < 3; ++k) if (!(low[k] < high[k])) return false;
+  for (int k = 0; k < 3; ++k)
+    if (!(low[k] < high[k])) return false;
   minimum_log_rate = std::numeric_limits<double>::infinity();
   maximum_log_rate = -std::numeric_limits<double>::infinity();
   for (std::size_t i = 0; i < vertices; ++i) {
@@ -41,8 +44,9 @@ bool ScalarBoxField::prepare(const AdaptInput& input, const BoxPoint& minimum,
     const auto* log = input.source_logarithms.data() + 9 * i;
     if (!(metric[0] > 0.0) || !std::isfinite(metric[0]) || !std::isfinite(log[0])) return false;
     for (int j = 1; j < 9; ++j) {
-      if (j % 4 == 0 ? metric[j] != metric[0] || log[j] != log[0] :
-                       metric[j] != 0.0 || log[j] != 0.0) return false;
+      if (j % 4 == 0 ? metric[j] != metric[0] || log[j] != log[0]
+                     : metric[j] != 0.0 || log[j] != 0.0)
+        return false;
     }
     minimum_log_rate = std::min(minimum_log_rate, 0.5 * log[0]);
     maximum_log_rate = std::max(maximum_log_rate, 0.5 * log[0]);
@@ -71,10 +75,10 @@ bool ScalarBoxField::prepare(const AdaptInput& input, const BoxPoint& minimum,
     const double scale = geometry::length(a) * geometry::length(b) * geometry::length(c);
     if (!(std::abs(det) > 64 * std::numeric_limits<double>::epsilon() * scale)) return false;
     for (int k = 0; k < 3; ++k) {
-      const double lo = std::min(std::min(corners[0][k], corners[1][k]),
-                                 std::min(corners[2][k], corners[3][k]));
-      const double hi = std::max(std::max(corners[0][k], corners[1][k]),
-                                 std::max(corners[2][k], corners[3][k]));
+      const double lo =
+          std::min(std::min(corners[0][k], corners[1][k]), std::min(corners[2][k], corners[3][k]));
+      const double hi =
+          std::max(std::max(corners[0][k], corners[1][k]), std::max(corners[2][k], corners[3][k]));
       if (lo < low[k] || hi > high[k]) return false;
       if (build_grid) {
         lower[3 * row + k] = lo;
@@ -86,7 +90,8 @@ bool ScalarBoxField::prepare(const AdaptInput& input, const BoxPoint& minimum,
     const double mean3 = 0.75 * ((rates[0] + rates[1]) + (rates[2] + rates[3]));
     estimated_work += std::abs(det) * deterministic::exp(mean3);
   }
-  if (!(estimated_work > 0.0 && estimated_work <= static_cast<double>(kMaxScalarCells))) return false;
+  if (!(estimated_work > 0.0 && estimated_work <= static_cast<double>(kMaxScalarCells)))
+    return false;
   source_points_ = input.source_points;
   source_cells_ = input.source_cells;
   source_logs_ = input.source_logarithms;
@@ -126,7 +131,8 @@ bool ScalarBoxField::sample(const BoxPoint& x, ScalarBoxSample& sample) const {
     const auto& tet = tets_[id];
     const auto d = geometry::difference(x, tet.origin);
     for (int k = 0; k < 4; ++k) {
-      if (geometry::dot(d.data(), tet.gradients[k].data()) + (k == 0 ? 1.0 : 0.0) < -1.e-10) return false;
+      if (geometry::dot(d.data(), tet.gradients[k].data()) + (k == 0 ? 1.0 : 0.0) < -1.e-10)
+        return false;
     }
     const double value = tet.log_rate + geometry::dot(tet.log_gradient.data(), d.data());
     if (!std::isfinite(value)) return false;
@@ -134,7 +140,8 @@ bool ScalarBoxField::sample(const BoxPoint& x, ScalarBoxSample& sample) const {
     return true;
   };
   if (sample.cell >= 0 && static_cast<std::size_t>(sample.cell) < tets_.size() &&
-      locate(static_cast<std::size_t>(sample.cell))) return true;
+      locate(static_cast<std::size_t>(sample.cell)))
+    return true;
   for (auto cell : boxes_->candidates(x.data())) {
     if (locate(static_cast<std::size_t>(cell))) return true;
   }

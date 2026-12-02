@@ -54,22 +54,23 @@ TetEdit relocation_operation(const uint64_t* vertex_ids, const double* points, i
 
 extern "C" {
 
-int32_t phx_mc_tet_mesh_probe_relocations(
-    phx_mc_tet_mesh* mesh, uint64_t expected_generation, int32_t identity_bound,
-    const char* source_id, int64_t source_id_length, const char* source_revision,
-    int64_t source_revision_length, const char* source_map_id, int64_t source_map_id_length,
-    const char* frame_id, int64_t frame_id_length, int64_t group_count,
-    const int64_t* vertex_offsets, const uint64_t* vertex_ids, const double* points,
-    const int64_t* cell_offsets, const uint64_t* cell_ids, int32_t* decided,
-    int32_t* edit_statuses) {
+int32_t phx_mc_tet_mesh_probe_relocations(phx_mc_tet_mesh* mesh, uint64_t expected_generation,
+                                          int32_t identity_bound, const char* source_id,
+                                          int64_t source_id_length, const char* source_revision,
+                                          int64_t source_revision_length, const char* source_map_id,
+                                          int64_t source_map_id_length, const char* frame_id,
+                                          int64_t frame_id_length, int64_t group_count,
+                                          const int64_t* vertex_offsets, const uint64_t* vertex_ids,
+                                          const double* points, const int64_t* cell_offsets,
+                                          const uint64_t* cell_ids, int32_t* decided,
+                                          int32_t* edit_statuses) {
   if (mesh == nullptr || group_count < 0 || !addressable(group_count, 1, sizeof(int64_t)) ||
       !addressable(group_count, 1, sizeof(int32_t))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   const int32_t current = phx::mc::tet_mesh_current(
-      *mesh, expected_generation, identity_bound, source_id, source_id_length,
-      source_revision, source_revision_length, source_map_id, source_map_id_length, frame_id,
-      frame_id_length);
+      *mesh, expected_generation, identity_bound, source_id, source_id_length, source_revision,
+      source_revision_length, source_map_id, source_map_id_length, frame_id, frame_id_length);
   if (current == PHX_MC_INVALID_ARGUMENT || group_count == 0) return current;
   if (decided == nullptr || edit_statuses == nullptr ||
       !group_offsets(vertex_offsets, group_count) || !group_offsets(cell_offsets, group_count)) {
@@ -108,13 +109,15 @@ int32_t phx_mc_tet_mesh_probe_relocations(
   });
 }
 
-int32_t phx_mc_tet_mesh_apply_relocation(
-    phx_mc_tet_mesh* mesh, uint64_t expected_generation, int32_t identity_bound,
-    const char* source_id, int64_t source_id_length, const char* source_revision,
-    int64_t source_revision_length, const char* source_map_id, int64_t source_map_id_length,
-    const char* frame_id, int64_t frame_id_length, int64_t vertex_count,
-    const uint64_t* vertex_ids, const double* points, int64_t cell_count,
-    const uint64_t* cell_ids, int32_t* decided, int32_t* edit_status) {
+int32_t phx_mc_tet_mesh_apply_relocation(phx_mc_tet_mesh* mesh, uint64_t expected_generation,
+                                         int32_t identity_bound, const char* source_id,
+                                         int64_t source_id_length, const char* source_revision,
+                                         int64_t source_revision_length, const char* source_map_id,
+                                         int64_t source_map_id_length, const char* frame_id,
+                                         int64_t frame_id_length, int64_t vertex_count,
+                                         const uint64_t* vertex_ids, const double* points,
+                                         int64_t cell_count, const uint64_t* cell_ids,
+                                         int32_t* decided, int32_t* edit_status) {
   if (mesh == nullptr || decided == nullptr || edit_status == nullptr || vertex_count < 0 ||
       cell_count < 0 || !addressable(vertex_count, 3, sizeof(double)) ||
       !addressable(vertex_count, 1, sizeof(uint64_t)) ||
@@ -126,9 +129,8 @@ int32_t phx_mc_tet_mesh_apply_relocation(
   *decided = 0;
   *edit_status = static_cast<int32_t>(PHX_MC_TET_EDIT_REJECTED_TOPOLOGY);
   const int32_t current = phx::mc::tet_mesh_current(
-      *mesh, expected_generation, identity_bound, source_id, source_id_length,
-      source_revision, source_revision_length, source_map_id, source_map_id_length, frame_id,
-      frame_id_length);
+      *mesh, expected_generation, identity_bound, source_id, source_id_length, source_revision,
+      source_revision_length, source_map_id, source_map_id_length, frame_id, frame_id_length);
   if (current != PHX_MC_OK) return current;
   return guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;

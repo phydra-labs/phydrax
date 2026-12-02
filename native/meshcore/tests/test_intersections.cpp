@@ -59,14 +59,13 @@ Contact segment_triangle(const Segment& s, const Triangle& t, const int64_t* s_i
   return contact;
 }
 
-bool has_point(const Contact& contact, double x, double y, double z, int8_t first,
-               int8_t second, double tolerance = 0.0) {
+bool has_point(const Contact& contact, double x, double y, double z, int8_t first, int8_t second,
+               double tolerance = 0.0) {
   for (int k = 0; k < contact.count; ++k) {
     const phx::mc::ContactPoint& p = contact.points[k];
     const double slack = p.bound + tolerance;
     if (std::fabs(p.x[0] - x) <= slack && std::fabs(p.x[1] - y) <= slack &&
-        std::fabs(p.x[2] - z) <= slack && p.first_feature == first &&
-        p.second_feature == second) {
+        std::fabs(p.x[2] - z) <= slack && p.first_feature == first && p.second_feature == second) {
       return true;
     }
   }
@@ -232,7 +231,7 @@ void test_segment_classes() {
 
 void test_point_locations() {
   const double* const t[3] = {kBase.data(), kBase.data() + 3, kBase.data() + 6};
-  const double points[][3] = {{0.25, 0.25, 0}, {0.5, 0, 0}, {0, 1, 0},
+  const double points[][3] = {{0.25, 0.25, 0}, {0.5, 0, 0},     {0, 1, 0},
                               {2, 2, 0},       {0.25, 0.25, 1}, {0.25, 0.25, -0x1p-110}};
   const int8_t expected_features[] = {kFeatureInterior, 5, 2, -1, -1, -1};
   const int expected_sides[] = {0, 0, 0, 0, 1, -1};
@@ -356,23 +355,23 @@ void test_abi_batches() {
   counts[0] = 9;
   classes[0] = 9;
   PHX_CHECK(phx_mc_triangle_intersections(1, 5, first_batch, second_batch, nullptr, nullptr,
-                                          classes, counts, points, bounds, features, status) ==
-            PHX_MC_CAPACITY_EXCEEDED);
+                                          classes, counts, points, bounds, features,
+                                          status) == PHX_MC_CAPACITY_EXCEEDED);
   PHX_CHECK(counts[0] == 9 && classes[0] == 9);
   // Partial construction outputs, one-sided ids and negative counts are refused.
   PHX_CHECK(phx_mc_triangle_intersections(1, 6, first_batch, second_batch, nullptr, nullptr,
-                                          classes, counts, nullptr, bounds, features, status) ==
-            PHX_MC_INVALID_ARGUMENT);
+                                          classes, counts, nullptr, bounds, features,
+                                          status) == PHX_MC_INVALID_ARGUMENT);
   const int64_t ids[3] = {0, 1, 2};
   PHX_CHECK(phx_mc_triangle_intersections(1, 6, first_batch, second_batch, ids, nullptr, classes,
-                                          nullptr, nullptr, nullptr, nullptr, status) ==
-            PHX_MC_INVALID_ARGUMENT);
+                                          nullptr, nullptr, nullptr, nullptr,
+                                          status) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_triangle_intersections(-1, 6, first_batch, second_batch, nullptr, nullptr,
-                                          classes, nullptr, nullptr, nullptr, nullptr, status) ==
-            PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_triangle_intersections(int64_t{1} << 60, 6, first_batch, second_batch,
-                                          nullptr, nullptr, classes, nullptr, nullptr, nullptr,
-                                          nullptr, status) == PHX_MC_INVALID_ARGUMENT);
+                                          classes, nullptr, nullptr, nullptr, nullptr,
+                                          status) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_triangle_intersections(int64_t{1} << 60, 6, first_batch, second_batch, nullptr,
+                                          nullptr, classes, nullptr, nullptr, nullptr, nullptr,
+                                          status) == PHX_MC_INVALID_ARGUMENT);
 
   const double segment[6] = {0.25, 0.25, -1, 0.25, 0.25, 0x1p130};
   PHX_CHECK(phx_mc_segment_triangle_intersections(1, 2, segment, kBase.data(), nullptr, nullptr,
@@ -418,17 +417,21 @@ ContactBatches contact_batches() {
       b[axis] = uniform();
     }
     if (item % 2 == 0) {
-      batches.first.insert(batches.first.end(), {a[0], a[1], a[2], b[0], b[1], b[2], -a[0],
-                                                 -a[1], -a[2]});
-      batches.second.insert(batches.second.end(), {b[0], b[1], b[2], -a[0], -a[1], -a[2],
-                                                   -b[0], -b[1], -b[2]});
+      batches.first.insert(batches.first.end(),
+                           {a[0], a[1], a[2], b[0], b[1], b[2], -a[0], -a[1], -a[2]});
+      batches.second.insert(batches.second.end(),
+                            {b[0], b[1], b[2], -a[0], -a[1], -a[2], -b[0], -b[1], -b[2]});
       batches.segments.insert(batches.segments.end(), {a[0], a[1], a[2], -b[0], -b[1], -b[2]});
       batches.points.insert(batches.points.end(), {-b[0], -b[1], -b[2]});
     } else {
-      for (int k = 0; k < 9; ++k) batches.first.push_back(uniform());
-      for (int k = 0; k < 9; ++k) batches.second.push_back(uniform());
-      for (int k = 0; k < 6; ++k) batches.segments.push_back(uniform());
-      for (int k = 0; k < 3; ++k) batches.points.push_back(uniform());
+      for (int k = 0; k < 9; ++k)
+        batches.first.push_back(uniform());
+      for (int k = 0; k < 9; ++k)
+        batches.second.push_back(uniform());
+      for (int k = 0; k < 6; ++k)
+        batches.segments.push_back(uniform());
+      for (int k = 0; k < 3; ++k)
+        batches.points.push_back(uniform());
     }
   }
   batches.first[0] = 0x1p-1060;
@@ -457,14 +460,12 @@ std::vector<double> contact_outputs(const ContactBatches& batches) {
     out.insert(out.end(), features.begin(), features.end());
     out.insert(out.end(), status.begin(), status.end());
   };
-  append(phx_mc_triangle_intersections(n, capacity, batches.first.data(),
-                                       batches.second.data(), nullptr, nullptr, classes.data(),
-                                       counts.data(), points.data(), bounds.data(),
-                                       features.data(), status.data()));
-  append(phx_mc_segment_triangle_intersections(n, capacity, batches.segments.data(),
-                                               batches.second.data(), nullptr, nullptr,
-                                               classes.data(), counts.data(), points.data(),
-                                               bounds.data(), features.data(), status.data()));
+  append(phx_mc_triangle_intersections(
+      n, capacity, batches.first.data(), batches.second.data(), nullptr, nullptr, classes.data(),
+      counts.data(), points.data(), bounds.data(), features.data(), status.data()));
+  append(phx_mc_segment_triangle_intersections(
+      n, capacity, batches.segments.data(), batches.second.data(), nullptr, nullptr, classes.data(),
+      counts.data(), points.data(), bounds.data(), features.data(), status.data()));
   append(phx_mc_point_triangle_locations(n, batches.points.data(), batches.second.data(),
                                          classes.data(), features.data(), status.data()));
   return out;
@@ -493,13 +494,12 @@ void test_floating_point_hazards() {
 
 // Independent exact rational squared distance for bounded integer coordinates.
 using IVec = std::array<int64_t, 3>;
-struct Fraction { int64_t numerator; int64_t denominator; };
-IVec minus_vec(const IVec& x, const IVec& y) {
-  return {x[0] - y[0], x[1] - y[1], x[2] - y[2]};
-}
-int64_t idot(const IVec& x, const IVec& y) {
-  return x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-}
+struct Fraction {
+  int64_t numerator;
+  int64_t denominator;
+};
+IVec minus_vec(const IVec& x, const IVec& y) { return {x[0] - y[0], x[1] - y[1], x[2] - y[2]}; }
+int64_t idot(const IVec& x, const IVec& y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; }
 Fraction imin(Fraction x, Fraction y) {
   return x.numerator * y.denominator < y.numerator * x.denominator ? x : y;
 }
@@ -514,8 +514,8 @@ Fraction segment_squared(const IVec& p, const IVec& a, const IVec& b) {
   return {idot(offset, offset) * length - projection * projection, length};
 }
 Fraction triangle_squared(const IVec& p, const IVec& a, const IVec& b, const IVec& c) {
-  Fraction best = imin(imin(segment_squared(p, a, b), segment_squared(p, b, c)),
-                       segment_squared(p, c, a));
+  Fraction best =
+      imin(imin(segment_squared(p, a, b), segment_squared(p, b, c)), segment_squared(p, c, a));
   const IVec u = minus_vec(b, a), v = minus_vec(c, a), w = minus_vec(p, a);
   const int64_t uu = idot(u, u), uv = idot(u, v), vv = idot(v, v);
   const int64_t wu = idot(w, u), wv = idot(w, v), det = uu * vv - uv * uv;
@@ -538,16 +538,30 @@ void test_point_triangle_distances() {
   for (int sample = 0; sample < 10000; ++sample) {
     IVec p{}, a{}, b{}, c{};
     for (int axis = 0; axis < 3; ++axis) {
-      p[axis] = coordinate(); a[axis] = coordinate();
-      b[axis] = coordinate(); c[axis] = coordinate();
+      p[axis] = coordinate();
+      a[axis] = coordinate();
+      b[axis] = coordinate();
+      c[axis] = coordinate();
     }
     switch (sample % 8) {
-      case 0: b = a; break;
-      case 1: c = b; break;
-      case 2: c = a; break;
-      case 3: b = a; c = a; break;
+      case 0:
+        b = a;
+        break;
+      case 1:
+        c = b;
+        break;
+      case 2:
+        c = a;
+        break;
+      case 3:
+        b = a;
+        c = a;
+        break;
       case 4:
-        for (int axis = 0; axis < 3; ++axis) c[axis] = 2 * b[axis] - a[axis];
+        for (int axis = 0; axis < 3; ++axis)
+          c[axis] = 2 * b[axis] - a[axis];
+        break;
+      default:
         break;
     }
     double point[3], triangle[9];
@@ -560,15 +574,15 @@ void test_point_triangle_distances() {
     double result;
     const double candidate = phx::mc::geometry::point_triangle_candidate_distance(
         point, triangle, triangle + 3, triangle + 6);
-    const double edge = std::min(
-        {phx::mc::geometry::point_segment_distance(point, triangle, triangle + 3),
-         phx::mc::geometry::point_segment_distance(point, triangle + 3, triangle + 6),
-         phx::mc::geometry::point_segment_distance(point, triangle + 6, triangle)});
+    const double edge =
+        std::min({phx::mc::geometry::point_segment_distance(point, triangle, triangle + 3),
+                  phx::mc::geometry::point_segment_distance(point, triangle + 3, triangle + 6),
+                  phx::mc::geometry::point_segment_distance(point, triangle + 6, triangle)});
     PHX_CHECK(candidate <= edge);
     PHX_CHECK(phx_mc_point_triangle_distances(1, point, triangle, &result) == PHX_MC_OK);
     const Fraction exact2 = triangle_squared(p, a, b, c);
-    const double expected = std::sqrt(static_cast<double>(exact2.numerator) /
-                                      static_cast<double>(exact2.denominator));
+    const double expected =
+        std::sqrt(static_cast<double>(exact2.numerator) / static_cast<double>(exact2.denominator));
     // Regression tolerance for this bounded integer corpus, not a universal
     // error bound for near-degenerate or arbitrarily distant input.
     PHX_CHECK_NEAR(result, expected, 1e-12);
@@ -608,10 +622,9 @@ void test_point_triangle_distance_cases() {
   PHX_CHECK(distance({1, 0, 0}, clamp) == 2.0);
   const Triangle coincident = {858, 922, 344, 858, 922, 344, 1647, 1896, 1256};
   PHX_CHECK(distance({1647, 1896, 1256}, coincident) == 0.0);
-  const Triangle collinear_large = {
-      -257146602457, -1817076916548, 3304793895589,
-      742079067743, -2979806753148, 3406194317089,
-      409003844343, -2592230140948, 3372394176589};
+  const Triangle collinear_large = {-257146602457, -1817076916548, 3304793895589,
+                                    742079067743,  -2979806753148, 3406194317089,
+                                    409003844343,  -2592230140948, 3372394176589};
   // The exact squared distance is 15135807982224892909/26229718426520883665.
   // The edge witness is rounded at coordinate magnitudes near 2^42, so 0.002
   // bounds several binary64 ulps of the rounded witness, not of the distance.
@@ -659,15 +672,15 @@ void test_point_triangle_distance_aliasing() {
   PHX_CHECK(phx_mc_point_triangle_distances(1, storage.data(), storage.data() + 3,
                                             storage.data() + 4) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(storage == original);
-  PHX_CHECK(phx_mc_point_triangle_distances(1, storage.data(), storage.data() + 2,
-                                            &separate) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_point_triangle_distances(1, storage.data(), storage.data() + 2, &separate) ==
+            PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(storage == original);
   PHX_CHECK(separate == 17.0);
   PHX_CHECK(phx_mc_point_triangle_distances(1, storage.data(), storage.data() + 3,
                                             storage.data() + 12) == PHX_MC_OK);
   PHX_CHECK(storage[12] == 0.0);
-  PHX_CHECK(phx_mc_point_triangle_distances(0, storage.data(), storage.data(),
-                                            storage.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_point_triangle_distances(0, storage.data(), storage.data(), storage.data()) ==
+            PHX_MC_OK);
   PHX_CHECK(phx_mc_point_triangle_distances(0, nullptr, nullptr, nullptr) ==
             PHX_MC_INVALID_ARGUMENT);
 }

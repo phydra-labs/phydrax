@@ -76,11 +76,10 @@ PositionVerdict CollapseObjective::evaluate(const double* point, const double* m
     const std::int64_t other = star.spokes[spoke];
     const double* neighbor = star.points + 3 * other;
     const double* tensor = star.metrics + 9 * other;
-    const bool neighbor_first = !star.neighbor_first.empty() &&
-                                star.neighbor_first[static_cast<std::size_t>(spoke)] != 0;
-    lengths[spoke] = neighbor_first
-                         ? length(neighbor, point, tensor, metric)
-                         : length(point, neighbor, metric, tensor);
+    const bool neighbor_first =
+        !star.neighbor_first.empty() && star.neighbor_first[static_cast<std::size_t>(spoke)] != 0;
+    lengths[spoke] = neighbor_first ? length(neighbor, point, tensor, metric)
+                                    : length(point, neighbor, metric, tensor);
   }
   if (!before_measured_) return PositionVerdict::kUnmeasured;
   if (!band_violations(star.spoke_count, lengths, long_, short_)) {
@@ -110,7 +109,8 @@ PositionVerdict CollapseObjective::evaluate(const double* point, const double* m
   const auto gather = [&](std::int64_t cell) {
     for (std::size_t slot = 0; slot < 4; ++slot) {
       const double* values = corner(star.cells[4 * cell + static_cast<std::int64_t>(slot)]);
-      for (std::size_t axis = 0; axis < 3; ++axis) corners[3 * slot + axis] = values[axis];
+      for (std::size_t axis = 0; axis < 3; ++axis)
+        corners[3 * slot + axis] = values[axis];
     }
   };
   for (std::int64_t cell = 0; cell < star.cell_count; ++cell) {
@@ -127,7 +127,8 @@ PositionVerdict CollapseObjective::evaluate(const double* point, const double* m
     for (std::size_t slot = 0; slot < 4; ++slot) {
       const std::int64_t row = star.cells[4 * cell + static_cast<std::int64_t>(slot)];
       const double* tensor = row == 0 ? metric : star.metrics + 9 * row;
-      for (std::size_t index = 0; index < 9; ++index) tensors[9 * slot + index] = tensor[index];
+      for (std::size_t index = 0; index < 9; ++index)
+        tensors[9 * slot + index] = tensor[index];
     }
     const double value = tetra_quality(corners, tensors);
     if (!finite(value) || !(value > 0.0)) return PositionVerdict::kNoQuality;
@@ -159,8 +160,7 @@ SearchEnd survivor_search(const CarrierSource& source, const double* source_metr
   }
   double goals[9];
   bool valid[3];
-  survivor_goals(star.point_count, star.points, star.metrics, corner_count, corners, goals,
-                 valid);
+  survivor_goals(star.point_count, star.points, star.metrics, corner_count, corners, goals, valid);
 
   CollapseObjective objective(star);
   const std::size_t spokes = static_cast<std::size_t>(star.spoke_count);
@@ -169,8 +169,8 @@ SearchEnd survivor_search(const CarrierSource& source, const double* source_metr
   const std::int64_t limit = every_resolution ? 53 : 1;
   for (int goal = 0; goal < 3; ++goal) {
     if (!valid[goal]) return SearchEnd::kGoalNotFinite;
-    const std::vector<Carrier> carriers = source.carriers(
-        goals + 3 * goal, survivor, chart, -1, CarrierOrder::kCoarseFirst, limit);
+    const std::vector<Carrier> carriers =
+        source.carriers(goals + 3 * goal, survivor, chart, -1, CarrierOrder::kCoarseFirst, limit);
     for (const Carrier& carrier : carriers) {
       const double* point = carrier.point.data();
       if (same_point(point, survivor) || same_point(point, removed)) continue;

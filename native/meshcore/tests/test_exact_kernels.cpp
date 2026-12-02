@@ -29,7 +29,7 @@ namespace {
 thread_local int64_t allocation_countdown = -1;
 thread_local std::size_t refused_size = 0;
 std::atomic<int64_t> live_allocations{0};
-}
+}  // namespace
 
 void* operator new(std::size_t size) {
   if (allocation_countdown == 0) {
@@ -111,11 +111,11 @@ void test_wide_integer_carries() {
   ones_192.limb = {kOnes, kOnes, kOnes, 0};
   Int256 product;
   PHX_CHECK(phx::mc::checked_multiply(ones_192, Int256::from_int64(INT64_MAX), product));
-  PHX_CHECK((product.limb == std::array<std::uint64_t, 4>{
-                                 0x8000000000000001u, kOnes, kOnes, 0x7FFFFFFFFFFFFFFEu}));
+  PHX_CHECK((product.limb ==
+             std::array<std::uint64_t, 4>{0x8000000000000001u, kOnes, kOnes, 0x7FFFFFFFFFFFFFFEu}));
   PHX_CHECK(phx::mc::checked_multiply(ones_192, Int256::from_int64(-INT64_MAX), product));
-  PHX_CHECK((product.limb == std::array<std::uint64_t, 4>{0x7FFFFFFFFFFFFFFFu, 0, 0,
-                                                         0x8000000000000001u}));
+  PHX_CHECK((product.limb ==
+             std::array<std::uint64_t, 4>{0x7FFFFFFFFFFFFFFFu, 0, 0, 0x8000000000000001u}));
   Int256 ones_128;
   ones_128.limb = {kOnes, kOnes, 0, 0};
   PHX_CHECK(!phx::mc::checked_multiply(ones_128, ones_128, product));
@@ -124,11 +124,11 @@ void test_wide_integer_carries() {
   Int256 ones_126;
   ones_126.limb = {kOnes, 0x3FFFFFFFFFFFFFFFu, 0, 0};
   PHX_CHECK(phx::mc::checked_multiply(ones_128, ones_126, product));
-  PHX_CHECK((product.limb == std::array<std::uint64_t, 4>{1, 0xC000000000000000u, kOnes - 1,
-                                                         0x3FFFFFFFFFFFFFFFu}));
+  PHX_CHECK((product.limb ==
+             std::array<std::uint64_t, 4>{1, 0xC000000000000000u, kOnes - 1, 0x3FFFFFFFFFFFFFFFu}));
   PHX_CHECK(phx::mc::checked_multiply(phx::mc::wrapping_negate(ones_128), ones_126, product));
-  PHX_CHECK((product.limb == std::array<std::uint64_t, 4>{kOnes, 0x3FFFFFFFFFFFFFFFu, 1,
-                                                         0xC000000000000000u}));
+  PHX_CHECK((product.limb ==
+             std::array<std::uint64_t, 4>{kOnes, 0x3FFFFFFFFFFFFFFFu, 1, 0xC000000000000000u}));
   Int256 sum;
   PHX_CHECK(phx::mc::checked_add(ones_192, Int256::from_int64(1), sum));
   PHX_CHECK(phx::mc::compare(sum, power_of_two(192)) == 0);
@@ -138,11 +138,11 @@ void test_wide_integer_carries() {
   PHX_CHECK(phx::mc::checked_multiply(INT64_MIN, std::int64_t{1}, signed_product) &&
             signed_product == INT64_MIN);
   PHX_CHECK(!phx::mc::checked_multiply(INT64_MIN, std::int64_t{-1}, signed_product));
-  PHX_CHECK(phx::mc::checked_multiply(-(std::int64_t{1} << 32), std::int64_t{1} << 31,
-                                      signed_product) &&
-            signed_product == INT64_MIN);
-  PHX_CHECK(!phx::mc::checked_multiply(std::int64_t{1} << 32, std::int64_t{1} << 31,
-                                       signed_product));
+  PHX_CHECK(
+      phx::mc::checked_multiply(-(std::int64_t{1} << 32), std::int64_t{1} << 31, signed_product) &&
+      signed_product == INT64_MIN);
+  PHX_CHECK(
+      !phx::mc::checked_multiply(std::int64_t{1} << 32, std::int64_t{1} << 31, signed_product));
   PHX_CHECK(phx::mc::checked_multiply(std::int64_t{3037000499}, std::int64_t{3037000499},
                                       signed_product) &&
             signed_product == 9223372030926249001);
@@ -152,8 +152,8 @@ void test_wide_integer_carries() {
   PHX_CHECK(phx::mc::checked_multiply(std::uint64_t{0xFFFFFFFFu}, std::uint64_t{0x100000001u},
                                       unsigned_product) &&
             unsigned_product == kOnes);
-  PHX_CHECK(!phx::mc::checked_multiply(std::uint64_t{1} << 32, std::uint64_t{1} << 32,
-                                       unsigned_product));
+  PHX_CHECK(
+      !phx::mc::checked_multiply(std::uint64_t{1} << 32, std::uint64_t{1} << 32, unsigned_product));
 }
 
 // Reference 64 x 64 -> 128-bit product from 16-bit schoolbook digits, a
@@ -171,7 +171,8 @@ std::array<std::uint64_t, 2> schoolbook_product(std::uint64_t a, std::uint64_t b
     digits[k] &= 0xFFFFu;
   }
   std::array<std::uint64_t, 2> out{};
-  for (std::size_t k = 0; k < digits.size(); ++k) out[k / 4] |= digits[k] << (16 * (k % 4));
+  for (std::size_t k = 0; k < digits.size(); ++k)
+    out[k / 4] |= digits[k] << (16 * (k % 4));
   return out;
 }
 
@@ -198,8 +199,14 @@ std::array<std::uint64_t, 2> halves_sum(std::uint64_t a, std::uint64_t b, std::u
 // The compiled add_with_carry route (compiler carry chain or portable form) equals
 // the reference, including every carry out at the 2^64 - 1 boundaries.
 void test_add_with_carry_matches_reference() {
-  const std::vector<std::uint64_t> operands = {0, 1, 2, 0x7FFFFFFFFFFFFFFFu, 0x8000000000000000u,
-                                               0xFFFFFFFFu, 0x100000000u, ~std::uint64_t{0} - 1,
+  const std::vector<std::uint64_t> operands = {0,
+                                               1,
+                                               2,
+                                               0x7FFFFFFFFFFFFFFFu,
+                                               0x8000000000000000u,
+                                               0xFFFFFFFFu,
+                                               0x100000000u,
+                                               ~std::uint64_t{0} - 1,
                                                ~std::uint64_t{0}};
   for (const std::uint64_t a : operands) {
     for (const std::uint64_t b : operands) {
@@ -228,9 +235,16 @@ void test_add_with_carry_matches_reference() {
 // The compiled multiply_wide and multiply_accumulate routes (compiler wide multiply
 // or portable split) equal the reference on boundary and random operands.
 void test_multiply_wide_matches_schoolbook() {
-  std::vector<std::uint64_t> operands = {0, 1, 2, 0xFFFFFFFFu, 0x100000000u, 0xFFFFFFFF00000000u,
-                                         0x8000000000000000u, 0x7FFFFFFFFFFFFFFFu,
-                                         ~std::uint64_t{0}, ~std::uint64_t{0} - 1};
+  std::vector<std::uint64_t> operands = {0,
+                                         1,
+                                         2,
+                                         0xFFFFFFFFu,
+                                         0x100000000u,
+                                         0xFFFFFFFF00000000u,
+                                         0x8000000000000000u,
+                                         0x7FFFFFFFFFFFFFFFu,
+                                         ~std::uint64_t{0},
+                                         ~std::uint64_t{0} - 1};
   for (const std::uint64_t a : operands) {
     for (const std::uint64_t b : operands) {
       std::uint64_t high = 0;
@@ -258,8 +272,8 @@ void test_multiply_wide_matches_schoolbook() {
     const std::uint64_t low = phx::mc::multiply_wide(a, b, high);
     PHX_CHECK((std::array<std::uint64_t, 2>{low, high} == schoolbook_product(a, b)));
     const std::uint64_t fused = phx::mc::multiply_accumulate(a, b, c, d, high);
-    PHX_CHECK((std::array<std::uint64_t, 2>{fused, high} ==
-               schoolbook_multiply_accumulate(a, b, c, d)));
+    PHX_CHECK(
+        (std::array<std::uint64_t, 2>{fused, high} == schoolbook_multiply_accumulate(a, b, c, d)));
   }
 }
 
@@ -285,7 +299,8 @@ void test_interval_restrict() {
     const double last = std::uniform_real_distribution<double>(0.25, 1.0)(random);
     const double ratio = std::uniform_real_distribution<double>(0.0, 0.75)(random);
     parameters[static_cast<std::size_t>(4 * item)] = last;
-    parameters[static_cast<std::size_t>(4 * item + 1)] = item % 3 == 0 ? last : std::nextafter(last, 2.0);
+    parameters[static_cast<std::size_t>(4 * item + 1)] =
+        item % 3 == 0 ? last : std::nextafter(last, 2.0);
     parameters[static_cast<std::size_t>(4 * item + 2)] = ratio;
     parameters[static_cast<std::size_t>(4 * item + 3)] = std::nextafter(ratio, 2.0);
     sides[static_cast<std::size_t>(item)] = static_cast<int32_t>(item % 4);
@@ -315,7 +330,7 @@ void test_interval_restrict() {
   }
   // A degenerate point net restricted on the left keeps exact first rows.
   std::vector<double> point_lower = {1.0, 1.0, 1.0};
-  std::vector<double> point_upper = point_lower;
+  const std::vector<double>& point_upper = point_lower;
   std::vector<double> point_parameters = {0.5, 0.5, 0.0, 0.0};
   std::vector<int32_t> point_sides = {1};
   std::vector<double> out_lower(3), out_upper(3);
@@ -379,10 +394,10 @@ void test_bernstein_controls() {
   const std::vector<int32_t> prism_degree = {1, 1};
   const std::vector<int32_t> prism_exponent = {0, 0, 1};
   const std::vector<int64_t> prism_offsets = {0, 6};
-  PHX_CHECK(phx_mc_bernstein_controls(1, PHX_MC_BERNSTEIN_PRISM, 3, prism_degree.data(),
-                                      box_terms.data(), prism_exponent.data(), box_numerators.data(),
-                                      prism_offsets.data(), controls.data(), denominators.data(),
-                                      extremes.data(), status.data(), 4, 1) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_bernstein_controls(
+                1, PHX_MC_BERNSTEIN_PRISM, 3, prism_degree.data(), box_terms.data(),
+                prism_exponent.data(), box_numerators.data(), prism_offsets.data(), controls.data(),
+                denominators.data(), extremes.data(), status.data(), 4, 1) == PHX_MC_OK);
   for (std::size_t index = 0; index < 6; ++index) {
     PHX_CHECK(word(controls, index) == (index % 2 == 1 ? denominators[0] : 0));
   }
@@ -404,7 +419,8 @@ void test_bernstein_controls() {
   PHX_CHECK(phx_mc_bernstein_controls(1, PHX_MC_BERNSTEIN_SIMPLEX, 2, degrees.data(),
                                       term_offsets.data(), exponents.data(), numerators.data(),
                                       wrong_offsets.data(), controls.data(), denominators.data(),
-                                      extremes.data(), status.data(), 4, 1) == PHX_MC_INVALID_ARGUMENT);
+                                      extremes.data(), status.data(), 4,
+                                      1) == PHX_MC_INVALID_ARGUMENT);
 
   // Thread invariance over a random batch.
   std::mt19937_64 random(11);
@@ -433,16 +449,14 @@ void test_bernstein_controls() {
   std::vector<std::uint8_t> one(total * Int256::kBytes), many(total * Int256::kBytes);
   std::vector<int64_t> one_den(count), many_den(count), one_ext(2 * count), many_ext(2 * count);
   std::vector<int32_t> one_status(count), many_status(count);
-  PHX_CHECK(phx_mc_bernstein_controls(count, PHX_MC_BERNSTEIN_SIMPLEX, 2, batch_degrees.data(),
-                                      batch_terms.data(), batch_exponents.data(),
-                                      batch_words.data(), batch_controls.data(), one.data(),
-                                      one_den.data(), one_ext.data(), one_status.data(), 4,
-                                      1) == PHX_MC_OK);
-  PHX_CHECK(phx_mc_bernstein_controls(count, PHX_MC_BERNSTEIN_SIMPLEX, 2, batch_degrees.data(),
-                                      batch_terms.data(), batch_exponents.data(),
-                                      batch_words.data(), batch_controls.data(), many.data(),
-                                      many_den.data(), many_ext.data(), many_status.data(), 4,
-                                      kThreads) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_bernstein_controls(
+                count, PHX_MC_BERNSTEIN_SIMPLEX, 2, batch_degrees.data(), batch_terms.data(),
+                batch_exponents.data(), batch_words.data(), batch_controls.data(), one.data(),
+                one_den.data(), one_ext.data(), one_status.data(), 4, 1) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_bernstein_controls(
+                count, PHX_MC_BERNSTEIN_SIMPLEX, 2, batch_degrees.data(), batch_terms.data(),
+                batch_exponents.data(), batch_words.data(), batch_controls.data(), many.data(),
+                many_den.data(), many_ext.data(), many_status.data(), 4, kThreads) == PHX_MC_OK);
   PHX_CHECK(one == many && one_den == many_den && one_ext == many_ext && one_status == many_status);
 }
 
@@ -482,8 +496,8 @@ void test_wide_box_controls() {
     int32_t status = -1;
     PHX_CHECK(phx_mc_bernstein_controls(1, PHX_MC_BERNSTEIN_BOX, 3, degrees.data(), terms.data(),
                                         exponents.data(), numerators.data(), offsets.data(),
-                                        controls.data(), &denominator, extremes.data(), &status,
-                                        16, parallelism) == PHX_MC_OK);
+                                        controls.data(), &denominator, extremes.data(), &status, 16,
+                                        parallelism) == PHX_MC_OK);
     return status;
   };
   std::vector<std::uint8_t> base, shifted, threaded;
@@ -497,8 +511,8 @@ void test_wide_box_controls() {
   PHX_CHECK(base_denominator == shifted_denominator && base_extremes == shifted_extremes);
   for (std::size_t index = 0; index < 343; ++index) {
     Wide expected;
-    PHX_CHECK(phx::mc::checked_shift_left(Wide::load(base.data() + index * Wide::kBytes), 600,
-                                          expected));
+    PHX_CHECK(
+        phx::mc::checked_shift_left(Wide::load(base.data() + index * Wide::kBytes), 600, expected));
     PHX_CHECK(phx::mc::compare(expected, Wide::load(shifted.data() + index * Wide::kBytes)) == 0);
   }
   PHX_CHECK(run(encode(1000), 1, shifted, shifted_denominator, shifted_extremes) ==
@@ -524,7 +538,8 @@ void test_blossoms() {
   PHX_CHECK(one == many && one_ext == many_ext && one_status == many_status);
   PHX_CHECK(one_status[0] == PHX_MC_OK && one_status[1] == PHX_MC_OK);
   const int64_t net[6] = {5, -1, 4, 2, 7, 3};
-  for (std::size_t index = 0; index < 6; ++index) PHX_CHECK(word(one, index) == net[index]);
+  for (std::size_t index = 0; index < 6; ++index)
+    PHX_CHECK(word(one, index) == net[index]);
   PHX_CHECK(one_ext[0] == 1 && one_ext[1] == 4);
   // Corner multiplicity (2,0,0) of the second item: corner 0 twice = 4 * net[(2,0,0)].
   PHX_CHECK(word(one, 6) == 4 * 5);
@@ -532,7 +547,8 @@ void test_blossoms() {
   PHX_CHECK(word(one, 7) == 2 * (5 - 1));
   // Overflowing corner weights are refused.
   std::vector<std::uint8_t> big_corners(9 * Int256::kBytes);
-  for (std::size_t index = 0; index < 9; ++index) power_of_two(200).store(big_corners.data() + index * Int256::kBytes);
+  for (std::size_t index = 0; index < 9; ++index)
+    power_of_two(200).store(big_corners.data() + index * Int256::kBytes);
   PHX_CHECK(phx_mc_simplex_bernstein_blossoms(1, 3, degrees.data(), offsets.data(), controls.data(),
                                               big_corners.data(), one.data(), one_ext.data(),
                                               one_status.data(), 4, 1) == PHX_MC_OK);
@@ -550,9 +566,9 @@ void test_bisect() {
   std::vector<int32_t> status(2), status_many(2);
   PHX_CHECK(phx_mc_bernstein_bisect(2, 3, 2, 1, indices.data(), 0, 1, nets.data(), left.data(),
                                     right.data(), &exponent, status.data(), 4, 1) == PHX_MC_OK);
-  PHX_CHECK(phx_mc_bernstein_bisect(2, 3, 2, 1, indices.data(), 0, 1, nets.data(),
-                                    left_many.data(), right_many.data(), &exponent_many,
-                                    status_many.data(), 4, kThreads) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_bernstein_bisect(2, 3, 2, 1, indices.data(), 0, 1, nets.data(), left_many.data(),
+                                    right_many.data(), &exponent_many, status_many.data(), 4,
+                                    kThreads) == PHX_MC_OK);
   PHX_CHECK(left == left_many && right == right_many && exponent == exponent_many);
   PHX_CHECK(exponent == 2 && status[0] == PHX_MC_OK);
   // Left half on [0, 1/2]: (0, 2, 4) -> numerators over 4: 0, 8, 16.
@@ -562,11 +578,12 @@ void test_bisect() {
   // An incomplete line is invalid input.
   const std::vector<int32_t> broken = {2, 0, 1, 1, 1, 1};
   PHX_CHECK(phx_mc_bernstein_bisect(1, 3, 2, 1, broken.data(), 0, 1, nets.data(), left.data(),
-                                    right.data(), &exponent, status.data(), 4, 1) ==
-            PHX_MC_INVALID_INPUT);
+                                    right.data(), &exponent, status.data(), 4,
+                                    1) == PHX_MC_INVALID_INPUT);
   // Values that double past the range are refused.
   std::vector<std::uint8_t> huge(3 * Int256::kBytes);
-  for (std::size_t index = 0; index < 3; ++index) power_of_two(254).store(huge.data() + index * Int256::kBytes);
+  for (std::size_t index = 0; index < 3; ++index)
+    power_of_two(254).store(huge.data() + index * Int256::kBytes);
   PHX_CHECK(phx_mc_bernstein_bisect(1, 3, 2, 1, indices.data(), 0, 1, huge.data(), left.data(),
                                     right.data(), &exponent, status.data(), 4, 1) == PHX_MC_OK);
   PHX_CHECK(status[0] == PHX_MC_RANGE_ERROR);
@@ -644,17 +661,22 @@ Tree build_tree(const std::vector<double>& lo, const std::vector<double>& hi) {
     }
     const int axis = (box[2] - box[0]) >= (box[3] - box[1]) ? 0 : 1;
     std::sort(items.begin(), items.end(), [&](int64_t a, int64_t b) {
-      return lo[static_cast<std::size_t>(2 * a + axis)] < lo[static_cast<std::size_t>(2 * b + axis)];
+      return lo[static_cast<std::size_t>(2 * a + axis)] <
+             lo[static_cast<std::size_t>(2 * b + axis)];
     });
     const std::size_t half = items.size() / 2;
-    const int64_t l = self(self, std::vector<int64_t>(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(half)));
-    const int64_t r = self(self, std::vector<int64_t>(items.begin() + static_cast<std::ptrdiff_t>(half), items.end()));
+    const int64_t l = self(
+        self,
+        std::vector<int64_t>(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(half)));
+    const int64_t r = self(
+        self, std::vector<int64_t>(items.begin() + static_cast<std::ptrdiff_t>(half), items.end()));
     tree.left[static_cast<std::size_t>(node)] = l;
     tree.right[static_cast<std::size_t>(node)] = r;
     return node;
   };
   std::vector<int64_t> items(lo.size() / 2);
-  for (std::size_t item = 0; item < items.size(); ++item) items[item] = static_cast<int64_t>(item);
+  for (std::size_t item = 0; item < items.size(); ++item)
+    items[item] = static_cast<int64_t>(item);
   build(build, items);
   return tree;
 }
@@ -714,8 +736,10 @@ void test_bvh_pair_stream() {
     for (int64_t j = 0; j < 257; ++j) {
       bool overlap = true;
       for (int axis = 0; axis < 2; ++axis) {
-        const double e = std::min(hi_a[static_cast<std::size_t>(2 * i + axis)], hi_b[static_cast<std::size_t>(2 * j + axis)]) -
-                         std::max(lo_a[static_cast<std::size_t>(2 * i + axis)], lo_b[static_cast<std::size_t>(2 * j + axis)]);
+        const double e = std::min(hi_a[static_cast<std::size_t>(2 * i + axis)],
+                                  hi_b[static_cast<std::size_t>(2 * j + axis)]) -
+                         std::max(lo_a[static_cast<std::size_t>(2 * i + axis)],
+                                  lo_b[static_cast<std::size_t>(2 * j + axis)]);
         overlap = overlap && e >= 0.0;
       }
       if (overlap) brute.emplace(i, j);
@@ -768,10 +792,9 @@ void test_rounded_quotient_zero_sign() {
             UINT64_C(0x3fd5555555555555));
   PHX_CHECK(std::bit_cast<uint64_t>(rounded_quotient(Dyadic(-1.0), Dyadic(3.0))) ==
             UINT64_C(0xbfd5555555555555));
-  PHX_CHECK(std::bit_cast<uint64_t>(
-                rounded_quotient(Dyadic(tiny) * Dyadic(3.0), Dyadic(2.0))) == UINT64_C(2));
-  PHX_CHECK(std::bit_cast<uint64_t>(
-                rounded_quotient(Dyadic(-tiny) * Dyadic(3.0), Dyadic(2.0))) ==
+  PHX_CHECK(std::bit_cast<uint64_t>(rounded_quotient(Dyadic(tiny) * Dyadic(3.0), Dyadic(2.0))) ==
+            UINT64_C(2));
+  PHX_CHECK(std::bit_cast<uint64_t>(rounded_quotient(Dyadic(-tiny) * Dyadic(3.0), Dyadic(2.0))) ==
             UINT64_C(0x8000000000000002));
   bool refused = false;
   try {
@@ -785,9 +808,8 @@ void test_rounded_quotient_zero_sign() {
 void test_interval_containment() {
   using phx::mc::Dyadic;
   const double tiny = std::numeric_limits<double>::denorm_min();
-  const double inputs[][4] = {
-      {0, tiny, 0, .5}, {-tiny, 0, 0, .5}, {-tiny, tiny, -.5, .5},
-      {.1, .2, .3, .4}, {-3, -1, 2, 7}, {1e-300, 2e-300, .1, .2}};
+  const double inputs[][4] = {{0, tiny, 0, .5}, {-tiny, 0, 0, .5}, {-tiny, tiny, -.5, .5},
+                              {.1, .2, .3, .4}, {-3, -1, 2, 7},    {1e-300, 2e-300, .1, .2}};
   const int original = std::fegetround();
   PHX_CHECK(std::fesetround(FE_UPWARD) == 0);
   for (const auto& in : inputs) {
@@ -807,9 +829,8 @@ void test_interval_containment() {
   for (int subtract : {0, 1}) {
     for (bool lower_nan : {false, true}) {
       double lo = 9, hi = 9;
-      PHX_CHECK(phx_mc_interval_sum(1, lower_nan ? &nan : &zero,
-                                     lower_nan ? &negative : &nan, &zero, &one,
-                                     subtract, &lo, &hi) == PHX_MC_OK);
+      PHX_CHECK(phx_mc_interval_sum(1, lower_nan ? &nan : &zero, lower_nan ? &negative : &nan,
+                                    &zero, &one, subtract, &lo, &hi) == PHX_MC_OK);
       PHX_CHECK(lo == -INFINITY && hi == INFINITY);
       PHX_CHECK(std::fegetround() == FE_UPWARD);
     }
@@ -835,8 +856,8 @@ void test_floating_point_hazards() {
   const auto multiply = [&](std::vector<double>& lo, std::vector<double>& hi) {
     lo.assign(a_lo.size(), 9.0);
     hi.assign(a_lo.size(), 9.0);
-    return phx_mc_interval_multiply(intervals, a_lo.data(), a_hi.data(), b_lo.data(),
-                                    b_hi.data(), lo.data(), hi.data());
+    return phx_mc_interval_multiply(intervals, a_lo.data(), a_hi.data(), b_lo.data(), b_hi.data(),
+                                    lo.data(), hi.data());
   };
   const auto sum = [&](int32_t subtract, std::vector<double>& lo, std::vector<double>& hi) {
     lo.assign(a_lo.size(), 9.0);
@@ -872,14 +893,14 @@ void test_floating_point_hazards() {
   const auto screen = [&](std::vector<int8_t>& decisions) {
     decisions.assign(3, 9);
     return phx_mc_separation_screen(3, 3, offsets.data(), first.data(), first.data(),
-                                    offsets.data(), second.data(), second.data(),
-                                    normals.data(), decisions.data(), 1);
+                                    offsets.data(), second.data(), second.data(), normals.data(),
+                                    decisions.data(), 1);
   };
   std::vector<int8_t> screened;
   PHX_CHECK(screen(screened) == PHX_MC_OK);
-  PHX_CHECK(screened == std::vector<int8_t>({PHX_MC_SEPARATION_SEPARATED,
-                                             PHX_MC_SEPARATION_NOT_SEPARATED,
-                                             PHX_MC_SEPARATION_UNDECIDED}));
+  PHX_CHECK(screened ==
+            std::vector<int8_t>({PHX_MC_SEPARATION_SEPARATED, PHX_MC_SEPARATION_NOT_SEPARATED,
+                                 PHX_MC_SEPARATION_UNDECIDED}));
 
   std::mt19937_64 random(11);
   std::uniform_real_distribution<double> position(0.0, 4.0);
@@ -898,8 +919,8 @@ void test_floating_point_hazards() {
   const phx_mc_bvh_tree_view view = tree.view();
   const auto create_negative = [&](double absolute, double relative) {
     phx_mc_bvh_pair_stream* stream = nullptr;
-    const int32_t status = phx_mc_bvh_pair_stream_create(&view, &view, 2, 1, absolute, relative,
-                                                         8, 3, 1, &stream);
+    const int32_t status =
+        phx_mc_bvh_pair_stream_create(&view, &view, 2, 1, absolute, relative, 8, 3, 1, &stream);
     PHX_CHECK(stream == nullptr);
     phx_mc_bvh_pair_stream_free(stream);
     return status;
@@ -937,27 +958,32 @@ void test_boundary_sizes_and_exponents() {
   const int32_t indices[2] = {INT32_MAX, 1};
   auto bytes = words({23});
   const auto original = bytes;
-  PHX_CHECK(phx_mc_interval_bernstein_restrict(0, 3, int64_t{1} << 62, nullptr, nullptr,
-      nullptr, nullptr, &output, &output, 1) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_interval_bernstein_restrict(0, 3, int64_t{1} << 62, nullptr, nullptr, nullptr,
+                                               nullptr, &output, &output,
+                                               1) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(output == 23);
-  PHX_CHECK(phx_mc_simplex_bernstein_blossoms(0, 1 << 30, nullptr, offsets, nullptr,
-      nullptr, bytes.data(), extremes, &status, 4, 1) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_bernstein_bisect(0, int64_t{1} << 55, 2, INT32_MAX, indices, 0, 1,
-      nullptr, bytes.data(), bytes.data(), &exponent, &status, 4, 1) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_bernstein_bisect(1, 1, 2, 1, indices, 0, 1, bytes.data(),
-      bytes.data(), bytes.data(), &exponent, &status, 4, 1) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_simplex_bernstein_blossoms(0, 1 << 30, nullptr, offsets, nullptr, nullptr,
+                                              bytes.data(), extremes, &status, 4,
+                                              1) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_bernstein_bisect(0, int64_t{1} << 55, 2, INT32_MAX, indices, 0, 1, nullptr,
+                                    bytes.data(), bytes.data(), &exponent, &status, 4,
+                                    1) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_bernstein_bisect(1, 1, 2, 1, indices, 0, 1, bytes.data(), bytes.data(),
+                                    bytes.data(), &exponent, &status, 4,
+                                    1) == PHX_MC_INVALID_INPUT);
   PHX_CHECK(bytes == original && exponent == 23 && status == 23 && extremes[0] == 23);
   const int32_t prism_exponents[3] = {INT32_MAX, INT32_MAX, 0};
   PHX_CHECK(phx_mc_bernstein_controls(1, PHX_MC_BERNSTEIN_PRISM, 3, degrees, offsets,
-      prism_exponents, original.data(), offsets, bytes.data(), &denominator, extremes,
-      &status, 4, 1) == PHX_MC_OK);
+                                      prism_exponents, original.data(), offsets, bytes.data(),
+                                      &denominator, extremes, &status, 4, 1) == PHX_MC_OK);
   PHX_CHECK(status == PHX_MC_INVALID_INPUT && bytes == original && denominator == 23);
   // A million-part constant polynomial needs linear storage, not a million stack frames.
   const int32_t dimension = 1000000;
   const std::vector<int32_t> constant_exponents(static_cast<std::size_t>(dimension), 0);
-  PHX_CHECK(phx_mc_bernstein_controls(1, PHX_MC_BERNSTEIN_SIMPLEX, dimension, degrees,
-      offsets, constant_exponents.data(), original.data(), offsets, bytes.data(),
-      &denominator, extremes, &status, 4, 1) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_bernstein_controls(1, PHX_MC_BERNSTEIN_SIMPLEX, dimension, degrees, offsets,
+                                      constant_exponents.data(), original.data(), offsets,
+                                      bytes.data(), &denominator, extremes, &status, 4,
+                                      1) == PHX_MC_OK);
   PHX_CHECK(status == PHX_MC_OK && bytes == original && denominator == 1);
 }
 
@@ -986,8 +1012,9 @@ void test_bvh_structure_and_failure() {
   view.leaf_count = 0;
   view.leaf_width = INT64_MAX;
   PHX_CHECK(create(view, &stream) == PHX_MC_INVALID_ARGUMENT && stream == nullptr);
-  PHX_CHECK(phx_mc_bvh_pair_stream_create(&leaf_view, &leaf_view, 2, 1, 0, 0,
-      INT64_MAX, 1, 1, &stream) == PHX_MC_INVALID_ARGUMENT && stream == nullptr);
+  PHX_CHECK(phx_mc_bvh_pair_stream_create(&leaf_view, &leaf_view, 2, 1, 0, 0, INT64_MAX, 1, 1,
+                                          &stream) == PHX_MC_INVALID_ARGUMENT &&
+            stream == nullptr);
   // Iteratively built comb: every internal node owns a leaf and the next link.
   constexpr int64_t depth = 100000;
   Tree deep;
@@ -1071,29 +1098,33 @@ void test_multichunk_exact() {
       value.limb[Limbs - 1] = uint64_t{1} << 62;
     }
     value.store(numerators.data() + i * Wide::kBytes);
-    for (std::size_t r = 0; r < rows; ++r) value.store(nets.data() + (i * rows + r) * Wide::kBytes);
+    for (std::size_t r = 0; r < rows; ++r)
+      value.store(nets.data() + (i * rows + r) * Wide::kBytes);
     Wide::from_int64(2).store(corners.data() + (4 * i) * Wide::kBytes);
     Wide::from_int64(2).store(corners.data() + (4 * i + 3) * Wide::kBytes);
   }
   for (int operation = 0; operation < 3; ++operation) {
-    std::vector<uint8_t> one(nets.size(), 0), many(nets.size(), 0),
-        right(nets.size(), 0), right_many(nets.size(), 0);
+    std::vector<uint8_t> one(nets.size(), 0), many(nets.size(), 0), right(nets.size(), 0),
+        right_many(nets.size(), 0);
     int32_t exponent = -1, other_exponent = -1;
     auto run = [&](int threads, std::vector<uint8_t>& out, std::vector<uint8_t>& out_right,
                    std::vector<int32_t>& statuses, std::vector<int64_t>& ext,
                    std::vector<int64_t>& den, int32_t& exp) {
-      if (operation == 0) return phx_mc_bernstein_controls(count, PHX_MC_BERNSTEIN_BOX, 1,
-          degrees.data(), terms.data(), exponents.data(), numerators.data(), offsets.data(),
-          out.data(), den.data(), ext.data(), statuses.data(), Limbs, threads);
-      if (operation == 1) return phx_mc_simplex_bernstein_blossoms(count, 2, degrees.data(),
-          offsets.data(), nets.data(), corners.data(), out.data(), ext.data(), statuses.data(),
-          Limbs, threads);
+      if (operation == 0)
+        return phx_mc_bernstein_controls(count, PHX_MC_BERNSTEIN_BOX, 1, degrees.data(),
+                                         terms.data(), exponents.data(), numerators.data(),
+                                         offsets.data(), out.data(), den.data(), ext.data(),
+                                         statuses.data(), Limbs, threads);
+      if (operation == 1)
+        return phx_mc_simplex_bernstein_blossoms(count, 2, degrees.data(), offsets.data(),
+                                                 nets.data(), corners.data(), out.data(),
+                                                 ext.data(), statuses.data(), Limbs, threads);
       return phx_mc_bernstein_bisect(count, rows, 2, 1, indices, 0, 1, nets.data(), out.data(),
-          out_right.data(), &exp, statuses.data(), Limbs, threads);
+                                     out_right.data(), &exp, statuses.data(), Limbs, threads);
     };
     PHX_CHECK(run(1, one, right, status, extremes, denominators, exponent) == PHX_MC_OK);
-    PHX_CHECK(run(kThreads, many, right_many, other_status, other_extremes,
-                  other_denominators, other_exponent) == PHX_MC_OK);
+    PHX_CHECK(run(kThreads, many, right_many, other_status, other_extremes, other_denominators,
+                  other_exponent) == PHX_MC_OK);
     PHX_CHECK(status == other_status && one == many && right == right_many);
     PHX_CHECK(extremes == other_extremes && denominators == other_denominators);
     PHX_CHECK(exponent == other_exponent);
@@ -1103,7 +1134,7 @@ void test_multichunk_exact() {
       for (std::size_t r = 0; r < rows; ++r) {
         const int64_t expected = operation == 0 ? static_cast<int64_t>(4 * r) : 16;
         PHX_CHECK(phx::mc::compare(Wide::load(one.data() + (i * rows + r) * Wide::kBytes),
-                                    Wide::from_int64(expected)) == 0);
+                                   Wide::from_int64(expected)) == 0);
       }
     }
   }

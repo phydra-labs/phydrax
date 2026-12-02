@@ -37,7 +37,8 @@ struct PipelineEntry {
     }
     arena.allocate();
     tensors.reserve(slices.size());
-    for (auto slice : slices) tensors.push_back(arena.slice_pointer(slice));
+    for (auto slice : slices)
+      tensors.push_back(arena.slice_pointer(slice));
     if (graph) {
       for (size_t i = 0; i < route.size(); ++i) {
         manager.add_copy(tensors[i + 1], tensors[i], bytes, route[i] == 'c');
@@ -61,28 +62,23 @@ struct PipelineEntry {
 
 auto* g_registry = new phx::cuda::Registry<PipelineEntry>();
 
-ffi::Error execute_handler(
-    cudaStream_t stream,
-    ffi::AnyBuffer input,
-    ffi::Result<ffi::AnyBuffer> output,
-    ffi::ResultBuffer<ffi::S32> token,
-    int64_t partition,
-    int64_t handle_id,
-    int64_t graph,
-    int64_t alignment,
-    std::string_view route) {
+ffi::Error execute_handler(cudaStream_t stream, ffi::AnyBuffer input,
+                           ffi::Result<ffi::AnyBuffer> output, ffi::ResultBuffer<ffi::S32> token,
+                           int64_t partition, int64_t handle_id, int64_t graph, int64_t alignment,
+                           std::string_view route) {
   try {
     const bool warmup = handle_id == 0;
     const size_t bytes = input.size_bytes();
     if (partition <= 0 || handle_id < 0 || handle_id > std::numeric_limits<int32_t>::max() ||
-        alignment <= 0 || (graph != 0 && graph != 1) || token->element_count() != (warmup ? 1 : 0) ||
-        bytes == 0 || bytes != output->size_bytes()) {
+        alignment <= 0 || (graph != 0 && graph != 1) ||
+        token->element_count() != (warmup ? 1 : 0) || bytes == 0 || bytes != output->size_bytes()) {
       throw std::invalid_argument("Invalid graph_pipeline buffer or handle contract");
     }
     const auto device = phx::cuda::current_device();
     auto entry = warmup ? std::make_shared<PipelineEntry>(device, alignment, bytes, graph != 0)
                         : g_registry->find(device, partition, static_cast<int32_t>(handle_id));
-    if (!entry) throw std::invalid_argument("graph_pipeline handle is no longer live on this device");
+    if (!entry)
+      throw std::invalid_argument("graph_pipeline handle is no longer live on this device");
     std::lock_guard<std::mutex> lock(entry->mutex);
     if (warmup) {
       if (route.empty() || std::any_of(route.begin(), route.end(), [graph](char operation) {
@@ -92,7 +88,8 @@ ffi::Error execute_handler(
       }
       entry->prepare(route);
     } else if (entry->bytes != bytes || entry->graph != (graph != 0)) {
-      throw std::invalid_argument("graph_pipeline execution differs from its prepared capacity or mode");
+      throw std::invalid_argument(
+          "graph_pipeline execution differs from its prepared capacity or mode");
     }
     try {
       entry->enqueue(stream, output->untyped_data(), input.untyped_data());
@@ -105,7 +102,8 @@ ffi::Error execute_handler(
     }
     if (warmup) {
       const auto id = g_registry->insert(device, partition, 1, entry);
-      const auto copied = cudaMemcpyAsync(token->typed_data(), &id, sizeof(id), cudaMemcpyHostToDevice, stream);
+      const auto copied =
+          cudaMemcpyAsync(token->typed_data(), &id, sizeof(id), cudaMemcpyHostToDevice, stream);
       const auto synchronized = cudaStreamSynchronize(stream);
       if (copied != cudaSuccess || synchronized != cudaSuccess) {
         g_registry->erase(device, partition, id);
@@ -134,19 +132,17 @@ int32_t component_shutdown() {
 extern "C" {
 PHX_CUDA_EXPORT XLA_FFI_Error* phydrax_graph_pipeline_execute(XLA_FFI_CallFrame*);
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    phydrax_graph_pipeline_execute,
-    execute_handler,
-    ffi::Ffi::Bind()
-        .Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Arg<ffi::AnyBuffer>()
-        .Ret<ffi::AnyBuffer>()
-        .Ret<ffi::Buffer<ffi::S32>>()
-        .Attr<int64_t>("partition")
-        .Attr<int64_t>("handle_id")
-        .Attr<int64_t>("graph")
-        .Attr<int64_t>("alignment")
-        .Attr<std::string_view>("route"));
+XLA_FFI_DEFINE_HANDLER_SYMBOL(phydrax_graph_pipeline_execute, execute_handler,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>()
+                                  .Ret<ffi::Buffer<ffi::S32>>()
+                                  .Attr<int64_t>("partition")
+                                  .Attr<int64_t>("handle_id")
+                                  .Attr<int64_t>("graph")
+                                  .Attr<int64_t>("alignment")
+                                  .Attr<std::string_view>("route"));
 }
 
 PHX_CUDA_HANDLER_TABLE({"phydrax_graph_pipeline_execute", phydrax_graph_pipeline_execute})

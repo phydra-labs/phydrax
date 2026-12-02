@@ -75,7 +75,8 @@ double step_up(double value) {
 }
 
 double steps_down(double value, int count) {
-  for (int step = 0; step < count; ++step) value = step_down(value);
+  for (int step = 0; step < count; ++step)
+    value = step_down(value);
   return value;
 }
 
@@ -138,10 +139,11 @@ struct Program {
 std::int32_t execute(Program& program) {
   std::vector<double> prepared_lower = program.lower, prepared_upper = program.upper;
   phx::mc::PreparedIntervalProgram prepared;
-  const auto bound = prepared.bind(
-      program.rows.data(), program.count(), program.indices.data(),
-      static_cast<std::int64_t>(program.indices.size()), program.parameters.data(),
-      static_cast<std::int64_t>(program.parameters.size()), static_cast<std::int64_t>(program.lower.size()));
+  const auto bound =
+      prepared.bind(program.rows.data(), program.count(), program.indices.data(),
+                    static_cast<std::int64_t>(program.indices.size()), program.parameters.data(),
+                    static_cast<std::int64_t>(program.parameters.size()),
+                    static_cast<std::int64_t>(program.lower.size()));
   const auto status = phx_mc_interval_program_execute(
       program.rows.data(), program.count(), program.indices.data(),
       static_cast<std::int64_t>(program.indices.size()), program.parameters.data(),
@@ -149,7 +151,7 @@ std::int32_t execute(Program& program) {
       program.upper.data(), static_cast<std::int64_t>(program.lower.size()));
   if (bound == PHX_MC_OK) {
     PHX_CHECK(prepared.execute(prepared_lower.data(), prepared_upper.data(),
-                              static_cast<std::int64_t>(prepared_lower.size())) == status);
+                               static_cast<std::int64_t>(prepared_lower.size())) == status);
     for (size_t i = 0; i < prepared_lower.size(); ++i) {
       PHX_CHECK(same(prepared_lower[i], program.lower[i]));
       PHX_CHECK(same(prepared_upper[i], program.upper[i]));
@@ -168,8 +170,9 @@ void reference(const Program& program, std::vector<double>& lower, std::vector<d
     const std::int64_t opcode = fields[0], out = fields[1], size = fields[2], a = fields[3];
     const std::int64_t ai = fields[4], b = fields[5], bi = fields[6], aux = fields[7];
     const auto at = [&](std::int64_t offset, std::int64_t index, std::int64_t element) {
-      return static_cast<std::size_t>(offset + (index < 0 ? element :
-          program.indices[static_cast<std::size_t>(index + element)]));
+      return static_cast<std::size_t>(
+          offset +
+          (index < 0 ? element : program.indices[static_cast<std::size_t>(index + element)]));
     };
     for (std::int64_t element = 0; element < size; ++element) {
       const std::size_t target = static_cast<std::size_t>(out + element);
@@ -213,10 +216,10 @@ void reference(const Program& program, std::vector<double>& lower, std::vector<d
         if (opcode == kAdd) {
           const double low = al + bl, high = ah + bh;
           const double rounded_low = step_down(low), rounded_high = step_up(high);
-          lower[target] = std::isnan(low) ? -kInfinity
+          lower[target] = std::isnan(low)          ? -kInfinity
                           : al >= 0.0 && bl >= 0.0 ? numpy_maximum(rounded_low, 0.0)
                                                    : rounded_low;
-          upper[target] = std::isnan(high) ? kInfinity
+          upper[target] = std::isnan(high)         ? kInfinity
                           : ah <= 0.0 && bh <= 0.0 ? numpy_minimum(rounded_high, 0.0)
                                                    : rounded_high;
         } else if (opcode == kMultiply) {
@@ -266,8 +269,7 @@ void check_reference(Program& program, bool any_nan = false) {
 
 Program base_program() {
   Program program;
-  program.values({{1.0, 2.0}, {-1.0, 3.0}, {0.5, 0.5}, {2.0, 2.0},
-                  {4.0, 5.0}, {-2.0, -1.0}});
+  program.values({{1.0, 2.0}, {-1.0, 3.0}, {0.5, 0.5}, {2.0, 2.0}, {4.0, 5.0}, {-2.0, -1.0}});
   program.slots(4);
   program.values({{7.0, 7.0}, {8.0, 8.0}});
   program.parameter(kEpsilon);
@@ -279,10 +281,16 @@ Program base_program() {
 
 void arithmetic_and_reductions() {
   Program program;
-  const std::int64_t a = program.values({{1.0, 2.0}, {kLargest, kLargest},
-      {-kInfinity, -kInfinity}, {kSmallest, kSmallest}, {-0.0, -0.0}});
-  const std::int64_t b = program.values({{0x1p-60, 0x1p-60}, {kLargest, kLargest},
-      {-1.0, 1.0}, {kSmallest, kSmallest}, {-0.0, -0.0}});
+  const std::int64_t a = program.values({{1.0, 2.0},
+                                         {kLargest, kLargest},
+                                         {-kInfinity, -kInfinity},
+                                         {kSmallest, kSmallest},
+                                         {-0.0, -0.0}});
+  const std::int64_t b = program.values({{0x1p-60, 0x1p-60},
+                                         {kLargest, kLargest},
+                                         {-1.0, 1.0},
+                                         {kSmallest, kSmallest},
+                                         {-0.0, -0.0}});
   const std::int64_t out = program.slots(5);
   program.row(kAdd, out, 5, a, -1, b, -1, 0);
   const std::int64_t subtract = program.slots(2);
@@ -302,7 +310,8 @@ void arithmetic_and_reductions() {
   PHX_CHECK(same(program.upper[out], 2.0 + 0x1p-51));
   PHX_CHECK(same(program.lower[out + 1], kLargest) && same(program.upper[out + 1], kInfinity));
   PHX_CHECK(same(program.lower[out + 2], -kInfinity) && same(program.upper[out + 2], -kLargest));
-  PHX_CHECK(same(program.lower[out + 3], kSmallest) && same(program.upper[out + 3], 3.0 * kSmallest));
+  PHX_CHECK(same(program.lower[out + 3], kSmallest) &&
+            same(program.upper[out + 3], 3.0 * kSmallest));
   PHX_CHECK(same(program.lower[subtract], steps_down(1.0 - kSmallest, 1)));
   PHX_CHECK(same(program.lower[multiplied], steps_down(0x1p-60, 1)));
   PHX_CHECK(same(program.lower[negated], -2.0) && same(program.upper[negated], -1.0));
@@ -326,7 +335,8 @@ void arithmetic_and_reductions() {
 void zero_times_unbounded_multiply() {
   Program program;
   const std::int64_t a = program.values({{0.0, 0.0}, {0.0, 1.0}, {-kInfinity, 0.0}, {kNaN, kNaN}});
-  const std::int64_t b = program.values({{1.0, kInfinity}, {1.0, kInfinity}, {0.0, 0.0}, {0.0, kInfinity}});
+  const std::int64_t b =
+      program.values({{1.0, kInfinity}, {1.0, kInfinity}, {0.0, 0.0}, {0.0, kInfinity}});
   const std::int64_t out = program.slots(4);
   program.row(kMultiply, out, 4, a, -1, b, -1, 0);
   check_reference(program);
@@ -341,9 +351,14 @@ void zero_times_unbounded_multiply() {
 void trigonometric_enclosures() {
   Program program;
   const double below_two_pi = step_down(kTwoPi);
-  const std::int64_t input = program.values({{0.0, 0.0}, {-kInfinity, kInfinity},
-      {kNaN, kNaN}, {1e300, 1e300}, {0.0, kTwoPi}, {0.0, below_two_pi},
-      {0.1, 0.2}, {kInfinity, kInfinity}});
+  const std::int64_t input = program.values({{0.0, 0.0},
+                                             {-kInfinity, kInfinity},
+                                             {kNaN, kNaN},
+                                             {1e300, 1e300},
+                                             {0.0, kTwoPi},
+                                             {0.0, below_two_pi},
+                                             {0.1, 0.2},
+                                             {kInfinity, kInfinity}});
   const std::int64_t sine = program.slots(8);
   program.row(kSine, sine, 8, input, -1, -1, -1, 0);
   const std::int64_t cosine = program.slots(8);
@@ -382,10 +397,17 @@ void trigonometric_enclosures() {
 void tangent_enclosures() {
   Program program;
   const double half_pi = kPi / 2.0;
-  const std::int64_t input = program.values({
-      {-1.0, 1.0}, {0.1, 0.2}, {1.5, half_pi}, {1.5, step_up(half_pi)},
-      {step_up(half_pi), 3.0}, {0.0, 0.0}, {-0.0, -0.0}, {1e300, 1e300},
-      {-kInfinity, 0.0}, {kNaN, 1.0}, {2.0, 1.0}});
+  const std::int64_t input = program.values({{-1.0, 1.0},
+                                             {0.1, 0.2},
+                                             {1.5, half_pi},
+                                             {1.5, step_up(half_pi)},
+                                             {step_up(half_pi), 3.0},
+                                             {0.0, 0.0},
+                                             {-0.0, -0.0},
+                                             {1e300, 1e300},
+                                             {-kInfinity, 0.0},
+                                             {kNaN, 1.0},
+                                             {2.0, 1.0}});
   const std::int64_t out = program.slots(11);
   const std::int64_t indexed = program.index({10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0});
   program.row(kTan, out, 11, input, indexed, -1, -1, 0);
@@ -449,7 +471,7 @@ void compare_and_select() {
   const double expected_greater[6][2] = {{1, 1}, {0, 0}, {0, 1}, {0, 0}, {0, 0}, {0, 1}};
   const double expected_at_least[6][2] = {{1, 1}, {0, 1}, {0, 1}, {1, 1}, {0, 1}, {0, 1}};
   // case0 = left, case1 = right.
-  const double expected_select[6][2] = {{0.0, 1.0}, {0.0, 1.0},       {0.0, 1.0},
+  const double expected_select[6][2] = {{0.0, 1.0}, {0.0, 1.0},        {0.0, 1.0},
                                         {1.0, 1.0}, {-kInfinity, 0.0}, {-1.0, 1.0}};
   for (int k = 0; k < 6; ++k) {
     PHX_CHECK(program.lower[greater + k] == expected_greater[k][0]);
@@ -485,8 +507,7 @@ void maximum_and_minimum() {
   const std::int64_t low = program.slots(4);
   program.row(kMinimum, low, 4, left, -1, right, -1, 0);
   PHX_CHECK(execute(program) == PHX_MC_OK);
-  const double expected_high[4][2] = {
-      {0.0, 2.0}, {1e-12, 0.5}, {3.0, kInfinity}, {-2.0, 5.0}};
+  const double expected_high[4][2] = {{0.0, 2.0}, {1e-12, 0.5}, {3.0, kInfinity}, {-2.0, 5.0}};
   const double expected_low[4][2] = {
       {-1.0, 1.0}, {-kInfinity, 1e-12}, {-kInfinity, 4.0}, {-3.0, -1.0}};
   for (int k = 0; k < 4; ++k) {
@@ -502,8 +523,8 @@ void maximum_and_minimum() {
 // infinity.
 void exponential_and_logarithm() {
   Program program;
-  const std::int64_t input = program.values(
-      {{0.0, 1.0}, {-kInfinity, 0.0}, {-1.0, 2.0}, {1.0, kInfinity}, {-2.0, -1.0}});
+  const std::int64_t input =
+      program.values({{0.0, 1.0}, {-kInfinity, 0.0}, {-1.0, 2.0}, {1.0, kInfinity}, {-2.0, -1.0}});
   const std::int64_t exponential = program.slots(5);
   program.row(kExp, exponential, 5, input, -1, -1, -1, 0);
   const std::int64_t logarithm = program.slots(5);
@@ -522,7 +543,8 @@ void exponential_and_logarithm() {
   PHX_CHECK(same(program.lower[exponential], 1.0));
   PHX_CHECK(same(program.lower[exponential + 1], 0.0) && same(program.upper[exponential + 1], 1.0));
   PHX_CHECK(same(program.lower[logarithm + 3], 0.0) && program.upper[logarithm + 3] == kInfinity);
-  PHX_CHECK(program.lower[logarithm + 4] == -kInfinity && program.upper[logarithm + 4] == kInfinity);
+  PHX_CHECK(program.lower[logarithm + 4] == -kInfinity &&
+            program.upper[logarithm + 4] == kInfinity);
 }
 
 // Host interpreter conventions (_comparison, interval_absolute,
@@ -530,16 +552,16 @@ void exponential_and_logarithm() {
 // rounds both endpoints outward, winner flags are [decided, winner] pairs.
 void branch_opcodes() {
   Program program;
-  const std::int64_t left = program.values(
-      {{1.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}, {2.0, 3.0}, {-0.0, -0.0}, {kNaN, 1.0}});
-  const std::int64_t right = program.values(
-      {{1.0, 1.0}, {0.5, 0.5}, {2.0, 3.0}, {0.0, 1.0}, {0.0, 0.0}, {0.0, 1.0}});
+  const std::int64_t left =
+      program.values({{1.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}, {2.0, 3.0}, {-0.0, -0.0}, {kNaN, 1.0}});
+  const std::int64_t right =
+      program.values({{1.0, 1.0}, {0.5, 0.5}, {2.0, 3.0}, {0.0, 1.0}, {0.0, 0.0}, {0.0, 1.0}});
   const std::int64_t equal = program.slots(6);
   program.row(kEqual, equal, 6, left, -1, right, -1, 0);
   const std::int64_t unequal = program.slots(6);
   program.row(kEqual, unequal, 6, left, -1, right, -1, 1);
-  const std::int64_t magnitude_input = program.values(
-      {{-2.0, -1.0}, {-1.0, 3.0}, {kNaN, 1.0}, {-kInfinity, 0.0}, {0.5, 4.0}});
+  const std::int64_t magnitude_input =
+      program.values({{-2.0, -1.0}, {-1.0, 3.0}, {kNaN, 1.0}, {-kInfinity, 0.0}, {0.5, 4.0}});
   const std::int64_t magnitude = program.slots(5);
   program.row(kAbsolute, magnitude, 5, magnitude_input, -1, -1, -1, 0);
   const std::int64_t first = program.values({{0.0, 1.0}, {2.0, 3.0}, {0.0, 2.0}, {kNaN, 1.0}});
@@ -549,16 +571,21 @@ void branch_opcodes() {
   const std::int64_t most = program.slots(8);
   program.row(kExtremumPair, most, 4, first, -1, second, -1, 1);
   // Three outputs of three lanes; lane 2 repeats lane 0's identity.
-  const std::int64_t lanes = program.values({{0.0, 1.0}, {2.0, 3.0}, {0.0, 1.0},
-                                             {0.0, 2.0}, {1.0, 3.0}, {0.0, 2.0},
-                                             {0.0, kNaN}, {5.0, 6.0}, {0.0, kNaN}});
+  const std::int64_t lanes = program.values({{0.0, 1.0},
+                                             {2.0, 3.0},
+                                             {0.0, 1.0},
+                                             {0.0, 2.0},
+                                             {1.0, 3.0},
+                                             {0.0, 2.0},
+                                             {0.0, kNaN},
+                                             {5.0, 6.0},
+                                             {0.0, kNaN}});
   const std::int64_t groups = program.index({0, 1, 0});
   const std::int64_t grouped = program.slots(9);
   program.row(kExtremumReduce, grouped, 3, lanes, -1, 3, groups, 0);
   const std::int64_t ungrouped = program.slots(9);
   program.row(kExtremumReduce, ungrouped, 3, lanes, -1, 3, -1, 0);
-  const std::int64_t comparisons =
-      program.values({{0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}});
+  const std::int64_t comparisons = program.values({{0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}});
   const std::int64_t flags = program.values({{1.0, 1.0}, {1.0, 0.0}, {0.0, 0.0}, {0.0, 1.0}});
   const std::int64_t decided_equal = program.slots(4);
   program.row(kDecide, decided_equal, 4, comparisons, -1, flags, -1, 0);
@@ -646,9 +673,12 @@ void branch_opcode_validation() {
     p.row(kExtremumPair, out, 2, v, -1, v, -1, 0);
     p.row(kNegate, out + 3, 1, v, -1, -1, -1, 0);  // inside the flag-pair block
   });
-  refused([](Program& p, std::int64_t v) { p.row(kExtremumReduce, p.slots(3), 1, v, -1, 0, -1, 0); });
-  refused([](Program& p, std::int64_t v) { p.row(kExtremumReduce, p.slots(3), 1, v, -1, 3, -1, 2); });
-  refused([](Program& p, std::int64_t v) { p.row(kExtremumReduce, p.slots(2), 1, v, -1, 3, -1, 0); });
+  refused(
+      [](Program& p, std::int64_t v) { p.row(kExtremumReduce, p.slots(3), 1, v, -1, 0, -1, 0); });
+  refused(
+      [](Program& p, std::int64_t v) { p.row(kExtremumReduce, p.slots(3), 1, v, -1, 3, -1, 2); });
+  refused(
+      [](Program& p, std::int64_t v) { p.row(kExtremumReduce, p.slots(2), 1, v, -1, 3, -1, 0); });
   refused([](Program& p, std::int64_t v) {
     const std::int64_t out = p.slots(3);
     p.row(kExtremumReduce, out, 1, v, -1, 3, -1, 0);
@@ -695,17 +725,16 @@ std::int32_t branches(Program& program, Evidence& evidence, std::int64_t box_cou
       program.rows.data(), program.count(), program.indices.data(),
       static_cast<std::int64_t>(program.indices.size()), program.parameters.data(),
       static_cast<std::int64_t>(program.parameters.size()), program.lower.data(),
-      program.upper.data(), static_cast<std::int64_t>(program.lower.size()),
-      evidence.events.data(), evidence.count(), box_count, evidence.smooth.data(),
-      evidence.continuous.data());
+      program.upper.data(), static_cast<std::int64_t>(program.lower.size()), evidence.events.data(),
+      evidence.count(), box_count, evidence.smooth.data(), evidence.continuous.data());
 }
 
 // Per-box evidence after execution: each event test, per-element boxes, -1
 // (every box) entries and whole-event attribution.
 void branch_evidence() {
   Program program;
-  const std::int64_t values = program.values(
-      {{-1.0, 1.0}, {0.5, 1.0}, {0.0, 2.0}, {1.0, 1.0}, {2.0, 3.0}, {kNaN, 1.0}});
+  const std::int64_t values =
+      program.values({{-1.0, 1.0}, {0.5, 1.0}, {0.0, 2.0}, {1.0, 1.0}, {2.0, 3.0}, {kNaN, 1.0}});
   const std::int64_t negated = program.slots(6);
   program.row(kNegate, negated, 6, values, -1, -1, -1, 0);
   const std::int64_t box_of = program.index({0, 1, 2, 0, 1, 2});
@@ -764,8 +793,8 @@ void branch_evidence() {
   refused({0, 0, -1, 0, -1, -1}, 1);
   refused({0, 0, 1, extent, -1, -1}, 1);
   refused({0, 0, 2, extent - 1, -1, -1}, 1);
-  refused({0, 0, 2, 0, 3, -1}, 1);    // index range past the indices
-  refused({0, 0, 1, 0, -1, 0}, 1);    // box indices[0] = 1 of one box
+  refused({0, 0, 2, 0, 3, -1}, 1);  // index range past the indices
+  refused({0, 0, 1, 0, -1, 0}, 1);  // box indices[0] = 1 of one box
   refused({0, 0, 1, 0, -1, -2}, 1);
   refused({0, 0, 1, 0, -1, kMax}, 1);
   Program bad = base_program();
@@ -792,9 +821,8 @@ void branch_evidence() {
   PHX_CHECK(call(one_event, 1, 1, &smooth, nullptr) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(call(one_event, kMax / 6 + 1, 1, &smooth, &continuous) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(smooth == 7 && continuous == 7);
-  PHX_CHECK(phx_mc_interval_program_branches(nullptr, 0, nullptr, 0, nullptr, 0, nullptr,
-                                             nullptr, 0, nullptr, 0, 0, nullptr,
-                                             nullptr) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_interval_program_branches(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr,
+                                             0, nullptr, 0, 0, nullptr, nullptr) == PHX_MC_OK);
 }
 
 // As the host interval sum: a sum of nonnegative (nonpositive) operands keeps
@@ -821,16 +849,14 @@ void sign_clamped_sums() {
 void interval_capability_query() {
   std::uint64_t opcodes = 0;
   const std::uint64_t expected =
-      (std::uint64_t{1} << kGather) | (std::uint64_t{1} << kAdd) |
-      (std::uint64_t{1} << kSubtract) | (std::uint64_t{1} << kSubtractSame) |
-      (std::uint64_t{1} << kMultiply) | (std::uint64_t{1} << kNegate) |
-      (std::uint64_t{1} << kReduceSum) | (std::uint64_t{1} << kSine) |
-      (std::uint64_t{1} << kCosine) | (std::uint64_t{1} << kSqrt) |
+      (std::uint64_t{1} << kGather) | (std::uint64_t{1} << kAdd) | (std::uint64_t{1} << kSubtract) |
+      (std::uint64_t{1} << kSubtractSame) | (std::uint64_t{1} << kMultiply) |
+      (std::uint64_t{1} << kNegate) | (std::uint64_t{1} << kReduceSum) |
+      (std::uint64_t{1} << kSine) | (std::uint64_t{1} << kCosine) | (std::uint64_t{1} << kSqrt) |
       (std::uint64_t{1} << kReciprocal) | (std::uint64_t{1} << kSquare) |
       (std::uint64_t{1} << kCompare) | (std::uint64_t{1} << kSelect) |
-      (std::uint64_t{1} << kMaximum) | (std::uint64_t{1} << kMinimum) |
-      (std::uint64_t{1} << kExp) | (std::uint64_t{1} << kLog) |
-      (std::uint64_t{1} << kEqual) | (std::uint64_t{1} << kAbsolute) |
+      (std::uint64_t{1} << kMaximum) | (std::uint64_t{1} << kMinimum) | (std::uint64_t{1} << kExp) |
+      (std::uint64_t{1} << kLog) | (std::uint64_t{1} << kEqual) | (std::uint64_t{1} << kAbsolute) |
       (std::uint64_t{1} << kExtremumPair) | (std::uint64_t{1} << kExtremumReduce) |
       (std::uint64_t{1} << kDecide) | (std::uint64_t{1} << kAttain) |
       (std::uint64_t{1} << kDivideElementwise) | (std::uint64_t{1} << kAtan) |
@@ -925,42 +951,39 @@ void validation_and_empty_programs() {
   const Program constant_copy = constants;
   PHX_CHECK(execute(constants) == PHX_MC_OK && unchanged(constants, constant_copy));
   Program zero_rows = base_program();
-  zero_rows.rows = {kNegate, 6, 0, 6, -1, -1, -1, 0,
-                    kAdd, 6, 0, 0, 4, 0, 4, 0,
-                    kReduceSum, 6, 0, 6, -1, -1, 0, 7,
-                    kSine, 12, 0, 12, -1, -1, -1, 0};
+  zero_rows.rows = {kNegate,    6, 0, 6, -1, -1, -1, 0, kAdd,  6,  0, 0,  4,  0,  4,  0,
+                    kReduceSum, 6, 0, 6, -1, -1, 0,  7, kSine, 12, 0, 12, -1, -1, -1, 0};
   const Program zero_copy = zero_rows;
   PHX_CHECK(execute(zero_rows) == PHX_MC_OK && unchanged(zero_rows, zero_copy));
-  PHX_CHECK(phx_mc_interval_program_execute(nullptr, 0, nullptr, 0, nullptr, 0,
-                                              nullptr, nullptr, 0) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_interval_program_execute(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr,
+                                            0) == PHX_MC_OK);
 
   Program args = base_program();
   const Program original = args;
   const auto* rows = args.rows.data();
   const auto* indices = args.indices.data();
   const auto* parameters = args.parameters.data();
-  auto call = [&](const std::int64_t* r, std::int64_t rc, const std::int64_t* i,
-                  std::int64_t ic, const double* p, std::int64_t pc, double* lo, double* hi,
-                  std::int64_t extent) {
+  auto call = [&](const std::int64_t* r, std::int64_t rc, const std::int64_t* i, std::int64_t ic,
+                  const double* p, std::int64_t pc, double* lo, double* hi, std::int64_t extent) {
     return phx_mc_interval_program_execute(r, rc, i, ic, p, pc, lo, hi, extent);
   };
   const auto extent = static_cast<std::int64_t>(args.lower.size());
-  PHX_CHECK(call(rows, -1, indices, 4, parameters, 1, args.lower.data(), args.upper.data(), extent) ==
-            PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(rows, args.count(), indices, -1, parameters, 1, args.lower.data(), args.upper.data(),
+  PHX_CHECK(call(rows, -1, indices, 4, parameters, 1, args.lower.data(), args.upper.data(),
                  extent) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(rows, args.count(), indices, 4, parameters, -1, args.lower.data(), args.upper.data(),
-                 extent) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(rows, args.count(), indices, 4, parameters, 1, args.lower.data(), args.upper.data(),
-                 -1) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(rows, args.count(), indices, -1, parameters, 1, args.lower.data(),
+                 args.upper.data(), extent) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(rows, args.count(), indices, 4, parameters, -1, args.lower.data(),
+                 args.upper.data(), extent) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(rows, args.count(), indices, 4, parameters, 1, args.lower.data(),
+                 args.upper.data(), -1) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(call(nullptr, args.count(), indices, 4, parameters, 1, args.lower.data(),
                  args.upper.data(), extent) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(rows, args.count(), indices, 4, parameters, 1, nullptr, args.upper.data(), extent) ==
-            PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(rows, args.count(), indices, 4, parameters, 1, args.lower.data(), nullptr, extent) ==
-            PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(call(rows, args.count(), indices, 4, parameters, 1, args.lower.data(), args.upper.data(),
-                 9) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(call(rows, args.count(), indices, 4, parameters, 1, nullptr, args.upper.data(),
+                 extent) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(rows, args.count(), indices, 4, parameters, 1, args.lower.data(), nullptr,
+                 extent) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(call(rows, args.count(), indices, 4, parameters, 1, args.lower.data(),
+                 args.upper.data(), 9) == PHX_MC_INVALID_INPUT);
   PHX_CHECK(call(rows, kMax / 8 + 1, indices, 4, parameters, 1, args.lower.data(),
                  args.upper.data(), extent) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(unchanged(args, original));
@@ -1037,9 +1060,15 @@ void floating_point_modes() {
   PHX_CHECK(same(branchy_nearest.lower[magnitude], step_down(kSmallest)));
   PHX_CHECK(same(branchy_nearest.lower[magnitude + 1], 0.0));
   PHX_CHECK(same(branchy_nearest.upper[magnitude + 1], step_up(kSmallest)));
-  struct Hazard { bool flush; int rounding; };
-  const std::array<Hazard, 5> hazards{{{true, FE_TONEAREST}, {false, FE_UPWARD},
-      {false, FE_DOWNWARD}, {false, FE_TOWARDZERO}, {true, FE_DOWNWARD}}};
+  struct Hazard {
+    bool flush;
+    int rounding;
+  };
+  const std::array<Hazard, 5> hazards{{{true, FE_TONEAREST},
+                                       {false, FE_UPWARD},
+                                       {false, FE_DOWNWARD},
+                                       {false, FE_TOWARDZERO},
+                                       {true, FE_DOWNWARD}}};
   const auto initial_mode = phx::mc::floating_point_mode();
   const int initial_rounding = std::fegetround();
   for (const Hazard& hazard : hazards) {
@@ -1144,8 +1173,7 @@ void nested_mode_scopes() {
 }
 
 void batched_elementwise_arithmetic() {
-  const std::int64_t rows[] = {kMultiply, 2, 1, 0, -1, 1, -1, 0,
-                               kAdd, 3, 1, 2, -1, 1, -1, 0};
+  const std::int64_t rows[] = {kMultiply, 2, 1, 0, -1, 1, -1, 0, kAdd, 3, 1, 2, -1, 1, -1, 0};
   constexpr int count = 257, width = 4;
   std::vector<double> initial_lower(count * width), initial_upper(count * width);
   for (int i = 0; i < count; ++i) {
@@ -1156,21 +1184,19 @@ void batched_elementwise_arithmetic() {
   }
   auto low1 = initial_lower, high1 = initial_upper;
   auto low4 = initial_lower, high4 = initial_upper;
-  PHX_CHECK(phx_mc_interval_program_batch(rows, 2, nullptr, 0, nullptr, 0,
-                                           low1.data(), high1.data(), width, count, 1) ==
-            PHX_MC_OK);
-  PHX_CHECK(phx_mc_interval_program_batch(rows, 2, nullptr, 0, nullptr, 0,
-                                           low4.data(), high4.data(), width, count, 4) ==
-            PHX_MC_OK);
+  PHX_CHECK(phx_mc_interval_program_batch(rows, 2, nullptr, 0, nullptr, 0, low1.data(),
+                                          high1.data(), width, count, 1) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_interval_program_batch(rows, 2, nullptr, 0, nullptr, 0, low4.data(),
+                                          high4.data(), width, count, 4) == PHX_MC_OK);
   for (int i = 0; i < count; ++i) {
     double product_lower, product_upper, expected_lower, expected_upper;
     const int at = i * width;
     PHX_CHECK(phx_mc_interval_multiply(1, &initial_lower[at], &initial_upper[at],
                                        &initial_lower[at + 1], &initial_upper[at + 1],
                                        &product_lower, &product_upper) == PHX_MC_OK);
-    PHX_CHECK(phx_mc_interval_sum(1, &product_lower, &product_upper,
-                                  &initial_lower[at + 1], &initial_upper[at + 1], 0,
-                                  &expected_lower, &expected_upper) == PHX_MC_OK);
+    PHX_CHECK(phx_mc_interval_sum(1, &product_lower, &product_upper, &initial_lower[at + 1],
+                                  &initial_upper[at + 1], 0, &expected_lower,
+                                  &expected_upper) == PHX_MC_OK);
     PHX_CHECK(same(low1[at + 3], expected_lower));
     PHX_CHECK(same(high1[at + 3], expected_upper));
     PHX_CHECK(same(low4[at + 3], expected_lower));
@@ -1179,28 +1205,28 @@ void batched_elementwise_arithmetic() {
   const std::int64_t same_rows[] = {kSubtractSame, 1, 1, 0, -1, 0, -1, 0};
   double same_lower[] = {-3.0, 7.0, -kInfinity, 7.0};
   double same_upper[] = {4.0, 7.0, kInfinity, 7.0};
-  PHX_CHECK(phx_mc_interval_program_batch(same_rows, 1, nullptr, 0, nullptr, 0,
-                                           same_lower, same_upper, 2, 2, 4) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_interval_program_batch(same_rows, 1, nullptr, 0, nullptr, 0, same_lower,
+                                          same_upper, 2, 2, 4) == PHX_MC_OK);
   PHX_CHECK(same(same_lower[1], 0.0) && same(same_upper[1], 0.0));
   PHX_CHECK(same(same_lower[3], -kInfinity) && same(same_upper[3], kInfinity));
   const std::int64_t power_rows[] = {kPowerElementwise, 2, 1, 0, -1, 1, -1, 0};
   double power_lower[] = {-2.0, 0.0, 0.0, 0.0, -1.0, 0.5, 0.0, 0.0};
   double power_upper[] = {3.0, 0.0, 0.0, 0.0, -1.0, 0.5, 0.0, 0.0};
-  PHX_CHECK(phx_mc_interval_program_batch(power_rows, 1, nullptr, 0, nullptr, 0,
-                                           power_lower, power_upper, 4, 2, 1) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_interval_program_batch(power_rows, 1, nullptr, 0, nullptr, 0, power_lower,
+                                          power_upper, 4, 2, 1) == PHX_MC_OK);
   PHX_CHECK(same(power_lower[2], 1.0) && same(power_upper[2], 1.0));
   PHX_CHECK(same(power_lower[3], 0.0) && same(power_upper[3], 0.0));
   PHX_CHECK(same(power_lower[7], -1.0) && same(power_upper[7], -1.0));
   const std::int64_t invalid[] = {kReciprocal, 2, 1, 0, -1, -1, -1, 0};
   auto unchanged_low = initial_lower, unchanged_high = initial_upper;
-  PHX_CHECK(phx_mc_interval_program_batch(invalid, 1, nullptr, 0, nullptr, 0,
-                                           unchanged_low.data(), unchanged_high.data(),
-                                           width, count, 1) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_interval_program_batch(invalid, 1, nullptr, 0, nullptr, 0, unchanged_low.data(),
+                                          unchanged_high.data(), width, count,
+                                          1) == PHX_MC_INVALID_INPUT);
   PHX_CHECK(identical(unchanged_low, initial_lower));
   PHX_CHECK(identical(unchanged_high, initial_upper));
-  PHX_CHECK(phx_mc_interval_program_batch(rows, 2, nullptr, 0, nullptr, 0,
-                                           unchanged_low.data(), unchanged_high.data(),
-                                           width, count, 0) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_interval_program_batch(rows, 2, nullptr, 0, nullptr, 0, unchanged_low.data(),
+                                          unchanged_high.data(), width, count,
+                                          0) == PHX_MC_INVALID_ARGUMENT);
 }
 
 }  // namespace

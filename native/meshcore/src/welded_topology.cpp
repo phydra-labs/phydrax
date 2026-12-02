@@ -56,12 +56,14 @@ Grouping group_rows(const std::int64_t* rows, std::int64_t count, std::int64_t w
     const std::int64_t first = grouping.key(row)[0];
     return first == kPad ? key_count : first;
   };
-  for (std::int64_t row = 0; row < count; ++row) ++offsets[bucket(row) + 1];
+  for (std::int64_t row = 0; row < count; ++row)
+    ++offsets[bucket(row) + 1];
   std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
   grouping.order.resize(static_cast<std::size_t>(count));
   {
     std::vector<std::int64_t> cursor(offsets.begin(), offsets.end() - 1);
-    for (std::int64_t row = 0; row < count; ++row) grouping.order[cursor[bucket(row)]++] = row;
+    for (std::int64_t row = 0; row < count; ++row)
+      grouping.order[cursor[bucket(row)]++] = row;
   }
   const auto less = [&](std::int64_t first, std::int64_t second) {
     const std::int64_t* a = grouping.key(first);
@@ -74,15 +76,14 @@ Grouping group_rows(const std::int64_t* rows, std::int64_t count, std::int64_t w
   for (std::int64_t value = 0; value <= key_count; ++value) {
     // Counting placement keeps index order; only multi-row buckets need sorting.
     if (offsets[value + 1] - offsets[value] > 1) {
-      std::sort(grouping.order.begin() + offsets[value], grouping.order.begin() + offsets[value + 1],
-                less);
+      std::sort(grouping.order.begin() + offsets[value],
+                grouping.order.begin() + offsets[value + 1], less);
     }
   }
   for (std::int64_t position = 0; position < count; ++position) {
-    if (position == 0 ||
-        !std::equal(grouping.key(grouping.order[position]),
-                    grouping.key(grouping.order[position]) + width,
-                    grouping.key(grouping.order[position - 1]))) {
+    if (position == 0 || !std::equal(grouping.key(grouping.order[position]),
+                                     grouping.key(grouping.order[position]) + width,
+                                     grouping.key(grouping.order[position - 1]))) {
       grouping.starts.push_back(position);
     }
   }
@@ -98,11 +99,13 @@ struct Incidences {
   std::vector<std::int64_t> cell;
   std::vector<std::int64_t> parent;
 
-  Incidences(const std::vector<std::int64_t>& first_keys, const std::vector<std::int64_t>& second_keys,
-             const std::vector<std::int64_t>& cells, std::int64_t key_count) {
+  Incidences(const std::vector<std::int64_t>& first_keys,
+             const std::vector<std::int64_t>& second_keys, const std::vector<std::int64_t>& cells,
+             std::int64_t key_count) {
     const std::size_t count = first_keys.size();
     offsets.assign(static_cast<std::size_t>(key_count + 1), 0);
-    for (const std::int64_t key : first_keys) ++offsets[key + 1];
+    for (const std::int64_t key : first_keys)
+      ++offsets[key + 1];
     std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
     std::vector<std::int64_t> cursor(offsets.begin(), offsets.end() - 1);
     std::vector<std::pair<std::int64_t, std::int64_t>> placed(count);
@@ -176,7 +179,8 @@ struct Incidences {
       std::int64_t start = offsets[key];
       while (start < offsets[key + 1]) {
         std::int64_t end = start + 1;
-        while (end < offsets[key + 1] && second[end] == second[start]) ++end;
+        while (end < offsets[key + 1] && second[end] == second[start])
+          ++end;
         if (in_scope(key, second[start])) {
           const std::int64_t base = root(start);
           for (std::int64_t node = start + 1; node < end; ++node) {
@@ -304,7 +308,8 @@ std::int64_t open_ridges(const Input& input, const std::int8_t* boundary) {
   std::int64_t unmatched = 0;
   for (std::size_t start = 0; start < order.size();) {
     std::size_t end = start + 1;
-    while (end < order.size() && key(order[end]) == key(order[start])) ++end;
+    while (end < order.size() && key(order[end]) == key(order[start]))
+      ++end;
     if (end - start != 2) ++unmatched;
     start = end;
   }
@@ -401,8 +406,7 @@ std::int64_t edge_stars(const Input& input, const Grouping& grouping) {
 }
 
 bool keys_bounded(const std::int64_t* values, std::int64_t count, std::int64_t key_count) {
-  return std::all_of(values, values + count,
-                     [&](std::int64_t value) { return value < key_count; });
+  return std::all_of(values, values + count, [&](std::int64_t value) { return value < key_count; });
 }
 
 }  // namespace
@@ -412,17 +416,16 @@ extern "C" int32_t phx_mc_welded_topology(
     int64_t key_count, int64_t cell_count, int64_t audited_cell_count, int64_t cell_width,
     const int64_t* cells, int64_t facet_count, int64_t audited_facet_count, int64_t facet_width,
     int64_t audited_facet_width, const int64_t* facets, const int64_t* facet_cells,
-    const int8_t* facet_signs, int64_t edge_count, const int64_t* edges,
-    const int64_t* edge_cells, int64_t scope_count, const int64_t* scope, int64_t* counts,
-    int8_t* boundary, int32_t parallelism) {
+    const int8_t* facet_signs, int64_t edge_count, const int64_t* edges, const int64_t* edge_cells,
+    int64_t scope_count, const int64_t* scope, int64_t* counts, int8_t* boundary,
+    int32_t parallelism) {
   return phx::mc::guarded([&]() -> int32_t {
     if (dimension < 1 || dimension > 3 || key_count < 0 || cell_count < 0 ||
         audited_cell_count < 0 || audited_cell_count > cell_count || cell_width < 1 ||
         facet_count < 0 || audited_facet_count < 0 || audited_facet_count > facet_count ||
         facet_width < 1 || audited_facet_width < 1 || audited_facet_width > facet_width ||
-        (dimension == 2 && facet_width < 2) ||
-        edge_count < 0 || scope_count < -1 || counts == nullptr ||
-        key_count >= std::numeric_limits<std::int64_t>::max() - 2 ||
+        (dimension == 2 && facet_width < 2) || edge_count < 0 || scope_count < -1 ||
+        counts == nullptr || key_count >= std::numeric_limits<std::int64_t>::max() - 2 ||
         !phx::mc::addressable(cell_count, cell_width, sizeof(int64_t)) ||
         !phx::mc::addressable(facet_count, facet_width, sizeof(int64_t)) ||
         !phx::mc::addressable(edge_count, 2, sizeof(int64_t)) ||
@@ -441,9 +444,10 @@ extern "C" int32_t phx_mc_welded_topology(
         !keys_bounded(scope, std::max<int64_t>(scope_count, 0), key_count)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    Input input{dimension, key_count, cell_count, audited_cell_count, cell_width, cells,
-                facet_count, audited_facet_count, facet_width, audited_facet_width, facets,
-                facet_cells, facet_signs, edge_count, edges, edge_cells, {}};
+    Input input{
+        dimension,   key_count,           cell_count,  audited_cell_count,  cell_width, cells,
+        facet_count, audited_facet_count, facet_width, audited_facet_width, facets,     facet_cells,
+        facet_signs, edge_count,          edges,       edge_cells,          {}};
     if (scope_count >= 0) {
       input.scope.assign(static_cast<std::size_t>(key_count), 0);
       for (int64_t index = 0; index < scope_count; ++index) {

@@ -86,7 +86,7 @@ struct SeedGrid {
 };
 
 std::optional<SeedGrid> seed_grid(const cdt2d_detail::AreaEstimate& estimate, double max_area,
-                                 int64_t input_count) {
+                                  int64_t input_count) {
   // A simple authored domain amortizes the preflight earlier. A heavily
   // sampled boundary needs more interior work before a second build pays.
   const double minimum_work = std::clamp(64.0 * input_count, 8192.0, 262144.0);
@@ -98,11 +98,16 @@ std::optional<SeedGrid> seed_grid(const cdt2d_detail::AreaEstimate& estimate, do
   const double rows = std::ceil((estimate.ymax - estimate.ymin) / rise);
   const double magnitude = std::max({std::abs(estimate.xmin), std::abs(estimate.xmax),
                                      std::abs(estimate.ymin), std::abs(estimate.ymax)});
-  if (!(cols >= 1 && rows >= 1 && cols <= 4096 && rows <= 4096 &&
-        cols * rows <= 4194304 && step > 128.0 * std::numeric_limits<double>::epsilon() * magnitude))
+  if (!(cols >= 1 && rows >= 1 && cols <= 4096 && rows <= 4096 && cols * rows <= 4194304 &&
+        step > 128.0 * std::numeric_limits<double>::epsilon() * magnitude))
     return std::nullopt;
-  return SeedGrid{estimate.xmin, estimate.ymin, step, rise,
-                  static_cast<int32_t>(cols), static_cast<int32_t>(rows), 2.5 * step / 0.99};
+  return SeedGrid{estimate.xmin,
+                  estimate.ymin,
+                  step,
+                  rise,
+                  static_cast<int32_t>(cols),
+                  static_cast<int32_t>(rows),
+                  2.5 * step / 0.99};
 }
 
 struct ForbiddenSpan {
@@ -177,8 +182,7 @@ bool hole_seeds_clear(Triangulation2D& coarse, int64_t count, const double* hole
 std::vector<double> interior_seed_bank(Triangulation2D& coarse, const SeedGrid& grid) {
   constexpr std::size_t max_sites = 1048576;
   const auto edges = seed_edges(coarse);
-  if (edges.empty() || edges.size() * static_cast<std::size_t>(grid.rows) > 33554432)
-    return {};
+  if (edges.empty() || edges.size() * static_cast<std::size_t>(grid.rows) > 33554432) return {};
   const auto authored_size = coarse.coordinates.size();
   const auto grid_sites = static_cast<std::size_t>(grid.rows) * grid.columns;
   std::vector<double> sites;
@@ -198,7 +202,8 @@ std::vector<double> interior_seed_bank(Triangulation2D& coarse, const SeedGrid& 
       const int32_t end = static_cast<int32_t>(std::floor((crossings[k + 1] - x) / grid.step));
       for (int32_t col = begin; col <= end; ++col) {
         const double px = x + grid.step * col;
-        while (blocker < forbidden.size() && forbidden[blocker].second < px) ++blocker;
+        while (blocker < forbidden.size() && forbidden[blocker].second < px)
+          ++blocker;
         if (blocker < forbidden.size() && forbidden[blocker].first <= px) continue;
         const double point[2]{px, y};
         if (!admits_seed(coarse, hint, point)) continue;
@@ -218,14 +223,15 @@ int32_t initialize_points(Triangulation2D& triangulation, const double* points, 
   if (status != PHX_MC_OK) return status;
   for (int64_t s = 0; s < segment_count; ++s) {
     if (map[static_cast<std::size_t>(segments[2 * s])] ==
-        map[static_cast<std::size_t>(segments[2 * s + 1])]) return PHX_MC_INVALID_INPUT;
+        map[static_cast<std::size_t>(segments[2 * s + 1])])
+      return PHX_MC_INVALID_INPUT;
   }
   return PHX_MC_OK;
 }
 
 void partition_domain(ConstrainedMesher& mesher, const int32_t* segments, int64_t segment_count,
-                      const std::vector<int32_t>& map, int32_t keep_convex_hull,
-                      int64_t hole_count, const double* holes) {
+                      const std::vector<int32_t>& map, int32_t keep_convex_hull, int64_t hole_count,
+                      const double* holes) {
   for (int64_t s = 0; s < segment_count; ++s) {
     mesher.insert_segment(map[static_cast<std::size_t>(segments[2 * s])],
                           map[static_cast<std::size_t>(segments[2 * s + 1])],
@@ -246,8 +252,7 @@ int32_t constrained_delaunay(int64_t point_count, const double* points, int64_t 
   if (point_count < 0 || !addressable(point_count, 2, sizeof(double)) ||
       !addressable(point_count, 1, sizeof(int32_t)) ||
       !addressable(segment_count, 2, sizeof(int32_t)) ||
-      !addressable(hole_count, 2, sizeof(double)) ||
-      (point_count > 0 && points == nullptr) ||
+      !addressable(hole_count, 2, sizeof(double)) || (point_count > 0 && points == nullptr) ||
       (segment_count > 0 && segments == nullptr) || (hole_count > 0 && holes == nullptr) ||
       (keep_convex_hull != 0 && keep_convex_hull != 1) ||
       !(min_angle_degrees >= 0.0 && min_angle_degrees < 60.0) || !(max_area > 0.0)) {
@@ -292,7 +297,7 @@ int32_t constrained_delaunay(int64_t point_count, const double* points, int64_t 
     if (grid) {
       {
         ConstrainedMesher coarse(triangulation, authored, min_angle_degrees, max_area,
-                                cdt2d_detail::AreaEstimate{});
+                                 cdt2d_detail::AreaEstimate{});
         partition_domain(coarse, segments, segment_count, result->vertex_map, keep_convex_hull,
                          hole_count, holes);
       }
@@ -357,15 +362,15 @@ int32_t constrained_delaunay(int64_t point_count, const double* points, int64_t 
   }
   // group_end[v] is now the end of the group of first vertex v.
   int bits = 1;
-  while ((std::uint64_t{1} << bits) <= static_cast<std::uint64_t>(vertex_total)) ++bits;
+  while ((std::uint64_t{1} << bits) <= static_cast<std::uint64_t>(vertex_total))
+    ++bits;
   std::unique_ptr<int32_t[]> scratch;
   std::vector<std::size_t> radix_offsets;
   for (std::size_t v = 0, begin = 0; v < vertex_total; begin = group_end[v++]) {
     const std::size_t size = group_end[v] - begin;
     if (size > 64) {
       if (!scratch) scratch.reset(new int32_t[6 * cell_count]);
-      radix_sort_rows<6>(rows.get() + 6 * begin, scratch.get(), size, 1, 3, bits,
-                         radix_offsets);
+      radix_sort_rows<6>(rows.get() + 6 * begin, scratch.get(), size, 1, 3, bits, radix_offsets);
     } else if (size > 1) {
       rank_sort_group<6, 64>(rows.get() + 6 * begin, size, 3);
     }
@@ -395,7 +400,8 @@ int32_t phx_mc_constrained_delaunay_2d(int64_t point_count, const double* points
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     return phx::mc::constrained_delaunay(point_count, points, segment_count, segments, hole_count,
-                                         holes, keep_convex_hull, min_angle_degrees, max_area, mesh);
+                                         holes, keep_convex_hull, min_angle_degrees, max_area,
+                                         mesh);
   });
 }
 

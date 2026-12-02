@@ -67,9 +67,8 @@ class TetrahedronClipper {
 
   // Exact sign at a clipped implicit vertex, never at its rounded carrier.
   int vertex_base_side(int32_t vertex, int32_t face);
-  int vertex_power_side(int32_t vertex, const double* site, double weight,
-                        const double* neighbor, double neighbor_weight,
-                        const ExactPowerCoordinates* exact_site = nullptr,
+  int vertex_power_side(int32_t vertex, const double* site, double weight, const double* neighbor,
+                        double neighbor_weight, const ExactPowerCoordinates* exact_site = nullptr,
                         const ExactPowerCoordinates* exact_neighbor = nullptr);
   static int point_power_side(const double* point, const double* site, double weight,
                               const double* neighbor, double neighbor_weight,

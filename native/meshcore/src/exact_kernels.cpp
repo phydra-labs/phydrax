@@ -113,7 +113,6 @@ void interval_restrict_item(std::size_t degree, std::size_t width, const double*
   }
 }
 
-
 // ------------------------------------------------------ exact combinatorics
 
 // b (b - 1) ... (b - a + 1); zero when a > b.
@@ -196,7 +195,8 @@ std::vector<int32_t> compositions(int32_t total, int32_t parts) {
   while (true) {
     out.insert(out.end(), current.begin(), current.end());
     int32_t slot = parts - 2;
-    while (slot >= 0 && current[static_cast<std::size_t>(slot)] == 0) --slot;
+    while (slot >= 0 && current[static_cast<std::size_t>(slot)] == 0)
+      --slot;
     if (slot < 0) break;
     const int32_t remaining = current.back();
     current.back() = 0;
@@ -268,7 +268,8 @@ class WeightTable final {
         totals_.assign(terms_, 0);
         for (std::size_t term = 0; term < terms_; ++term) {
           int64_t total = 0;
-          for (int32_t axis = 0; axis < dimension; ++axis) total += exponent(term, axis);
+          for (int32_t axis = 0; axis < dimension; ++axis)
+            total += exponent(term, axis);
           if (total > n) return PHX_MC_INVALID_INPUT;
           totals_[term] = static_cast<int32_t>(total);
           tmax = std::max(tmax, totals_[term]);
@@ -507,8 +508,8 @@ int32_t box_controls(const ControlsCall& call, int64_t item, std::vector<Word>& 
       present[static_cast<std::size_t>(axis)][static_cast<std::size_t>(exponent[axis])] = true;
       offset += static_cast<std::size_t>(exponent[axis]) * stride[static_cast<std::size_t>(axis)];
     }
-    const Word numerator = Word::load(
-        call.numerators + (static_cast<std::size_t>(term_begin) + term) * Word::kBytes);
+    const Word numerator =
+        Word::load(call.numerators + (static_cast<std::size_t>(term_begin) + term) * Word::kBytes);
     if (!phx::mc::checked_add(values[offset], numerator, values[offset])) {
       return PHX_MC_RANGE_ERROR;
     }
@@ -521,8 +522,9 @@ int32_t box_controls(const ControlsCall& call, int64_t item, std::vector<Word>& 
     std::uint64_t lcm = 1;
     for (std::size_t a = 0; a < n; ++a) {
       std::uint64_t value = 0;
-      if (used[a] && (!binomial(static_cast<std::int64_t>(n - 1), static_cast<std::int64_t>(a), value) ||
-                      !lcm_u64(lcm, value, lcm))) {
+      if (used[a] &&
+          (!binomial(static_cast<std::int64_t>(n - 1), static_cast<std::int64_t>(a), value) ||
+           !lcm_u64(lcm, value, lcm))) {
         return PHX_MC_RANGE_ERROR;
       }
     }
@@ -673,7 +675,10 @@ class BlossomWalk final {
  public:
   BlossomWalk(const CompositionLadder& ladder, int32_t parts, const std::vector<Word>& corners,
               std::vector<Word>& values)
-      : ladder_(ladder), parts_(parts), corners_(corners), values_(values),
+      : ladder_(ladder),
+        parts_(parts),
+        corners_(corners),
+        values_(values),
         counts_(static_cast<std::size_t>(parts), 0) {}
 
   // Applies nondecreasing corner sequences depth first; false on overflow.
@@ -694,8 +699,8 @@ class BlossomWalk final {
           Word product;
           if (!phx::mc::checked_multiply(
                   weights[part],
-                  net[static_cast<std::size_t>(
-                      table[row * static_cast<std::size_t>(parts_) + static_cast<std::size_t>(part)])],
+                  net[static_cast<std::size_t>(table[row * static_cast<std::size_t>(parts_) +
+                                                     static_cast<std::size_t>(part)])],
                   product) ||
               !phx::mc::checked_add(total, product, total)) {
             return false;
@@ -827,17 +832,17 @@ struct phx_mc_bvh_pair_stream {
   bool overlap(const double* a_min, const double* a_max, const double* b_min,
                const double* b_max) const noexcept {
     for (int32_t axis = 0; axis < dimension; ++axis) {
-      const double extent = ieee_minimum(a_max[axis], b_max[axis]) -
-                            ieee_maximum(a_min[axis], b_min[axis]);
+      const double extent =
+          ieee_minimum(a_max[axis], b_max[axis]) - ieee_maximum(a_min[axis], b_min[axis]);
       if (!include_touching) {
         if (!(extent > 0.0)) return false;
         continue;
       }
       const double scale = ieee_maximum(
-          1.0, ieee_maximum(std::fabs(a_min[axis]),
-                            ieee_maximum(std::fabs(a_max[axis]),
-                                         ieee_maximum(std::fabs(b_min[axis]),
-                                                      std::fabs(b_max[axis])))));
+          1.0,
+          ieee_maximum(std::fabs(a_min[axis]),
+                       ieee_maximum(std::fabs(a_max[axis]),
+                                    ieee_maximum(std::fabs(b_min[axis]), std::fabs(b_max[axis])))));
       if (!(extent >= -(absolute_tolerance + relative_tolerance * scale))) return false;
     }
     return true;
@@ -870,7 +875,8 @@ struct phx_mc_bvh_pair_stream {
         const std::size_t pair = begin + slot / per_leaf;
         const std::size_t i = (slot % per_leaf) / width_b;
         const std::size_t j = slot % width_b;
-        const int64_t a = first.leaf_items[leaves_first[pair] * first.leaf_width + static_cast<int64_t>(i)];
+        const int64_t a =
+            first.leaf_items[leaves_first[pair] * first.leaf_width + static_cast<int64_t>(i)];
         const int64_t b =
             second.leaf_items[leaves_second[pair] * second.leaf_width + static_cast<int64_t>(j)];
         flags[slot] = static_cast<std::uint8_t>(a >= 0 && b >= 0 && item_overlap(a, b));
@@ -887,7 +893,8 @@ struct phx_mc_bvh_pair_stream {
       const std::size_t pair = begin + slot / per_leaf;
       const std::size_t i = (slot % per_leaf) / width_b;
       const std::size_t j = slot % width_b;
-      yield_first.push_back(first.leaf_items[leaves_first[pair] * first.leaf_width + static_cast<int64_t>(i)]);
+      yield_first.push_back(
+          first.leaf_items[leaves_first[pair] * first.leaf_width + static_cast<int64_t>(i)]);
       yield_second.push_back(
           second.leaf_items[leaves_second[pair] * second.leaf_width + static_cast<int64_t>(j)]);
     }
@@ -1011,10 +1018,10 @@ int32_t phx_mc_interval_bernstein_restrict(int64_t count, int32_t degree, int64_
           std::vector<double> work_lower;
           std::vector<double> work_upper;
           for (std::size_t item = begin; item < end; ++item) {
-            interval_restrict_item(static_cast<std::size_t>(degree), static_cast<std::size_t>(width),
-                                   lower + item * entries, upper + item * entries,
-                                   parameters + 4 * item, sides[item], out_lower + item * entries,
-                                   out_upper + item * entries, work_lower, work_upper);
+            interval_restrict_item(
+                static_cast<std::size_t>(degree), static_cast<std::size_t>(width),
+                lower + item * entries, upper + item * entries, parameters + 4 * item, sides[item],
+                out_lower + item * entries, out_upper + item * entries, work_lower, work_upper);
           }
           return PHX_MC_OK;
         });
@@ -1030,9 +1037,8 @@ int32_t phx_mc_interval_multiply(int64_t count, const double* first_lower,
     if (count < 0 || !phx::mc::addressable(count, 1, sizeof(double))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    if (count > 0 && (first_lower == nullptr || first_upper == nullptr ||
-                      second_lower == nullptr || second_upper == nullptr || lower == nullptr ||
-                      upper == nullptr)) {
+    if (count > 0 && (first_lower == nullptr || first_upper == nullptr || second_lower == nullptr ||
+                      second_upper == nullptr || lower == nullptr || upper == nullptr)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     for (int64_t index = 0; index < count; ++index) {
@@ -1053,14 +1059,13 @@ int32_t phx_mc_interval_sum(int64_t count, const double* first_lower, const doub
         !phx::mc::addressable(count, 1, sizeof(double))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    if (count > 0 && (first_lower == nullptr || first_upper == nullptr ||
-                      second_lower == nullptr || second_upper == nullptr || lower == nullptr ||
-                      upper == nullptr)) {
+    if (count > 0 && (first_lower == nullptr || first_upper == nullptr || second_lower == nullptr ||
+                      second_upper == nullptr || lower == nullptr || upper == nullptr)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     for (int64_t index = 0; index < count; ++index) {
-      interval_sum(first_lower[index], first_upper[index], second_lower[index],
-                   second_upper[index], subtract != 0, lower[index], upper[index]);
+      interval_sum(first_lower[index], first_upper[index], second_lower[index], second_upper[index],
+                   subtract != 0, lower[index], upper[index]);
     }
     return PHX_MC_OK;
   });
@@ -1120,21 +1125,21 @@ int32_t phx_mc_bernstein_controls(int64_t count, int32_t domain, int32_t dimensi
         return PHX_MC_INVALID_ARGUMENT;
       }
     }
-    const ControlsCall call{domain,       dimension,       degree_width, degrees,
-                            term_offsets, exponents,       numerators,   control_offsets,
-                            controls,     denominators,    extremes};
+    const ControlsCall call{domain,       dimension,    degree_width, degrees,
+                            term_offsets, exponents,    numerators,   control_offsets,
+                            controls,     denominators, extremes};
     return with_word(word_limbs, [&](auto tag) -> int32_t {
       using Word = decltype(tag);
       return phx::mc::parallel_for(
-        static_cast<std::size_t>(count), request(parallelism),
-        [&](std::size_t begin, std::size_t end, phx::mc::ChunkContext&) -> int32_t {
-          WeightTable table;
-          std::vector<Word> values;
-          for (std::size_t item = begin; item < end; ++item) {
-            item_status[item] = controls_item(call, static_cast<int64_t>(item), table, values);
-          }
-          return PHX_MC_OK;
-        });
+          static_cast<std::size_t>(count), request(parallelism),
+          [&](std::size_t begin, std::size_t end, phx::mc::ChunkContext&) -> int32_t {
+            WeightTable table;
+            std::vector<Word> values;
+            for (std::size_t item = begin; item < end; ++item) {
+              item_status[item] = controls_item(call, static_cast<int64_t>(item), table, values);
+            }
+            return PHX_MC_OK;
+          });
     });
   });
 }
@@ -1168,72 +1173,72 @@ int32_t phx_mc_simplex_bernstein_blossoms(int64_t count, int32_t parts, const in
       return PHX_MC_INVALID_ARGUMENT;
     }
     for (int64_t item = 0; item < count; ++item) {
-      if (degrees[item] < 0 ||
-          composition_count(degrees[item], parts) != control_offsets[item + 1] - control_offsets[item]) {
+      if (degrees[item] < 0 || composition_count(degrees[item], parts) !=
+                                   control_offsets[item + 1] - control_offsets[item]) {
         return PHX_MC_INVALID_ARGUMENT;
       }
     }
-    const std::size_t corner_words = static_cast<std::size_t>(parts) * static_cast<std::size_t>(parts);
+    const std::size_t corner_words =
+        static_cast<std::size_t>(parts) * static_cast<std::size_t>(parts);
     return with_word(word_limbs, [&](auto tag) -> int32_t {
       using Word = decltype(tag);
       return phx::mc::parallel_for(
-        static_cast<std::size_t>(count), request(parallelism),
-        [&](std::size_t begin, std::size_t end, phx::mc::ChunkContext&) -> int32_t {
-          std::map<int32_t, std::unique_ptr<CompositionLadder>> ladders;
-          for (std::size_t item = begin; item < end; ++item) {
-            const int32_t degree = degrees[item];
-            auto& ladder = ladders[degree];
-            if (!ladder) ladder = std::make_unique<CompositionLadder>(degree, parts);
-            const std::size_t first = static_cast<std::size_t>(control_offsets[item]);
-            const std::size_t size = static_cast<std::size_t>(control_offsets[item + 1]) - first;
-            std::vector<Word> net(size);
-            for (std::size_t row = 0; row < size; ++row) {
-              net[row] = Word::load(controls + (first + row) * Word::kBytes);
+          static_cast<std::size_t>(count), request(parallelism),
+          [&](std::size_t begin, std::size_t end, phx::mc::ChunkContext&) -> int32_t {
+            std::map<int32_t, std::unique_ptr<CompositionLadder>> ladders;
+            for (std::size_t item = begin; item < end; ++item) {
+              const int32_t degree = degrees[item];
+              auto& ladder = ladders[degree];
+              if (!ladder) ladder = std::make_unique<CompositionLadder>(degree, parts);
+              const std::size_t first = static_cast<std::size_t>(control_offsets[item]);
+              const std::size_t size = static_cast<std::size_t>(control_offsets[item + 1]) - first;
+              std::vector<Word> net(size);
+              for (std::size_t row = 0; row < size; ++row) {
+                net[row] = Word::load(controls + (first + row) * Word::kBytes);
+              }
+              std::vector<Word> weights(corner_words);
+              for (std::size_t word = 0; word < corner_words; ++word) {
+                weights[word] = Word::load(corners + (item * corner_words + word) * Word::kBytes);
+              }
+              std::vector<Word> result(size);
+              BlossomWalk<Word> walk(*ladder, parts, weights, result);
+              if (!walk.walk(net, degree, 0)) {
+                item_status[item] = PHX_MC_RANGE_ERROR;
+                continue;
+              }
+              for (std::size_t row = 0; row < size; ++row) {
+                result[row].store(values + (first + row) * Word::kBytes);
+              }
+              record_extremes(result, extremes + 2 * item);
+              item_status[item] = PHX_MC_OK;
             }
-            std::vector<Word> weights(corner_words);
-            for (std::size_t word = 0; word < corner_words; ++word) {
-              weights[word] = Word::load(corners + (item * corner_words + word) * Word::kBytes);
-            }
-            std::vector<Word> result(size);
-            BlossomWalk<Word> walk(*ladder, parts, weights, result);
-            if (!walk.walk(net, degree, 0)) {
-              item_status[item] = PHX_MC_RANGE_ERROR;
-              continue;
-            }
-            for (std::size_t row = 0; row < size; ++row) {
-              result[row].store(values + (first + row) * Word::kBytes);
-            }
-            record_extremes(result, extremes + 2 * item);
-            item_status[item] = PHX_MC_OK;
-          }
-          return PHX_MC_OK;
-        });
+            return PHX_MC_OK;
+          });
     });
   });
 }
 
 int32_t phx_mc_bernstein_bisect(int64_t count, int64_t control_count, int32_t slot_count,
                                 int32_t components, const int32_t* indices, int32_t first,
-                                int32_t second, const uint8_t* nets, uint8_t* left,
-                                uint8_t* right, int32_t* exponent, int32_t* item_status,
-                                int32_t word_limbs, int32_t parallelism) {
+                                int32_t second, const uint8_t* nets, uint8_t* left, uint8_t* right,
+                                int32_t* exponent, int32_t* item_status, int32_t word_limbs,
+                                int32_t parallelism) {
   return phx::mc::guarded([&]() -> int32_t {
     if (!word_limbs_valid(word_limbs)) return PHX_MC_INVALID_ARGUMENT;
     const int64_t word_bytes = int64_t{8} * word_limbs;
     int64_t net_words_checked = 0;
     int64_t net_bytes = 0;
     if (count < 0 || control_count < 1 || slot_count < 2 || components < 1 || parallelism < 1 ||
-        first < 0 || second < 0 || first >= slot_count || second >= slot_count ||
-        first == second || indices == nullptr || exponent == nullptr ||
+        first < 0 || second < 0 || first >= slot_count || second >= slot_count || first == second ||
+        indices == nullptr || exponent == nullptr ||
         !phx::mc::addressable(control_count, slot_count, sizeof(int32_t)) ||
         !phx::mc::checked_multiply(control_count, int64_t{components}, net_words_checked) ||
         !phx::mc::checked_multiply(net_words_checked, word_bytes, net_bytes) ||
-        !phx::mc::addressable(1, net_bytes, 1) ||
-        !phx::mc::addressable(count, net_bytes, 1)) {
+        !phx::mc::addressable(1, net_bytes, 1) || !phx::mc::addressable(count, net_bytes, 1)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    if (count > 0 && (nets == nullptr || left == nullptr || right == nullptr ||
-                      item_status == nullptr)) {
+    if (count > 0 &&
+        (nets == nullptr || left == nullptr || right == nullptr || item_status == nullptr)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     // Lines of controls sharing every slot except (first, second).
@@ -1250,10 +1255,11 @@ int32_t phx_mc_bernstein_bisect(int64_t count, int64_t control_count, int32_t sl
     std::vector<BisectLine> lines;
     int32_t maximum = 0;
     for (auto& [rest, rows] : grouped) {
-      const int64_t wide_total = int64_t{indices[rows[0] * slot_count + first]} +
-                                 indices[rows[0] * slot_count + second];
+      const int64_t wide_total =
+          int64_t{indices[rows[0] * slot_count + first]} + indices[rows[0] * slot_count + second];
       if (wide_total > std::numeric_limits<int32_t>::max() ||
-          static_cast<int64_t>(rows.size()) != wide_total + 1) return PHX_MC_INVALID_INPUT;
+          static_cast<int64_t>(rows.size()) != wide_total + 1)
+        return PHX_MC_INVALID_INPUT;
       const int32_t total = static_cast<int32_t>(wide_total);
       const int64_t size = wide_total + 1;
       if (!phx::mc::addressable(size * (size + 1) / 2, word_bytes, 1)) {
@@ -1277,63 +1283,63 @@ int32_t phx_mc_bernstein_bisect(int64_t count, int64_t control_count, int32_t sl
     return with_word(word_limbs, [&](auto tag) -> int32_t {
       using Word = decltype(tag);
       return phx::mc::parallel_for(
-        static_cast<std::size_t>(count), request(parallelism),
-        [&](std::size_t begin, std::size_t end, phx::mc::ChunkContext&) -> int32_t {
-          std::vector<Word> levels;
-          for (std::size_t item = begin; item < end; ++item) {
-            const std::uint8_t* net = nets + item * net_words * Word::kBytes;
-            std::uint8_t* out_left = left + item * net_words * Word::kBytes;
-            std::uint8_t* out_right = right + item * net_words * Word::kBytes;
-            int32_t status = PHX_MC_OK;
-            for (const BisectLine& line : lines) {
-              const std::size_t size = static_cast<std::size_t>(line.total) + 1;
-              for (std::size_t component = 0; component < row_words && status == PHX_MC_OK;
-                   ++component) {
-                // levels[j][r] (unhalved sums) stored row-major by level.
-                levels.assign(size * (size + 1) / 2, Word{});
-                const auto at = [size](std::size_t level, std::size_t row) {
-                  return level * size - level * (level - 1) / 2 + row;
-                };
-                for (std::size_t row = 0; row < size; ++row) {
-                  levels[at(0, row)] = Word::load(
-                      net + (static_cast<std::size_t>(line.rows[row]) * row_words + component) *
-                                Word::kBytes);
-                }
-                for (std::size_t level = 1; level < size && status == PHX_MC_OK; ++level) {
-                  for (std::size_t row = 0; row + level < size; ++row) {
-                    if (!phx::mc::checked_add(levels[at(level - 1, row)],
-                                              levels[at(level - 1, row + 1)],
-                                              levels[at(level, row)])) {
+          static_cast<std::size_t>(count), request(parallelism),
+          [&](std::size_t begin, std::size_t end, phx::mc::ChunkContext&) -> int32_t {
+            std::vector<Word> levels;
+            for (std::size_t item = begin; item < end; ++item) {
+              const std::uint8_t* net = nets + item * net_words * Word::kBytes;
+              std::uint8_t* out_left = left + item * net_words * Word::kBytes;
+              std::uint8_t* out_right = right + item * net_words * Word::kBytes;
+              int32_t status = PHX_MC_OK;
+              for (const BisectLine& line : lines) {
+                const std::size_t size = static_cast<std::size_t>(line.total) + 1;
+                for (std::size_t component = 0; component < row_words && status == PHX_MC_OK;
+                     ++component) {
+                  // levels[j][r] (unhalved sums) stored row-major by level.
+                  levels.assign(size * (size + 1) / 2, Word{});
+                  const auto at = [size](std::size_t level, std::size_t row) {
+                    return level * size - level * (level - 1) / 2 + row;
+                  };
+                  for (std::size_t row = 0; row < size; ++row) {
+                    levels[at(0, row)] = Word::load(
+                        net + (static_cast<std::size_t>(line.rows[row]) * row_words + component) *
+                                  Word::kBytes);
+                  }
+                  for (std::size_t level = 1; level < size && status == PHX_MC_OK; ++level) {
+                    for (std::size_t row = 0; row + level < size; ++row) {
+                      if (!phx::mc::checked_add(levels[at(level - 1, row)],
+                                                levels[at(level - 1, row + 1)],
+                                                levels[at(level, row)])) {
+                        status = PHX_MC_RANGE_ERROR;
+                        break;
+                      }
+                    }
+                  }
+                  for (std::size_t step = 0; step < size && status == PHX_MC_OK; ++step) {
+                    Word kept;
+                    Word moved;
+                    const std::size_t complement = size - 1 - step;
+                    if (!phx::mc::checked_shift_left(levels[at(step, 0)],
+                                                     maximum - static_cast<int32_t>(step), kept) ||
+                        !phx::mc::checked_shift_left(levels[at(complement, step)],
+                                                     maximum - static_cast<int32_t>(complement),
+                                                     moved)) {
                       status = PHX_MC_RANGE_ERROR;
                       break;
                     }
+                    const std::size_t offset =
+                        (static_cast<std::size_t>(line.rows[step]) * row_words + component) *
+                        Word::kBytes;
+                    kept.store(out_left + offset);
+                    moved.store(out_right + offset);
                   }
                 }
-                for (std::size_t step = 0; step < size && status == PHX_MC_OK; ++step) {
-                  Word kept;
-                  Word moved;
-                  const std::size_t complement = size - 1 - step;
-                  if (!phx::mc::checked_shift_left(levels[at(step, 0)],
-                                                   maximum - static_cast<int32_t>(step), kept) ||
-                      !phx::mc::checked_shift_left(levels[at(complement, step)],
-                                                   maximum - static_cast<int32_t>(complement),
-                                                   moved)) {
-                    status = PHX_MC_RANGE_ERROR;
-                    break;
-                  }
-                  const std::size_t offset =
-                      (static_cast<std::size_t>(line.rows[step]) * row_words + component) *
-                      Word::kBytes;
-                  kept.store(out_left + offset);
-                  moved.store(out_right + offset);
-                }
+                if (status != PHX_MC_OK) break;
               }
-              if (status != PHX_MC_OK) break;
+              item_status[item] = status;
             }
-            item_status[item] = status;
-          }
-          return PHX_MC_OK;
-        });
+            return PHX_MC_OK;
+          });
     });
   });
 }
@@ -1368,9 +1374,9 @@ int32_t phx_mc_separation_screen(int64_t count, int32_t dimension, const int64_t
           if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
           for (std::size_t item = begin; item < end; ++item) {
             decisions[item] = separation_decision(
-                dimension, normals + item * static_cast<std::size_t>(dimension), first_offsets[item],
-                first_offsets[item + 1], first_lower, first_upper, second_offsets[item],
-                second_offsets[item + 1], second_lower, second_upper);
+                dimension, normals + item * static_cast<std::size_t>(dimension),
+                first_offsets[item], first_offsets[item + 1], first_lower, first_upper,
+                second_offsets[item], second_offsets[item + 1], second_lower, second_upper);
           }
           return PHX_MC_OK;
         });
@@ -1393,7 +1399,8 @@ int32_t phx_mc_bvh_pair_stream_create(const phx_mc_bvh_tree_view* first,
         !std::isfinite(relative_tolerance) || absolute_tolerance < 0.0 ||
         relative_tolerance < 0.0 || first == nullptr || second == nullptr ||
         first->node_size == nullptr || second->node_size == nullptr ||
-        !phx::mc::bvh::tree_valid(first, dimension) || !phx::mc::bvh::tree_valid(second, dimension)) {
+        !phx::mc::bvh::tree_valid(first, dimension) ||
+        !phx::mc::bvh::tree_valid(second, dimension)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     int64_t per_leaf = 0;
@@ -1409,8 +1416,8 @@ int32_t phx_mc_bvh_pair_stream_create(const phx_mc_bvh_tree_view* first,
     created->include_touching = include_touching != 0;
     created->absolute_tolerance = absolute_tolerance;
     created->relative_tolerance = relative_tolerance;
-    created->leaf_pair_block = static_cast<std::size_t>(
-        std::max<int64_t>(1, item_block / per_leaf));
+    created->leaf_pair_block =
+        static_cast<std::size_t>(std::max<int64_t>(1, item_block / per_leaf));
     created->required_capacity = static_cast<int64_t>(created->leaf_pair_block) * per_leaf;
     if (!phx::mc::addressable(1, created->required_capacity, sizeof(int64_t))) {
       return PHX_MC_INVALID_ARGUMENT;

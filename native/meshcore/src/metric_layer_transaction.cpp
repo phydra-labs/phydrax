@@ -116,8 +116,8 @@ struct Box {
       const int v = (axis + 2) % 3;
       const Expansion area = Expansion::difference(bounds.high[u], bounds.low[u]).scaled(2.0) *
                              Expansion::difference(bounds.high[v], bounds.low[v]);
-      if (!(twice_area[2 * axis] - area).is_zero() ||
-          !(twice_area[2 * axis + 1] - area).is_zero()) return false;
+      if (!(twice_area[2 * axis] - area).is_zero() || !(twice_area[2 * axis + 1] - area).is_zero())
+        return false;
     }
     return true;
   }
@@ -155,11 +155,13 @@ struct SourceBox {
 bool original_witness(const TetSnapshotVertex& vertex, std::int32_t row,
                       const TetMeshSnapshot& snapshot) {
   if (vertex.has_edge_parameter || !vertex.ancestry.empty() || vertex.witness.deviation != 0.0 ||
-      vertex.protection_radius != 0.0) return false;
+      vertex.protection_radius != 0.0)
+    return false;
   const SourceWitness& witness = vertex.witness;
   if (witness.stratum == SourceStratum::kNone) return witness.entity == -1;
   if (witness.stratum != SourceStratum::kSegment || witness.entity < 0 ||
-      static_cast<std::size_t>(witness.entity) >= snapshot.source_segments.size() / 2) return false;
+      static_cast<std::size_t>(witness.entity) >= snapshot.source_segments.size() / 2)
+    return false;
   const double t = witness.parameters[0];
   return (t == 0.0 || t == 1.0) &&
          snapshot.source_segments[2 * static_cast<std::size_t>(witness.entity) +
@@ -178,7 +180,8 @@ bool bind_original_vertices(const TetMesh& mesh, const AdaptInput& input,
       input.stencil_rows.size() != count || input.stencil_weights.size() != count ||
       input.stencil_offsets.back() != static_cast<std::int64_t>(count) ||
       input.next_vertex_id <= input.vertex_ids.back() ||
-      input.next_target_vertex <= input.vertex_target_ids.back()) return false;
+      input.next_target_vertex <= input.vertex_target_ids.back())
+    return false;
   source.row_by_slot.resize(count);
   source.point_rows.reserve(count);
   source.box.bounds.low.fill(std::numeric_limits<double>::infinity());
@@ -189,11 +192,13 @@ bool bind_original_vertices(const TetMesh& mesh, const AdaptInput& input,
     if (!mesh.live_vertex(slot) || row < 0 || static_cast<std::size_t>(row) >= count ||
         input.stencil_offsets[at] != static_cast<std::int64_t>(at) ||
         input.stencil_weights[at] != 1.0 || input.source_vertex_ids[row] != input.vertex_ids[at] ||
-        mesh.vertex_size(slot) != 0.0) return false;
+        mesh.vertex_size(slot) != 0.0)
+      return false;
     const TetSnapshotVertex& vertex = snapshot.vertices[slot];
     if (vertex.id != input.vertex_ids[at] || !original_witness(vertex, row, snapshot) ||
         !std::equal(vertex.carrier.begin(), vertex.carrier.end(),
-                    input.source_points.data() + 3 * row)) return false;
+                    input.source_points.data() + 3 * row))
+      return false;
     for (int axis = 0; axis < 3; ++axis) {
       if (!std::isfinite(vertex.carrier[axis])) return false;
       source.box.bounds.low[axis] = std::min(source.box.bounds.low[axis], vertex.carrier[axis]);
@@ -206,7 +211,8 @@ bool bind_original_vertices(const TetMesh& mesh, const AdaptInput& input,
             [](const PointRow& a, const PointRow& b) { return a.point < b.point; });
   if (std::adjacent_find(source.point_rows.begin(), source.point_rows.end(),
                          [](const PointRow& a, const PointRow& b) { return a.point == b.point; }) !=
-      source.point_rows.end()) return false;
+      source.point_rows.end())
+    return false;
   for (int axis = 0; axis < 3; ++axis) {
     if (!(source.box.bounds.low[axis] < source.box.bounds.high[axis])) return false;
   }
@@ -257,7 +263,8 @@ bool bind_original_cells(const TetMesh& mesh, const AdaptInput& input,
       input.cell_blocks.size() != count || input.ancestry_offsets.size() != count + 1 ||
       input.ancestry_offsets.back() != static_cast<std::int64_t>(count) ||
       input.ancestry_ids != input.cell_ids || input.ancestry_kinds.size() != count ||
-      input.next_cell_id <= input.cell_ids.back() || input.next_target_cell <= input.cell_ids.back()) {
+      input.next_cell_id <= input.cell_ids.back() ||
+      input.next_target_cell <= input.cell_ids.back()) {
     return false;
   }
   source.block = input.cell_blocks.front();
@@ -269,7 +276,8 @@ bool bind_original_cells(const TetMesh& mesh, const AdaptInput& input,
     if (!mesh.complex().live(slot) || is_ghost(mesh.tet(slot)) ||
         mesh.complex().region(slot) != source.region || input.cell_blocks[row] != source.block ||
         input.ancestry_offsets[row] != static_cast<std::int64_t>(row) ||
-        input.ancestry_kinds[row] != kPreserved) return false;
+        input.ancestry_kinds[row] != kPreserved)
+      return false;
     const Tetrahedron& tet = mesh.tet(slot);
     std::array<std::int64_t, 4> live_rows;
     std::array<std::int64_t, 4> source_rows;
@@ -280,9 +288,9 @@ bool bind_original_cells(const TetMesh& mesh, const AdaptInput& input,
     std::copy_n(input.source_cells.data() + 4 * row, 4, source_rows.begin());
     std::sort(live_rows.begin(), live_rows.end());
     std::sort(source_rows.begin(), source_rows.end());
-    if (live_rows != source_rows ||
-        orient3d(mesh.point(tet.v[0]), mesh.point(tet.v[1]), mesh.point(tet.v[2]),
-                 mesh.point(tet.v[3])) <= 0) return false;
+    if (live_rows != source_rows || orient3d(mesh.point(tet.v[0]), mesh.point(tet.v[1]),
+                                             mesh.point(tet.v[2]), mesh.point(tet.v[3])) <= 0)
+      return false;
   }
   return std::find(referenced.begin(), referenced.end(), 0) == referenced.end() &&
          std::all_of(snapshot.cells.begin(), snapshot.cells.end(), [](const auto& cell) {
@@ -290,10 +298,12 @@ bool bind_original_cells(const TetMesh& mesh, const AdaptInput& input,
          });
 }
 
-bool bind_original_boundary(const TetMesh& mesh, const TetMeshSnapshot& snapshot, SourceBox& source) {
+bool bind_original_boundary(const TetMesh& mesh, const TetMeshSnapshot& snapshot,
+                            SourceBox& source) {
   const std::size_t count = snapshot.constrained_facets.size();
   if (count < 12 || snapshot.source_faces.size() != 3 * count ||
-      !exact_ridge_rows(snapshot, source.box)) return false;
+      !exact_ridge_rows(snapshot, source.box))
+    return false;
   struct FacetBinding {
     Face key;
     const TetSnapshotFacet* facet;
@@ -305,7 +315,8 @@ bool bind_original_boundary(const TetMesh& mesh, const TetMeshSnapshot& snapshot
   live_faces.reserve(count);
   for (const auto& facet : snapshot.constrained_facets) {
     if (facet.protected_facet || facet.id > kLastId ||
-        (facet.orientation != 1 && facet.orientation != -1)) return false;
+        (facet.orientation != 1 && facet.orientation != -1))
+      return false;
     Face rows;
     for (int k = 0; k < 3; ++k) {
       const std::int32_t slot = mesh.vertex_slot(facet.vertices[k]);
@@ -320,7 +331,8 @@ bool bind_original_boundary(const TetMesh& mesh, const TetMeshSnapshot& snapshot
   if (std::adjacent_find(live_faces.begin(), live_faces.end(),
                          [](const FacetBinding& a, const FacetBinding& b) {
                            return a.key == b.key;
-                         }) != live_faces.end()) return false;
+                         }) != live_faces.end())
+    return false;
   const auto find_face = [&](const Face& key) -> FacetBinding* {
     const auto it = std::lower_bound(
         live_faces.begin(), live_faces.end(), key,
@@ -357,7 +369,8 @@ bool bind_original_boundary(const TetMesh& mesh, const TetMeshSnapshot& snapshot
         if (group != kNoConstraint) return false;
         continue;
       }
-      for (auto& vertex : rows) vertex = source.row_by_slot[vertex];
+      for (auto& vertex : rows)
+        vertex = source.row_by_slot[vertex];
       FacetBinding* face = find_face(face_key(rows));
       if (face == nullptr || face->matched) return false;
       const auto* facet = face->facet;
@@ -373,7 +386,8 @@ bool bind_original_boundary(const TetMesh& mesh, const TetMeshSnapshot& snapshot
       const int side = source.box.side(a, b, c);
       const auto direction = static_cast<std::int8_t>(face_direction(rows, original));
       if (!source.box.add(side, a, b, c) ||
-          !bind_wall(snapshot, row, source.box, side, direction, source.walls[side])) return false;
+          !bind_wall(snapshot, row, source.box, side, direction, source.walls[side]))
+        return false;
       face->matched = true;
       ++matched_count;
     }
@@ -382,7 +396,8 @@ bool bind_original_boundary(const TetMesh& mesh, const TetMeshSnapshot& snapshot
   for (int i = 0; i < 6; ++i) {
     for (int j = 0; j < i; ++j) {
       if (source.walls[i].group == source.walls[j].group ||
-          source.walls[i].source_id == source.walls[j].source_id) return false;
+          source.walls[i].source_id == source.walls[j].source_id)
+        return false;
     }
   }
   return true;
@@ -399,9 +414,10 @@ struct VertexOutput {
   std::vector<std::size_t> order;
 };
 
-std::optional<TetEditStatus> bind_grid_vertices(
-    const MetricBoxGrid& grid, const AdaptInput& input, const SourceBox& source,
-    const TetMeshSnapshot& snapshot, VertexOutput& vertices, TetEdit& edit) {
+std::optional<TetEditStatus> bind_grid_vertices(const MetricBoxGrid& grid, const AdaptInput& input,
+                                                const SourceBox& source,
+                                                const TetMeshSnapshot& snapshot,
+                                                VertexOutput& vertices, TetEdit& edit) {
   const std::size_t count = grid.vertices.size();
   if (count == 0 || grid.tensors.size() != count) return std::nullopt;
   vertices.ids.resize(count);
@@ -423,7 +439,8 @@ std::optional<TetEditStatus> bind_grid_vertices(
       const auto prior = original->row;
       if (carrier.size != 1 || carrier.rows[0] != static_cast<std::int64_t>(prior) ||
           !std::equal(grid.tensors[row].begin(), grid.tensors[row].end(),
-                      input.source_metrics.data() + 9 * prior)) return std::nullopt;
+                      input.source_metrics.data() + 9 * prior))
+        return std::nullopt;
       const Id id = input.source_vertex_ids[prior];
       // Retained carriers keep their native coordinates, including zero sign.
       vertices.ids[row] = {id, id, &original->point};
@@ -464,9 +481,9 @@ std::optional<TetEditStatus> bind_grid_vertices(
   return TetEditStatus::kApplied;
 }
 
-bool write_vertices(const MetricBoxGrid& grid, const AdaptInput& input,
-                    const Box& box, const VertexOutput& vertices,
-                    std::vector<StencilPoint>& lifted, TetEdit& edit, AdaptOutput& output) {
+bool write_vertices(const MetricBoxGrid& grid, const AdaptInput& input, const Box& box,
+                    const VertexOutput& vertices, std::vector<StencilPoint>& lifted, TetEdit& edit,
+                    AdaptOutput& output) {
   const auto count = static_cast<std::int64_t>(input.source_vertex_ids.size());
   output.vertex_ids.reserve(vertices.order.size());
   output.vertex_target_ids.reserve(vertices.order.size());
@@ -497,7 +514,8 @@ bool write_vertices(const MetricBoxGrid& grid, const AdaptInput& input,
       const auto source_row = carrier.rows[k];
       const auto weight = carrier.weights[k];
       if (source_row < 0 || source_row >= count || (k > 0 && source_row <= carrier.rows[k - 1]) ||
-          weight <= 0 || weight > remaining) return false;
+          weight <= 0 || weight > remaining)
+        return false;
       remaining -= weight;
       const double coefficient = std::ldexp(static_cast<double>(weight), -carrier.bits);
       output.stencil_rows.push_back(static_cast<std::int32_t>(source_row));
@@ -521,15 +539,16 @@ bool write_vertices(const MetricBoxGrid& grid, const AdaptInput& input,
       // The host preserves exact stencil images, but native geometry uses
       // rounded carriers. Both retain their represented coordinate on a wall.
       if (rounded == box.bounds.low[axis] || rounded == box.bounds.high[axis]) return false;
-      const double neighbor = std::nextafter(rounded, direction < 0 ?
-          -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity());
+      const double neighbor =
+          std::nextafter(rounded, direction < 0 ? -std::numeric_limits<double>::infinity()
+                                                : std::numeric_limits<double>::infinity());
       point.displacement[axis] = neighbor - rounded;
       point.exact = false;
     }
     if (fresh) {
-      std::sort(changed->ancestry.begin(), changed->ancestry.end(), [](const auto& a, const auto& b) {
-        return a.source_vertex_id < b.source_vertex_id;
-      });
+      std::sort(
+          changed->ancestry.begin(), changed->ancestry.end(),
+          [](const auto& a, const auto& b) { return a.source_vertex_id < b.source_vertex_id; });
       ++changed;
     }
     output.vertex_ids.push_back(native);
@@ -566,13 +585,14 @@ struct EdgeSquares {
 };
 
 std::optional<TetEditStatus> bind_grid_cells(const MetricBoxGrid& grid, const AdaptInput& input,
-                                            const SourceBox& source, const VertexOutput& vertices,
-                                            TetEdit& edit,
-                                            std::optional<ClosedMeasurements>& measurements) {
+                                             const SourceBox& source, const VertexOutput& vertices,
+                                             TetEdit& edit,
+                                             std::optional<ClosedMeasurements>& measurements) {
   const std::size_t count = grid.cells.size();
   if (count == 0) return std::nullopt;
   if (!fits_ids(input.next_cell_id, count) || !fits_ids(input.next_target_cell, count) ||
-      count >= static_cast<std::size_t>(kMaxTetrahedronSlots)) return TetEditStatus::kIndexOverflow;
+      count >= static_cast<std::size_t>(kMaxTetrahedronSlots))
+    return TetEditStatus::kIndexOverflow;
   edit.replacement_cells.resize(count);
   std::vector<FaceUse> uses;
   std::vector<unsigned> walls(grid.vertices.size());
@@ -582,8 +602,10 @@ std::optional<TetEditStatus> bind_grid_cells(const MetricBoxGrid& grid, const Ad
   for (std::size_t vertex = 0; vertex < grid.vertices.size(); ++vertex) {
     for (int k = 0; k < 3; ++k) {
       const auto x = grid.vertices[vertex].point[k];
-      if (x == source.box.bounds.low[k]) walls[vertex] |= 1U << (2 * k);
-      else if (x == source.box.bounds.high[k]) walls[vertex] |= 2U << (2 * k);
+      if (x == source.box.bounds.low[k])
+        walls[vertex] |= 1U << (2 * k);
+      else if (x == source.box.bounds.high[k])
+        walls[vertex] |= 2U << (2 * k);
     }
     const double log_det = log_determinant(grid.tensors[vertex].data());
     log_determinants.push_back(log_det);
@@ -606,7 +628,8 @@ std::optional<TetEditStatus> bind_grid_cells(const MetricBoxGrid& grid, const Ad
     const auto& rows = grid.cells[cell];
     TetPoints p;
     for (int k = 0; k < 4; ++k) {
-      if (rows[k] < 0 || static_cast<std::size_t>(rows[k]) >= grid.vertices.size()) return std::nullopt;
+      if (rows[k] < 0 || static_cast<std::size_t>(rows[k]) >= grid.vertices.size())
+        return std::nullopt;
       referenced[rows[k]] = 1;
       record.vertices[k] = vertices.ids[rows[k]].native;
       p[k] = vertices.ids[rows[k]].committed_point->data();
@@ -682,7 +705,8 @@ std::optional<TetEditStatus> bind_grid_cells(const MetricBoxGrid& grid, const Ad
     facet.id = next_facet++;
     facet.source = wall.group;
     facet.orientation = wall.orientation;
-    for (int k = 0; k < 3; ++k) facet.vertices[k] = vertices.ids[rows[k]].native;
+    for (int k = 0; k < 3; ++k)
+      facet.vertices[k] = vertices.ids[rows[k]].native;
     edit.replacement_cells[it->cell].facet_sources[it->face] = wall.group;
     it = next;
   }
@@ -730,8 +754,8 @@ struct SourceCell {
 };
 
 TetPoints source_tet_points(const TetMesh& mesh, const SourceCell& cell) {
-  return {mesh.point(cell.vertices[0]), mesh.point(cell.vertices[1]),
-          mesh.point(cell.vertices[2]), mesh.point(cell.vertices[3])};
+  return {mesh.point(cell.vertices[0]), mesh.point(cell.vertices[1]), mesh.point(cell.vertices[2]),
+          mesh.point(cell.vertices[3])};
 }
 
 bool source_cell_supports(const AdaptInput& input, std::int32_t owner, const Carrier& vertex) {
@@ -765,7 +789,8 @@ class CellIndex {
         for (auto at = node.start; at < node.stop; ++at) {
           const auto row = order_[at];
           if (open_overlap(box, bounds_[row]) &&
-              !visitor(static_cast<std::size_t>(row), bounds_[row])) return false;
+              !visitor(static_cast<std::size_t>(row), bounds_[row]))
+            return false;
         }
       }
     }
@@ -790,10 +815,10 @@ class CellIndex {
         offsets(capacity);
     std::int64_t nodes = 0;
     std::int64_t levels = 0;
-    const int status = phx_mc_bvh_build(PHX_MC_BVH_BUILD_MEDIAN, static_cast<std::int64_t>(count),
-                                       3, low.data(), high.data(), nullptr, 8, 0, order_.data(),
-                                       start.data(), stop.data(), left.data(), right.data(),
-                                       offsets.data(), &nodes, &levels);
+    const int status =
+        phx_mc_bvh_build(PHX_MC_BVH_BUILD_MEDIAN, static_cast<std::int64_t>(count), 3, low.data(),
+                         high.data(), nullptr, 8, 0, order_.data(), start.data(), stop.data(),
+                         left.data(), right.data(), offsets.data(), &nodes, &levels);
     if (status == PHX_MC_ALLOCATION_FAILURE) throw std::bad_alloc();
     if (status != PHX_MC_OK) throw std::logic_error("Could not index source tetrahedra.");
     nodes_.resize(nodes);
@@ -870,8 +895,7 @@ int rounded_site_location(const TetPoints& p, const double* point) {
   return location;
 }
 
-bool make_source_cells(const TetMesh& mesh, const AdaptInput& input,
-                       std::span<SourceCell> cells) {
+bool make_source_cells(const TetMesh& mesh, const AdaptInput& input, std::span<SourceCell> cells) {
   // Source rows by cell slot; a neighbor outside the source has no row.
   std::vector<std::int32_t> row_by_slot(mesh.complex().tets.size(), -1);
   std::vector<std::int32_t> slots(cells.size());
@@ -900,8 +924,8 @@ bool make_source_cells(const TetMesh& mesh, const AdaptInput& input,
 }
 
 std::vector<SourceSite> bind_source_sites(const TetMesh& mesh, const MetricBoxGrid& grid,
-                                         const AdaptInput& input,
-                                         std::span<const SourceCell> cells) {
+                                          const AdaptInput& input,
+                                          std::span<const SourceCell> cells) {
   // The source cap keeps all four incidences per cell in the int32 range.
   // A stencil can only be supported by a cell incident to its first row.
   std::vector<std::int32_t> first(input.source_vertex_ids.size(), -1);
@@ -915,8 +939,8 @@ std::vector<SourceSite> bind_source_sites(const TetMesh& mesh, const MetricBoxGr
     for (auto at = first[vertex.rows[0]]; at >= 0; at = next[at]) {
       const auto owner = at / 4;
       if (!source_cell_supports(input, owner, vertex)) continue;
-      const int location = rounded_site_location(source_tet_points(mesh, cells[owner]),
-                                                 vertex.point.data());
+      const int location =
+          rounded_site_location(source_tet_points(mesh, cells[owner]), vertex.point.data());
       sites[row] = {owner, location >= 0, location > 0 && vertex.size == 4};
       if (location >= 0) break;
     }
@@ -925,9 +949,9 @@ std::vector<SourceSite> bind_source_sites(const TetMesh& mesh, const MetricBoxGr
 }
 
 bool singleton_ancestor(const TetMesh& mesh, std::int32_t owner,
-                        const std::array<std::int32_t, 4>& vertices,
-                        const MetricBoxGrid& grid, const AdaptInput& input,
-                        std::span<const SourceSite> sites, const SourceCell& cell) {
+                        const std::array<std::int32_t, 4>& vertices, const MetricBoxGrid& grid,
+                        const AdaptInput& input, std::span<const SourceSite> sites,
+                        const SourceCell& cell) {
   // write_vertices proved that every exact stencil is convex. Inclusion of
   // its support proves exact containment; independently check every rounded
   // site not already tested against this cell. A target tet of positive
@@ -936,14 +960,15 @@ bool singleton_ancestor(const TetMesh& mesh, std::int32_t owner,
     const auto& site = sites[row];
     if (site.owner == owner) {
       if (!site.closed) return false;
-    } else if (grid.vertices[row].size == 4 || !source_cell_supports(input, owner, grid.vertices[row])) {
+    } else if (grid.vertices[row].size == 4 ||
+               !source_cell_supports(input, owner, grid.vertices[row])) {
       return false;
     }
   }
   const TetPoints p = source_tet_points(mesh, cell);
   for (const auto row : vertices) {
-    if (sites[row].owner != owner &&
-        rounded_site_location(p, grid.vertices[row].point.data()) < 0) return false;
+    if (sites[row].owner != owner && rounded_site_location(p, grid.vertices[row].point.data()) < 0)
+      return false;
   }
   return true;
 }
@@ -1061,10 +1086,9 @@ Bounds expanded_bounds(Bounds box, const Tet& target) {
   return box;
 }
 
-bool collect_ancestor(TetrahedronClipper& clipper, const TetPoints& p,
-                      const Tet& exact_target,
-                      bool native_boxes_overlap, Id ancestor,
-                      std::vector<Id>& native_ancestry, std::vector<Id>& exact_ancestry) {
+bool collect_ancestor(TetrahedronClipper& clipper, const TetPoints& p, const Tet& exact_target,
+                      bool native_boxes_overlap, Id ancestor, std::vector<Id>& native_ancestry,
+                      std::vector<Id>& exact_ancestry) {
   const Tet first{{{p[0]}, {p[1]}, {p[2]}, {p[3]}}};
   layer_detail::CommonSigns signs;
   const bool positive = layer_detail::positive_overlap(first, exact_target, signs);
@@ -1077,8 +1101,8 @@ bool collect_ancestor(TetrahedronClipper& clipper, const TetPoints& p,
       std::copy_n(p[k], 3, rounded_source.data() + 3 * k);
       std::copy_n(exact_target[k].rounded, 3, rounded_target.data() + 3 * k);
     }
-    const auto status = clipper.overlaps(rounded_source.data(), rounded_target.data(),
-                                         native_positive);
+    const auto status =
+        clipper.overlaps(rounded_source.data(), rounded_target.data(), native_positive);
     if (status == PHX_MC_ALLOCATION_FAILURE) throw std::bad_alloc();
     if (status == PHX_MC_INDEX_RANGE_ERROR) throw std::length_error("Intersection index overflow.");
     if (status == PHX_MC_INTERNAL_ERROR) throw std::logic_error("Exact intersection failed.");
@@ -1149,25 +1173,25 @@ bool write_cell_ancestry(const TetMesh& mesh, const MetricBoxGrid& grid, const A
       const Bounds exact_box = expanded_bounds(native_box, target);
       const TargetPlanes target_planes = make_target_planes(target);
       auto walk_seed = seed;
-      auto seed_faces = !adjacent || seed < 0 ? FaceEvidence{} :
-          evaluate_pair(target_planes, target, source_tet_points(mesh, cells[seed]), face_error);
+      auto seed_faces = !adjacent || seed < 0
+                            ? FaceEvidence{}
+                            : evaluate_pair(target_planes, target,
+                                            source_tet_points(mesh, cells[seed]), face_error);
       // Another vertex owner can overlap the open target positively where the
       // first one only touches it; any positive seed reaches the same cells.
       if (adjacent && !strict_seed && seed_faces.contact != Contact::kPositive) {
         for (const auto vertex : vertices) {
           const auto& site = sites[vertex];
           if (!site.closed || site.owner == seed) continue;
-          const auto evidence = evaluate_pair(target_planes, target,
-                                              source_tet_points(mesh, cells[site.owner]),
-                                              face_error);
+          const auto evidence = evaluate_pair(
+              target_planes, target, source_tet_points(mesh, cells[site.owner]), face_error);
           if (evidence.contact != Contact::kPositive) continue;
           walk_seed = site.owner;
           seed_faces = evidence;
           break;
         }
       }
-      if (adjacent && walk_seed >= 0 &&
-          (strict_seed || seed_faces.contact == Contact::kPositive)) {
+      if (adjacent && walk_seed >= 0 && (strict_seed || seed_faces.contact == Contact::kPositive)) {
         // In either embedding, positive overlaps meet the open target interior.
         // Join interior witnesses inside that convex open set by a generic
         // path avoiding the finite source edge/vertex skeleton. It crosses
@@ -1192,10 +1216,10 @@ bool write_cell_ancestry(const TetMesh& mesh, const MetricBoxGrid& grid, const A
               append_both(candidate);
             } else {
               const auto before = cell.ancestor_cell_ids.size() + exact_ancestry.size();
-              if (!collect_ancestor(clipper, source_p, target,
-                                    open_overlap_points(native_box, source_p),
-                                    input.cell_ids[candidate],
-                                    cell.ancestor_cell_ids, exact_ancestry)) return false;
+              if (!collect_ancestor(
+                      clipper, source_p, target, open_overlap_points(native_box, source_p),
+                      input.cell_ids[candidate], cell.ancestor_cell_ids, exact_ancestry))
+                return false;
               if (before == cell.ancestor_cell_ids.size() + exact_ancestry.size()) continue;
             }
             queue.emplace_back(candidate, proof.neighbors);
@@ -1215,7 +1239,8 @@ bool write_cell_ancestry(const TetMesh& mesh, const MetricBoxGrid& grid, const A
     std::sort(exact_ancestry.begin(), exact_ancestry.end());
     output.cell_ids.push_back(cell.id);
     output.cell_target_ids.push_back(input.next_target_cell + row);
-    output.ancestry_ids.insert(output.ancestry_ids.end(), exact_ancestry.begin(), exact_ancestry.end());
+    output.ancestry_ids.insert(output.ancestry_ids.end(), exact_ancestry.begin(),
+                               exact_ancestry.end());
     output.ancestry_offsets.push_back(static_cast<std::int64_t>(output.ancestry_ids.size()));
   }
   return true;
@@ -1229,10 +1254,10 @@ bool fatal(TetEditStatus status) {
 }  // namespace
 
 std::optional<TetEditStatus> adapt_metric_box(TetMesh& mesh, const AdaptInput& input,
-                                             const CarrierSource& source, bool scalar,
-                                             AdaptOutput& output,
-                                             const TetMeshSnapshot* existing_snapshot,
-                                             bool trusted_roundings) {
+                                              const CarrierSource& source, bool scalar,
+                                              AdaptOutput& output,
+                                              const TetMeshSnapshot* existing_snapshot,
+                                              bool trusted_roundings) {
   if (source.cell_count() > kMaxBoxSourceCells) return std::nullopt;
   if (!input.topology_operations || !input.relocation || input.exact_source != nullptr ||
       !input.protected_edges.empty() || mesh.generation() != 0 || mesh.implicit_source() ||
@@ -1281,12 +1306,14 @@ std::optional<TetEditStatus> adapt_metric_box(TetMesh& mesh, const AdaptInput& i
   if (status != TetEditStatus::kApplied) return status;
   edit.removed_cell_ids = input.cell_ids;
   edit.removed_facet_ids.reserve(snapshot.constrained_facets.size());
-  for (const auto& facet : snapshot.constrained_facets) edit.removed_facet_ids.push_back(facet.id);
+  for (const auto& facet : snapshot.constrained_facets)
+    edit.removed_facet_ids.push_back(facet.id);
   std::sort(edit.removed_facet_ids.begin(), edit.removed_facet_ids.end());
 
   AdaptOutput staged;
   std::vector<StencilPoint> lifted;
-  if (!write_vertices(*grid, input, original.box, vertices, lifted, edit, staged)) return std::nullopt;
+  if (!write_vertices(*grid, input, original.box, vertices, lifted, edit, staged))
+    return std::nullopt;
   if (!write_cell_ancestry(mesh, *grid, input, original, lifted, edit, staged)) return std::nullopt;
   staged.status = AdaptStatus::kComplete;
   staged.passes = 1;

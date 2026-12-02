@@ -31,7 +31,8 @@ namespace {
 using Limbs = std::vector<std::uint32_t>;
 
 void trim_limbs(Limbs& value) {
-  while (!value.empty() && value.back() == 0) value.pop_back();
+  while (!value.empty() && value.back() == 0)
+    value.pop_back();
 }
 
 int compare_limbs(const Limbs& a, const Limbs& b) {
@@ -45,8 +46,8 @@ Limbs add_limbs(const Limbs& a, const Limbs& b) {
   Limbs out(std::max(a.size(), b.size()) + 1, 0);
   std::uint64_t carry = 0;
   for (std::size_t index = 0; index + 1 < out.size(); ++index) {
-    const std::uint64_t sum = carry + (index < a.size() ? a[index] : 0u) +
-                              (index < b.size() ? b[index] : 0u);
+    const std::uint64_t sum =
+        carry + (index < a.size() ? a[index] : 0u) + (index < b.size() ? b[index] : 0u);
     out[index] = static_cast<std::uint32_t>(sum);
     carry = sum >> 32;
   }
@@ -76,8 +77,7 @@ Limbs multiply_limbs(const Limbs& a, const Limbs& b) {
   for (std::size_t i = 0; i < a.size(); ++i) {
     std::uint64_t carry = 0;
     for (std::size_t j = 0; j < b.size(); ++j) {
-      const std::uint64_t value =
-          static_cast<std::uint64_t>(a[i]) * b[j] + out[i + j] + carry;
+      const std::uint64_t value = static_cast<std::uint64_t>(a[i]) * b[j] + out[i + j] + carry;
       out[i + j] = static_cast<std::uint32_t>(value);
       carry = value >> 32;
     }
@@ -96,10 +96,13 @@ struct Big {
   Limbs limbs;
 
   Big() = default;
-  Big(long long value) : negative(value < 0) {  // NOLINT(google-explicit-constructor)
+  // Intentional implicit integer-to-Big conversion for test arithmetic.
+  // NOLINTNEXTLINE(misc-explicit-constructor)
+  Big(long long value) : negative(value < 0) {
     unsigned long long magnitude = value < 0 ? 0ULL - static_cast<unsigned long long>(value)
                                              : static_cast<unsigned long long>(value);
-    for (; magnitude != 0; magnitude >>= 32) limbs.push_back(static_cast<std::uint32_t>(magnitude));
+    for (; magnitude != 0; magnitude >>= 32)
+      limbs.push_back(static_cast<std::uint32_t>(magnitude));
   }
   static Big make(bool negative, Limbs limbs) {
     Big out;
@@ -127,11 +130,14 @@ Big operator*(const Big& a, const Big& b) {
   return Big::make(a.negative != b.negative, multiply_limbs(a.limbs, b.limbs));
 }
 
-bool operator==(const Big& a, const Big& b) { return a.negative == b.negative && a.limbs == b.limbs; }
+bool operator==(const Big& a, const Big& b) {
+  return a.negative == b.negative && a.limbs == b.limbs;
+}
 
 Big power(const Big& base, int exponent) {
   Big out = 1;
-  for (int step = 0; step < exponent; ++step) out = out * base;
+  for (int step = 0; step < exponent; ++step)
+    out = out * base;
   return out;
 }
 
@@ -140,8 +146,8 @@ Big power(const Big& base, int exponent) {
 using Point = std::array<Big, 4>;  // (X, Y, Z, W), W > 0
 using Row = std::array<Big, 4>;    // a*x + b*y + c*z + d
 
-Big minor3(const std::array<Big, 4>& a, const std::array<Big, 4>& b,
-           const std::array<Big, 4>& c, int x, int y, int z) {
+Big minor3(const std::array<Big, 4>& a, const std::array<Big, 4>& b, const std::array<Big, 4>& c,
+           int x, int y, int z) {
   return a[x] * (b[y] * c[z] - b[z] * c[y]) - a[y] * (b[x] * c[z] - b[z] * c[x]) +
          a[z] * (b[x] * c[y] - b[y] * c[x]);
 }
@@ -166,7 +172,8 @@ std::optional<Point> meet(const Row& a, const Row& b, const Row& c) {
   if (w.sign() == 0) return std::nullopt;
   Point point{-minor3(a, b, c, 1, 2, 3), minor3(a, b, c, 0, 2, 3), -minor3(a, b, c, 0, 1, 3), w};
   if (w.sign() < 0)
-    for (auto& value : point) value = -value;
+    for (auto& value : point)
+      value = -value;
   return point;
 }
 
@@ -229,10 +236,12 @@ struct ArrangementInput {
   // Signed 1-based reference of `row <= 0` over canonical, deduplicated rows.
   std::int32_t halfspace(Row row) {
     int leading = 0;
-    for (int axis = 0; axis < 3 && leading == 0; ++axis) leading = row[axis].sign();
+    for (int axis = 0; axis < 3 && leading == 0; ++axis)
+      leading = row[axis].sign();
     PHX_CHECK(leading != 0);
     if (leading < 0)
-      for (auto& value : row) value = -value;
+      for (auto& value : row)
+        value = -value;
     for (std::size_t index = 0; index < planes.size(); ++index)
       if (proportional(planes[index], row)) return leading * static_cast<std::int32_t>(index + 1);
     planes.push_back(row);
@@ -242,7 +251,8 @@ struct ArrangementInput {
   Row signed_row(std::int32_t reference) const {
     Row row = planes[static_cast<std::size_t>(reference > 0 ? reference - 1 : -reference - 1)];
     if (reference < 0)
-      for (auto& value : row) value = -value;
+      for (auto& value : row)
+        value = -value;
     return row;
   }
 
@@ -390,7 +400,9 @@ std::vector<std::int32_t> job_chain(const ArrangementInput& input, std::int32_t 
 std::vector<Point> enumerate_vertices(const ArrangementInput& input,
                                       const std::vector<std::int32_t>& chain) {
   std::vector<Row> rows;
-  for (const std::int32_t reference : chain) rows.push_back(input.signed_row(reference));
+  rows.reserve(chain.size());
+  for (const std::int32_t reference : chain)
+    rows.push_back(input.signed_row(reference));
   std::vector<Point> vertices;
   for (std::size_t a = 0; a < rows.size(); ++a)
     for (std::size_t b = a + 1; b < rows.size(); ++b)
@@ -398,10 +410,12 @@ std::vector<Point> enumerate_vertices(const ArrangementInput& input,
         const auto point = meet(rows[a], rows[b], rows[c]);
         if (!point) continue;
         bool feasible = true;
-        for (const auto& row : rows) feasible = feasible && dot(row, *point).sign() <= 0;
+        for (const auto& row : rows)
+          feasible = feasible && dot(row, *point).sign() <= 0;
         if (!feasible) continue;
         bool known = false;
-        for (const auto& vertex : vertices) known = known || same_point(vertex, *point);
+        for (const auto& vertex : vertices)
+          known = known || same_point(vertex, *point);
         if (!known) vertices.push_back(*point);
       }
   return vertices;
@@ -432,8 +446,10 @@ std::vector<std::int32_t> job_loop(const ArrangementOutput& out, std::int64_t fa
 
 std::set<std::int32_t> job_vertices(const ArrangementOutput& out, std::int32_t job) {
   std::set<std::int32_t> vertices;
-  for (std::int64_t face = out.cell_face_offsets[job]; face < out.cell_face_offsets[job + 1]; ++face)
-    for (const std::int32_t vertex : job_loop(out, face)) vertices.insert(vertex);
+  for (std::int64_t face = out.cell_face_offsets[job]; face < out.cell_face_offsets[job + 1];
+       ++face)
+    for (const std::int32_t vertex : job_loop(out, face))
+      vertices.insert(vertex);
   return vertices;
 }
 
@@ -451,7 +467,8 @@ std::vector<Ratio> check_arrangement(const ArrangementInput& input, const Arrang
     PHX_CHECK(out.vertices[vertex][3].sign() > 0);
     std::int32_t smallest = -1;
     for (std::size_t point = 0; point < input.points.size() && smallest < 0; ++point)
-      if (same_point(out.vertices[vertex], input.points[point])) smallest = static_cast<std::int32_t>(point);
+      if (same_point(out.vertices[vertex], input.points[point]))
+        smallest = static_cast<std::int32_t>(point);
     PHX_CHECK(out.input_index[vertex] == smallest);
     for (std::size_t other = 0; other < vertex; ++other)
       PHX_CHECK(!same_point(out.vertices[vertex], out.vertices[other]));
@@ -462,8 +479,10 @@ std::vector<Ratio> check_arrangement(const ArrangementInput& input, const Arrang
   for (std::size_t face = 0; face < out.face_planes.size(); ++face) {
     const auto loop = job_loop(out, static_cast<std::int64_t>(face));
     std::int32_t fresh = 0;
-    for (const std::int32_t vertex : loop) fresh += vertex >= next ? 1 : 0;
-    for (const std::int32_t vertex : loop) PHX_CHECK(vertex >= 0 && vertex < next + fresh);
+    for (const std::int32_t vertex : loop)
+      fresh += vertex >= next ? 1 : 0;
+    for (const std::int32_t vertex : loop)
+      PHX_CHECK(vertex >= 0 && vertex < next + fresh);
     next += fresh;
   }
   PHX_CHECK(next == static_cast<std::int32_t>(out.vertices.size()));
@@ -471,7 +490,8 @@ std::vector<Ratio> check_arrangement(const ArrangementInput& input, const Arrang
   for (std::int32_t job = 0; job < jobs; ++job) {
     const auto chain = job_chain(input, job);
     const auto oracle = enumerate_vertices(input, chain);
-    const std::int64_t first_face = out.cell_face_offsets[job], last_face = out.cell_face_offsets[job + 1];
+    const std::int64_t first_face = out.cell_face_offsets[job],
+                       last_face = out.cell_face_offsets[job + 1];
     Ratio six;
     if (!full_dimensional(oracle)) {
       PHX_CHECK(first_face == last_face);
@@ -483,7 +503,8 @@ std::vector<Ratio> check_arrangement(const ArrangementInput& input, const Arrang
     PHX_CHECK(used.size() == oracle.size());
     for (const std::int32_t vertex : used) {
       int matches = 0;
-      for (const auto& point : oracle) matches += same_point(out.vertices[vertex], point) ? 1 : 0;
+      for (const auto& point : oracle)
+        matches += same_point(out.vertices[vertex], point) ? 1 : 0;
       PHX_CHECK(matches == 1);
     }
     std::map<std::pair<std::int32_t, std::int32_t>, int> directed;
@@ -498,7 +519,8 @@ std::vector<Ratio> check_arrangement(const ArrangementInput& input, const Arrang
       if (loop.size() < 3) continue;
       PHX_CHECK(loop.front() == *std::min_element(loop.begin(), loop.end()));
       int on_plane = 0;
-      for (const auto& point : oracle) on_plane += dot(row, point).sign() == 0 ? 1 : 0;
+      for (const auto& point : oracle)
+        on_plane += dot(row, point).sign() == 0 ? 1 : 0;
       PHX_CHECK(on_plane == static_cast<int>(loop.size()));
       const std::array<Big, 4> normal{row[0], row[1], row[2], Big()};
       for (std::size_t slot = 0; slot < loop.size(); ++slot) {
@@ -541,8 +563,10 @@ bool reversed_loops(std::vector<std::int32_t> a, const std::vector<std::int32_t>
   return false;
 }
 
-std::int64_t face_with_plane(const ArrangementOutput& out, std::int32_t job, std::int32_t reference) {
-  for (std::int64_t face = out.cell_face_offsets[job]; face < out.cell_face_offsets[job + 1]; ++face)
+std::int64_t face_with_plane(const ArrangementOutput& out, std::int32_t job,
+                             std::int32_t reference) {
+  for (std::int64_t face = out.cell_face_offsets[job]; face < out.cell_face_offsets[job + 1];
+       ++face)
     if (out.face_planes[static_cast<std::size_t>(face)] == reference) return face;
   return -1;
 }
@@ -561,7 +585,8 @@ std::int32_t meet_job(ArrangementInput& input, std::int32_t parent, std::int32_t
                       std::initializer_list<std::int32_t> extra = {}) {
   input.parents.push_back(parent);
   for (int face = 0; face < 4; ++face)
-    input.cut_planes.push_back(input.tetrahedron_planes[static_cast<std::size_t>(4 * other + face)]);
+    input.cut_planes.push_back(
+        input.tetrahedron_planes[static_cast<std::size_t>(4 * other + face)]);
   input.cut_planes.insert(input.cut_planes.end(), extra.begin(), extra.end());
   input.cut_offsets.push_back(static_cast<std::int64_t>(input.cut_planes.size()));
   return static_cast<std::int32_t>(input.parents.size()) - 1;
@@ -599,7 +624,8 @@ void test_identity_and_corner_permutation() {
   if (volumes.size() != 1) return;
   PHX_CHECK(out.vertices.size() == 4 && out.face_planes.size() == 4);
   // No cut: faces are the supplied outward slots, vertices the input points.
-  for (int face = 0; face < 4; ++face) PHX_CHECK(out.face_planes[face] == input.tetrahedron_planes[face]);
+  for (int face = 0; face < 4; ++face)
+    PHX_CHECK(out.face_planes[face] == input.tetrahedron_planes[face]);
   std::vector<std::int32_t> inputs = out.input_index;
   std::sort(inputs.begin(), inputs.end());
   PHX_CHECK((inputs == std::vector<std::int32_t>{0, 1, 2, 3}));
@@ -642,9 +668,11 @@ void test_dag_partition_and_pool_reuse() {
   const std::int32_t a = input.cut_planes[0];
   const auto cap = face_with_plane(out, 0, a), opposite = face_with_plane(out, 1, -a);
   PHX_CHECK(cap >= 0 && opposite >= 0);
-  if (cap >= 0 && opposite >= 0) PHX_CHECK(reversed_loops(job_loop(out, cap), job_loop(out, opposite)));
+  if (cap >= 0 && opposite >= 0)
+    PHX_CHECK(reversed_loops(job_loop(out, cap), job_loop(out, opposite)));
   // A job without cuts repeats its immutable parent.
-  PHX_CHECK(out.cell_face_offsets[5] - out.cell_face_offsets[4] == out.cell_face_offsets[2] - out.cell_face_offsets[1]);
+  PHX_CHECK(out.cell_face_offsets[5] - out.cell_face_offsets[4] ==
+            out.cell_face_offsets[2] - out.cell_face_offsets[1]);
   PHX_CHECK(job_vertices(out, 4) == job_vertices(out, 1));
   // Four sections; the -a and -b siblings reuse sides and crossings exactly.
 }
@@ -676,7 +704,8 @@ void test_contact_empty_sliver_and_vertex_sections() {
   PHX_CHECK(volumes.size() == 11);
   if (volumes.size() != 11) return;
   PHX_CHECK(same_ratio(volumes[0], ratio(1)));
-  for (int job = 1; job <= 6; ++job) PHX_CHECK(volumes[job].numerator.sign() == 0);
+  for (int job = 1; job <= 6; ++job)
+    PHX_CHECK(volumes[job].numerator.sign() == 0);
   // (999^3 - 998^3) / 10^9: a sliver between x = 1/1000 and x = 2/1000.
   PHX_CHECK(same_ratio(volumes[7], ratio(2991007, 1000000000)));
   // x = y holds an edge of the tetrahedron and halves it.
@@ -757,7 +786,8 @@ void test_shared_faces_and_edges() {
   if (cap0 >= 0 && cap1 >= 0) {
     const auto a = job_loop(out, cap0), b = job_loop(out, cap1);
     int common = 0;
-    for (const auto vertex : a) common += std::count(b.begin(), b.end(), vertex) > 0 ? 1 : 0;
+    for (const auto vertex : a)
+      common += std::count(b.begin(), b.end(), vertex) > 0 ? 1 : 0;
     PHX_CHECK(common == 2);
   }
 }
@@ -778,7 +808,8 @@ ArrangementInput high_bit_input(const std::vector<Big>& multipliers) {
   input.job(j0, {y});
   input.job(j0, {-y});
   for (std::size_t row = 0; row < input.planes.size() && row < multipliers.size(); ++row)
-    for (auto& value : input.planes[row]) value = value * multipliers[row];
+    for (auto& value : input.planes[row])
+      value = value * multipliers[row];
   return input;
 }
 
@@ -796,15 +827,19 @@ void test_high_bit_rationals() {
   PHX_CHECK(widest >= 3);
   // Positive odd multi-limb multipliers keep every plane and point exact.
   std::vector<Big> multipliers;
-  for (int row = 0; row < 8; ++row) multipliers.push_back(power(3, 40) + 2 * row);
+  multipliers.reserve(8);
+  for (int row = 0; row < 8; ++row)
+    multipliers.push_back(power(3, 40) + 2 * row);
   const ArrangementInput scaled = high_bit_input(multipliers);
   const auto scaled_out = run_arrangement(scaled);
   check_arrangement(scaled, scaled_out);
   PHX_CHECK(scaled_out.cell_face_offsets == out.cell_face_offsets &&
-            scaled_out.face_offsets == out.face_offsets && scaled_out.face_vertices == out.face_vertices &&
+            scaled_out.face_offsets == out.face_offsets &&
+            scaled_out.face_vertices == out.face_vertices &&
             scaled_out.face_planes == out.face_planes && scaled_out.input_index == out.input_index);
   PHX_CHECK(scaled_out.vertices.size() == out.vertices.size());
-  for (std::size_t vertex = 0; vertex < std::min(out.vertices.size(), scaled_out.vertices.size()); ++vertex)
+  for (std::size_t vertex = 0; vertex < std::min(out.vertices.size(), scaled_out.vertices.size());
+       ++vertex)
     PHX_CHECK(same_point(out.vertices[vertex], scaled_out.vertices[vertex]));
 }
 
@@ -849,8 +884,8 @@ void test_long_cut_chains_and_invalid_inputs() {
   std::vector<std::int32_t> slabs;
   for (int step = 1; step <= 13; ++step)
     slabs.push_back(chain.halfspace({2 * step, 0, 0, -step - 1}));
-  const auto j0 = chain.job(from_tetrahedron(0),
-                            {slabs[0], slabs[1], slabs[2], slabs[3], slabs[4], slabs[5]});
+  const auto j0 =
+      chain.job(from_tetrahedron(0), {slabs[0], slabs[1], slabs[2], slabs[3], slabs[4], slabs[5]});
   const auto j1 = chain.job(j0, {slabs[6], slabs[7], slabs[8], slabs[9], slabs[10], slabs[11]});
   chain.job(j1, {slabs[12]});
   const auto chain_out = run_arrangement(chain);
@@ -885,7 +920,8 @@ void test_long_cut_chains_and_invalid_inputs() {
   repeated.tetrahedra[3] = repeated.tetrahedra[0];
   expect_invalid(repeated, 3, 0);
   ArrangementInput leading = base;
-  for (auto& value : leading.planes[4]) value = -value;
+  for (auto& value : leading.planes[4])
+    value = -value;
   expect_invalid(leading, 2, 4);
   ArrangementInput flat = base;
   flat.planes[4] = {0, 0, 0, 1};
@@ -911,12 +947,11 @@ void test_long_cut_chains_and_invalid_inputs() {
   PHX_CHECK(phx_mc_arrange_tetrahedra_exact(nullptr) == PHX_MC_INVALID_ARGUMENT);
   std::int64_t sizes[PHX_MC_TETRAHEDRA_ARRANGEMENT_SIZES];
   PHX_CHECK(phx_mc_tetrahedra_arrangement_sizes(nullptr, sizes) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_tetrahedra_arrangement_export(nullptr, 0, 0, 0, 0, 0, 0, nullptr,
+  PHX_CHECK(phx_mc_tetrahedra_arrangement_export(nullptr, 0, 0, 0, 0, 0, 0, nullptr, nullptr,
                                                  nullptr, nullptr, nullptr, nullptr, nullptr,
-                                                 nullptr, nullptr) == PHX_MC_INVALID_ARGUMENT);
+                                                 nullptr) == PHX_MC_INVALID_ARGUMENT);
   phx_mc_tetrahedra_arrangement_free(nullptr);
 }
-
 
 // Tetrahedron 0 is P, the corner tetrahedron of size 4. Tetrahedron 1
 // crosses only P's slanted face: one facet of P splits it while three of its
@@ -937,13 +972,9 @@ ArrangementInput declared_choice_input() {
   return input;
 }
 
-
 void test_reference_tetrahedron_clip_abi() {
-  const std::vector<Row> planes{{-1, 0, 0, 0},
-                                {0, -1, 0, 0},
-                                {0, 0, -1, 0},
-                                {1, 1, 1, -1},
-                                {2, 0, 0, -1}};
+  const std::vector<Row> planes{
+      {-1, 0, 0, 0}, {0, -1, 0, 0}, {0, 0, -1, 0}, {1, 1, 1, -1}, {2, 0, 0, -1}};
   const PackedRows packed = pack_rows(planes);
   phx_mc_reference_tetrahedron_clip* clip = nullptr;
   phx_mc_clip_reference_tetrahedron_exact_request request{
@@ -983,9 +1014,9 @@ void test_reference_tetrahedron_clip_abi() {
             face_offsets.front() == -9);
 
   PHX_CHECK(phx_mc_reference_tetrahedron_clip_export(
-                clip, vertices, supporting.data(), vertices + 1, incident_offsets.data(),
-                incidents, incident_planes.data(), faces + 1, face_offsets.data(), faces,
-                face_planes.data(), entries, face_vertices.data()) == PHX_MC_OK);
+                clip, vertices, supporting.data(), vertices + 1, incident_offsets.data(), incidents,
+                incident_planes.data(), faces + 1, face_offsets.data(), faces, face_planes.data(),
+                entries, face_vertices.data()) == PHX_MC_OK);
   PHX_CHECK(incident_offsets.front() == 0 && incident_offsets.back() == incidents);
   PHX_CHECK(face_offsets.front() == 0 && face_offsets.back() == entries);
   for (const std::int32_t plane : supporting)
@@ -998,7 +1029,6 @@ void test_reference_tetrahedron_clip_abi() {
     PHX_CHECK(vertex >= 0 && vertex < vertices);
   phx_mc_reference_tetrahedron_clip_free(clip);
 }
-
 
 void test_sparse_exact_arithmetic() {
   ArrangementInput unit = unit_tetrahedron(4);
@@ -1061,7 +1091,8 @@ void test_declared_separation_and_contacts() {
   const auto out = run_arrangement(input);
   const auto volumes = check_arrangement(input, out);
   PHX_CHECK(volumes.size() == 7);
-  for (const auto& volume : volumes) PHX_CHECK(volume.numerator.sign() == 0);
+  for (const auto& volume : volumes)
+    PHX_CHECK(volume.numerator.sign() == 0);
 }
 
 void test_declared_containment_and_equal_operands() {
@@ -1133,8 +1164,8 @@ ArrangementInput declared_job_parent_input(bool extra_cut) {
   const auto y_high = input.halfspace({0, 1, 0, -4}), z_high = input.halfspace({0, 0, 1, -4});
   const auto pair = input.halfspace({-1, -1, 0, 3}), sum = input.halfspace({1, 1, 1, -9});
   const auto parent =
-      extra_cut ? input.job(from_tetrahedron(0), {x_low, y_low, z_low, x_high, y_high, z_high,
-                                                  pair, sum, input.halfspace({1, 1, 1, -10})})
+      extra_cut ? input.job(from_tetrahedron(0), {x_low, y_low, z_low, x_high, y_high, z_high, pair,
+                                                  sum, input.halfspace({1, 1, 1, -10})})
                 : input.job(from_tetrahedron(0),
                             {x_low, y_low, z_low, x_high, y_high, z_high, pair, sum});
   const auto b0 = input.point(2, 2, 2), b1 = input.point(5, 2, 2);
@@ -1182,8 +1213,8 @@ struct TriangleArrangementSnapshot {
   std::array<std::int64_t, 2> classification_sizes{};
   std::vector<double> vertices, bounds;
   std::vector<std::int8_t> constructions;
-  std::vector<std::int64_t> origins, fragments, fragment_faces, contact_edges, coplanar,
-      locations, fragment_components;
+  std::vector<std::int64_t> origins, fragments, fragment_faces, contact_edges, coplanar, locations,
+      fragment_components;
   std::vector<std::int32_t> component_windings;
 
   bool operator==(const TriangleArrangementSnapshot& other) const {
@@ -1194,9 +1225,8 @@ struct TriangleArrangementSnapshot {
              });
     };
     return status == other.status && classify_status == other.classify_status &&
-           failed_face == other.failed_face &&
-           classify_failed_face == other.classify_failed_face && sizes == other.sizes &&
-           classification_sizes == other.classification_sizes &&
+           failed_face == other.failed_face && classify_failed_face == other.classify_failed_face &&
+           sizes == other.sizes && classification_sizes == other.classification_sizes &&
            same_bits(vertices, other.vertices) && same_bits(bounds, other.bounds) &&
            constructions == other.constructions && origins == other.origins &&
            fragments == other.fragments && fragment_faces == other.fragment_faces &&
@@ -1230,11 +1260,11 @@ TriangleArrangementSnapshot arrange_two_surfaces(const std::vector<double>& vert
   out.contact_edges.resize(static_cast<std::size_t>(2 * ne));
   out.coplanar.resize(static_cast<std::size_t>(3 * nc));
   out.locations.resize(static_cast<std::size_t>(3 * nl));
-  PHX_CHECK(phx_mc_arrangement_export(
-                handle, nv, nf, ne, nc, nl, out.vertices.data(), out.bounds.data(),
-                out.constructions.data(), out.origins.data(), out.fragments.data(),
-                out.fragment_faces.data(), out.contact_edges.data(), out.coplanar.data(),
-                out.locations.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_arrangement_export(handle, nv, nf, ne, nc, nl, out.vertices.data(),
+                                      out.bounds.data(), out.constructions.data(),
+                                      out.origins.data(), out.fragments.data(),
+                                      out.fragment_faces.data(), out.contact_edges.data(),
+                                      out.coplanar.data(), out.locations.data()) == PHX_MC_OK);
   out.classify_status = phx_mc_arrangement_classify(handle, 2, &out.classify_failed_face);
   if (out.classify_status == PHX_MC_OK) {
     PHX_CHECK(phx_mc_arrangement_classification_sizes(handle, out.classification_sizes.data()) ==
@@ -1266,9 +1296,9 @@ TriangleClip clip_triangle(const PackedRows& packed) {
   out.supporting_planes.assign(16, -9);
   out.edge_labels.assign(8, -9);
   out.status = phx_mc_clip_reference_triangle_exact(
-      packed.words.data(), static_cast<std::int64_t>(packed.words.size()),
-      packed.offsets.data(), packed.signs.data(), 8, out.supporting_planes.data(),
-      out.edge_labels.data(), &out.vertex_count);
+      packed.words.data(), static_cast<std::int64_t>(packed.words.size()), packed.offsets.data(),
+      packed.signs.data(), 8, out.supporting_planes.data(), out.edge_labels.data(),
+      &out.vertex_count);
   return out;
 }
 
@@ -1280,9 +1310,9 @@ struct TetrahedronClip {
 
   bool operator==(const TetrahedronClip& other) const {
     return status == other.status && sizes == other.sizes && supporting == other.supporting &&
-           incident_offsets == other.incident_offsets &&
-           incident_planes == other.incident_planes && face_offsets == other.face_offsets &&
-           face_planes == other.face_planes && face_vertices == other.face_vertices;
+           incident_offsets == other.incident_offsets && incident_planes == other.incident_planes &&
+           face_offsets == other.face_offsets && face_planes == other.face_planes &&
+           face_vertices == other.face_vertices;
   }
 };
 
@@ -1308,10 +1338,9 @@ TetrahedronClip clip_tetrahedron(const PackedRows& packed, std::int32_t plane_co
   out.face_planes.resize(static_cast<std::size_t>(faces));
   out.face_vertices.resize(static_cast<std::size_t>(entries));
   PHX_CHECK(phx_mc_reference_tetrahedron_clip_export(
-                clip, vertices, out.supporting.data(), vertices + 1,
-                out.incident_offsets.data(), incidents, out.incident_planes.data(), faces + 1,
-                out.face_offsets.data(), faces, out.face_planes.data(), entries,
-                out.face_vertices.data()) == PHX_MC_OK);
+                clip, vertices, out.supporting.data(), vertices + 1, out.incident_offsets.data(),
+                incidents, out.incident_planes.data(), faces + 1, out.face_offsets.data(), faces,
+                out.face_planes.data(), entries, out.face_vertices.data()) == PHX_MC_OK);
   phx_mc_reference_tetrahedron_clip_free(clip);
   return out;
 }
@@ -1325,13 +1354,14 @@ void test_floating_point_hazards() {
   const std::vector<std::int32_t> surfaces = {0, 0, 0, 0, 1, 1, 1, 1};
   std::vector<std::int64_t> pairs;
   for (std::int64_t a = 0; a < 4; ++a)
-    for (std::int64_t b = 4; b < 8; ++b) pairs.insert(pairs.end(), {a, b});
-  const std::vector<double> crossing = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1,
-                                        0.25, 0.25, 0.25, 1.25, 0.25, 0.25,
-                                        0.25, 1.25, 0.25, 0.25, 0.25, 1.25};
-  const std::vector<double> grazing = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1,
-                                       0.25, 0.25, 0x1p-1060, 1.25, 0.25, 0.25,
-                                       0.25, 1.25, 0.25, 0.25, 0.25, 1.25};
+    for (std::int64_t b = 4; b < 8; ++b)
+      pairs.insert(pairs.end(), {a, b});
+  const std::vector<double> crossing = {0,    0,    0,    1,    0,    0,    0,    1,
+                                        0,    0,    0,    1,    0.25, 0.25, 0.25, 1.25,
+                                        0.25, 0.25, 0.25, 1.25, 0.25, 0.25, 0.25, 1.25};
+  const std::vector<double> grazing = {0,    0,    0,    1,    0,    0,    0,         1,
+                                       0,    0,    0,    1,    0.25, 0.25, 0x1p-1060, 1.25,
+                                       0.25, 0.25, 0.25, 1.25, 0.25, 0.25, 0.25,      1.25};
   const TriangleArrangementSnapshot crossed =
       arrange_two_surfaces(crossing, triangles, surfaces, pairs);
   PHX_CHECK(crossed.status == PHX_MC_OK && crossed.failed_face == -1);

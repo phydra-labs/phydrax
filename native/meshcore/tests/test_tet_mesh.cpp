@@ -39,13 +39,11 @@ struct TetGeometrySnapshot {
   std::vector<int64_t> cell_vertices;
 };
 
-void capture_vertex_edge_witnesses(const phx_mc_tet_mesh* mesh,
-                                  std::vector<uint64_t>& vertex_ids,
-                                  std::vector<int8_t>& witness_present,
-                                  std::vector<uint64_t>& witness_endpoints,
-                                  std::vector<double>& witness_parameters,
-                                  uint64_t& generation,
-                                  TetGeometrySnapshot* geometry = nullptr) {
+void capture_vertex_edge_witnesses(const phx_mc_tet_mesh* mesh, std::vector<uint64_t>& vertex_ids,
+                                   std::vector<int8_t>& witness_present,
+                                   std::vector<uint64_t>& witness_endpoints,
+                                   std::vector<double>& witness_parameters, uint64_t& generation,
+                                   TetGeometrySnapshot* geometry = nullptr) {
   std::array<int64_t, PHX_MC_TET_MESH_SNAPSHOT_SIZES> sizes{};
   const int32_t sizes_status = phx_mc_tet_mesh_snapshot_sizes(mesh, sizes.data());
   PHX_CHECK(sizes_status == PHX_MC_OK);
@@ -67,10 +65,10 @@ void capture_vertex_edge_witnesses(const phx_mc_tet_mesh* mesh,
   std::vector<double> snapshot_vertex_sizes(vertices);
   std::vector<double> snapshot_cell_sizes(cells);
   std::vector<int8_t> witness_strata(vertices), vertex_dimensions(vertices),
-      protected_vertices(vertices), facet_orientations(facets),
-      protected_facets(facets), protected_segments(segments);
-  std::vector<int32_t> witness_entities(vertices), cell_regions(cells),
-      facet_sources(facets), segment_sources(segments), source_faces(3 * source_faces_count),
+      protected_vertices(vertices), facet_orientations(facets), protected_facets(facets),
+      protected_segments(segments);
+  std::vector<int32_t> witness_entities(vertices), cell_regions(cells), facet_sources(facets),
+      segment_sources(segments), source_faces(3 * source_faces_count),
       source_face_groups(source_faces_count), source_segments(2 * source_segments_count),
       source_segment_groups(source_segments_count), cell_edit_kinds(cells);
   std::vector<int64_t> source_face_ids(source_faces_count);
@@ -161,11 +159,10 @@ void capture_vertex_edge_witnesses(const phx_mc_tet_mesh* mesh,
   }
 }
 void persistent_create_snapshot_and_rejection() {
-  constexpr std::array<double, 12> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  constexpr std::array<double, 12> points{0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                                          0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   constexpr std::array<int32_t, 4> tetrahedra{0, 1, 2, 3};
-  constexpr std::array<int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<int32_t, 4> sources{0, 1, 2, 3};
   constexpr std::array<uint64_t, 4> initial_vertex_ids{101, 211, 307, 409};
   constexpr std::array<uint64_t, 1> initial_cell_ids{9001};
@@ -200,8 +197,7 @@ void persistent_create_snapshot_and_rejection() {
   create.frame_id = frame_id;
   create.frame_id_length = sizeof(frame_id) - 1;
   create.result = &mesh;
-  constexpr char invalid_create_utf8[] = {
-      static_cast<char>(0xc0), static_cast<char>(0xaf)};
+  constexpr char invalid_create_utf8[] = {static_cast<char>(0xc0), static_cast<char>(0xaf)};
   create.frame_id = invalid_create_utf8;
   create.frame_id_length = sizeof(invalid_create_utf8);
   PHX_CHECK(phx_mc_tet_mesh_create(&create) == PHX_MC_INVALID_ARGUMENT);
@@ -320,8 +316,7 @@ void persistent_create_snapshot_and_rejection() {
   PHX_CHECK(cell_ancestry_edit_kinds[0] == -1);
   for (std::size_t row = 0; row < edge_witness_present.size(); ++row) {
     PHX_CHECK(edge_witness_present[row] == 0);
-    PHX_CHECK(edge_witness_endpoints[2 * row] == 0 &&
-              edge_witness_endpoints[2 * row + 1] == 0);
+    PHX_CHECK(edge_witness_endpoints[2 * row] == 0 && edge_witness_endpoints[2 * row + 1] == 0);
     PHX_CHECK(edge_parameters[row] == 0.0);
   }
   int32_t identity_bound = -1;
@@ -329,10 +324,9 @@ void persistent_create_snapshot_and_rejection() {
   int64_t source_revision_length = -1;
   int64_t source_map_id_length = -1;
   int64_t frame_id_length = -1;
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &identity_bound, &source_id_length,
-                &source_revision_length, &source_map_id_length,
-                &frame_id_length) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &identity_bound, &source_id_length,
+                                           &source_revision_length, &source_map_id_length,
+                                           &frame_id_length) == PHX_MC_OK);
   PHX_CHECK(generation == 0 && identity_bound == 1);
   PHX_CHECK(source_id_length == sizeof(source_id) - 1 &&
             source_revision_length == sizeof(source_revision) - 1 &&
@@ -342,11 +336,10 @@ void persistent_create_snapshot_and_rejection() {
   std::array<char, sizeof(source_revision) - 1> copied_source_revision{};
   std::array<char, sizeof(source_map_id) - 1> copied_source_map_id{};
   std::array<char, sizeof(frame_id) - 1> copied_frame_id{};
-  PHX_CHECK(phx_mc_tet_mesh_identity(
-                mesh, copied_source_id.size(), copied_source_id.data(),
-                copied_source_revision.size(), copied_source_revision.data(),
-                copied_source_map_id.size(), copied_source_map_id.data(),
-                copied_frame_id.size(), copied_frame_id.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity(mesh, copied_source_id.size(), copied_source_id.data(),
+                                     copied_source_revision.size(), copied_source_revision.data(),
+                                     copied_source_map_id.size(), copied_source_map_id.data(),
+                                     copied_frame_id.size(), copied_frame_id.data()) == PHX_MC_OK);
   PHX_CHECK(std::string_view(copied_source_id.data(), copied_source_id.size()) ==
             std::string_view(source_id, sizeof(source_id) - 1));
   PHX_CHECK(std::string_view(copied_source_revision.data(), copied_source_revision.size()) ==
@@ -384,8 +377,8 @@ void persistent_create_snapshot_and_rejection() {
   int64_t unmet_count = -1;
   PHX_CHECK(phx_mc_tet_mesh_unmet_count(mesh, &unmet_count) == PHX_MC_OK);
   PHX_CHECK(unmet_count == 0);
-  PHX_CHECK(phx_mc_tet_mesh_unmet(mesh, 0, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                  nullptr, nullptr, nullptr) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_unmet(mesh, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, nullptr) == PHX_MC_OK);
 
   phx_mc_tet_mesh_edit_request edit{};
   int32_t edit_status = -1;
@@ -466,10 +459,9 @@ void persistent_create_snapshot_and_rejection() {
   split.changed_vertex_ancestor_winding = ancestor_winding.data();
   split.changed_vertex_ancestry_weights = ancestry_weights.data();
   constexpr std::array<uint64_t, 2> split_replacement_cell_ids{9002, 9003};
-  constexpr std::array<uint64_t, 8> split_replacement_vertices{
-      101, 8001, 307, 409, 8001, 211, 307, 409};
-  constexpr std::array<int32_t, 8> split_replacement_facet_sources{
-      -1, 1, 2, 3, 0, -1, 2, 3};
+  constexpr std::array<uint64_t, 8> split_replacement_vertices{101,  8001, 307, 409,
+                                                               8001, 211,  307, 409};
+  constexpr std::array<int32_t, 8> split_replacement_facet_sources{-1, 1, 2, 3, 0, -1, 2, 3};
   constexpr std::array<int32_t, 2> split_replacement_regions{0, 0};
   constexpr std::array<int64_t, 3> split_cell_ancestry_offsets{0, 1, 2};
   constexpr std::array<uint64_t, 2> split_cell_ancestor_ids{9001, 9001};
@@ -478,8 +470,7 @@ void persistent_create_snapshot_and_rejection() {
   split.replacement_cell_vertices = split_replacement_vertices.data();
   split.replacement_cell_facet_sources = split_replacement_facet_sources.data();
   split.replacement_regions = split_replacement_regions.data();
-  split.replacement_cell_ancestry_count =
-      static_cast<int64_t>(split_cell_ancestor_ids.size());
+  split.replacement_cell_ancestry_count = static_cast<int64_t>(split_cell_ancestor_ids.size());
   split.replacement_cell_ancestry_offsets = split_cell_ancestry_offsets.data();
   split.replacement_cell_ancestor_ids = split_cell_ancestor_ids.data();
   PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &split, &edit_status) == PHX_MC_OK);
@@ -505,11 +496,10 @@ void persistent_create_snapshot_and_rejection() {
   int64_t inserted_vertices = 0;
   int64_t remaining_cells = 0;
   PHX_CHECK(phx_mc_tet_mesh_refine_circumcenters(
-                mesh, generation, identity_bound, source_id, sizeof(source_id) - 1,
-                source_revision, sizeof(source_revision) - 1, source_map_id,
-                sizeof(source_map_id) - 1, frame_id, sizeof(frame_id) - 1,
-                0.5, 0, nullptr, &edit_status, &run_status, &inserted_vertices,
-                &remaining_cells, 1) == PHX_MC_OK);
+                mesh, generation, identity_bound, source_id, sizeof(source_id) - 1, source_revision,
+                sizeof(source_revision) - 1, source_map_id, sizeof(source_map_id) - 1, frame_id,
+                sizeof(frame_id) - 1, 0.5, 0, nullptr, &edit_status, &run_status,
+                &inserted_vertices, &remaining_cells, 1) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
   // A radius-edge bound below the regular tetrahedron's is unattainable: the
   // run ends unresolved after circumcenter insertions (if any) that keep a
@@ -598,17 +588,16 @@ void persistent_create_snapshot_and_rejection() {
   // cavity cells it replaced as ancestors.
   PHX_CHECK(refined_sizes[17] == 0);
   for (std::size_t row = 0; row < refined_cell_count; ++row) {
-    const std::array<const double*, 4> corners{
-        [&] {
-          std::array<const double*, 4> result{};
-          for (std::size_t corner = 0; corner < 4; ++corner) {
-            const int64_t vertex_row = refined_cell_vertices[4 * row + corner];
-            PHX_CHECK(vertex_row >= 0 &&
-                      static_cast<std::size_t>(vertex_row) < refined_vertex_ids.size());
-            result[corner] = refined_points.data() + 3 * static_cast<std::size_t>(vertex_row);
-          }
-          return result;
-        }()};
+    const std::array<const double*, 4> corners{[&] {
+      std::array<const double*, 4> result{};
+      for (std::size_t corner = 0; corner < 4; ++corner) {
+        const int64_t vertex_row = refined_cell_vertices[4 * row + corner];
+        PHX_CHECK(vertex_row >= 0 &&
+                  static_cast<std::size_t>(vertex_row) < refined_vertex_ids.size());
+        result[corner] = refined_points.data() + 3 * static_cast<std::size_t>(vertex_row);
+      }
+      return result;
+    }()};
     PHX_CHECK(phx::mc::orient3d(corners[0], corners[1], corners[2], corners[3]) > 0);
     if (refined_cell_ancestry_edit_kinds[row] == PHX_MC_TET_EDIT_REFINE_CELL) {
       PHX_CHECK(refined_cell_ancestry_offsets[row + 1] > refined_cell_ancestry_offsets[row]);
@@ -622,8 +611,8 @@ void persistent_create_snapshot_and_rejection() {
   PHX_CHECK(report_count > 0 && report_count >= remaining_cells);
   const uint64_t untouched_report_id = 987;
   uint64_t short_report_id = untouched_report_id;
-  PHX_CHECK(phx_mc_tet_mesh_unmet(mesh, report_count - 1, &short_report_id,
-                                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+  PHX_CHECK(phx_mc_tet_mesh_unmet(mesh, report_count - 1, &short_report_id, nullptr, nullptr,
+                                  nullptr, nullptr, nullptr, nullptr,
                                   nullptr) == PHX_MC_CAPACITY_EXCEEDED);
   PHX_CHECK(short_report_id == untouched_report_id);
   std::vector<uint64_t> report_cells(static_cast<std::size_t>(report_count));
@@ -634,9 +623,8 @@ void persistent_create_snapshot_and_rejection() {
   std::vector<double> report_angles(static_cast<std::size_t>(report_count));
   std::vector<uint64_t> report_facets(static_cast<std::size_t>(report_count));
   std::vector<double> report_facet_ratios(static_cast<std::size_t>(report_count));
-  PHX_CHECK(phx_mc_tet_mesh_unmet(mesh, report_count, report_cells.data(),
-                                  report_criteria.data(), report_reasons.data(),
-                                  report_values.data(), report_apexes.data(),
+  PHX_CHECK(phx_mc_tet_mesh_unmet(mesh, report_count, report_cells.data(), report_criteria.data(),
+                                  report_reasons.data(), report_values.data(), report_apexes.data(),
                                   report_angles.data(), report_facets.data(),
                                   report_facet_ratios.data()) == PHX_MC_OK);
   // The domain is one tetrahedron: its dihedral angles are acute, so a
@@ -654,8 +642,7 @@ void persistent_create_snapshot_and_rejection() {
                           report_apexes[row]) != refined_vertex_ids.end());
       PHX_CHECK(report_angles[row] > 0.0 && report_angles[row] < 90.0);
     } else {
-      PHX_CHECK(report_apexes[row] == PHX_MC_TET_UNMET_NO_APEX &&
-                std::isnan(report_angles[row]));
+      PHX_CHECK(report_apexes[row] == PHX_MC_TET_UNMET_NO_APEX && std::isnan(report_angles[row]));
     }
     // Refinement records never carry an improvement forcing facet.
     PHX_CHECK(report_facets[row] == PHX_MC_TET_UNMET_NO_FACET &&
@@ -668,9 +655,9 @@ void persistent_create_snapshot_and_rejection() {
   PHX_CHECK(phx_mc_tet_mesh_improve_bounded(
                 mesh, refined_generation, identity_bound, source_id, sizeof(source_id) - 1,
                 source_revision, sizeof(source_revision) - 1, source_map_id,
-                sizeof(source_map_id) - 1, frame_id, sizeof(frame_id) - 1,
-                2.0, 0.0, 0.0, 0, 0, nullptr, 0, nullptr, 64ULL << 20, &ring_workspace, &edit_status, &run_status, &inserted_vertices,
-                &collapsed_vertices, &relocated_vertices, &remaining_cells,
+                sizeof(source_map_id) - 1, frame_id, sizeof(frame_id) - 1, 2.0, 0.0, 0.0, 0, 0,
+                nullptr, 0, nullptr, 64ULL << 20, &ring_workspace, &edit_status, &run_status,
+                &inserted_vertices, &collapsed_vertices, &relocated_vertices, &remaining_cells,
                 &score_quantum) == PHX_MC_OK);
   PHX_CHECK(score_quantum == 0x1p-20);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
@@ -687,9 +674,8 @@ void persistent_create_snapshot_and_rejection() {
   report_angles.resize(static_cast<std::size_t>(report_count));
   report_facets.resize(static_cast<std::size_t>(report_count));
   report_facet_ratios.resize(static_cast<std::size_t>(report_count));
-  PHX_CHECK(phx_mc_tet_mesh_unmet(mesh, report_count, report_cells.data(),
-                                  report_criteria.data(), report_reasons.data(),
-                                  report_values.data(), report_apexes.data(),
+  PHX_CHECK(phx_mc_tet_mesh_unmet(mesh, report_count, report_cells.data(), report_criteria.data(),
+                                  report_reasons.data(), report_values.data(), report_apexes.data(),
                                   report_angles.data(), report_facets.data(),
                                   report_facet_ratios.data()) == PHX_MC_OK);
   for (std::size_t row = 0; row < report_cells.size(); ++row) {
@@ -700,8 +686,7 @@ void persistent_create_snapshot_and_rejection() {
     // A forcing facet is recorded exactly for FIXED_BOUNDARY rows, and its
     // own ratio bounds the cell's from below.
     if (report_reasons[row] == PHX_MC_TET_UNMET_FIXED_BOUNDARY) {
-      PHX_CHECK(report_facets[row] != PHX_MC_TET_UNMET_NO_FACET &&
-                report_facet_ratios[row] > 2.0 &&
+      PHX_CHECK(report_facets[row] != PHX_MC_TET_UNMET_NO_FACET && report_facet_ratios[row] > 2.0 &&
                 report_facet_ratios[row] <= report_values[row] * (1.0 + 1.0e-12));
     } else {
       PHX_CHECK(report_facets[row] == PHX_MC_TET_UNMET_NO_FACET &&
@@ -745,46 +730,36 @@ void persistent_create_snapshot_and_rejection() {
   snapshot.points = copied_points.data();
   snapshot.cell_vertex_rows = cell_vertices.data();
   std::array<int64_t, PHX_MC_TET_MESH_SNAPSHOT_SIZES> optional_id_sizes{};
-  constexpr std::array<int64_t, PHX_MC_TET_MESH_SNAPSHOT_SIZES>
-      expected_optional_id_sizes{
-          4, 1, 4, 1, 4, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-  PHX_CHECK(phx_mc_tet_mesh_snapshot_sizes(mesh, optional_id_sizes.data()) ==
-            PHX_MC_OK);
+  constexpr std::array<int64_t, PHX_MC_TET_MESH_SNAPSHOT_SIZES> expected_optional_id_sizes{
+      4, 1, 4, 1, 4, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  PHX_CHECK(phx_mc_tet_mesh_snapshot_sizes(mesh, optional_id_sizes.data()) == PHX_MC_OK);
   PHX_CHECK(optional_id_sizes == expected_optional_id_sizes);
   PHX_CHECK(phx_mc_tet_mesh_snapshot(mesh, &snapshot) == PHX_MC_OK);
   constexpr std::array<uint64_t, 4> row_vertex_ids{0, 1, 2, 3};
   constexpr std::array<uint64_t, 1> row_cell_ids{0};
   constexpr std::array<uint64_t, 4> row_facet_ids{0, 1, 2, 3};
-  PHX_CHECK(vertex_ids == row_vertex_ids && cell_ids == row_cell_ids &&
-            facet_ids == row_facet_ids);
+  PHX_CHECK(vertex_ids == row_vertex_ids && cell_ids == row_cell_ids && facet_ids == row_facet_ids);
   constexpr std::array<int64_t, 2> row_segment_vertices{0, 1};
-  PHX_CHECK(optional_segment_ids[0] == 0 &&
-            optional_segment_vertices == row_segment_vertices &&
-            optional_segment_source_rows[0] == 0 &&
-            optional_source_segments == optional_segments &&
-            optional_source_segment_groups[0] == 0 &&
-            optional_source_segment_ids[0] == 0 &&
+  PHX_CHECK(optional_segment_ids[0] == 0 && optional_segment_vertices == row_segment_vertices &&
+            optional_segment_source_rows[0] == 0 && optional_source_segments == optional_segments &&
+            optional_source_segment_groups[0] == 0 && optional_source_segment_ids[0] == 0 &&
             optional_source_segment_tolerances[0] == 0.0);
   phx_mc_tet_mesh_free(mesh);
 }
 void persistent_periodic_state_and_atomic_relocation() {
-  constexpr std::array<double, 15> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
-      0.0, 0.0, 1.0, 0.25, 0.25, 0.25};
-  constexpr std::array<int32_t, 16> tetrahedra{
-      1, 3, 2, 4, 0, 2, 3, 4, 0, 3, 1, 4, 0, 1, 2, 4};
-  constexpr std::array<int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<double, 15> points{0.0, 0.0, 0.0, 1.0, 0.0,  0.0,  0.0, 1.0,
+                                          0.0, 0.0, 0.0, 1.0, 0.25, 0.25, 0.25};
+  constexpr std::array<int32_t, 16> tetrahedra{1, 3, 2, 4, 0, 2, 3, 4, 0, 3, 1, 4, 0, 1, 2, 4};
+  constexpr std::array<int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<int32_t, 4> face_sources{0, 1, 2, 3};
   constexpr std::array<int32_t, 4> regions{0, 0, 0, 0};
   constexpr std::array<uint64_t, 5> vertex_ids{101, 211, 307, 409, 500};
   constexpr std::array<uint64_t, 4> cell_ids{9001, 9002, 9003, 9004};
   constexpr std::array<uint64_t, 4> facet_ids{5101, 5102, 5103, 5104};
   constexpr std::array<uint64_t, 29> entity_lifted_ids{
-      101, 211, 307, 409, 500,
-      11001, 11002, 11003, 11004, 11005, 11006, 11007, 11008, 11009, 11010,
-      5101, 5102, 5103, 5104, 12001, 12002, 12003, 12004, 12005, 12006,
-      9001, 9002, 9003, 9004};
+      101,   211,   307,   409,   500,   11001, 11002, 11003, 11004, 11005,
+      11006, 11007, 11008, 11009, 11010, 5101,  5102,  5103,  5104,  12001,
+      12002, 12003, 12004, 12005, 12006, 9001,  9002,  9003,  9004};
   constexpr std::array<int64_t, 4> entity_counts{5, 10, 10, 4};
   constexpr char source_mesh_id[] = "mesh:α";
   constexpr char source_topology_id[] = "topology:β";
@@ -820,8 +795,8 @@ void persistent_periodic_state_and_atomic_relocation() {
     map.corner_permutation_offset = static_cast<int64_t>(corner_offset);
     map.representative_offset = static_cast<int64_t>(representative_offset);
     for (std::size_t row = 0; row < count; ++row) {
-      entity_quotient_ids[quotient_offset + row] = dimension == 3
-          ? 50001 + row : 30001 + quotient_offset + row;
+      entity_quotient_ids[quotient_offset + row] =
+          dimension == 3 ? 50001 + row : 30001 + quotient_offset + row;
       entity_lifted_to_quotient[lifted_offset + row] = static_cast<int32_t>(row);
       entity_orientation_signs[lifted_offset + row] = 1;
       entity_representative_rows[representative_offset + row] = static_cast<int32_t>(row);
@@ -867,8 +842,8 @@ void persistent_periodic_state_and_atomic_relocation() {
       static_cast<int64_t>(entity_representative_rows.size());
   identity_map.entity_representative_rows = entity_representative_rows.data();
 
-  constexpr std::array<double, 12> identity_transform{
-      1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+  constexpr std::array<double, 12> identity_transform{1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                                                      0.0, 0.0, 0.0, 0.0, 1.0, 0.0};
   std::array<phx_mc_tet_periodic_orbit, 5> orbits{};
   std::array<phx_mc_tet_periodic_vertex_member, 5> members{};
   for (std::size_t row = 0; row < orbits.size(); ++row) {
@@ -899,8 +874,7 @@ void persistent_periodic_state_and_atomic_relocation() {
   periodic_state.periodic_orbits = orbits.data();
   periodic_state.periodic_member_count = static_cast<int64_t>(members.size());
   periodic_state.periodic_members = members.data();
-  periodic_state.periodic_quotient_cell_count =
-      static_cast<int64_t>(quotient_cells.size());
+  periodic_state.periodic_quotient_cell_count = static_cast<int64_t>(quotient_cells.size());
   periodic_state.periodic_quotient_cells = quotient_cells.data();
   periodic_state.periodic_quotient_lifted_count = static_cast<int64_t>(cell_ids.size());
   periodic_state.periodic_quotient_lifted_cell_ids = cell_ids.data();
@@ -938,9 +912,9 @@ void persistent_periodic_state_and_atomic_relocation() {
   int32_t periodic_identity_bound = 0;
   std::array<int64_t, 6> identity_lengths{};
   PHX_CHECK(phx_mc_tet_mesh_periodic_identity_sizes(
-                mesh, &periodic_identity_bound, &identity_lengths[0],
-                &identity_lengths[1], &identity_lengths[2], &identity_lengths[3],
-                &identity_lengths[4], &identity_lengths[5]) == PHX_MC_OK);
+                mesh, &periodic_identity_bound, &identity_lengths[0], &identity_lengths[1],
+                &identity_lengths[2], &identity_lengths[3], &identity_lengths[4],
+                &identity_lengths[5]) == PHX_MC_OK);
   PHX_CHECK(periodic_identity_bound == 1);
   PHX_CHECK(identity_lengths[0] == sizeof(source_mesh_id) - 1 &&
             identity_lengths[1] == sizeof(source_topology_id) - 1 &&
@@ -960,24 +934,19 @@ void persistent_periodic_state_and_atomic_relocation() {
                 copied_lifted_topology_id.size(), copied_lifted_topology_id.data(),
                 copied_periodic_topology_id.size(), copied_periodic_topology_id.data(),
                 copied_cell_entity_set_id.size(), copied_cell_entity_set_id.data(),
-                copied_edge_entity_set_id.size(), copied_edge_entity_set_id.data()) ==
-            PHX_MC_OK);
+                copied_edge_entity_set_id.size(), copied_edge_entity_set_id.data()) == PHX_MC_OK);
   PHX_CHECK(std::string_view(copied_source_mesh_id.data(), copied_source_mesh_id.size()) ==
             std::string_view(source_mesh_id, sizeof(source_mesh_id) - 1));
-  PHX_CHECK(std::string_view(copied_source_topology_id.data(),
-                             copied_source_topology_id.size()) ==
+  PHX_CHECK(std::string_view(copied_source_topology_id.data(), copied_source_topology_id.size()) ==
             std::string_view(source_topology_id, sizeof(source_topology_id) - 1));
-  PHX_CHECK(std::string_view(copied_lifted_topology_id.data(),
-                             copied_lifted_topology_id.size()) ==
+  PHX_CHECK(std::string_view(copied_lifted_topology_id.data(), copied_lifted_topology_id.size()) ==
             std::string_view(lifted_topology_id, sizeof(lifted_topology_id) - 1));
-  PHX_CHECK(std::string_view(copied_periodic_topology_id.data(),
-                             copied_periodic_topology_id.size()) ==
-            std::string_view(periodic_topology_id, sizeof(periodic_topology_id) - 1));
-  PHX_CHECK(std::string_view(copied_cell_entity_set_id.data(),
-                             copied_cell_entity_set_id.size()) ==
+  PHX_CHECK(
+      std::string_view(copied_periodic_topology_id.data(), copied_periodic_topology_id.size()) ==
+      std::string_view(periodic_topology_id, sizeof(periodic_topology_id) - 1));
+  PHX_CHECK(std::string_view(copied_cell_entity_set_id.data(), copied_cell_entity_set_id.size()) ==
             std::string_view(cell_entity_set_id, sizeof(cell_entity_set_id) - 1));
-  PHX_CHECK(std::string_view(copied_edge_entity_set_id.data(),
-                             copied_edge_entity_set_id.size()) ==
+  PHX_CHECK(std::string_view(copied_edge_entity_set_id.data(), copied_edge_entity_set_id.size()) ==
             std::string_view(edge_entity_set_id, sizeof(edge_entity_set_id) - 1));
 
   phx_mc_tet_periodic_edit_view periodic_edit{};
@@ -1004,18 +973,18 @@ void persistent_periodic_state_and_atomic_relocation() {
   uint64_t generation = 99;
   int32_t source_identity_bound = -1;
   int64_t ignored_lengths[4]{};
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &source_identity_bound, &ignored_lengths[0],
-                &ignored_lengths[1], &ignored_lengths[2], &ignored_lengths[3]) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &source_identity_bound,
+                                           &ignored_lengths[0], &ignored_lengths[1],
+                                           &ignored_lengths[2], &ignored_lengths[3]) == PHX_MC_OK);
   PHX_CHECK(generation == 0);
 
   periodic_edit.periodic_member_count = 1;
   periodic_edit.periodic_members = &members[4];
   PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &edit, &edit_status) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &source_identity_bound, &ignored_lengths[0],
-                &ignored_lengths[1], &ignored_lengths[2], &ignored_lengths[3]) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &source_identity_bound,
+                                           &ignored_lengths[0], &ignored_lengths[1],
+                                           &ignored_lengths[2], &ignored_lengths[3]) == PHX_MC_OK);
   PHX_CHECK(generation == 1);
 
   std::array<uint64_t, 5> snapshot_vertex_ids{};
@@ -1129,8 +1098,7 @@ void persistent_periodic_state_and_atomic_relocation() {
   snapshot.generation = &snapshot_generation;
   PHX_CHECK(phx_mc_tet_mesh_snapshot(mesh, &snapshot) == PHX_MC_OK);
   PHX_CHECK(snapshot_generation == 1 && snapshot_vertex_ids[4] == moved_vertex_id);
-  PHX_CHECK(snapshot_points[12] == moved_point[0] &&
-            snapshot_points[13] == moved_point[1] &&
+  PHX_CHECK(snapshot_points[12] == moved_point[0] && snapshot_points[13] == moved_point[1] &&
             snapshot_points[14] == moved_point[2]);
   PHX_CHECK(snapshot_orbits[4].id == orbits[4].id &&
             snapshot_members[4].vertex_id == moved_vertex_id);
@@ -1145,12 +1113,10 @@ void persistent_periodic_state_and_atomic_relocation() {
             snapshot_representative_rows == entity_representative_rows);
   constexpr std::array<int64_t, 4> target_counts{4, 6, 4, 1};
   constexpr std::array<uint64_t, 15> target_lifted_ids{
-      101, 211, 307, 409, 11001, 11002, 11003, 11004, 11005, 11006,
-      5101, 5102, 5103, 5104, 9005};
-  constexpr std::array<uint64_t, 15> target_quotient_ids{
-      30001, 30002, 30003, 30004,
-      30006, 30007, 30008, 30009, 30010, 30011,
-      30016, 30017, 30018, 30019, 50005};
+      101, 211, 307, 409, 11001, 11002, 11003, 11004, 11005, 11006, 5101, 5102, 5103, 5104, 9005};
+  constexpr std::array<uint64_t, 15> target_quotient_ids{30001, 30002, 30003, 30004, 30006,
+                                                         30007, 30008, 30009, 30010, 30011,
+                                                         30016, 30017, 30018, 30019, 50005};
   std::array<int32_t, 15> target_lifted_to_quotient{};
   std::array<int32_t, 15> target_orientation_signs{};
   std::array<int64_t, 15> target_winding_shifts{};
@@ -1232,8 +1198,7 @@ void persistent_periodic_state_and_atomic_relocation() {
   collapse_periodic.periodic_members = members.data();
   collapse_periodic.removed_periodic_orbit_count = 1;
   collapse_periodic.removed_periodic_orbit_ids = &orbits[4].id;
-  collapse_periodic.removed_quotient_cell_count =
-      static_cast<int64_t>(removed_quotient_ids.size());
+  collapse_periodic.removed_quotient_cell_count = static_cast<int64_t>(removed_quotient_ids.size());
   collapse_periodic.removed_quotient_cell_ids = removed_quotient_ids.data();
   collapse_periodic.replacement_quotient_cell_count = 1;
   collapse_periodic.replacement_quotient_cells = &merged_quotient_cell;
@@ -1257,8 +1222,7 @@ void persistent_periodic_state_and_atomic_relocation() {
   periodic_collapse.replacement_cell_vertices = replacement_cell_vertices.data();
   periodic_collapse.replacement_cell_facet_sources = face_sources.data();
   periodic_collapse.replacement_regions = &replacement_region;
-  periodic_collapse.replacement_cell_ancestry_count =
-      static_cast<int64_t>(cell_ids.size());
+  periodic_collapse.replacement_cell_ancestry_count = static_cast<int64_t>(cell_ids.size());
   periodic_collapse.replacement_cell_ancestry_offsets = replacement_ancestry_offsets.data();
   periodic_collapse.replacement_cell_ancestor_ids = cell_ids.data();
   // The collapse produces a new source mesh: its target identity is bound.
@@ -1291,8 +1255,7 @@ void persistent_periodic_state_and_atomic_relocation() {
                 copied_lifted_topology_id.size(), copied_lifted_topology_id.data(),
                 copied_periodic_topology_id.size(), copied_periodic_topology_id.data(),
                 copied_cell_entity_set_id.size(), copied_cell_entity_set_id.data(),
-                copied_edge_entity_set_id.size(), copied_edge_entity_set_id.data()) ==
-            PHX_MC_OK);
+                copied_edge_entity_set_id.size(), copied_edge_entity_set_id.data()) == PHX_MC_OK);
   PHX_CHECK(std::string_view(rebound_source_mesh_id.data(), rebound_source_mesh_id.size()) ==
             std::string_view(collapsed_source_mesh_id, sizeof(collapsed_source_mesh_id) - 1));
   std::array<int64_t, PHX_MC_TET_MESH_SNAPSHOT_SIZES> merged_sizes{};
@@ -1309,36 +1272,45 @@ void persistent_periodic_state_and_atomic_relocation() {
             snapshot_entity_maps[3].quotient_count == 1 &&
             snapshot_entity_lifted_ids[14] == replacement_lifted_cell_id &&
             snapshot_entity_quotient_ids[14] == merged_quotient_cell.id);
-  PHX_CHECK(snapshot_cell_ids[0] == replacement_cell_id[0] &&
-            cell_ancestor_ids == cell_ids &&
+  PHX_CHECK(snapshot_cell_ids[0] == replacement_cell_id[0] && cell_ancestor_ids == cell_ids &&
             snapshot.cell_ancestry_edit_kinds[0] == PHX_MC_TET_EDIT_COLLAPSE);
   phx_mc_tet_mesh_free(mesh);
 }
 
 void persistent_joint_quality_transition_preserves_identity() {
-  constexpr std::array<double, 24> points{
-      0.020000000035049353, 0.019999999999999997, 0.019999999999999997,
-      0.9799999997734662, 0.02, 0.02,
-      0.9799999999649507, 0.98, 0.019999999999999997,
-      0.019999999999999997, 0.9799999999649507, 0.019999999999999997,
-      0.019999999999999997, 0.020000000035049353, 0.98,
-      0.98, 0.02, 0.9799999998417303,
-      0.9800000000000019, 0.9799999999649525, 0.9800000000000019,
-      0.02, 0.98, 0.9799999998417303};
-  constexpr std::array<std::int64_t, 13> offsets{
-      0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36};
-  constexpr std::array<std::int32_t, 36> triangles{
-      2, 3, 0, 5, 6, 1, 7, 4, 3, 5, 1, 0,
-      6, 5, 4, 6, 7, 2, 6, 2, 1, 4, 0, 3,
-      1, 2, 0, 4, 5, 0, 7, 6, 4, 7, 3, 2};
-  constexpr std::array<std::int32_t, 12> polygon_facets{
-      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
-  constexpr std::array<std::int32_t, 24> facet_regions{
-      0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1,
-      0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1};
-  constexpr std::array<std::int32_t, 24> segments{
-      0, 1, 1, 2, 2, 3, 0, 3, 4, 5, 5, 6,
-      6, 7, 4, 7, 0, 4, 1, 5, 2, 6, 3, 7};
+  constexpr std::array<double, 24> points{0.020000000035049353,
+                                          0.019999999999999997,
+                                          0.019999999999999997,
+                                          0.9799999997734662,
+                                          0.02,
+                                          0.02,
+                                          0.9799999999649507,
+                                          0.98,
+                                          0.019999999999999997,
+                                          0.019999999999999997,
+                                          0.9799999999649507,
+                                          0.019999999999999997,
+                                          0.019999999999999997,
+                                          0.020000000035049353,
+                                          0.98,
+                                          0.98,
+                                          0.02,
+                                          0.9799999998417303,
+                                          0.9800000000000019,
+                                          0.9799999999649525,
+                                          0.9800000000000019,
+                                          0.02,
+                                          0.98,
+                                          0.9799999998417303};
+  constexpr std::array<std::int64_t, 13> offsets{0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36};
+  constexpr std::array<std::int32_t, 36> triangles{2, 3, 0, 5, 6, 1, 7, 4, 3, 5, 1, 0,
+                                                   6, 5, 4, 6, 7, 2, 6, 2, 1, 4, 0, 3,
+                                                   1, 2, 0, 4, 5, 0, 7, 6, 4, 7, 3, 2};
+  constexpr std::array<std::int32_t, 12> polygon_facets{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  constexpr std::array<std::int32_t, 24> facet_regions{0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1,
+                                                       0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1};
+  constexpr std::array<std::int32_t, 24> segments{0, 1, 1, 2, 2, 3, 0, 3, 4, 5, 5, 6,
+                                                  6, 7, 4, 7, 0, 4, 1, 5, 2, 6, 3, 7};
   phx::mc::PlcInput input;
   input.point_count = 8;
   input.points = points.data();
@@ -1384,10 +1356,9 @@ void persistent_joint_quality_transition_preserves_identity() {
   uint64_t generation = 0;
   int32_t identity_bound = -1;
   std::array<int64_t, 4> identity_lengths{};
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &identity_bound, &identity_lengths[0],
-                &identity_lengths[1], &identity_lengths[2],
-                &identity_lengths[3]) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &identity_bound, &identity_lengths[0],
+                                           &identity_lengths[1], &identity_lengths[2],
+                                           &identity_lengths[3]) == PHX_MC_OK);
   PHX_CHECK(generation == 0 && identity_bound == 0);
 
   int32_t edit_status = -1;
@@ -1395,11 +1366,9 @@ void persistent_joint_quality_transition_preserves_identity() {
   int64_t inserted = 0;
   int64_t refinement_unmet = 0;
   PHX_CHECK(phx_mc_tet_mesh_refine_circumcenters(
-                mesh, generation, identity_bound, nullptr, 0, nullptr, 0,
-                nullptr, 0, nullptr, 0, 2.0,
-                static_cast<int64_t>(vertex_sizes.size()), vertex_sizes.data(),
-                &edit_status, &run_status, &inserted,
-                &refinement_unmet, 1) == PHX_MC_OK);
+                mesh, generation, identity_bound, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
+                2.0, static_cast<int64_t>(vertex_sizes.size()), vertex_sizes.data(), &edit_status,
+                &run_status, &inserted, &refinement_unmet, 1) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
   PHX_CHECK(run_status == PHX_MC_OK || run_status == PHX_MC_UNRESOLVED);
 
@@ -1408,9 +1377,8 @@ void persistent_joint_quality_transition_preserves_identity() {
   PHX_CHECK(before_sizes[2] == static_cast<int64_t>(recovered.faces.size() / 3));
   uint64_t generation_before_quality = 0;
   PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation_before_quality, &identity_bound,
-                &identity_lengths[0], &identity_lengths[1], &identity_lengths[2],
-                &identity_lengths[3]) == PHX_MC_OK);
+                mesh, &generation_before_quality, &identity_bound, &identity_lengths[0],
+                &identity_lengths[1], &identity_lengths[2], &identity_lengths[3]) == PHX_MC_OK);
   PHX_CHECK(identity_bound == 0);
 
   int64_t collapsed = 0;
@@ -1420,10 +1388,9 @@ void persistent_joint_quality_transition_preserves_identity() {
   // No `sizes`: refinement's retained size field gates every improvement edit.
   uint64_t ring_workspace = 0;
   PHX_CHECK(phx_mc_tet_mesh_improve_bounded(
-                mesh, generation_before_quality, identity_bound, nullptr, 0,
-                nullptr, 0, nullptr, 0, nullptr, 0, 2.0, 10.0, 1.0e-12, 0, 0, nullptr, 0, nullptr,
-                64ULL << 20, &ring_workspace,
-                &edit_status, &run_status, &inserted, &collapsed, &relocated,
+                mesh, generation_before_quality, identity_bound, nullptr, 0, nullptr, 0, nullptr, 0,
+                nullptr, 0, 2.0, 10.0, 1.0e-12, 0, 0, nullptr, 0, nullptr, 64ULL << 20,
+                &ring_workspace, &edit_status, &run_status, &inserted, &collapsed, &relocated,
                 &improve_unmet, &score_quantum) == PHX_MC_OK);
   PHX_CHECK(score_quantum == 0x1p-20);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
@@ -1433,11 +1400,9 @@ void persistent_joint_quality_transition_preserves_identity() {
   PHX_CHECK(after_sizes[2] == before_sizes[2]);
   uint64_t generation_after_quality = 0;
   PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation_after_quality, &identity_bound,
-                &identity_lengths[0], &identity_lengths[1], &identity_lengths[2],
-                &identity_lengths[3]) == PHX_MC_OK);
-  PHX_CHECK(generation_after_quality > generation_before_quality &&
-            identity_bound == 0);
+                mesh, &generation_after_quality, &identity_bound, &identity_lengths[0],
+                &identity_lengths[1], &identity_lengths[2], &identity_lengths[3]) == PHX_MC_OK);
+  PHX_CHECK(generation_after_quality > generation_before_quality && identity_bound == 0);
   int64_t report_count = 0;
   PHX_CHECK(phx_mc_tet_mesh_unmet_count(mesh, &report_count) == PHX_MC_OK);
   PHX_CHECK(report_count == 0);
@@ -1445,14 +1410,11 @@ void persistent_joint_quality_transition_preserves_identity() {
 }
 
 void persistent_collapse_replaces_vertex_star() {
-  constexpr std::array<double, 15> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
-      0.0, 0.0, 1.0, 0.001, 0.001, 0.001};
-  constexpr std::array<int32_t, 16> tetrahedra{
-      1, 3, 2, 4, 0, 2, 3, 4, 0, 3, 1, 4, 0, 1, 2, 4};
+  constexpr std::array<double, 15> points{0.0, 0.0, 0.0, 1.0, 0.0,   0.0,   0.0,  1.0,
+                                          0.0, 0.0, 0.0, 1.0, 0.001, 0.001, 0.001};
+  constexpr std::array<int32_t, 16> tetrahedra{1, 3, 2, 4, 0, 2, 3, 4, 0, 3, 1, 4, 0, 1, 2, 4};
   constexpr std::array<int32_t, 4> regions{0, 0, 0, 0};
-  constexpr std::array<int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<int32_t, 4> face_sources{0, 1, 2, 3};
   constexpr std::array<uint64_t, 5> vertex_ids{101, 211, 307, 409, 500};
   constexpr std::array<uint64_t, 4> cell_ids{9001, 9002, 9003, 9004};
@@ -1479,14 +1441,11 @@ void persistent_collapse_replaces_vertex_star() {
   int32_t identity_bound_before_collapse = -1;
   std::array<int64_t, 4> identity_lengths_before_collapse{};
   PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation_before_collapse,
-                &identity_bound_before_collapse,
-                &identity_lengths_before_collapse[0],
-                &identity_lengths_before_collapse[1],
+                mesh, &generation_before_collapse, &identity_bound_before_collapse,
+                &identity_lengths_before_collapse[0], &identity_lengths_before_collapse[1],
                 &identity_lengths_before_collapse[2],
                 &identity_lengths_before_collapse[3]) == PHX_MC_OK);
-  PHX_CHECK(generation_before_collapse == 0 &&
-            identity_bound_before_collapse == 0);
+  PHX_CHECK(generation_before_collapse == 0 && identity_bound_before_collapse == 0);
 
   constexpr std::array<uint64_t, 1> removed_vertex_ids{500};
   constexpr std::array<uint64_t, 1> collapse_removed_ids{500};
@@ -1517,8 +1476,7 @@ void persistent_collapse_replaces_vertex_star() {
   int32_t edit_status = -1;
   constexpr std::array<uint64_t, 1> mismatched_collapse_ids{501};
   edit.collapse_removed_ids = mismatched_collapse_ids.data();
-  PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &edit, &edit_status) ==
-            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &edit, &edit_status) == PHX_MC_INVALID_ARGUMENT);
   edit.collapse_removed_ids = collapse_removed_ids.data();
   PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &edit, &edit_status) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
@@ -1608,15 +1566,13 @@ void persistent_collapse_replaces_vertex_star() {
   constexpr std::array<uint64_t, 4> expected_vertex_ids{101, 211, 307, 409};
   // The replacement cell's corners (IDs 101, 211, 307, 409) as vertex rows.
   constexpr std::array<int64_t, 4> expected_cell_vertices{0, 1, 2, 3};
-  constexpr std::array<double, 12> expected_points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  constexpr std::array<double, 12> expected_points{0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                                                   0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   PHX_CHECK(generation == generation_before_collapse + 1 &&
             snapshot_vertex_ids == expected_vertex_ids);
   PHX_CHECK(snapshot_cell_ids[0] == replacement_cell_ids[0] &&
-            snapshot_cell_vertices == expected_cell_vertices &&
-            snapshot_regions[0] == 0);
-  PHX_CHECK(cell_ancestry_offsets == expected_ancestry_offsets &&
-            cell_ancestor_ids == cell_ids &&
+            snapshot_cell_vertices == expected_cell_vertices && snapshot_regions[0] == 0);
+  PHX_CHECK(cell_ancestry_offsets == expected_ancestry_offsets && cell_ancestor_ids == cell_ids &&
             cell_ancestry_edit_kinds[0] == PHX_MC_TET_EDIT_COLLAPSE);
   PHX_CHECK(snapshot_facet_ids == facet_ids);
   PHX_CHECK(snapshot_points == expected_points);
@@ -1624,21 +1580,19 @@ void persistent_collapse_replaces_vertex_star() {
 }
 
 void refinement_preserves_source_region_conflict_refusal() {
-  constexpr std::array<double, 24> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-      3.0, 0.0, 0.0, 4.0, 0.0, 0.0, 3.0, 1.0, 0.0, 3.0, 0.0, 1.0};
+  constexpr std::array<double, 24> points{0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                                          0.0, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 4.0,
+                                          0.0, 0.0, 3.0, 1.0, 0.0, 3.0, 0.0, 1.0};
   constexpr std::array<int32_t, 8> tetrahedra{0, 1, 2, 3, 4, 5, 6, 7};
-  constexpr std::array<int32_t, 24> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2,
-      5, 7, 6, 4, 6, 7, 4, 7, 5, 4, 5, 6};
+  constexpr std::array<int32_t, 24> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2,
+                                          5, 7, 6, 4, 6, 7, 4, 7, 5, 4, 5, 6};
   constexpr std::array<int32_t, 2> regions{0, 1};
   constexpr std::array<int32_t, 8> sources{1, 2, 3, 0, 4, 5, 6, 0};
   constexpr std::array<double, 33> source_points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-      3.0, 0.0, 0.0, 4.0, 0.0, 0.0, 3.0, 1.0, 0.0, 3.0, 0.0, 1.0,
-      -1.0, -1.0, 0.0, 6.0, -1.0, 0.0, -1.0, 6.0, 0.0};
-  constexpr std::array<int32_t, 21> source_faces{
-      8, 9, 10, 1, 3, 2, 0, 2, 3, 0, 3, 1, 5, 7, 6, 4, 6, 7, 4, 7, 5};
+      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,  0.0,  0.0, 0.0, 1.0,  3.0, 0.0,  0.0, 4.0, 0.0,
+      0.0, 3.0, 1.0, 0.0, 3.0, 0.0, 1.0, -1.0, -1.0, 0.0, 6.0, -1.0, 0.0, -1.0, 6.0, 0.0};
+  constexpr std::array<int32_t, 21> source_faces{8, 9, 10, 1, 3, 2, 0, 2, 3, 0, 3,
+                                                 1, 5, 7,  6, 4, 6, 7, 4, 7, 5};
   constexpr std::array<int32_t, 7> source_groups{0, 1, 2, 3, 4, 5, 6};
   constexpr std::array<int64_t, 7> source_ids{0, 1, 2, 3, 4, 5, 6};
   constexpr std::array<double, 7> source_tolerances{};
@@ -1671,19 +1625,18 @@ void refinement_preserves_source_region_conflict_refusal() {
   int32_t run_status = -1;
   int64_t inserted = -1;
   int64_t unmet = -1;
-  PHX_CHECK(phx_mc_tet_mesh_refine_circumcenters(
-                mesh, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-                0.5, 0, nullptr, &edit_status, &run_status, &inserted, &unmet, 1) ==
-            PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_refine_circumcenters(mesh, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0,
+                                                 nullptr, 0, 0.5, 0, nullptr, &edit_status,
+                                                 &run_status, &inserted, &unmet, 1) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
   PHX_CHECK(run_status == PHX_MC_UNRESOLVED);
   PHX_CHECK(inserted == 0 && unmet == 2);
   uint64_t generation = 99;
   int32_t identity_bound = -1;
   int64_t source_length = -1, revision_length = -1, map_length = -1, frame_length = -1;
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &identity_bound, &source_length,
-                &revision_length, &map_length, &frame_length) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &identity_bound, &source_length,
+                                           &revision_length, &map_length,
+                                           &frame_length) == PHX_MC_OK);
   PHX_CHECK(generation == 0);
   std::array<int64_t, PHX_MC_TET_MESH_SNAPSHOT_SIZES> sizes{};
   PHX_CHECK(phx_mc_tet_mesh_snapshot_sizes(mesh, sizes.data()) == PHX_MC_OK);
@@ -1692,11 +1645,10 @@ void refinement_preserves_source_region_conflict_refusal() {
 }
 
 void persistent_quality_query_is_read_only() {
-  constexpr std::array<double, 12> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  constexpr std::array<double, 12> points{0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                                          0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   constexpr std::array<int32_t, 4> tetrahedra{0, 1, 2, 3};
-  constexpr std::array<int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<int32_t, 4> sources{0, 1, 2, 3};
   constexpr std::array<double, 4> loose_sizes{2.0, 2.0, 2.0, 2.0};
   constexpr std::array<double, 4> target_sizes{0.1, 0.1, 0.1, 0.1};
@@ -1717,26 +1669,23 @@ void persistent_quality_query_is_read_only() {
   int32_t edit_status = -1, run_status = -1;
   int64_t inserted = -1, unmet = -1, quality_count = -1;
   PHX_CHECK(phx_mc_tet_mesh_refine_circumcenters(
-                mesh, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-                2.0, 4, loose_sizes.data(), &edit_status, &run_status, &inserted,
-                &unmet, 1) == PHX_MC_OK);
-  PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED && run_status == PHX_MC_OK &&
-            inserted == 0 && unmet == 0);
-  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(
-                mesh, 0, 2.0, 10.0, 0.0, 0, &quality_count,
-                nullptr, nullptr, nullptr, nullptr) == PHX_MC_OK);
+                mesh, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 2.0, 4,
+                loose_sizes.data(), &edit_status, &run_status, &inserted, &unmet, 1) == PHX_MC_OK);
+  PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED && run_status == PHX_MC_OK && inserted == 0 &&
+            unmet == 0);
+  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(mesh, 0, 2.0, 10.0, 0.0, 0, &quality_count, nullptr,
+                                             nullptr, nullptr, nullptr) == PHX_MC_OK);
   PHX_CHECK(quality_count == 0);
   PHX_CHECK(phx_mc_tet_mesh_refine_circumcenters(
-                mesh, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-                0.5, 4, target_sizes.data(), &edit_status, &run_status, &inserted,
-                &unmet, 1) == PHX_MC_OK);
+                mesh, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0.5, 4,
+                target_sizes.data(), &edit_status, &run_status, &inserted, &unmet, 1) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
   uint64_t generation = 99;
   int32_t identity_bound = -1;
   int64_t source_length = -1, revision_length = -1, map_length = -1, frame_length = -1;
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &identity_bound, &source_length,
-                &revision_length, &map_length, &frame_length) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &identity_bound, &source_length,
+                                           &revision_length, &map_length,
+                                           &frame_length) == PHX_MC_OK);
   std::array<int64_t, PHX_MC_TET_MESH_SNAPSHOT_SIZES> sizes{};
   PHX_CHECK(phx_mc_tet_mesh_snapshot_sizes(mesh, sizes.data()) == PHX_MC_OK);
   int64_t prior_count = 0;
@@ -1746,10 +1695,10 @@ void persistent_quality_query_is_read_only() {
   std::vector<uint64_t> prior_cells(n), prior_apexes(n), prior_facets(n);
   std::vector<int32_t> prior_criteria(n), prior_reasons(n);
   std::vector<double> prior_values(n), prior_angles(n), prior_ratios(n);
-  PHX_CHECK(phx_mc_tet_mesh_unmet(
-                mesh, prior_count, prior_cells.data(), prior_criteria.data(),
-                prior_reasons.data(), prior_values.data(), prior_apexes.data(),
-                prior_angles.data(), prior_facets.data(), prior_ratios.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_unmet(mesh, prior_count, prior_cells.data(), prior_criteria.data(),
+                                  prior_reasons.data(), prior_values.data(), prior_apexes.data(),
+                                  prior_angles.data(), prior_facets.data(),
+                                  prior_ratios.data()) == PHX_MC_OK);
 
   std::vector<uint64_t> vertex_ids_before, vertex_ids_after;
   std::vector<int8_t> edge_present_before, edge_present_after;
@@ -1757,24 +1706,22 @@ void persistent_quality_query_is_read_only() {
   std::vector<double> edge_parameters_before, edge_parameters_after;
   uint64_t before_generation = 99, after_generation = 99;
   TetGeometrySnapshot geometry_before, geometry_after;
-  capture_vertex_edge_witnesses(mesh, vertex_ids_before, edge_present_before,
-                                edge_endpoints_before, edge_parameters_before,
-                                before_generation, &geometry_before);
+  capture_vertex_edge_witnesses(mesh, vertex_ids_before, edge_present_before, edge_endpoints_before,
+                                edge_parameters_before, before_generation, &geometry_before);
 
   // A loose shape request still reports the retained, unsatisfied size field.
   quality_count = -1;
-  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(
-                mesh, generation, 2.0, 10.0, 0.0, 0, &quality_count,
-                nullptr, nullptr, nullptr, nullptr) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(mesh, generation, 2.0, 10.0, 0.0, 0, &quality_count,
+                                             nullptr, nullptr, nullptr, nullptr) == PHX_MC_OK);
   PHX_CHECK(quality_count > 0);
   std::vector<uint64_t> quality_cells(static_cast<std::size_t>(quality_count));
   std::vector<int32_t> quality_criteria(static_cast<std::size_t>(quality_count));
   std::vector<int32_t> quality_reasons(static_cast<std::size_t>(quality_count));
   std::vector<double> quality_values(static_cast<std::size_t>(quality_count));
-  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(
-                mesh, generation, 2.0, 10.0, 0.0, quality_count, &quality_count,
-                quality_cells.data(), quality_criteria.data(), quality_reasons.data(),
-                quality_values.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(mesh, generation, 2.0, 10.0, 0.0, quality_count,
+                                             &quality_count, quality_cells.data(),
+                                             quality_criteria.data(), quality_reasons.data(),
+                                             quality_values.data()) == PHX_MC_OK);
   bool saw_size = false;
   for (std::size_t row = 0; row < quality_cells.size(); ++row) {
     PHX_CHECK(quality_reasons[row] == PHX_MC_TET_UNMET_NO_IMPROVEMENT ||
@@ -1788,9 +1735,8 @@ void persistent_quality_query_is_read_only() {
 
   // Strict shape thresholds independently expose all three geometric criteria.
   int64_t strict_count = 0;
-  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(
-                mesh, generation, 0.5, 70.0, 0.9, 0, &strict_count,
-                nullptr, nullptr, nullptr, nullptr) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(mesh, generation, 0.5, 70.0, 0.9, 0, &strict_count,
+                                             nullptr, nullptr, nullptr, nullptr) == PHX_MC_OK);
   PHX_CHECK(strict_count > 1);
   if (strict_count <= 1) {
     phx_mc_tet_mesh_free(mesh);
@@ -1805,10 +1751,10 @@ void persistent_quality_query_is_read_only() {
   std::vector<int32_t> short_reasons(static_cast<std::size_t>(strict_count), -8);
   std::vector<double> short_values(static_cast<std::size_t>(strict_count), -9.0);
   int64_t short_count = -1;
-  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(
-                mesh, generation, 0.5, 70.0, 0.9, strict_count - 1, &short_count,
-                short_cells.data(), short_criteria.data(), short_reasons.data(),
-                short_values.data()) == PHX_MC_CAPACITY_EXCEEDED);
+  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(mesh, generation, 0.5, 70.0, 0.9, strict_count - 1,
+                                             &short_count, short_cells.data(),
+                                             short_criteria.data(), short_reasons.data(),
+                                             short_values.data()) == PHX_MC_CAPACITY_EXCEEDED);
   PHX_CHECK(short_count == strict_count);
   PHX_CHECK(std::all_of(short_cells.begin(), short_cells.end(),
                         [](uint64_t value) { return value == 987; }));
@@ -1818,14 +1764,13 @@ void persistent_quality_query_is_read_only() {
                         [](int32_t value) { return value == -8; }));
   PHX_CHECK(std::all_of(short_values.begin(), short_values.end(),
                         [](double value) { return value == -9.0; }));
+  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(mesh, generation + 1, 0.5, 70.0, 0.9, strict_count,
+                                             &short_count, strict_cells.data(),
+                                             strict_criteria.data(), strict_reasons.data(),
+                                             strict_values.data()) == PHX_MC_STALE_GENERATION);
   PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(
-                mesh, generation + 1, 0.5, 70.0, 0.9, strict_count, &short_count,
-                strict_cells.data(), strict_criteria.data(), strict_reasons.data(),
-                strict_values.data()) == PHX_MC_STALE_GENERATION);
-  PHX_CHECK(phx_mc_tet_mesh_evaluate_quality(
-                mesh, generation, 0.5, 70.0, 0.9, strict_count, &strict_count,
-                strict_cells.data(), strict_criteria.data(), strict_reasons.data(),
-                strict_values.data()) == PHX_MC_OK);
+                mesh, generation, 0.5, 70.0, 0.9, strict_count, &strict_count, strict_cells.data(),
+                strict_criteria.data(), strict_reasons.data(), strict_values.data()) == PHX_MC_OK);
   std::array<int, 5> criterion_counts{};
   for (std::size_t row = 0; row < strict_cells.size(); ++row) {
     const int32_t criterion = strict_criteria[row];
@@ -1850,10 +1795,10 @@ void persistent_quality_query_is_read_only() {
   std::vector<uint64_t> after_cells(n), after_apexes(n), after_facets(n);
   std::vector<int32_t> after_criteria(n), after_reasons(n);
   std::vector<double> after_values(n), after_angles(n), after_ratios(n);
-  PHX_CHECK(phx_mc_tet_mesh_unmet(
-                mesh, prior_count, after_cells.data(), after_criteria.data(),
-                after_reasons.data(), after_values.data(), after_apexes.data(),
-                after_angles.data(), after_facets.data(), after_ratios.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_unmet(mesh, prior_count, after_cells.data(), after_criteria.data(),
+                                  after_reasons.data(), after_values.data(), after_apexes.data(),
+                                  after_angles.data(), after_facets.data(),
+                                  after_ratios.data()) == PHX_MC_OK);
   PHX_CHECK(after_cells == prior_cells && after_criteria == prior_criteria &&
             after_reasons == prior_reasons && after_values == prior_values &&
             after_apexes == prior_apexes && after_facets == prior_facets);
@@ -1865,9 +1810,8 @@ void persistent_quality_query_is_read_only() {
   }
   std::array<int64_t, PHX_MC_TET_MESH_SNAPSHOT_SIZES> after_sizes{};
   PHX_CHECK(phx_mc_tet_mesh_snapshot_sizes(mesh, after_sizes.data()) == PHX_MC_OK);
-  capture_vertex_edge_witnesses(mesh, vertex_ids_after, edge_present_after,
-                                edge_endpoints_after, edge_parameters_after,
-                                after_generation, &geometry_after);
+  capture_vertex_edge_witnesses(mesh, vertex_ids_after, edge_present_after, edge_endpoints_after,
+                                edge_parameters_after, after_generation, &geometry_after);
   PHX_CHECK(after_sizes == sizes && before_generation == generation &&
             after_generation == generation && vertex_ids_after == vertex_ids_before &&
             edge_present_after == edge_present_before &&
@@ -1880,12 +1824,11 @@ void persistent_quality_query_is_read_only() {
 }
 
 void retriangulation_rejects_undeclared_region_jumps() {
-  constexpr std::array<double, 12> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  constexpr std::array<double, 12> points{0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                                          0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   constexpr std::array<int32_t, 4> tetrahedra{0, 1, 2, 3};
   constexpr std::array<int32_t, 1> initial_regions{0};
-  constexpr std::array<int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<int32_t, 4> sources{0, 1, 2, 3};
   phx_mc_tet_mesh* mesh = nullptr;
   phx_mc_tet_mesh_create_request create{};
@@ -1911,10 +1854,10 @@ void retriangulation_rejects_undeclared_region_jumps() {
   constexpr std::array<int64_t, 12> vertex_ancestor_winding{};
   constexpr std::array<double, 4> vertex_ancestry_weights{0.25, 0.25, 0.25, 0.25};
   constexpr std::array<uint64_t, 4> replacement_cell_ids{10, 11, 12, 13};
-  constexpr std::array<uint64_t, 16> replacement_vertices{
-      1, 3, 2, 20, 0, 2, 3, 20, 0, 3, 1, 20, 0, 1, 2, 20};
-  constexpr std::array<int32_t, 16> replacement_sources{
-      -1, -1, -1, 0, -1, -1, -1, 1, -1, -1, -1, 2, -1, -1, -1, 3};
+  constexpr std::array<uint64_t, 16> replacement_vertices{1, 3, 2, 20, 0, 2, 3, 20,
+                                                          0, 3, 1, 20, 0, 1, 2, 20};
+  constexpr std::array<int32_t, 16> replacement_sources{-1, -1, -1, 0, -1, -1, -1, 1,
+                                                        -1, -1, -1, 2, -1, -1, -1, 3};
   std::array<int32_t, 4> replacement_regions{1, 0, 0, 0};
   constexpr std::array<int64_t, 5> cell_ancestry_offsets{0, 1, 2, 3, 4};
   constexpr std::array<uint64_t, 4> cell_ancestor_ids{0, 0, 0, 0};
@@ -1945,9 +1888,9 @@ void retriangulation_rejects_undeclared_region_jumps() {
   uint64_t generation = 99;
   int32_t identity_bound = -1;
   int64_t source_length = -1, revision_length = -1, map_length = -1, frame_length = -1;
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &identity_bound, &source_length,
-                &revision_length, &map_length, &frame_length) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &identity_bound, &source_length,
+                                           &revision_length, &map_length,
+                                           &frame_length) == PHX_MC_OK);
   PHX_CHECK(generation == 0);
   std::array<int64_t, PHX_MC_TET_MESH_SNAPSHOT_SIZES> sizes{};
   PHX_CHECK(phx_mc_tet_mesh_snapshot_sizes(mesh, sizes.data()) == PHX_MC_OK);
@@ -1956,9 +1899,9 @@ void retriangulation_rejects_undeclared_region_jumps() {
   replacement_regions = {0, 0, 0, 0};
   PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &edit, &edit_status) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &identity_bound, &source_length,
-                &revision_length, &map_length, &frame_length) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &identity_bound, &source_length,
+                                           &revision_length, &map_length,
+                                           &frame_length) == PHX_MC_OK);
   PHX_CHECK(generation == 1);
   PHX_CHECK(phx_mc_tet_mesh_snapshot_sizes(mesh, sizes.data()) == PHX_MC_OK);
   PHX_CHECK(sizes[0] == 5 && sizes[1] == 4);
@@ -1966,20 +1909,16 @@ void retriangulation_rejects_undeclared_region_jumps() {
 }
 
 void retriangulation_rejects_closed_interface_region_relabel() {
-  constexpr std::array<double, 24> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
-      0.5, 0.5, 0.5, -0.25, 0.25, 0.25, 0.25, -0.25, 0.25, 0.25, 0.25, -0.25};
-  constexpr std::array<int32_t, 20> tetrahedra{
-      0, 1, 2, 3, 1, 2, 3, 4, 0, 3, 2, 5, 0, 1, 3, 6, 0, 2, 1, 7};
+  constexpr std::array<double, 24> points{0.0,  0.0,  0.0,  1.0,   0.0,  0.0,  0.0,  1.0,
+                                          0.0,  0.0,  0.0,  1.0,   0.5,  0.5,  0.5,  -0.25,
+                                          0.25, 0.25, 0.25, -0.25, 0.25, 0.25, 0.25, -0.25};
+  constexpr std::array<int32_t, 20> tetrahedra{0, 1, 2, 3, 1, 2, 3, 4, 0, 3,
+                                               2, 5, 0, 1, 3, 6, 0, 2, 1, 7};
   constexpr std::array<int32_t, 5> initial_regions{1, 0, 0, 0, 0};
-  constexpr std::array<int32_t, 48> faces{
-      1, 2, 3, 0, 3, 2, 0, 1, 3, 0, 2, 1,
-      2, 4, 3, 1, 3, 4, 1, 4, 2,
-      3, 5, 2, 0, 2, 5, 0, 5, 3,
-      1, 6, 3, 0, 3, 6, 0, 6, 1,
-      2, 7, 1, 0, 1, 7, 0, 7, 2};
-  constexpr std::array<int32_t, 16> sources{
-      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  constexpr std::array<int32_t, 48> faces{1, 2, 3, 0, 3, 2, 0, 1, 3, 0, 2, 1, 2, 4, 3, 1,
+                                          3, 4, 1, 4, 2, 3, 5, 2, 0, 2, 5, 0, 5, 3, 1, 6,
+                                          3, 0, 3, 6, 0, 6, 1, 2, 7, 1, 0, 1, 7, 0, 7, 2};
+  constexpr std::array<int32_t, 16> sources{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
   phx_mc_tet_mesh* mesh = nullptr;
   phx_mc_tet_mesh_create_request create{};
   create.point_count = 8;
@@ -2004,12 +1943,12 @@ void retriangulation_rejects_closed_interface_region_relabel() {
   constexpr std::array<double, 4> vertex_ancestry_weights{0.25, 0.25, 0.25, 0.25};
   constexpr std::array<uint64_t, 5> removed_cells{0, 1, 2, 3, 4};
   constexpr std::array<uint64_t, 8> replacement_cell_ids{10, 11, 12, 13, 14, 15, 16, 17};
-  constexpr std::array<uint64_t, 32> replacement_vertices{
-      1, 3, 2, 8, 0, 2, 3, 8, 0, 3, 1, 8, 0, 1, 2, 8,
-      1, 2, 3, 4, 0, 3, 2, 5, 0, 1, 3, 6, 0, 2, 1, 7};
-  constexpr std::array<int32_t, 32> replacement_sources{
-      -1, -1, -1, 0, -1, -1, -1, 1, -1, -1, -1, 2, -1, -1, -1, 3,
-      4, 5, 6, 0, 7, 8, 9, 1, 10, 11, 12, 2, 13, 14, 15, 3};
+  constexpr std::array<uint64_t, 32> replacement_vertices{1, 3, 2, 8, 0, 2, 3, 8, 0, 3, 1,
+                                                          8, 0, 1, 2, 8, 1, 2, 3, 4, 0, 3,
+                                                          2, 5, 0, 1, 3, 6, 0, 2, 1, 7};
+  constexpr std::array<int32_t, 32> replacement_sources{-1, -1, -1, 0,  -1, -1, -1, 1,  -1, -1, -1,
+                                                        2,  -1, -1, -1, 3,  4,  5,  6,  0,  7,  8,
+                                                        9,  1,  10, 11, 12, 2,  13, 14, 15, 3};
   std::array<int32_t, 8> replacement_regions{2, 2, 2, 2, 0, 0, 0, 0};
   constexpr std::array<int64_t, 9> cell_ancestry_offsets{0, 1, 2, 3, 4, 5, 6, 7, 8};
   constexpr std::array<uint64_t, 8> cell_ancestor_ids{0, 0, 0, 0, 1, 2, 3, 4};
@@ -2040,9 +1979,9 @@ void retriangulation_rejects_closed_interface_region_relabel() {
   uint64_t generation = 99;
   int32_t identity_bound = -1;
   int64_t source_length = -1, revision_length = -1, map_length = -1, frame_length = -1;
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &identity_bound, &source_length,
-                &revision_length, &map_length, &frame_length) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &identity_bound, &source_length,
+                                           &revision_length, &map_length,
+                                           &frame_length) == PHX_MC_OK);
   PHX_CHECK(generation == 0);
   std::array<int64_t, PHX_MC_TET_MESH_SNAPSHOT_SIZES> sizes{};
   PHX_CHECK(phx_mc_tet_mesh_snapshot_sizes(mesh, sizes.data()) == PHX_MC_OK);
@@ -2051,9 +1990,9 @@ void retriangulation_rejects_closed_interface_region_relabel() {
   replacement_regions = {1, 1, 1, 1, 0, 0, 0, 0};
   PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &edit, &edit_status) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &identity_bound, &source_length,
-                &revision_length, &map_length, &frame_length) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &identity_bound, &source_length,
+                                           &revision_length, &map_length,
+                                           &frame_length) == PHX_MC_OK);
   PHX_CHECK(generation == 1);
   PHX_CHECK(phx_mc_tet_mesh_snapshot_sizes(mesh, sizes.data()) == PHX_MC_OK);
   PHX_CHECK(sizes[0] == 9 && sizes[1] == 8 && sizes[2] == 16);
@@ -2061,22 +2000,18 @@ void retriangulation_rejects_closed_interface_region_relabel() {
 }
 
 void grouped_orthogonal_source_faces_validate_each_contributor() {
-  constexpr std::array<double, 24> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
-      0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0};
-  constexpr std::array<int32_t, 24> tetrahedra{
-      0, 1, 2, 6, 0, 2, 3, 6, 0, 3, 7, 6,
-      0, 7, 4, 6, 0, 4, 5, 6, 0, 5, 1, 6};
+  constexpr std::array<double, 24> points{0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+                                          0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+                                          0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0};
+  constexpr std::array<int32_t, 24> tetrahedra{0, 1, 2, 6, 0, 2, 3, 6, 0, 3, 7, 6,
+                                               0, 7, 4, 6, 0, 4, 5, 6, 0, 5, 1, 6};
   constexpr std::array<int32_t, 6> regions{0, 0, 0, 0, 0, 0};
-  constexpr std::array<int32_t, 36> faces{
-      0, 1, 2, 0, 2, 3, 1, 6, 2, 2, 6, 3,
-      0, 3, 7, 3, 6, 7, 0, 7, 4, 7, 6, 4,
-      0, 4, 5, 4, 6, 5, 0, 5, 1, 5, 6, 1};
-  constexpr std::array<int32_t, 12> sources{
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  constexpr std::array<int32_t, 36> faces{0, 1, 2, 0, 2, 3, 1, 6, 2, 2, 6, 3, 0, 3, 7, 3, 6, 7,
+                                          0, 7, 4, 7, 6, 4, 0, 4, 5, 4, 6, 5, 0, 5, 1, 5, 6, 1};
+  constexpr std::array<int32_t, 12> sources{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
   // One authored facet ID intentionally spans all six orthogonal cube sides.
-  constexpr std::array<int64_t, 12> source_ids{
-      100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100};
+  constexpr std::array<int64_t, 12> source_ids{100, 100, 100, 100, 100, 100,
+                                               100, 100, 100, 100, 100, 100};
   constexpr std::array<double, 12> source_tolerances{};
   phx_mc_tet_mesh* mesh = nullptr;
   phx_mc_tet_mesh_create_request create{};
@@ -2108,24 +2043,20 @@ void grouped_orthogonal_source_faces_validate_each_contributor() {
   constexpr std::array<int64_t, 12> vertex_ancestor_winding{};
   constexpr std::array<double, 4> vertex_ancestry_weights{0.25, 0.25, 0.25, 0.25};
   constexpr std::array<uint64_t, 6> removed_cells{0, 1, 2, 3, 4, 5};
-  constexpr std::array<int64_t, 10> cell_ancestry_offsets{
-      0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  constexpr std::array<int64_t, 10> cell_ancestry_offsets{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
   constexpr std::array<uint64_t, 9> cell_ancestor_ids{0, 0, 0, 0, 1, 2, 3, 4, 5};
-  constexpr std::array<uint64_t, 9> replacement_cell_ids{
-      20, 21, 22, 23, 24, 25, 26, 27, 28};
-  constexpr std::array<uint64_t, 36> replacement_vertices{
-      1, 6, 2, 8, 0, 2, 6, 8, 0, 6, 1, 8, 0, 1, 2, 8,
-      0, 2, 3, 6, 0, 3, 7, 6, 0, 7, 4, 6, 0, 4, 5, 6, 0, 5, 1, 6};
+  constexpr std::array<uint64_t, 9> replacement_cell_ids{20, 21, 22, 23, 24, 25, 26, 27, 28};
+  constexpr std::array<uint64_t, 36> replacement_vertices{1, 6, 2, 8, 0, 2, 6, 8, 0, 6, 1, 8,
+                                                          0, 1, 2, 8, 0, 2, 3, 6, 0, 3, 7, 6,
+                                                          0, 7, 4, 6, 0, 4, 5, 6, 0, 5, 1, 6};
   constexpr std::array<int32_t, 36> replacement_sources{
-      -1, -1, -1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0,
-      0, -1, -1, 0, 0, -1, -1, 0, 0, -1, -1, 0, 0, -1, -1, 0, 0, -1, -1, 0};
+      -1, -1, -1, 0,  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0,  0,  -1,
+      -1, 0,  0,  -1, -1, 0,  0,  -1, -1, 0,  0,  -1, -1, 0,  0,  -1, -1, 0};
   constexpr std::array<int32_t, 9> replacement_regions{0, 0, 0, 0, 0, 0, 0, 0, 0};
-  constexpr std::array<uint64_t, 12> removed_facets{
-      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
-  constexpr std::array<uint64_t, 12> replacement_facets{
-      20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
-  constexpr std::array<int8_t, 12> replacement_orientations{
-      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  constexpr std::array<uint64_t, 12> removed_facets{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  constexpr std::array<uint64_t, 12> replacement_facets{20, 21, 22, 23, 24, 25,
+                                                        26, 27, 28, 29, 30, 31};
+  constexpr std::array<int8_t, 12> replacement_orientations{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
   std::array<uint64_t, 36> replacement_face_vertices{};
   for (std::size_t index = 0; index < faces.size(); ++index) {
     replacement_face_vertices[index] = static_cast<uint64_t>(faces[index]);
@@ -2165,15 +2096,12 @@ void grouped_orthogonal_source_faces_validate_each_contributor() {
 }
 
 void relocation_preserves_or_clears_edge_witnesses_explicitly() {
-  constexpr std::array<double, 18> points{
-      0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0,
-      0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0};
-  constexpr std::array<int32_t, 16> tetrahedra{
-      0, 1, 2, 3, 0, 1, 3, 4, 0, 1, 4, 5, 0, 1, 5, 2};
+  constexpr std::array<double, 18> points{0.0, 0.0, -1.0, 0.0,  0.0, 1.0, 1.0, 0.0,  0.0,
+                                          0.0, 1.0, 0.0,  -1.0, 0.0, 0.0, 0.0, -1.0, 0.0};
+  constexpr std::array<int32_t, 16> tetrahedra{0, 1, 2, 3, 0, 1, 3, 4, 0, 1, 4, 5, 0, 1, 5, 2};
   constexpr std::array<int32_t, 4> regions{0, 0, 0, 0};
-  constexpr std::array<int32_t, 24> faces{
-      1, 3, 2, 0, 2, 3, 1, 4, 3, 0, 3, 4,
-      1, 5, 4, 0, 4, 5, 1, 2, 5, 0, 5, 2};
+  constexpr std::array<int32_t, 24> faces{1, 3, 2, 0, 2, 3, 1, 4, 3, 0, 3, 4,
+                                          1, 5, 4, 0, 4, 5, 1, 2, 5, 0, 5, 2};
   constexpr std::array<int32_t, 8> sources{0, 1, 2, 3, 4, 5, 6, 7};
   constexpr std::array<uint64_t, 6> vertex_ids{101, 211, 307, 409, 500, 600};
   constexpr std::array<uint64_t, 4> parent_cells{9001, 9002, 9003, 9004};
@@ -2207,22 +2135,17 @@ void relocation_preserves_or_clears_edge_witnesses_explicitly() {
   constexpr std::array<uint64_t, 2> vertex_ancestor_ids{101, 211};
   constexpr std::array<int64_t, 6> vertex_ancestor_winding{};
   constexpr std::array<double, 2> vertex_ancestry_weights{0.5, 0.5};
-  constexpr std::array<uint64_t, 8> split_cell_ids{
-      9101, 9102, 9103, 9104, 9105, 9106, 9107, 9108};
+  constexpr std::array<uint64_t, 8> split_cell_ids{9101, 9102, 9103, 9104, 9105, 9106, 9107, 9108};
   constexpr std::array<uint64_t, 32> split_vertices{
-      101, 8001, 307, 409, 8001, 211, 307, 409,
-      101, 8001, 409, 500, 8001, 211, 409, 500,
-      101, 8001, 500, 600, 8001, 211, 500, 600,
-      101, 8001, 600, 307, 8001, 211, 600, 307};
-  constexpr std::array<int32_t, 32> split_sources{
-      -1, 1, -1, -1, 0, -1, -1, -1,
-      -1, 3, -1, -1, 2, -1, -1, -1,
-      -1, 5, -1, -1, 4, -1, -1, -1,
-      -1, 7, -1, -1, 6, -1, -1, -1};
+      101, 8001, 307, 409, 8001, 211, 307, 409, 101, 8001, 409, 500, 8001, 211, 409, 500,
+      101, 8001, 500, 600, 8001, 211, 500, 600, 101, 8001, 600, 307, 8001, 211, 600, 307};
+  constexpr std::array<int32_t, 32> split_sources{-1, 1,  -1, -1, 0,  -1, -1, -1, -1, 3, -1,
+                                                  -1, 2,  -1, -1, -1, -1, 5,  -1, -1, 4, -1,
+                                                  -1, -1, -1, 7,  -1, -1, 6,  -1, -1, -1};
   constexpr std::array<int32_t, 8> split_regions{0, 0, 0, 0, 0, 0, 0, 0};
   constexpr std::array<int64_t, 9> cell_ancestry_offsets{0, 1, 2, 3, 4, 5, 6, 7, 8};
-  constexpr std::array<uint64_t, 8> cell_ancestor_ids{
-      9001, 9001, 9002, 9002, 9003, 9003, 9004, 9004};
+  constexpr std::array<uint64_t, 8> cell_ancestor_ids{9001, 9001, 9002, 9002,
+                                                      9003, 9003, 9004, 9004};
   phx_mc_tet_mesh_edit_request split{};
   split.expected_generation = 0;
   split.kind = PHX_MC_TET_EDIT_SPLIT;
@@ -2258,14 +2181,12 @@ void relocation_preserves_or_clears_edge_witnesses_explicitly() {
   std::vector<uint64_t> edge_endpoints;
   std::vector<double> edge_parameters;
   uint64_t generation = 0;
-  capture_vertex_edge_witnesses(mesh, snapshot_vertex_ids, edge_present,
-                                edge_endpoints, edge_parameters, generation);
+  capture_vertex_edge_witnesses(mesh, snapshot_vertex_ids, edge_present, edge_endpoints,
+                                edge_parameters, generation);
   const std::size_t inserted_row = snapshot_vertex_ids.size() - 1;
   PHX_CHECK(generation == 1 && snapshot_vertex_ids.back() == inserted_vertex);
-  PHX_CHECK(edge_present[inserted_row] == 1 &&
-            edge_endpoints[2 * inserted_row] == 101 &&
-            edge_endpoints[2 * inserted_row + 1] == 211 &&
-            edge_parameters[inserted_row] == 0.5);
+  PHX_CHECK(edge_present[inserted_row] == 1 && edge_endpoints[2 * inserted_row] == 101 &&
+            edge_endpoints[2 * inserted_row + 1] == 211 && edge_parameters[inserted_row] == 0.5);
 
   constexpr std::array<double, 3> unchanged_point{0.0, 0.0, 0.0};
   constexpr std::array<int8_t, 1> clear_witness{0};
@@ -2284,8 +2205,8 @@ void relocation_preserves_or_clears_edge_witnesses_explicitly() {
   relocation.changed_edge_parameters = cleared_parameter.data();
   PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &relocation, &edit_status) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_STALE_GENERATION);
-  capture_vertex_edge_witnesses(mesh, snapshot_vertex_ids, edge_present,
-                                edge_endpoints, edge_parameters, generation);
+  capture_vertex_edge_witnesses(mesh, snapshot_vertex_ids, edge_present, edge_endpoints,
+                                edge_parameters, generation);
   PHX_CHECK(generation == 1 && edge_present[inserted_row] == 1 &&
             edge_parameters[inserted_row] == 0.5);
 
@@ -2295,8 +2216,8 @@ void relocation_preserves_or_clears_edge_witnesses_explicitly() {
   relocation.changed_edge_parameters = nullptr;
   PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &relocation, &edit_status) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
-  capture_vertex_edge_witnesses(mesh, snapshot_vertex_ids, edge_present,
-                                edge_endpoints, edge_parameters, generation);
+  capture_vertex_edge_witnesses(mesh, snapshot_vertex_ids, edge_present, edge_endpoints,
+                                edge_parameters, generation);
   PHX_CHECK(generation == 2 && edge_present[inserted_row] == 1 &&
             edge_parameters[inserted_row] == 0.5);
 
@@ -2306,21 +2227,19 @@ void relocation_preserves_or_clears_edge_witnesses_explicitly() {
   relocation.changed_edge_parameters = cleared_parameter.data();
   PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &relocation, &edit_status) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_APPLIED);
-  capture_vertex_edge_witnesses(mesh, snapshot_vertex_ids, edge_present,
-                                edge_endpoints, edge_parameters, generation);
+  capture_vertex_edge_witnesses(mesh, snapshot_vertex_ids, edge_present, edge_endpoints,
+                                edge_parameters, generation);
   PHX_CHECK(generation == 3 && edge_present[inserted_row] == 0 &&
             edge_parameters[inserted_row] == 0.0);
-  PHX_CHECK(edge_endpoints[2 * inserted_row] == 0 &&
-            edge_endpoints[2 * inserted_row + 1] == 0);
+  PHX_CHECK(edge_endpoints[2 * inserted_row] == 0 && edge_endpoints[2 * inserted_row + 1] == 0);
   phx_mc_tet_mesh_free(mesh);
 }
 
 void replacement_facet_requires_its_own_source_geometry() {
-  constexpr std::array<double, 12> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  constexpr std::array<double, 12> points{0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                                          0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
   constexpr std::array<int32_t, 4> tetrahedra{0, 1, 2, 3};
-  constexpr std::array<int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<int32_t, 4> sources{0, 1, 2, 3};
   constexpr std::array<int32_t, 1> regions{0};
   phx_mc_tet_mesh* mesh = nullptr;
@@ -2380,12 +2299,11 @@ void replacement_facet_requires_its_own_source_geometry() {
 
 void split_edge_preserves_exact_ghost_boundary_coverage() {
   using namespace phx::mc;
-  constexpr std::array<double, 12> points{
-      0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0};
+  constexpr std::array<double, 12> points{0.0, 0.0, 0.0, 1.0, 1.0, 0.0,
+                                          1.0, 0.0, 0.0, 0.0, 0.0, -1.0};
   constexpr std::array<std::int32_t, 4> tetrahedra{0, 1, 2, 3};
   constexpr std::array<std::int32_t, 1> regions{0};
-  constexpr std::array<std::int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<std::int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<std::int32_t, 4> face_sources{0, 0, 0, 0};
   constexpr std::array<std::int8_t, 4> face_orientations{1, 1, 1, 1};
   constexpr std::array<std::int32_t, 4> source_face_groups{0, 0, 0, 0};
@@ -2395,31 +2313,31 @@ void split_edge_preserves_exact_ghost_boundary_coverage() {
   constexpr std::array<std::int64_t, 0> no_segment_ids{};
   constexpr std::array<double, 0> no_segment_tolerances{};
   constexpr std::array<SourceWitness, 0> no_witnesses{};
-  const SourceComplexView source{
-      std::span<const double>(points),
-      std::span<const std::int32_t>(faces),
-      std::span<const std::int32_t>(source_face_groups),
-      std::span<const std::int64_t>(source_face_ids),
-      std::span<const double>(source_face_tolerances),
-      std::span<const std::int32_t>(no_segments),
-      std::span<const std::int32_t>(no_segments),
-      std::span<const std::int64_t>(no_segment_ids),
-      std::span<const double>(no_segment_tolerances),
-      std::span<const SourceWitness>(no_witnesses)};
+  const SourceComplexView source{std::span<const double>(points),
+                                 std::span<const std::int32_t>(faces),
+                                 std::span<const std::int32_t>(source_face_groups),
+                                 std::span<const std::int64_t>(source_face_ids),
+                                 std::span<const double>(source_face_tolerances),
+                                 std::span<const std::int32_t>(no_segments),
+                                 std::span<const std::int32_t>(no_segments),
+                                 std::span<const std::int64_t>(no_segment_ids),
+                                 std::span<const double>(no_segment_tolerances),
+                                 std::span<const SourceWitness>(no_witnesses),
+                                 {},
+                                 {}};
 
   const auto transact = [&](int variant, TetMeshSnapshot* snapshot) {
     TetMesh mesh(BoundaryPolicy::kConforming);
-    const std::int32_t build_status = mesh.build(
-        points, tetrahedra, regions, faces, face_sources, face_orientations,
-        no_segments, no_segments, std::span<const double>{}, &source);
+    const std::int32_t build_status =
+        mesh.build(points, tetrahedra, regions, faces, face_sources, face_orientations, no_segments,
+                   no_segments, std::span<const double>{}, &source);
     PHX_CHECK(build_status == PHX_MC_OK);
     if (build_status != PHX_MC_OK) return TetEditStatus::kInvalidGeometry;
     constexpr std::array<std::uint64_t, 4> vertex_ids{0, 1, 2, 3};
     constexpr std::array<std::uint64_t, 1> cell_ids{100};
     constexpr std::array<std::uint64_t, 4> facet_ids{200, 201, 202, 203};
     PHX_CHECK(mesh.assign_initial_ids(vertex_ids, cell_ids, facet_ids,
-                                      std::span<const std::uint64_t>{}) ==
-              PHX_MC_OK);
+                                      std::span<const std::uint64_t>{}) == PHX_MC_OK);
 
     TetEditVertex midpoint;
     midpoint.id = 4;
@@ -2451,12 +2369,10 @@ void split_edge_preserves_exact_ghost_boundary_coverage() {
     replacement_facets[3] = {207, {4, 1, 2}, 0, 1, false};
     if (variant == 1) replacement_facets.pop_back();
     if (variant == 2) {
-      std::swap(replacement_facets[0].vertices[1],
-                replacement_facets[0].vertices[2]);
+      std::swap(replacement_facets[0].vertices[1], replacement_facets[0].vertices[2]);
     }
     if (variant == 3) {
-      replacement_facets.push_back(
-          {208, replacement_facets[0].vertices, 0, 1, false});
+      replacement_facets.push_back({208, replacement_facets[0].vertices, 0, 1, false});
     }
 
     TetEdit operation;
@@ -2499,9 +2415,9 @@ void split_edge_preserves_exact_ghost_boundary_coverage() {
   for (const TetSnapshotFacet& facet : snapshot.constrained_facets) {
     PHX_CHECK(facet.source == 0 && facet.orientation == 1);
   }
-  const auto midpoint = std::find_if(
-      snapshot.vertices.begin(), snapshot.vertices.end(),
-      [](const TetSnapshotVertex& vertex) { return vertex.id == 4; });
+  const auto midpoint =
+      std::find_if(snapshot.vertices.begin(), snapshot.vertices.end(),
+                   [](const TetSnapshotVertex& vertex) { return vertex.id == 4; });
   PHX_CHECK(midpoint != snapshot.vertices.end());
   if (midpoint != snapshot.vertices.end()) {
     PHX_CHECK(midpoint->witness.stratum == SourceStratum::kFacet);
@@ -2523,12 +2439,12 @@ void split_edge_preserves_exact_ghost_boundary_coverage() {
 void split_on_shared_source_diagonal_needs_an_exact_edge_point() {
   using namespace phx::mc;
   // A, B span the diagonal of the z = 0 square; C, D close it; E lies below.
-  constexpr std::array<double, 15> points{
-      0.0, 0.5, 0.0, 0.5, 1.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.25, 0.75, -0.5};
+  constexpr std::array<double, 15> points{0.0, 0.5, 0.0, 0.5, 1.0,  0.0,  0.5, 0.5,
+                                          0.0, 0.0, 1.0, 0.0, 0.25, 0.75, -0.5};
   constexpr std::array<std::int32_t, 8> tetrahedra{0, 1, 2, 4, 0, 3, 1, 4};
   constexpr std::array<std::int32_t, 2> regions{0, 0};
-  constexpr std::array<std::int32_t, 18> faces{
-      0, 1, 2, 0, 3, 1, 1, 4, 2, 0, 2, 4, 3, 4, 1, 0, 4, 3};
+  constexpr std::array<std::int32_t, 18> faces{0, 1, 2, 0, 3, 1, 1, 4, 2,
+                                               0, 2, 4, 3, 4, 1, 0, 4, 3};
   constexpr std::array<std::int32_t, 6> face_sources{0, 1, 2, 3, 4, 5};
   constexpr std::array<std::int8_t, 6> face_orientations{1, 1, 1, 1, 1, 1};
   constexpr std::array<std::int32_t, 6> source_face_groups{0, 1, 2, 3, 4, 5};
@@ -2538,23 +2454,24 @@ void split_on_shared_source_diagonal_needs_an_exact_edge_point() {
   constexpr std::array<std::int64_t, 0> no_segment_ids{};
   constexpr std::array<double, 0> no_segment_tolerances{};
   constexpr std::array<SourceWitness, 0> no_witnesses{};
-  const SourceComplexView source{
-      std::span<const double>(points),
-      std::span<const std::int32_t>(faces),
-      std::span<const std::int32_t>(source_face_groups),
-      std::span<const std::int64_t>(source_face_ids),
-      std::span<const double>(source_face_tolerances),
-      std::span<const std::int32_t>(no_segments),
-      std::span<const std::int32_t>(no_segments),
-      std::span<const std::int64_t>(no_segment_ids),
-      std::span<const double>(no_segment_tolerances),
-      std::span<const SourceWitness>(no_witnesses)};
+  const SourceComplexView source{std::span<const double>(points),
+                                 std::span<const std::int32_t>(faces),
+                                 std::span<const std::int32_t>(source_face_groups),
+                                 std::span<const std::int64_t>(source_face_ids),
+                                 std::span<const double>(source_face_tolerances),
+                                 std::span<const std::int32_t>(no_segments),
+                                 std::span<const std::int32_t>(no_segments),
+                                 std::span<const std::int64_t>(no_segment_ids),
+                                 std::span<const double>(no_segment_tolerances),
+                                 std::span<const SourceWitness>(no_witnesses),
+                                 {},
+                                 {}};
 
   const auto split = [&](double parameter) {
     TetMesh mesh(BoundaryPolicy::kConforming);
-    const std::int32_t build_status = mesh.build(
-        points, tetrahedra, regions, faces, face_sources, face_orientations,
-        no_segments, no_segments, std::span<const double>{}, &source);
+    const std::int32_t build_status =
+        mesh.build(points, tetrahedra, regions, faces, face_sources, face_orientations, no_segments,
+                   no_segments, std::span<const double>{}, &source);
     PHX_CHECK(build_status == PHX_MC_OK);
     if (build_status != PHX_MC_OK) return TetEditStatus::kRejectedTopology;
     constexpr std::array<std::uint64_t, 5> vertex_ids{0, 1, 2, 3, 4};
@@ -2593,11 +2510,10 @@ void split_on_shared_source_diagonal_needs_an_exact_edge_point() {
         cell(104, {0, 3, 5, 4}, {kNoConstraint, kNoConstraint, 5, 1}, 101),
         cell(105, {5, 3, 1, 4}, {4, kNoConstraint, kNoConstraint, 1}, 101)};
     operation.removed_facet_ids = {200, 201};
-    operation.replacement_facets = {
-        {206, {0, 5, 2}, 0, 1, false},
-        {207, {5, 1, 2}, 0, 1, false},
-        {208, {1, 5, 3}, 1, 1, false},
-        {209, {5, 0, 3}, 1, 1, false}};
+    operation.replacement_facets = {{206, {0, 5, 2}, 0, 1, false},
+                                    {207, {5, 1, 2}, 0, 1, false},
+                                    {208, {1, 5, 3}, 1, 1, false},
+                                    {209, {5, 0, 3}, 1, 1, false}};
     TetEditBatch batch;
     batch.expected_generation = mesh.generation();
     batch.source_revision = mesh.source_revision();
@@ -2629,13 +2545,13 @@ void split_on_shared_source_diagonal_needs_an_exact_edge_point() {
 // for the single facet BCA, which exactly covers the same source facet.
 void boundary_vertex_moves_and_collapses_within_its_source_facet() {
   using namespace phx::mc;
-  constexpr std::array<double, 15> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.25, 0.25, 1.0, 0.25, 0.25, 0.0};
+  constexpr std::array<double, 15> points{0.0, 0.0,  0.0,  1.0, 0.0,  0.0,  0.0, 1.0,
+                                          0.0, 0.25, 0.25, 1.0, 0.25, 0.25, 0.0};
   // A = 0, B = 1, C = 2, E = 3, V = 4.
   constexpr std::array<std::int32_t, 12> tetrahedra{0, 1, 4, 3, 1, 2, 4, 3, 2, 0, 4, 3};
   constexpr std::array<std::int32_t, 3> regions{0, 0, 0};
-  constexpr std::array<std::int32_t, 18> faces{
-      0, 1, 4, 1, 2, 4, 2, 0, 4, 0, 1, 3, 1, 2, 3, 2, 0, 3};
+  constexpr std::array<std::int32_t, 18> faces{0, 1, 4, 1, 2, 4, 2, 0, 4,
+                                               0, 1, 3, 1, 2, 3, 2, 0, 3};
   constexpr std::array<std::int32_t, 6> face_sources{0, 0, 0, 1, 2, 3};
   constexpr std::array<std::int8_t, 6> face_orientations{1, 1, 1, 1, 1, 1};
   constexpr std::array<std::int32_t, 12> source_faces{0, 1, 2, 0, 1, 3, 1, 2, 3, 2, 0, 3};
@@ -2646,23 +2562,24 @@ void boundary_vertex_moves_and_collapses_within_its_source_facet() {
   constexpr std::array<std::int64_t, 0> no_segment_ids{};
   constexpr std::array<double, 0> no_segment_tolerances{};
   constexpr std::array<SourceWitness, 0> no_witnesses{};
-  const SourceComplexView source{
-      std::span<const double>(points),
-      std::span<const std::int32_t>(source_faces),
-      std::span<const std::int32_t>(source_face_groups),
-      std::span<const std::int64_t>(source_face_ids),
-      std::span<const double>(source_face_tolerances),
-      std::span<const std::int32_t>(no_segments),
-      std::span<const std::int32_t>(no_segments),
-      std::span<const std::int64_t>(no_segment_ids),
-      std::span<const double>(no_segment_tolerances),
-      std::span<const SourceWitness>(no_witnesses)};
+  const SourceComplexView source{std::span<const double>(points),
+                                 std::span<const std::int32_t>(source_faces),
+                                 std::span<const std::int32_t>(source_face_groups),
+                                 std::span<const std::int64_t>(source_face_ids),
+                                 std::span<const double>(source_face_tolerances),
+                                 std::span<const std::int32_t>(no_segments),
+                                 std::span<const std::int32_t>(no_segments),
+                                 std::span<const std::int64_t>(no_segment_ids),
+                                 std::span<const double>(no_segment_tolerances),
+                                 std::span<const SourceWitness>(no_witnesses),
+                                 {},
+                                 {}};
 
   const auto apply = [&](TetEdit operation) {
     TetMesh mesh(BoundaryPolicy::kConforming);
-    const std::int32_t build_status = mesh.build(
-        points, tetrahedra, regions, faces, face_sources, face_orientations,
-        no_segments, no_segments, std::span<const double>{}, &source);
+    const std::int32_t build_status =
+        mesh.build(points, tetrahedra, regions, faces, face_sources, face_orientations, no_segments,
+                   no_segments, std::span<const double>{}, &source);
     PHX_CHECK(build_status == PHX_MC_OK);
     if (build_status != PHX_MC_OK) return TetEditStatus::kRejectedTopology;
     constexpr std::array<std::uint64_t, 5> vertex_ids{0, 1, 2, 3, 4};
@@ -2729,15 +2646,14 @@ void boundary_vertex_moves_and_collapses_within_its_source_facet() {
 // whole star must be replaced.
 void collapse_relocates_its_survivor_within_its_source_facet() {
   using namespace phx::mc;
-  constexpr std::array<double, 18> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
-      0.25, 0.25, 1.0, 0.25, 0.25, 0.0, 0.5, 0.25, 0.0};
+  constexpr std::array<double, 18> points{0.0,  0.0,  0.0, 1.0,  0.0,  0.0, 0.0, 1.0,  0.0,
+                                          0.25, 0.25, 1.0, 0.25, 0.25, 0.0, 0.5, 0.25, 0.0};
   // A = 0, B = 1, C = 2, E = 3, V = 4, W = 5.
-  constexpr std::array<std::int32_t, 20> tetrahedra{
-      0, 1, 5, 3, 1, 2, 5, 3, 2, 0, 4, 3, 0, 5, 4, 3, 5, 2, 4, 3};
+  constexpr std::array<std::int32_t, 20> tetrahedra{0, 1, 5, 3, 1, 2, 5, 3, 2, 0,
+                                                    4, 3, 0, 5, 4, 3, 5, 2, 4, 3};
   constexpr std::array<std::int32_t, 5> regions{0, 0, 0, 0, 0};
-  constexpr std::array<std::int32_t, 24> faces{
-      0, 1, 5, 1, 2, 5, 2, 0, 4, 0, 5, 4, 5, 2, 4, 0, 1, 3, 1, 2, 3, 2, 0, 3};
+  constexpr std::array<std::int32_t, 24> faces{0, 1, 5, 1, 2, 5, 2, 0, 4, 0, 5, 4,
+                                               5, 2, 4, 0, 1, 3, 1, 2, 3, 2, 0, 3};
   constexpr std::array<std::int32_t, 8> face_sources{0, 0, 0, 0, 0, 1, 2, 3};
   constexpr std::array<std::int8_t, 8> face_orientations{1, 1, 1, 1, 1, 1, 1, 1};
   constexpr std::array<std::int32_t, 12> source_faces{0, 1, 2, 0, 1, 3, 1, 2, 3, 2, 0, 3};
@@ -2748,30 +2664,30 @@ void collapse_relocates_its_survivor_within_its_source_facet() {
   constexpr std::array<std::int64_t, 0> no_segment_ids{};
   constexpr std::array<double, 0> no_segment_tolerances{};
   constexpr std::array<SourceWitness, 0> no_witnesses{};
-  const SourceComplexView source{
-      std::span<const double>(points),
-      std::span<const std::int32_t>(source_faces),
-      std::span<const std::int32_t>(source_face_groups),
-      std::span<const std::int64_t>(source_face_ids),
-      std::span<const double>(source_face_tolerances),
-      std::span<const std::int32_t>(no_segments),
-      std::span<const std::int32_t>(no_segments),
-      std::span<const std::int64_t>(no_segment_ids),
-      std::span<const double>(no_segment_tolerances),
-      std::span<const SourceWitness>(no_witnesses)};
+  const SourceComplexView source{std::span<const double>(points),
+                                 std::span<const std::int32_t>(source_faces),
+                                 std::span<const std::int32_t>(source_face_groups),
+                                 std::span<const std::int64_t>(source_face_ids),
+                                 std::span<const double>(source_face_tolerances),
+                                 std::span<const std::int32_t>(no_segments),
+                                 std::span<const std::int32_t>(no_segments),
+                                 std::span<const std::int64_t>(no_segment_ids),
+                                 std::span<const double>(no_segment_tolerances),
+                                 std::span<const SourceWitness>(no_witnesses),
+                                 {},
+                                 {}};
 
   std::array<double, 3> survivor_point{};
   const auto apply = [&](TetEdit operation) {
     TetMesh mesh(BoundaryPolicy::kConforming);
-    const std::int32_t build_status = mesh.build(
-        points, tetrahedra, regions, faces, face_sources, face_orientations,
-        no_segments, no_segments, std::span<const double>{}, &source);
+    const std::int32_t build_status =
+        mesh.build(points, tetrahedra, regions, faces, face_sources, face_orientations, no_segments,
+                   no_segments, std::span<const double>{}, &source);
     PHX_CHECK(build_status == PHX_MC_OK);
     if (build_status != PHX_MC_OK) return TetEditStatus::kRejectedTopology;
     constexpr std::array<std::uint64_t, 6> vertex_ids{0, 1, 2, 3, 4, 5};
     constexpr std::array<std::uint64_t, 5> cell_ids{100, 101, 102, 103, 104};
-    constexpr std::array<std::uint64_t, 8> facet_ids{
-        200, 201, 202, 203, 204, 205, 206, 207};
+    constexpr std::array<std::uint64_t, 8> facet_ids{200, 201, 202, 203, 204, 205, 206, 207};
     PHX_CHECK(mesh.assign_initial_ids(vertex_ids, cell_ids, facet_ids,
                                       std::span<const std::uint64_t>{}) == PHX_MC_OK);
     TetEditBatch batch;
@@ -2827,8 +2743,7 @@ void collapse_relocates_its_survivor_within_its_source_facet() {
   };
   // The midpoint of VW keeps W in ABC: applied, and W is at M afterwards.
   PHX_CHECK(apply(collapse({0.375, 0.25, 0.0})) == TetEditStatus::kApplied);
-  PHX_CHECK(survivor_point[0] == 0.375 && survivor_point[1] == 0.25 &&
-            survivor_point[2] == 0.0);
+  PHX_CHECK(survivor_point[0] == 0.375 && survivor_point[1] == 0.25 && survivor_point[2] == 0.0);
   // The plain collapse (W stays) is still a collapse.
   TetEdit plain = collapse({0.5, 0.25, 0.0});
   plain.changed_vertices.clear();
@@ -2851,12 +2766,11 @@ void collapse_relocates_its_survivor_within_its_source_facet() {
 
 void relocation_checks_incident_source_facets_atomically() {
   using namespace phx::mc;
-  constexpr std::array<double, 12> points{
-      0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0};
+  constexpr std::array<double, 12> points{0.0, 0.0, 0.0, 1.0, 1.0, 0.0,
+                                          1.0, 0.0, 0.0, 0.0, 0.0, -1.0};
   constexpr std::array<std::int32_t, 4> tetrahedra{0, 1, 2, 3};
   constexpr std::array<std::int32_t, 1> regions{0};
-  constexpr std::array<std::int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<std::int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<std::int32_t, 4> face_sources{0, 1, 2, 3};
   constexpr std::array<std::int8_t, 4> face_orientations{1, 1, 1, 1};
   constexpr std::array<std::int32_t, 4> face_groups{0, 1, 2, 3};
@@ -2867,18 +2781,16 @@ void relocation_checks_incident_source_facets_atomically() {
   constexpr std::array<double, 0> no_segment_tolerances{};
   constexpr std::array<SourceWitness, 0> no_witnesses{};
   const SourceComplexView source{
-      points, faces, face_groups, source_face_ids, face_tolerances,
-      no_segments, no_segments, no_segment_ids, no_segment_tolerances,
-      no_witnesses};
+      points,      faces,       face_groups,    source_face_ids,       face_tolerances,
+      no_segments, no_segments, no_segment_ids, no_segment_tolerances, no_witnesses,
+      {},          {}};
   TetMesh mesh(BoundaryPolicy::kConforming);
-  PHX_CHECK(mesh.build(points, tetrahedra, regions, faces, face_sources,
-                       face_orientations, no_segments, no_segments, {}, &source) ==
-            PHX_MC_OK);
+  PHX_CHECK(mesh.build(points, tetrahedra, regions, faces, face_sources, face_orientations,
+                       no_segments, no_segments, {}, &source) == PHX_MC_OK);
   constexpr std::array<std::uint64_t, 4> vertex_ids{0, 1, 2, 3};
   constexpr std::array<std::uint64_t, 1> cell_ids{100};
   constexpr std::array<std::uint64_t, 4> facet_ids{200, 201, 202, 203};
-  PHX_CHECK(mesh.assign_initial_ids(vertex_ids, cell_ids, facet_ids, {}) ==
-            PHX_MC_OK);
+  PHX_CHECK(mesh.assign_initial_ids(vertex_ids, cell_ids, facet_ids, {}) == PHX_MC_OK);
 
   TetEditVertex midpoint;
   midpoint.id = 4;
@@ -2908,11 +2820,10 @@ void relocation_checks_incident_source_facets_atomically() {
   operation.changed_vertices.push_back(midpoint);
   operation.replacement_cells = {first_child, second_child};
   operation.removed_facet_ids = {202, 203};
-  operation.replacement_facets = {
-      {204, {1, 4, 3}, 2, 1, false},
-      {205, {4, 0, 3}, 2, 1, false},
-      {206, {0, 4, 2}, 3, 1, false},
-      {207, {4, 1, 2}, 3, 1, false}};
+  operation.replacement_facets = {{204, {1, 4, 3}, 2, 1, false},
+                                  {205, {4, 0, 3}, 2, 1, false},
+                                  {206, {0, 4, 2}, 3, 1, false},
+                                  {207, {4, 1, 2}, 3, 1, false}};
   TetEditBatch split;
   split.expected_generation = mesh.generation();
   split.identity_bound = mesh.identity_bound();
@@ -2924,16 +2835,14 @@ void relocation_checks_incident_source_facets_atomically() {
   split.operations.push_back(operation);
   std::vector<TetEditResult> split_results;
   PHX_CHECK(mesh.apply_edit_batch(split, split_results) == TetEditStatus::kApplied);
-  PHX_CHECK(split_results.size() == 1 &&
-            split_results.front().status == TetEditStatus::kApplied);
+  PHX_CHECK(split_results.size() == 1 && split_results.front().status == TetEditStatus::kApplied);
   TetMeshSnapshot split_state;
   PHX_CHECK(mesh.snapshot(split_state) == TetEditStatus::kApplied);
 
   const auto incident_cells = [&](std::uint64_t vertex_id) {
     std::vector<std::uint64_t> affected;
     for (const TetSnapshotCell& cell : split_state.cells) {
-      if (std::find(cell.vertices.begin(), cell.vertices.end(), vertex_id) !=
-          cell.vertices.end()) {
+      if (std::find(cell.vertices.begin(), cell.vertices.end(), vertex_id) != cell.vertices.end()) {
         affected.push_back(cell.id);
       }
     }
@@ -2949,19 +2858,16 @@ void relocation_checks_incident_source_facets_atomically() {
   valid_move.protection_radius = mesh.protection_radius(midpoint_slot);
   valid_move.protected_vertex = mesh.protected_vertex(midpoint_slot);
   const std::vector<std::uint64_t> affected = incident_cells(4);
-  PHX_CHECK(mesh.relocate(std::span(&valid_move, 1), affected) ==
-            TetEditStatus::kApplied);
+  PHX_CHECK(mesh.relocate(std::span(&valid_move, 1), affected) == TetEditStatus::kApplied);
   TetMeshSnapshot after_valid;
   PHX_CHECK(mesh.snapshot(after_valid) == TetEditStatus::kApplied);
   PHX_CHECK(after_valid.generation > split_state.generation);
   PHX_CHECK(after_valid.vertices.size() == split_state.vertices.size());
-  PHX_CHECK(after_valid.constrained_facets.size() ==
-            split_state.constrained_facets.size());
+  PHX_CHECK(after_valid.constrained_facets.size() == split_state.constrained_facets.size());
   PHX_CHECK(after_valid.cells.size() == split_state.cells.size());
   for (std::size_t row = 0; row < after_valid.cells.size(); ++row) {
     PHX_CHECK(after_valid.cells[row].id == split_state.cells[row].id);
-    PHX_CHECK(after_valid.cells[row].ancestor_cell_ids ==
-              split_state.cells[row].ancestor_cell_ids);
+    PHX_CHECK(after_valid.cells[row].ancestor_cell_ids == split_state.cells[row].ancestor_cell_ids);
     PHX_CHECK(after_valid.cells[row].edit_kind == split_state.cells[row].edit_kind);
   }
 
@@ -2972,15 +2878,14 @@ void relocation_checks_incident_source_facets_atomically() {
     incomplete_star_move.carrier = {0.35, 0.35, 0.0};
     incomplete_star_move.witness.parameters[0] = 0.35;
     const std::array<std::uint64_t, 1> incomplete_star{affected.front()};
-    PHX_CHECK(mesh.relocate(std::span(&incomplete_star_move, 1),
-                            incomplete_star) ==
+    PHX_CHECK(mesh.relocate(std::span(&incomplete_star_move, 1), incomplete_star) ==
               TetEditStatus::kRejectedTopology);
     TetMeshSnapshot after_incomplete_star;
     PHX_CHECK(mesh.snapshot(after_incomplete_star) == TetEditStatus::kApplied);
     PHX_CHECK(after_incomplete_star.generation == before_invalid.generation);
-    const auto unchanged_midpoint = std::find_if(
-        after_incomplete_star.vertices.begin(), after_incomplete_star.vertices.end(),
-        [](const TetSnapshotVertex& vertex) { return vertex.id == 4; });
+    const auto unchanged_midpoint =
+        std::find_if(after_incomplete_star.vertices.begin(), after_incomplete_star.vertices.end(),
+                     [](const TetSnapshotVertex& vertex) { return vertex.id == 4; });
     PHX_CHECK(unchanged_midpoint != after_incomplete_star.vertices.end());
     if (unchanged_midpoint != after_incomplete_star.vertices.end()) {
       PHX_CHECK(unchanged_midpoint->carrier == valid_move.carrier);
@@ -2992,16 +2897,14 @@ void relocation_checks_incident_source_facets_atomically() {
   TetEditVertex duplicate_candidate = first_candidate;
   duplicate_candidate.carrier = {0.3, 0.3, 0.0};
   duplicate_candidate.witness.parameters[0] = 0.3;
-  const std::array<TetEditVertex, 2> duplicate_moves{
-      first_candidate, duplicate_candidate};
-  PHX_CHECK(mesh.relocate(duplicate_moves, affected) ==
-            TetEditStatus::kRejectedTopology);
+  const std::array<TetEditVertex, 2> duplicate_moves{first_candidate, duplicate_candidate};
+  PHX_CHECK(mesh.relocate(duplicate_moves, affected) == TetEditStatus::kRejectedTopology);
   TetMeshSnapshot after_duplicate_refusal;
   PHX_CHECK(mesh.snapshot(after_duplicate_refusal) == TetEditStatus::kApplied);
   PHX_CHECK(after_duplicate_refusal.generation == before_invalid.generation);
-  const auto midpoint_after_duplicate = std::find_if(
-      after_duplicate_refusal.vertices.begin(), after_duplicate_refusal.vertices.end(),
-      [](const TetSnapshotVertex& vertex) { return vertex.id == 4; });
+  const auto midpoint_after_duplicate =
+      std::find_if(after_duplicate_refusal.vertices.begin(), after_duplicate_refusal.vertices.end(),
+                   [](const TetSnapshotVertex& vertex) { return vertex.id == 4; });
   PHX_CHECK(midpoint_after_duplicate != after_duplicate_refusal.vertices.end());
   if (midpoint_after_duplicate != after_duplicate_refusal.vertices.end()) {
     PHX_CHECK(midpoint_after_duplicate->carrier == valid_move.carrier);
@@ -3021,25 +2924,19 @@ void relocation_checks_incident_source_facets_atomically() {
   PHX_CHECK(after_rejection.generation == before_invalid.generation);
   PHX_CHECK(after_rejection.vertices.size() == before_invalid.vertices.size());
   PHX_CHECK(after_rejection.cells.size() == before_invalid.cells.size());
-  PHX_CHECK(after_rejection.constrained_facets.size() ==
-            before_invalid.constrained_facets.size());
+  PHX_CHECK(after_rejection.constrained_facets.size() == before_invalid.constrained_facets.size());
   PHX_CHECK(after_rejection.source_points == before_invalid.source_points);
   PHX_CHECK(after_rejection.source_faces == before_invalid.source_faces);
   PHX_CHECK(after_rejection.source_face_groups == before_invalid.source_face_groups);
   PHX_CHECK(after_rejection.source_face_ids == before_invalid.source_face_ids);
-  PHX_CHECK(after_rejection.source_face_tolerances ==
-            before_invalid.source_face_tolerances);
+  PHX_CHECK(after_rejection.source_face_tolerances == before_invalid.source_face_tolerances);
   PHX_CHECK(after_rejection.source_segments == before_invalid.source_segments);
-  PHX_CHECK(after_rejection.source_segment_groups ==
-            before_invalid.source_segment_groups);
-  PHX_CHECK(after_rejection.source_segment_ids ==
-            before_invalid.source_segment_ids);
-  PHX_CHECK(after_rejection.source_segment_tolerances ==
-            before_invalid.source_segment_tolerances);
+  PHX_CHECK(after_rejection.source_segment_groups == before_invalid.source_segment_groups);
+  PHX_CHECK(after_rejection.source_segment_ids == before_invalid.source_segment_ids);
+  PHX_CHECK(after_rejection.source_segment_tolerances == before_invalid.source_segment_tolerances);
   for (std::size_t row = 0; row < after_rejection.vertices.size(); ++row) {
     PHX_CHECK(after_rejection.vertices[row].id == before_invalid.vertices[row].id);
-    PHX_CHECK(after_rejection.vertices[row].carrier ==
-              before_invalid.vertices[row].carrier);
+    PHX_CHECK(after_rejection.vertices[row].carrier == before_invalid.vertices[row].carrier);
     PHX_CHECK(after_rejection.vertices[row].stratum_dimension ==
               before_invalid.vertices[row].stratum_dimension);
     PHX_CHECK(after_rejection.vertices[row].protection_radius ==
@@ -3059,14 +2956,11 @@ void relocation_checks_incident_source_facets_atomically() {
   }
   for (std::size_t row = 0; row < after_rejection.cells.size(); ++row) {
     PHX_CHECK(after_rejection.cells[row].id == before_invalid.cells[row].id);
-    PHX_CHECK(after_rejection.cells[row].vertices ==
-              before_invalid.cells[row].vertices);
-    PHX_CHECK(after_rejection.cells[row].region ==
-              before_invalid.cells[row].region);
+    PHX_CHECK(after_rejection.cells[row].vertices == before_invalid.cells[row].vertices);
+    PHX_CHECK(after_rejection.cells[row].region == before_invalid.cells[row].region);
     PHX_CHECK(after_rejection.cells[row].ancestor_cell_ids ==
               before_invalid.cells[row].ancestor_cell_ids);
-    PHX_CHECK(after_rejection.cells[row].edit_kind ==
-              before_invalid.cells[row].edit_kind);
+    PHX_CHECK(after_rejection.cells[row].edit_kind == before_invalid.cells[row].edit_kind);
   }
   for (std::size_t row = 0; row < after_rejection.constrained_facets.size(); ++row) {
     PHX_CHECK(after_rejection.constrained_facets[row].id ==
@@ -3083,36 +2977,31 @@ void relocation_checks_incident_source_facets_atomically() {
 }
 void exact_boundary_subface_coverage_rejects_gap_reversal_and_overlap() {
   using namespace phx::mc;
-  constexpr std::array<double, 9> subject{
-      0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0};
-  constexpr std::array<double, 18> split_children{
-      0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 1.0, 0.0, 0.0,
-      0.5, 0.5, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0};
-  constexpr std::array<std::array<std::int32_t, 4>, 2> two_faces{{
-      {0, 1, 2, 0}, {3, 4, 5, 1}}};
+  constexpr std::array<double, 9> subject{0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0};
+  constexpr std::array<double, 18> split_children{0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 1.0, 0.0, 0.0,
+                                                  0.5, 0.5, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0};
+  constexpr std::array<std::array<std::int32_t, 4>, 2> two_faces{{{0, 1, 2, 0}, {3, 4, 5, 1}}};
   constexpr std::array<std::int32_t, 2> two_rows{0, 1};
   std::vector<std::int32_t> contributors;
-  PHX_CHECK(exact_facet_coverage(subject.data(), split_children.data(),
-                                 two_faces, two_rows, contributors));
+  PHX_CHECK(exact_facet_coverage(subject.data(), split_children.data(), two_faces, two_rows,
+                                 contributors));
   const std::array<std::int32_t, 1> missing_rows{0};
-  PHX_CHECK(!exact_facet_coverage(subject.data(), split_children.data(),
-                                  two_faces, missing_rows, contributors));
+  PHX_CHECK(!exact_facet_coverage(subject.data(), split_children.data(), two_faces, missing_rows,
+                                  contributors));
 
-  constexpr std::array<double, 18> reversed_children{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.0,
-      0.5, 0.5, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0};
-  PHX_CHECK(!exact_facet_coverage(subject.data(), reversed_children.data(),
-                                  two_faces, two_rows, contributors));
+  constexpr std::array<double, 18> reversed_children{0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.0,
+                                                     0.5, 0.5, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0};
+  PHX_CHECK(!exact_facet_coverage(subject.data(), reversed_children.data(), two_faces, two_rows,
+                                  contributors));
 
   constexpr std::array<double, 27> overlapping_children{
-      0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 1.0, 0.0, 0.0,
-      0.5, 0.5, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0,
-      0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 1.0, 0.0, 0.0};
-  constexpr std::array<std::array<std::int32_t, 4>, 3> three_faces{{
-      {0, 1, 2, 0}, {3, 4, 5, 1}, {6, 7, 8, 2}}};
+      0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.0, 1.0, 1.0,
+      0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 1.0, 0.0, 0.0};
+  constexpr std::array<std::array<std::int32_t, 4>, 3> three_faces{
+      {{0, 1, 2, 0}, {3, 4, 5, 1}, {6, 7, 8, 2}}};
   constexpr std::array<std::int32_t, 3> three_rows{0, 1, 2};
-  PHX_CHECK(!exact_facet_coverage(subject.data(), overlapping_children.data(),
-                                  three_faces, three_rows, contributors));
+  PHX_CHECK(!exact_facet_coverage(subject.data(), overlapping_children.data(), three_faces,
+                                  three_rows, contributors));
 }
 
 // Face row 3 of the tetrahedron (1, 1, 1) + unit simplex lies on z = 1 and
@@ -3121,8 +3010,8 @@ void exact_boundary_subface_coverage_rejects_gap_reversal_and_overlap() {
 // the plane, at distance slope / sqrt(1 + slope^2) ~ slope.
 int32_t create_declared_tet(double slope, double tolerance, phx_mc_tet_mesh** mesh,
                             phx_mc_tet_plane_refusal* refusal) {
-  static constexpr std::array<double, 12> points{
-      1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 2.0};
+  static constexpr std::array<double, 12> points{1.0, 1.0, 1.0, 2.0, 1.0, 1.0,
+                                                 1.0, 2.0, 1.0, 1.0, 1.0, 2.0};
   static constexpr std::array<int32_t, 4> tetrahedra{0, 1, 2, 3};
   static constexpr std::array<int32_t, 1> regions{0};
   static constexpr std::array<int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
@@ -3217,13 +3106,10 @@ void declared_plane_admission_refuses_and_records_vertices() {
 // next to one face of a fundamental-domain lift does: the outside copy needs no
 // change, but it must still carry its exact edit member.
 void periodic_closure_accepts_edit_touching_one_orbit_copy() {
-  constexpr std::array<double, 15> points{
-      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
-      0.0, 0.0, 1.0, 0.25, 0.25, 0.25};
-  constexpr std::array<int32_t, 16> tetrahedra{
-      1, 3, 2, 4, 0, 2, 3, 4, 0, 3, 1, 4, 0, 1, 2, 4};
-  constexpr std::array<int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<double, 15> points{0.0, 0.0, 0.0, 1.0, 0.0,  0.0,  0.0, 1.0,
+                                          0.0, 0.0, 0.0, 1.0, 0.25, 0.25, 0.25};
+  constexpr std::array<int32_t, 16> tetrahedra{1, 3, 2, 4, 0, 2, 3, 4, 0, 3, 1, 4, 0, 1, 2, 4};
+  constexpr std::array<int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<int32_t, 4> face_sources{0, 1, 2, 3};
   constexpr std::array<int32_t, 4> regions{0, 0, 0, 0};
   constexpr std::array<uint64_t, 5> vertex_ids{101, 211, 307, 409, 500};
@@ -3266,21 +3152,20 @@ void periodic_closure_accepts_edit_touching_one_orbit_copy() {
       map.representative_offset = static_cast<int64_t>(quotient);
       for (std::size_t row = 0; row < count; ++row) {
         const bool vertex = dimension == 0;
-        bank.lifted_ids[lifted + row] = vertex ? vertex_ids[row]
-            : dimension == 3 ? cells[row] : 11001 + 100 * dimension + row;
+        bank.lifted_ids[lifted + row] = vertex           ? vertex_ids[row]
+                                        : dimension == 3 ? cells[row]
+                                                         : 11001 + 100 * dimension + row;
         bank.lifted_to_quotient[lifted + row] =
             vertex ? vertex_orbits[row] : static_cast<int32_t>(row);
         bank.orientation_signs[lifted + row] = 1;
         bank.winding_shifts[lifted + row] = vertex ? vertex_windings[row] : 0;
         for (std::size_t local = 0; local < arity; ++local) {
-          bank.corner_permutations[corner + row * arity + local] =
-              static_cast<int32_t>(local);
+          bank.corner_permutations[corner + row * arity + local] = static_cast<int32_t>(local);
         }
       }
-      for (std::size_t row = 0; row < static_cast<std::size_t>(quotient_counts[dimension]);
-           ++row) {
-        bank.quotient_ids[quotient + row] = dimension == 3
-            ? quotient_cell_ids[row] : 30001 + 100 * dimension + row;
+      for (std::size_t row = 0; row < static_cast<std::size_t>(quotient_counts[dimension]); ++row) {
+        bank.quotient_ids[quotient + row] =
+            dimension == 3 ? quotient_cell_ids[row] : 30001 + 100 * dimension + row;
         bank.representative_rows[quotient + row] =
             dimension == 0 ? vertex_representatives[row] : static_cast<int32_t>(row);
       }
@@ -3292,10 +3177,9 @@ void periodic_closure_accepts_edit_touching_one_orbit_copy() {
     view.identity_bound = 1;
     view.source_mesh_id = view.source_topology_id = view.lifted_topology_id = text;
     view.periodic_topology_id = view.cell_entity_set_id = view.edge_entity_set_id = text;
-    view.source_mesh_id_length = view.source_topology_id_length =
-        view.lifted_topology_id_length = view.periodic_topology_id_length =
-            view.cell_entity_set_id_length = view.edge_entity_set_id_length =
-                sizeof(text) - 1;
+    view.source_mesh_id_length = view.source_topology_id_length = view.lifted_topology_id_length =
+        view.periodic_topology_id_length = view.cell_entity_set_id_length =
+            view.edge_entity_set_id_length = sizeof(text) - 1;
     view.entity_map_count = 4;
     view.entity_maps = bank.maps.data();
     view.entity_lifted_count = static_cast<int64_t>(bank.lifted_ids.size());
@@ -3308,15 +3192,14 @@ void periodic_closure_accepts_edit_touching_one_orbit_copy() {
     view.entity_winding_shifts = bank.winding_shifts.data();
     view.entity_corner_count = static_cast<int64_t>(bank.corner_permutations.size());
     view.entity_corner_permutations = bank.corner_permutations.data();
-    view.entity_representative_count =
-        static_cast<int64_t>(bank.representative_rows.size());
+    view.entity_representative_count = static_cast<int64_t>(bank.representative_rows.size());
     view.entity_representative_rows = bank.representative_rows.data();
   };
   Bank source;
   fill(source, cell_ids, {50001, 50002, 50003, 50004});
 
-  constexpr std::array<double, 12> identity{
-      1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+  constexpr std::array<double, 12> identity{1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                                            0.0, 0.0, 0.0, 0.0, 1.0, 0.0};
   std::array<phx_mc_tet_periodic_vertex_member, 5> members{};
   for (std::size_t row = 0; row < members.size(); ++row) {
     members[row].vertex_id = vertex_ids[row];
@@ -3424,8 +3307,8 @@ void periodic_closure_accepts_edit_touching_one_orbit_copy() {
   PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &edit, &edit_status) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_REJECTED_TOPOLOGY);
   periodic.periodic_member_count = 4;
-  std::array<phx_mc_tet_periodic_vertex_member, 4> missing_copy{
-      members[0], members[2], members[3], members[4]};
+  std::array<phx_mc_tet_periodic_vertex_member, 4> missing_copy{members[0], members[2], members[3],
+                                                                members[4]};
   periodic.periodic_members = missing_copy.data();
   PHX_CHECK(phx_mc_tet_mesh_apply_edit(mesh, &edit, &edit_status) == PHX_MC_OK);
   PHX_CHECK(edit_status == PHX_MC_TET_EDIT_REJECTED_TOPOLOGY);
@@ -3437,9 +3320,9 @@ void periodic_closure_accepts_edit_touching_one_orbit_copy() {
   uint64_t generation = 99;
   int32_t identity_bound = -1;
   int64_t ignored_lengths[4]{};
-  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(
-                mesh, &generation, &identity_bound, &ignored_lengths[0],
-                &ignored_lengths[1], &ignored_lengths[2], &ignored_lengths[3]) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_identity_sizes(mesh, &generation, &identity_bound, &ignored_lengths[0],
+                                           &ignored_lengths[1], &ignored_lengths[2],
+                                           &ignored_lengths[3]) == PHX_MC_OK);
   PHX_CHECK(generation == 1);
   phx_mc_tet_mesh_free(mesh);
 }
@@ -3468,9 +3351,9 @@ void affine_create_c_api_guards() {
   PHX_CHECK(phx_mc_tet_mesh_create_with_affine_metric(nullptr, identity.data()) ==
             PHX_MC_INVALID_ARGUMENT);
   auto invalid = [&](const phx_mc_tet_mesh_create_request& bad, const double* matrix) {
-    mesh = reinterpret_cast<phx_mc_tet_mesh*>(static_cast<uintptr_t>(1));
-    PHX_CHECK(phx_mc_tet_mesh_create_with_affine_metric(&bad, matrix) ==
-              PHX_MC_INVALID_ARGUMENT);
+    void* sentinel = nullptr;
+    mesh = reinterpret_cast<phx_mc_tet_mesh*>(&sentinel);
+    PHX_CHECK(phx_mc_tet_mesh_create_with_affine_metric(&bad, matrix) == PHX_MC_INVALID_ARGUMENT);
     PHX_CHECK(mesh == nullptr);
   };
   invalid(request, singular.data());
@@ -3502,8 +3385,8 @@ void affine_create_c_api_guards() {
   PHX_CHECK(phx_mc_tet_mesh_create_with_affine_metric(&bad, identity.data()) ==
             PHX_MC_INVALID_ARGUMENT);
 
-  for (const double* matrix : {static_cast<const double*>(nullptr), identity.data(),
-                               reflected.data()}) {
+  for (const double* matrix :
+       {static_cast<const double*>(nullptr), identity.data(), reflected.data()}) {
     mesh = nullptr;
     PHX_CHECK(phx_mc_tet_mesh_create_with_affine_metric(&request, matrix) == PHX_MC_OK);
     PHX_CHECK(mesh != nullptr);
@@ -3520,12 +3403,10 @@ void selective_facet_protection_is_atomic_and_source_bound() {
   using phx::mc::TetEditStatus;
   using phx::mc::TetMesh;
   using phx::mc::TetMeshSnapshot;
-  constexpr std::array<double, 12> points{
-      0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+  constexpr std::array<double, 12> points{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
   constexpr std::array<std::int32_t, 4> tetrahedra{0, 1, 2, 3};
   constexpr std::array<std::int32_t, 1> regions{0};
-  constexpr std::array<std::int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<std::int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<std::int32_t, 4> sources{0, 1, 2, 3};
   TetMesh mesh(BoundaryPolicy::kConforming);
   PHX_CHECK(mesh.build(points, tetrahedra, regions, faces, sources, {}, {}) == PHX_MC_OK);
@@ -3548,11 +3429,9 @@ void selective_facet_protection_is_atomic_and_source_bound() {
 }
 
 void implicit_source_binding_owns_programs_and_refuses_wrong_orientation() {
-  constexpr std::array<double, 12> points{
-      0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+  constexpr std::array<double, 12> points{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
   constexpr std::array<int32_t, 4> tetrahedra{0, 1, 2, 3};
-  constexpr std::array<int32_t, 12> faces{
-      1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
+  constexpr std::array<int32_t, 12> faces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
   constexpr std::array<int32_t, 4> face_sources{0, 1, 2, 3};
   constexpr char source_id[] = "implicit-source";
   constexpr char binding[] = "binding";
@@ -3589,10 +3468,32 @@ void implicit_source_binding_owns_programs_and_refuses_wrong_orientation() {
   std::array<int64_t, 3> gradient_outputs{3, 4, 5};
   std::array<int32_t, 1> groups{3};
   phx_mc_tet_implicit_source source{};
-  source.value = {value_code.data(), 1, nullptr, 0, nullptr, 0, value_workspace.data(),
-                  value_workspace.data(), 5, value_outputs.data(), 1, nullptr, 0};
-  source.gradient = {nullptr, 0, nullptr, 0, nullptr, 0, gradient_workspace.data(),
-                     gradient_workspace.data(), 6, gradient_outputs.data(), 3, nullptr, 0};
+  source.value = {value_code.data(),
+                  1,
+                  nullptr,
+                  0,
+                  nullptr,
+                  0,
+                  value_workspace.data(),
+                  value_workspace.data(),
+                  5,
+                  value_outputs.data(),
+                  1,
+                  nullptr,
+                  0};
+  source.gradient = {nullptr,
+                     0,
+                     nullptr,
+                     0,
+                     nullptr,
+                     0,
+                     gradient_workspace.data(),
+                     gradient_workspace.data(),
+                     6,
+                     gradient_outputs.data(),
+                     3,
+                     nullptr,
+                     0};
   source.groups = groups.data();
   source.group_count = 1;
   source.tolerance = 0.01;
@@ -3666,8 +3567,19 @@ void implicit_source_binding_owns_programs_and_refuses_wrong_orientation() {
     std::array<int64_t, 1> jump_outputs{8};
     constexpr std::array<int64_t, 6> jump_events{1, 3, 1, 6, -1, -1};
     auto jump = source;
-    jump.value = {jump_code.data(), 3, nullptr, 0, nullptr, 0, jump_workspace.data(),
-                  jump_workspace.data(), 9, jump_outputs.data(), 1, nullptr, 0};
+    jump.value = {jump_code.data(),
+                  3,
+                  nullptr,
+                  0,
+                  nullptr,
+                  0,
+                  jump_workspace.data(),
+                  jump_workspace.data(),
+                  9,
+                  jump_outputs.data(),
+                  1,
+                  nullptr,
+                  0};
     phx_mc_tet_mesh* jumped = nullptr;
     request.result = &jumped;
     PHX_CHECK(phx_mc_tet_mesh_create_with_implicit(&request, &jump) == PHX_MC_OK);
@@ -3690,8 +3602,8 @@ void implicit_source_binding_owns_programs_and_refuses_wrong_orientation() {
   auto moved_points = source_points;
   moved_points[14] = 0.001;
   constexpr std::array<int32_t, 12> cells{0, 1, 4, 3, 1, 2, 4, 3, 2, 0, 4, 3};
-  constexpr std::array<int32_t, 18> moved_faces{
-      0, 1, 4, 1, 2, 4, 2, 0, 4, 1, 3, 2, 0, 2, 3, 0, 3, 1};
+  constexpr std::array<int32_t, 18> moved_faces{0, 1, 4, 1, 2, 4, 2, 0, 4,
+                                                1, 3, 2, 0, 2, 3, 0, 3, 1};
   constexpr std::array<int32_t, 6> moved_groups{0, 0, 0, 1, 2, 3};
   constexpr std::array<int64_t, 6> moved_source_ids{0, 0, 0, 1, 2, 3};
   std::array<double, 54> planes;
@@ -3838,19 +3750,27 @@ void implicit_source_binding_owns_programs_and_refuses_wrong_orientation() {
   constexpr std::array<int64_t, 0> no_segment_ids{};
   constexpr std::array<double, 0> no_segment_tolerances{};
   constexpr std::array<SourceWitness, 0> no_witnesses{};
-  const SourceComplexView source_view{
-      source_points, moved_faces, moved_groups, moved_source_ids, tolerances,
-      no_segments, no_segments, no_segment_ids, no_segment_tolerances, no_witnesses};
+  const SourceComplexView source_view{source_points,
+                                      moved_faces,
+                                      moved_groups,
+                                      moved_source_ids,
+                                      tolerances,
+                                      no_segments,
+                                      no_segments,
+                                      no_segment_ids,
+                                      no_segment_tolerances,
+                                      no_witnesses,
+                                      {},
+                                      {}};
   const auto make_owner = [&]() {
     auto result = std::make_shared<TetImplicitSource>();
     const auto bind = [](remesh::IntervalBoxProgram& destination,
                          const phx_mc_interval_box_program& program) {
-      return destination.bind(program.instructions, program.instruction_count,
-                              program.indices, program.index_count, program.parameters,
-                              program.parameter_count, program.workspace_lower,
-                              program.workspace_upper, program.workspace_size,
-                              program.outputs, program.output_count, program.guards,
-                              program.guard_count);
+      return destination.bind(program.instructions, program.instruction_count, program.indices,
+                              program.index_count, program.parameters, program.parameter_count,
+                              program.workspace_lower, program.workspace_upper,
+                              program.workspace_size, program.outputs, program.output_count,
+                              program.guards, program.guard_count);
     };
     PHX_CHECK(bind(result->value, source.value) == PHX_MC_OK);
     PHX_CHECK(bind(result->gradient, source.gradient) == PHX_MC_OK);
@@ -3864,8 +3784,8 @@ void implicit_source_binding_owns_programs_and_refuses_wrong_orientation() {
   };
   TetMesh tracked(BoundaryPolicy::kConforming);
   PHX_CHECK(tracked.bind_source_identity(source_id, revision, binding, frame, true));
-  PHX_CHECK(tracked.build(source_points, cells, regions, moved_faces, moved_groups,
-                          orientations, no_segments, no_segments, {}, &source_view) == PHX_MC_OK);
+  PHX_CHECK(tracked.build(source_points, cells, regions, moved_faces, moved_groups, orientations,
+                          no_segments, no_segments, {}, &source_view) == PHX_MC_OK);
   TetEditBatch stale{};
   stale.expected_generation = tracked.generation();
   stale.identity_bound = tracked.identity_bound();
@@ -3966,8 +3886,8 @@ void implicit_source_binding_owns_programs_and_refuses_wrong_orientation() {
   PHX_CHECK(protected_mesh.bind_source_identity(source_id, revision, binding, frame, true));
   constexpr std::array<int8_t, 5> protected_vertices{0, 0, 0, 0, 1};
   PHX_CHECK(protected_mesh.build(source_points, cells, regions, moved_faces, moved_groups,
-                                orientations, no_segments, no_segments, {}, &source_view,
-                                protected_vertices) == PHX_MC_OK);
+                                 orientations, no_segments, no_segments, {}, &source_view,
+                                 protected_vertices) == PHX_MC_OK);
   PHX_CHECK(protected_mesh.bind_implicit_source(make_owner()) == PHX_MC_OK);
   candidate.carrier[2] = .001;
   PHX_CHECK(protected_mesh.relocate(std::span(&candidate, 1), star) ==
@@ -3996,11 +3916,10 @@ struct TetMeshBanks {
       protection_radii, edge_parameters, vertex_ancestry_weights, source_points,
       source_face_tolerances, source_face_planes, source_face_plane_tolerances,
       source_segment_tolerances;
-  std::vector<int8_t> witness_strata, vertex_dimensions, protected_vertices,
-      edge_witness_present, facet_orientations, protected_facets, protected_segments;
+  std::vector<int8_t> witness_strata, vertex_dimensions, protected_vertices, edge_witness_present,
+      facet_orientations, protected_facets, protected_segments;
   std::vector<int32_t> witness_entities, cell_regions, cell_edit_kinds, facet_sources,
-      segment_sources, source_faces, source_face_groups, source_segments,
-      source_segment_groups;
+      segment_sources, source_faces, source_face_groups, source_segments, source_segment_groups;
   std::vector<int64_t> vertex_ancestry_offsets, vertex_ancestor_winding, cell_ancestry_offsets,
       source_face_ids, source_segment_ids;
 
@@ -4142,14 +4061,14 @@ struct TetHazardInputs {
 void append_quality(TetHazardRun& run, const phx_mc_tet_mesh* mesh, uint64_t generation,
                     const double* candidate) {
   int64_t count = -1;
-  const auto evaluate = [&](int64_t capacity, uint64_t* cells, int32_t* criteria,
-                            int32_t* reasons, double* values) {
+  const auto evaluate = [&](int64_t capacity, uint64_t* cells, int32_t* criteria, int32_t* reasons,
+                            double* values) {
     return candidate == nullptr
                ? phx_mc_tet_mesh_evaluate_quality(mesh, generation, 0.5, 70.0, 0.9, capacity,
                                                   &count, cells, criteria, reasons, values)
-               : phx_mc_tet_mesh_evaluate_candidate_quality(
-                     mesh, generation, 5, candidate, 0.5, 70.0, 0.9, capacity, &count, cells,
-                     criteria, reasons, values);
+               : phx_mc_tet_mesh_evaluate_candidate_quality(mesh, generation, 5, candidate, 0.5,
+                                                            70.0, 0.9, capacity, &count, cells,
+                                                            criteria, reasons, values);
   };
   run.statuses.push_back(evaluate(0, nullptr, nullptr, nullptr, nullptr));
   run.counts.push_back(count);
@@ -4163,10 +4082,9 @@ void append_quality(TetHazardRun& run, const phx_mc_tet_mesh* mesh, uint64_t gen
   run.quality_criteria.resize(offset + rows);
   run.quality_reasons.resize(offset + rows);
   run.quality_values.resize(offset + rows);
-  run.statuses.push_back(evaluate(count, run.quality_cells.data() + offset,
-                                  run.quality_criteria.data() + offset,
-                                  run.quality_reasons.data() + offset,
-                                  run.quality_values.data() + offset));
+  run.statuses.push_back(
+      evaluate(count, run.quality_cells.data() + offset, run.quality_criteria.data() + offset,
+               run.quality_reasons.data() + offset, run.quality_values.data() + offset));
 }
 
 // Creates the interior-vertex star of the unit corner (affine create too),
@@ -4224,17 +4142,17 @@ TetHazardRun tet_hazard_run(const TetHazardInputs& inputs) {
     run.statuses.push_back(edit_status);
     run.banks.push_back(capture_banks(mesh));
     run.statuses.push_back(phx_mc_tet_mesh_refine_circumcenters(
-        mesh, run.banks.back().generation, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-        2.0, static_cast<int64_t>(sizes.size()), sizes.data(), &edit_status, &run_status,
-        &edits[0], &edits[1], 1));
+        mesh, run.banks.back().generation, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 2.0,
+        static_cast<int64_t>(sizes.size()), sizes.data(), &edit_status, &run_status, &edits[0],
+        &edits[1], 1));
     run.statuses.push_back(edit_status);
     run.statuses.push_back(run_status);
     run.banks.push_back(capture_banks(mesh));
     uint64_t ring_workspace = 0;
     run.statuses.push_back(phx_mc_tet_mesh_improve_bounded(
-        mesh, run.banks.back().generation, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-        2.0, 0.0, 0.0, 0, 0, nullptr, 0, nullptr, 64ULL << 20, &ring_workspace, &edit_status, &run_status, &edits[2],
-        &edits[3], &edits[4], &edits[1], &score_quantum));
+        mesh, run.banks.back().generation, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 2.0,
+        0.0, 0.0, 0, 0, nullptr, 0, nullptr, 64ULL << 20, &ring_workspace, &edit_status,
+        &run_status, &edits[2], &edits[3], &edits[4], &edits[1], &score_quantum));
     run.statuses.push_back(edit_status);
     run.statuses.push_back(run_status);
     run.counts.insert(run.counts.end(), edits.begin(), edits.end());
@@ -4276,10 +4194,32 @@ TetHazardRun tet_hazard_run(const TetHazardInputs& inputs) {
   const std::array<int64_t, 3> gradient_outputs{3, 4, 5};
   const std::array<int32_t, 1> groups{3};
   phx_mc_tet_implicit_source source{};
-  source.value = {value_code.data(), 1, nullptr, 0, nullptr, 0, value_workspace.data(),
-                  value_workspace.data(), 5, value_outputs.data(), 1, nullptr, 0};
-  source.gradient = {nullptr, 0, nullptr, 0, nullptr, 0, gradient_workspace.data(),
-                     gradient_workspace.data(), 6, gradient_outputs.data(), 3, nullptr, 0};
+  source.value = {value_code.data(),
+                  1,
+                  nullptr,
+                  0,
+                  nullptr,
+                  0,
+                  value_workspace.data(),
+                  value_workspace.data(),
+                  5,
+                  value_outputs.data(),
+                  1,
+                  nullptr,
+                  0};
+  source.gradient = {nullptr,
+                     0,
+                     nullptr,
+                     0,
+                     nullptr,
+                     0,
+                     gradient_workspace.data(),
+                     gradient_workspace.data(),
+                     6,
+                     gradient_outputs.data(),
+                     3,
+                     nullptr,
+                     0};
   source.groups = groups.data();
   source.group_count = 1;
   source.tolerance = 0.01;
@@ -4409,7 +4349,8 @@ void flat_build_matches_reference_sets() {
             cell[static_cast<std::size_t>(step + 1)] = index(corner[0], corner[1], corner[2]);
           }
           const double* p[4];
-          for (int c = 0; c < 4; ++c) p[c] = points.data() + 3 * cell[static_cast<std::size_t>(c)];
+          for (int c = 0; c < 4; ++c)
+            p[c] = points.data() + 3 * cell[static_cast<std::size_t>(c)];
           if (phx::mc::orient3d(p[0], p[1], p[2], p[3]) < 0) std::swap(cell[2], cell[3]);
           cells.push_back(cell);
         }
@@ -4429,7 +4370,8 @@ void flat_build_matches_reference_sets() {
   for (const auto& cell : shuffled) {
     tetrahedra.insert(tetrahedra.end(), cell.begin(), cell.end());
     double x = 0.0;
-    for (int32_t v : cell) x += points[3 * static_cast<std::size_t>(v)];
+    for (int32_t v : cell)
+      x += points[3 * static_cast<std::size_t>(v)];
     regions.push_back(x < 2.0 * n ? 1 : 2);
   }
   // Reference face incidence: sorted face -> (row, oriented face).
@@ -4449,7 +4391,8 @@ void flat_build_matches_reference_sets() {
   std::map<Face, int32_t> expected_sources;
   for (const auto& [key, uses] : incidence) {
     const double* p[3];
-    for (int c = 0; c < 3; ++c) p[c] = points.data() + 3 * static_cast<std::size_t>(key[c]);
+    for (int c = 0; c < 3; ++c)
+      p[c] = points.data() + 3 * static_cast<std::size_t>(key[c]);
     int32_t source = -1;
     if (uses.size() == 1) {
       for (int axis = 0; axis < 3 && source < 0; ++axis) {
@@ -4485,7 +4428,8 @@ void flat_build_matches_reference_sets() {
   std::vector<Cell> built_cells;
   for (std::size_t row = 0; row < shuffled.size(); ++row) {
     std::array<uint64_t, 4> key{};
-    for (int c = 0; c < 4; ++c) key[c] = static_cast<uint64_t>(shuffled[row][c]);
+    for (int c = 0; c < 4; ++c)
+      key[c] = static_cast<uint64_t>(shuffled[row][c]);
     std::sort(key.begin(), key.end());
     expected_cells.push_back({key, regions[row]});
   }
@@ -4535,14 +4479,14 @@ void flat_build_matches_reference_sets() {
             (std::array<uint64_t, 2>{static_cast<uint64_t>(segments[0]),
                                      static_cast<uint64_t>(segments[1])}));
 
-  const auto refused = [&](const std::vector<int32_t>& cell_bank, const std::vector<int32_t>& region_bank,
-                           const std::vector<int32_t>& face_bank,
-                           const std::vector<int32_t>& source_bank,
-                           const std::vector<int32_t>& segment_bank) {
-    TetMesh bad(BoundaryPolicy::kConforming);
-    return bad.build(points, cell_bank, region_bank, face_bank, source_bank, segment_bank,
-                     std::vector<int32_t>(segment_bank.size() / 2, 0)) == PHX_MC_INVALID_INPUT;
-  };
+  const auto refused =
+      [&](const std::vector<int32_t>& cell_bank, const std::vector<int32_t>& region_bank,
+          const std::vector<int32_t>& face_bank, const std::vector<int32_t>& source_bank,
+          const std::vector<int32_t>& segment_bank) {
+        TetMesh bad(BoundaryPolicy::kConforming);
+        return bad.build(points, cell_bank, region_bank, face_bank, source_bank, segment_bank,
+                         std::vector<int32_t>(segment_bank.size() / 2, 0)) == PHX_MC_INVALID_INPUT;
+      };
   // A face of three cells: one cell repeated.
   std::vector<int32_t> repeated = tetrahedra;
   repeated.insert(repeated.end(), tetrahedra.begin(), tetrahedra.begin() + 4);
@@ -4583,7 +4527,8 @@ void flat_build_matches_reference_sets() {
       int32_t* first = folded.data() + 4 * row;
       std::array<int32_t, 4> cell{apex, shuffled[row][1], shuffled[row][2], shuffled[row][3]};
       const double* p[4];
-      for (int c = 0; c < 4; ++c) p[c] = points.data() + 3 * static_cast<std::size_t>(cell[c]);
+      for (int c = 0; c < 4; ++c)
+        p[c] = points.data() + 3 * static_cast<std::size_t>(cell[c]);
       if (phx::mc::orient3d(p[0], p[1], p[2], p[3]) < 0) std::swap(cell[2], cell[3]);
       std::copy(cell.begin(), cell.end(), first);
       break;
@@ -4594,7 +4539,7 @@ void flat_build_matches_reference_sets() {
 
 // A PLC (one polygon per row of `polygons`) recovered for the mesh handoff.
 struct HandoffCase {
-  const char* name;
+  const char* name = nullptr;
   std::vector<double> points;
   std::vector<std::vector<int32_t>> polygons;
   std::vector<int32_t> polygon_facets;
@@ -4609,20 +4554,22 @@ struct HandoffCase {
 
 HandoffCase icosphere_case(int level) {
   const double golden = (1.0 + std::sqrt(5.0)) / 2.0;
-  std::vector<std::array<double, 3>> vertices{
-      {-1, golden, 0}, {1, golden, 0}, {-1, -golden, 0}, {1, -golden, 0},
-      {0, -1, golden}, {0, 1, golden}, {0, -1, -golden}, {0, 1, -golden},
-      {golden, 0, -1}, {golden, 0, 1}, {-golden, 0, -1}, {-golden, 0, 1}};
+  std::vector<std::array<double, 3>> vertices{{-1, golden, 0},  {1, golden, 0},   {-1, -golden, 0},
+                                              {1, -golden, 0},  {0, -1, golden},  {0, 1, golden},
+                                              {0, -1, -golden}, {0, 1, -golden},  {golden, 0, -1},
+                                              {golden, 0, 1},   {-golden, 0, -1}, {-golden, 0, 1}};
   std::vector<std::array<int32_t, 3>> faces{
-      {0, 11, 5}, {0, 5, 1}, {0, 1, 7}, {0, 7, 10}, {0, 10, 11}, {1, 5, 9}, {5, 11, 4},
-      {11, 10, 2}, {10, 7, 6}, {7, 1, 8}, {3, 9, 4}, {3, 4, 2}, {3, 2, 6}, {3, 6, 8},
-      {3, 8, 9}, {4, 9, 5}, {2, 4, 11}, {6, 2, 10}, {8, 6, 7}, {9, 8, 1}};
+      {0, 11, 5},  {0, 5, 1},  {0, 1, 7},  {0, 7, 10}, {0, 10, 11}, {1, 5, 9}, {5, 11, 4},
+      {11, 10, 2}, {10, 7, 6}, {7, 1, 8},  {3, 9, 4},  {3, 4, 2},   {3, 2, 6}, {3, 6, 8},
+      {3, 8, 9},   {4, 9, 5},  {2, 4, 11}, {6, 2, 10}, {8, 6, 7},   {9, 8, 1}};
   const auto normalized = [](std::array<double, 3> p) {
     const double length = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
-    for (double& x : p) x /= length;
+    for (double& x : p)
+      x /= length;
     return p;
   };
-  for (auto& p : vertices) p = normalized(p);
+  for (auto& p : vertices)
+    p = normalized(p);
   for (int step = 0; step < level; ++step) {
     std::map<std::pair<int32_t, int32_t>, int32_t> middle;
     const auto split = [&](int32_t a, int32_t b) {
@@ -4630,7 +4577,8 @@ HandoffCase icosphere_case(int level) {
       const auto found = middle.find(key);
       if (found != middle.end()) return found->second;
       std::array<double, 3> p{};
-      for (int axis = 0; axis < 3; ++axis) p[axis] = vertices[a][axis] + vertices[b][axis];
+      for (int axis = 0; axis < 3; ++axis)
+        p[axis] = vertices[a][axis] + vertices[b][axis];
       vertices.push_back(normalized(p));
       return middle[key] = static_cast<int32_t>(vertices.size() - 1);
     };
@@ -4643,9 +4591,12 @@ HandoffCase icosphere_case(int level) {
     }
     faces.swap(next);
   }
-  HandoffCase result{"icosphere"};
-  for (const auto& p : vertices) result.points.insert(result.points.end(), p.begin(), p.end());
-  for (const auto& [a, b, c] : faces) result.polygons.push_back({a, b, c});
+  HandoffCase result;
+  result.name = "icosphere";
+  for (const auto& p : vertices)
+    result.points.insert(result.points.end(), p.begin(), p.end());
+  for (const auto& [a, b, c] : faces)
+    result.polygons.push_back({a, b, c});
   result.polygon_facets.assign(faces.size(), 0);
   result.facet_regions = {-1, 0};
   result.refine = false;
@@ -4656,7 +4607,8 @@ HandoffCase icosphere_case(int level) {
 // each triangle its own facet (its quads are planar).
 HandoffCase grid_torus_case(int around) {
   const int across = around / 2;
-  HandoffCase result{"grid torus"};
+  HandoffCase result;
+  result.name = "grid torus";
   const double pi = std::acos(-1.0);
   for (int i = 0; i < around; ++i) {
     for (int j = 0; j < across; ++j) {
@@ -4687,7 +4639,8 @@ HandoffCase grid_torus_case(int around) {
 
 // tests/unit/meshing/test_native_volume_generation.py fixtures.
 HandoffCase two_region_bipyramid() {
-  HandoffCase result{"two-region bipyramid"};
+  HandoffCase result;
+  result.name = "two-region bipyramid";
   result.points = {-1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -1};
   result.polygons = {{1, 2, 3}, {0, 3, 2}, {0, 1, 3}, {2, 1, 4}, {0, 4, 1}, {0, 2, 4}, {0, 1, 2}};
   result.polygon_facets = {0, 1, 2, 3, 4, 5, 6};
@@ -4699,7 +4652,8 @@ HandoffCase two_region_bipyramid() {
 // it so a face's triangles are not exactly coplanar unless the face's
 // exact plane is declared (`declared`).
 HandoffCase grouped_cube(int32_t policy, double angle, bool declared) {
-  HandoffCase result{declared ? "declared-plane cube" : "grouped cube"};
+  HandoffCase result;
+  result.name = declared ? "declared-plane cube" : "grouped cube";
   std::vector<std::array<double, 3>> corners{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0},
                                              {0, 0, 1}, {1, 0, 1}, {0, 1, 1}, {1, 1, 1}};
   if (angle != 0.0) {
@@ -4709,13 +4663,15 @@ HandoffCase grouped_cube(int32_t policy, double angle, bool declared) {
     for (auto& p : corners) {
       std::array<double, 3> rotated{};
       for (int row = 0; row < 3; ++row) {
-        for (int axis = 0; axis < 3; ++axis) rotated[row] += rotation[row][axis] * (p[axis] - 0.5);
+        for (int axis = 0; axis < 3; ++axis)
+          rotated[row] += rotation[row][axis] * (p[axis] - 0.5);
         rotated[row] /= 3.0;
       }
       p = rotated;
     }
   }
-  for (const auto& p : corners) result.points.insert(result.points.end(), p.begin(), p.end());
+  for (const auto& p : corners)
+    result.points.insert(result.points.end(), p.begin(), p.end());
   result.polygons = {{0, 2, 3}, {0, 3, 1}, {4, 5, 7}, {4, 7, 6}, {0, 1, 5}, {0, 5, 4},
                      {2, 6, 7}, {2, 7, 3}, {0, 4, 6}, {0, 6, 2}, {1, 3, 7}, {1, 7, 5}};
   for (int32_t facet = 0; facet < 6; ++facet) {
@@ -4728,7 +4684,8 @@ HandoffCase grouped_cube(int32_t policy, double angle, bool declared) {
     result.facet_plane_tolerances.assign(6, 1e-12);
     constexpr int kPlanes[6][3]{{0, 2, 1}, {4, 5, 6}, {0, 1, 4}, {2, 6, 3}, {0, 4, 2}, {1, 3, 5}};
     for (const auto& [a, b, c] : kPlanes) {
-      for (int axis = 0; axis < 3; ++axis) result.facet_planes.push_back(corners[a][axis]);
+      for (int axis = 0; axis < 3; ++axis)
+        result.facet_planes.push_back(corners[a][axis]);
       for (int axis = 0; axis < 3; ++axis) {
         result.facet_planes.push_back(corners[b][axis] - corners[a][axis]);
       }
@@ -4743,7 +4700,8 @@ HandoffCase grouped_cube(int32_t policy, double angle, bool declared) {
 // The constrained-solid matrix's small-angle wedge: its apex ridge meets at
 // 2 atan(1/16), its quads are one facet, so its ridges are segments.
 HandoffCase small_angle_wedge() {
-  HandoffCase result{"small-angle wedge"};
+  HandoffCase result;
+  result.name = "small-angle wedge";
   for (const double z : {0.0, 1.0}) {
     result.points.insert(result.points.end(), {0.0, 0.0, z, 16.0, -1.0, z, 16.0, 1.0, z});
   }
@@ -4755,8 +4713,7 @@ HandoffCase small_angle_wedge() {
 }
 
 bool same_bits(const std::vector<double>& a, const std::vector<double>& b) {
-  return a.size() == b.size() &&
-         std::equal(a.begin(), a.end(), b.begin(), [](double x, double y) {
+  return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](double x, double y) {
            return std::bit_cast<uint64_t>(x) == std::bit_cast<uint64_t>(y);
          });
 }
@@ -4788,8 +4745,8 @@ void check_same_state(const phx::mc::TetMesh& a, const phx::mc::TetMesh& b, cons
   for (std::size_t row = 0; same && row < first.vertices.size(); ++row) {
     const auto& x = first.vertices[row];
     const auto& y = second.vertices[row];
-    same = x.id == y.id && same_bits({x.carrier.begin(), x.carrier.end()},
-                                     {y.carrier.begin(), y.carrier.end()}) &&
+    same = x.id == y.id &&
+           same_bits({x.carrier.begin(), x.carrier.end()}, {y.carrier.begin(), y.carrier.end()}) &&
            x.witness.stratum == y.witness.stratum && x.witness.entity == y.witness.entity &&
            same_bits({x.witness.parameters[0], x.witness.parameters[1], x.witness.deviation},
                      {y.witness.parameters[0], y.witness.parameters[1], y.witness.deviation}) &&
@@ -4988,10 +4945,14 @@ void interior_cone_refuses_same_direction_edges_atomically() {
   std::vector<double> points;
   constexpr double half = side / 2.0;
   points.reserve(3 * (ring + 2));
-  for (int32_t i = 0; i < side; ++i) points.insert(points.end(), {-half + i, -half, 0.0});
-  for (int32_t i = 0; i < side; ++i) points.insert(points.end(), {half, -half + i, 0.0});
-  for (int32_t i = 0; i < side; ++i) points.insert(points.end(), {half - i, half, 0.0});
-  for (int32_t i = 0; i < side; ++i) points.insert(points.end(), {-half, half - i, 0.0});
+  for (int32_t i = 0; i < side; ++i)
+    points.insert(points.end(), {-half + i, -half, 0.0});
+  for (int32_t i = 0; i < side; ++i)
+    points.insert(points.end(), {half, -half + i, 0.0});
+  for (int32_t i = 0; i < side; ++i)
+    points.insert(points.end(), {half - i, half, 0.0});
+  for (int32_t i = 0; i < side; ++i)
+    points.insert(points.end(), {-half, half - i, 0.0});
   points.insert(points.end(), {0.0, 0.0, half, 0.0, 0.0, -half});
   std::vector<int32_t> tetrahedra;
   tetrahedra.reserve(4 * ring);
@@ -5042,7 +5003,8 @@ void interior_cone_refuses_same_direction_edges_atomically() {
   constexpr double center[3]{0.0, 0.0, 0.0};
   std::vector<int32_t> created;
   const auto generation = mesh.generation();
-  const auto refused = test::TetMeshInteriorInsertion::insert(mesh, center, cells, boundary, created);
+  const auto refused =
+      test::TetMeshInteriorInsertion::insert(mesh, center, cells, boundary, created);
   PHX_CHECK(refused == TetEditStatus::kStaleGeneration);
   if (refused != TetEditStatus::kStaleGeneration) return;
   PHX_CHECK(created.empty());
@@ -5055,8 +5017,8 @@ void interior_cone_refuses_same_direction_edges_atomically() {
   std::vector<int32_t> control_created;
   PHX_CHECK(test::TetMeshInteriorInsertion::insert(mesh, center, cells, boundary, created) ==
             TetEditStatus::kApplied);
-  PHX_CHECK(test::TetMeshInteriorInsertion::insert(control, center, cells, boundary, control_created) ==
-            TetEditStatus::kApplied);
+  PHX_CHECK(test::TetMeshInteriorInsertion::insert(control, center, cells, boundary,
+                                                   control_created) == TetEditStatus::kApplied);
   PHX_CHECK(mesh.complex().audit());
   check_same_state(mesh, control, "sparse cone retry");
 }

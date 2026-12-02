@@ -62,8 +62,7 @@ void test_bspline_eval_curve_and_surface() {
   const double uk[4] = {0.0, 0.0, 1.0, 1.0};
   const double vk[4] = {0.0, 0.0, 1.0, 1.0};
   const double sctrl[12] = {
-      0.0, 0.0, 0.0, 0.0, 3.0, 0.0,
-      2.0, 0.0, 0.0, 2.0, 3.0, 1.0,
+      0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 2.0, 0.0, 0.0, 2.0, 3.0, 1.0,
   };
   const double uvs[4] = {0.25, 0.5, 0.75, 0.25};
   phx_mc_cad_bspline_eval_request sreq{};
@@ -102,10 +101,18 @@ void test_bspline_curve_inversion() {
   const double w[3] = {1.0, std::sqrt(0.5), 1.0};
   // Query points: on-arc midpoint, off-arc radial point, and endpoints.
   const double targets[12] = {
-      std::sqrt(0.5), std::sqrt(0.5), 0.0,
-      2.0 * std::sqrt(0.5), 2.0 * std::sqrt(0.5), 0.0,
-      1.0, 0.0, 0.0,
-      0.0, 1.0, 0.0,
+      std::sqrt(0.5),
+      std::sqrt(0.5),
+      0.0,
+      2.0 * std::sqrt(0.5),
+      2.0 * std::sqrt(0.5),
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
   };
   phx_mc_cad_bspline_invert_request req{};
   req.ambient_dim = 3;
@@ -140,7 +147,8 @@ void test_bspline_curve_inversion() {
   req.parallelism = 1;
   PHX_CHECK(phx_mc_cad_invert_bspline_curve_batch(&req, out_t1, nullptr, nullptr, nullptr) ==
             PHX_MC_OK);
-  for (int i = 0; i < 4; ++i) PHX_CHECK(out_t[i] == out_t1[i]);
+  for (int i = 0; i < 4; ++i)
+    PHX_CHECK(out_t[i] == out_t1[i]);
 }
 
 void test_bernstein_mul_and_jacobian_lb() {
@@ -173,8 +181,7 @@ void test_bernstein_mul_and_jacobian_lb() {
   const double uk[4] = {0.0, 0.0, 1.0, 1.0};
   const double vk[4] = {0.0, 0.0, 1.0, 1.0};
   const double pctrl[12] = {
-      0.0, 0.0, 0.0, 0.0, 3.0, 0.0,
-      2.0, 0.0, 0.0, 2.0, 3.0, 0.0,
+      0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 2.0, 0.0, 0.0, 2.0, 3.0, 0.0,
   };
   phx_mc_cad_bernstein_jacobian_request jreq{};
   jreq.u_degree = 1;
@@ -200,9 +207,7 @@ void test_bernstein_mul_and_jacobian_lb() {
   const double r_uk[6] = {0.0, 0.0, 0.0, 1.0, 1.0, 1.0};
   const double r_vk[4] = {0.0, 0.0, 1.0, 1.0};
   const double r_ctrl[18] = {
-      2.0, 0.0, 0.0, 2.0, 0.0, 3.0,
-      2.0, 2.0, 0.0, 2.0, 2.0, 3.0,
-      0.0, 2.0, 0.0, 0.0, 2.0, 3.0,
+      2.0, 0.0, 0.0, 2.0, 0.0, 3.0, 2.0, 2.0, 0.0, 2.0, 2.0, 3.0, 0.0, 2.0, 0.0, 0.0, 2.0, 3.0,
   };
   const double sw = std::sqrt(0.5);
   const double r_w[6] = {1.0, 1.0, sw, sw, 1.0, 1.0};
@@ -238,21 +243,15 @@ void test_coedge_gap_batch() {
   // Node 2 ints: p=1, n=2, dim=2
   // Node 3 ints: p=1, n=2, dim=3
   const int64_t ints[13] = {
-      1, 1, 2, 2,
-      1, 2, 3,
-      1, 2, 2,
-      1, 2, 3,
+      1, 1, 2, 2, 1, 2, 3, 1, 2, 2, 1, 2, 3,
   };
   const int64_t int_offs[5] = {0, 4, 7, 10, 13};
   std::vector<double> reals;
   std::vector<int64_t> real_offs{0};
   // Node 0 reals: u_knots(4), v_knots(4), ctrl(2*2*3=12), weights(4)
   const double s_reals[24] = {
-      0.0, 0.0, 2.0, 2.0,
-      0.0, 0.0, 2.0, 2.0,
-      0.0, 0.0, 0.0, 0.0, 2.0, 0.0,
-      2.0, 0.0, 0.0, 2.0, 2.0, 0.0,
-      1.0, 1.0, 1.0, 1.0,
+      0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0,
+      2.0, 0.0, 2.0, 0.0, 0.0, 2.0, 2.0, 0.0, 1.0, 1.0, 1.0, 1.0,
   };
   reals.insert(reals.end(), s_reals, s_reals + 24);
   real_offs.push_back(static_cast<int64_t>(reals.size()));

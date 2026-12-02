@@ -74,7 +74,8 @@ struct LinearModel {
     if (!std::isfinite(squares)) return false;
     // Balance high-sensitivity rows without amplifying flat ones.
     const double scale = 1.0 / std::max(1.0, std::sqrt(squares));
-    for (std::size_t i = first; i < jacobian.size(); ++i) jacobian[i].derivative *= scale;
+    for (std::size_t i = first; i < jacobian.size(); ++i)
+      jacobian[i].derivative *= scale;
     rows.push_back({jacobian.size(), {interval.low * scale, interval.high * scale}});
     return true;
   }
@@ -147,8 +148,8 @@ std::array<double, 2> mean_rate_gradient(double log_a, double rate_a, double log
   return {(mean - rate_a) / gap, (rate_b - mean) / gap};
 }
 
-bool update_edge(const BoxPoint& pa, double log_a, double rate_a,
-                 const BoxPoint& pb, double log_b, double rate_b, EdgeConstraint& edge) {
+bool update_edge(const BoxPoint& pa, double log_a, double rate_a, const BoxPoint& pb, double log_b,
+                 double rate_b, EdgeConstraint& edge) {
   edge.distance = std::sqrt(geometry::squared_distance(pa.data(), pb.data()));
   edge.mean_rate = mean_rate(log_a, rate_a, log_b, rate_b);
   edge.length = edge.distance * edge.mean_rate;
@@ -197,7 +198,9 @@ bool update_shape(const CellGeometry& t, double limit, ShapeConstraint& shape) {
 class ScalarRepair {
  public:
   ScalarRepair(const ScalarBoxField& field, const ScalarBoxSites& sites, Band hard)
-      : field_(field), sites_(sites), hard_(hard),
+      : field_(field),
+        sites_(sites),
+        hard_(hard),
         target_{hard.low + std::min(0.0009, (hard.high - hard.low) / 8.0),
                 hard.high - std::min(0.0012, (hard.high - hard.low) / 8.0)} {}
 
@@ -313,8 +316,9 @@ bool ScalarRepair::prepare_workset(std::vector<std::uint8_t>& selected, bool lin
   selected.resize(points_.size());
   for (auto& edge : edges_) {
     const auto [a, b] = edge.rows;
-    if (!update_edge(points_[a], log_rates_[a], rates_[a],
-                     points_[b], log_rates_[b], rates_[b], edge)) return false;
+    if (!update_edge(points_[a], log_rates_[a], rates_[a], points_[b], log_rates_[b], rates_[b],
+                     edge))
+      return false;
     if (edge.length < target_.low || edge.length > target_.high) {
       selected[a] = selected[b] = 1;
     }
@@ -326,7 +330,8 @@ bool ScalarRepair::prepare_workset(std::vector<std::uint8_t>& selected, bool lin
     auto& shape = shapes_[row];
     if (!update_shape(t, limit, shape)) return false;
     if (shape.fatness < shape_target_) {
-      for (Row r : c) selected[r] = 1;
+      for (Row r : c)
+        selected[r] = 1;
     }
   }
   cache_valid_ = true;
@@ -367,8 +372,8 @@ bool ScalarRepair::prepare_workset(std::vector<std::uint8_t>& selected, bool lin
   }
   for (std::size_t row = 0; row < edges_.size(); ++row) {
     const auto& edge = edges_[row];
-    if (moves(edge.rows[0]) || moves(edge.rows[1]) ||
-        edge.length < target_.low || edge.length > target_.high) {
+    if (moves(edge.rows[0]) || moves(edge.rows[1]) || edge.length < target_.low ||
+        edge.length > target_.high) {
       active_edges_.push_back(static_cast<Row>(row));
     }
   }
@@ -418,8 +423,8 @@ template <class Emit>
 void ScalarRepair::edge_gradient(const EdgeConstraint& edge, double action, Emit&& emit) const {
   const auto a = static_cast<std::size_t>(edge.rows[0]);
   const auto b = static_cast<std::size_t>(edge.rows[1]);
-  const auto dm = mean_rate_gradient(log_rates_[a], rates_[a], log_rates_[b], rates_[b],
-                                     edge.mean_rate);
+  const auto dm =
+      mean_rate_gradient(log_rates_[a], rates_[a], log_rates_[b], rates_[b], edge.mean_rate);
   const double coordinate = (action * edge.mean_rate) / edge.distance;
   const double rate_a = (action * edge.distance) * dm[0];
   const double rate_b = (action * edge.distance) * dm[1];
@@ -465,9 +470,9 @@ double ScalarRepair::evaluate(std::span<const double> x, std::span<double> gradi
   const bool force = !cache_valid_;
   cache_valid_ = false;
   feasible_ = interior_ = false;
-  if (!visit_rows(points_.size(), active_nodes_, [&](std::size_t row) {
-        return update_node(row, x, force);
-      })) return kInvalidMerit;
+  if (!visit_rows(points_.size(), active_nodes_,
+                  [&](std::size_t row) { return update_node(row, x, force); }))
+    return kInvalidMerit;
   std::fill(gradient.begin(), gradient.end(), 0.0);
   const auto emit = [&](Row dof, double derivative) { gradient[dof] += derivative; };
   const double inside_low = 0.5 * (hard_.low + target_.low);
@@ -480,8 +485,9 @@ double ScalarRepair::evaluate(std::span<const double> x, std::span<double> gradi
     const auto a = static_cast<std::size_t>(edge.rows[0]);
     const auto b = static_cast<std::size_t>(edge.rows[1]);
     if ((changed_[a] | changed_[b]) != 0 &&
-        !update_edge(points_[a], log_rates_[a], rates_[a],
-                     points_[b], log_rates_[b], rates_[b], edge)) return false;
+        !update_edge(points_[a], log_rates_[a], rates_[a], points_[b], log_rates_[b], rates_[b],
+                     edge))
+      return false;
     feasible &= edge.length >= hard_.low && edge.length <= hard_.high;
     interior &= edge.length >= inside_low && edge.length <= inside_high;
     const double low = std::max(0.0, (target_.low + edge.low_shift) - edge.length);
@@ -518,7 +524,8 @@ double ScalarRepair::evaluate(std::span<const double> x, std::span<double> gradi
     return true;
   };
   if (!visit_rows(edges_.size(), active_edges_, edge_row) ||
-      !visit_rows(shapes_.size(), active_cells_, cell_row)) return kInvalidMerit;
+      !visit_rows(shapes_.size(), active_cells_, cell_row))
+    return kInvalidMerit;
   if (!std::isfinite(value)) return kInvalidMerit;
   cache_valid_ = true;
   feasible_ = feasible;
@@ -526,8 +533,10 @@ double ScalarRepair::evaluate(std::span<const double> x, std::span<double> gradi
   return 0.5 * value;
 }
 
-std::size_t ScalarRepair::select_linear_columns(std::span<Row> columns, std::vector<Row>& dofs) const {
-  for (const Row dof : dofs) columns[dof] = -1;
+std::size_t ScalarRepair::select_linear_columns(std::span<Row> columns,
+                                                std::vector<Row>& dofs) const {
+  for (const Row dof : dofs)
+    columns[dof] = -1;
   dofs.clear();
   const auto select = [&](Row vertex) {
     for (Row dof : dofs_[static_cast<std::size_t>(vertex)]) {
@@ -541,14 +550,16 @@ std::size_t ScalarRepair::select_linear_columns(std::span<Row> columns, std::vec
     const auto& edge = edges_[i];
     if (edge.length < target_.low || edge.length > target_.high) {
       ++violations;
-      for (Row row : edge.rows) select(row);
+      for (Row row : edge.rows)
+        select(row);
     }
     return true;
   });
   visit_rows(shapes_.size(), active_cells_, [&](std::size_t i) {
     if (shapes_[i].fatness < shape_target_) {
       ++violations;
-      for (Row row : sites_.cells[i]) select(row);
+      for (Row row : sites_.cells[i])
+        select(row);
     }
     return true;
   });
@@ -568,14 +579,16 @@ bool ScalarRepair::linearize(LinearModel& model, std::span<const Row> columns) c
     const auto& edge = edges_[i];
     const Band interval{target_.low - edge.length, target_.high - edge.length};
     if ((interval.low <= -kLinearEdgeMargin && interval.high >= kLinearEdgeMargin) ||
-        (!moves(edge.rows[0]) && !moves(edge.rows[1]))) return true;
+        (!moves(edge.rows[0]) && !moves(edge.rows[1])))
+      return true;
     return model.add(interval, columns, [&](const auto& emit) { edge_gradient(edge, 1.0, emit); });
   };
   const auto shape_row = [&](std::size_t i) {
     const auto& shape = shapes_[i];
     const auto& cell = sites_.cells[i];
     if (shape.fatness >= shape_target_ + kLinearShapeMargin ||
-        std::none_of(cell.begin(), cell.end(), moves)) return true;
+        std::none_of(cell.begin(), cell.end(), moves))
+      return true;
     const CellGeometry t(points_[cell[0]], points_[cell[1]], points_[cell[2]], points_[cell[3]]);
     return model.add({-std::numeric_limits<double>::infinity(), shape.fatness - shape_target_},
                      columns, [&](const auto& emit) { shape_gradient(cell, t, shape, 1.0, emit); });
@@ -601,7 +614,8 @@ LinearEnd ScalarRepair::linearized_repair(std::span<double> x) {
     // widespread defects before constructing or solving any frozen model.
     if (dofs.empty() ||
         violations > std::max<std::size_t>(256, (edges_.size() + shapes_.size()) / 32) ||
-        !linearize(model, columns) || model.rows.empty()) break;
+        !linearize(model, columns) || model.rows.empty())
+      break;
     trust.clear();
     for (const Row dof : dofs) {
       const auto [lo, hi] = bounds_[dof];
@@ -618,7 +632,8 @@ LinearEnd ScalarRepair::linearized_repair(std::span<double> x) {
         std::span<double>(storage.get(), count),
         [&](std::span<const double> trial, std::span<double> gradient) {
           return model.evaluate(trial, gradient);
-        }, [] { return false; });
+        },
+        [] { return false; });
     if (result.status == detail::BoundedLbfgsStatus::kInvalidObjective || result.steps == 0) break;
 
     // The frozen model is never a feasibility certificate. Re-sample P1
@@ -631,7 +646,8 @@ LinearEnd ScalarRepair::linearized_repair(std::span<double> x) {
     }
     const double next = evaluate(x, {}, kLinearShapeMargin);
     if (!std::isfinite(next) || !(next < merit)) {
-      for (std::size_t i = 0; i < dofs.size(); ++i) x[dofs[i]] = storage[i];
+      for (std::size_t i = 0; i < dofs.size(); ++i)
+        x[dofs[i]] = storage[i];
       if (!std::isfinite(evaluate(x, {}, kLinearShapeMargin))) return LinearEnd::kInvalid;
       break;
     }
@@ -648,7 +664,8 @@ void ScalarRepair::increase_penalty() {
   visit_rows(edges_.size(), active_edges_, [&](std::size_t row) {
     auto& edge = edges_[row];
     edge.low_shift = std::max(0.0, (target_.low + edge.low_shift) - edge.length) / kPenaltyGrowth;
-    edge.high_shift = std::max(0.0, edge.length - (target_.high - edge.high_shift)) / kPenaltyGrowth;
+    edge.high_shift =
+        std::max(0.0, edge.length - (target_.high - edge.high_shift)) / kPenaltyGrowth;
     return true;
   });
   visit_rows(shapes_.size(), active_cells_, [&](std::size_t row) {
@@ -678,7 +695,8 @@ bool ScalarRepair::retile(ScalarBoxSites& sites) const {
     bool selected = shapes_[row].fatness < shape_floor_;
     for (int a = 0; a < 4 && !selected && !bad.empty(); ++a) {
       for (int b = a + 1; b < 4 && !selected; ++b) {
-        selected = std::binary_search(bad.begin(), bad.end(), topology::undirected_edge_vertices(c[a], c[b]));
+        selected = std::binary_search(bad.begin(), bad.end(),
+                                      topology::undirected_edge_vertices(c[a], c[b]));
       }
     }
     if (!selected) continue;
@@ -753,7 +771,8 @@ static RepairEnd repair_connectivity(const ScalarBoxField& field, ScalarBoxSites
       return RepairEnd::kAccepted;
     }
     if (position.empty()) return failure;
-    if (allow_retile && (stage == 0 || stage == 2) && repair.retile(sites)) return RepairEnd::kRetiled;
+    if (allow_retile && (stage == 0 || stage == 2) && repair.retile(sites))
+      return RepairEnd::kRetiled;
     if (allow_localize && !repair.sparse() && stage == 0) {
       // Rebind after the first dense stage so remaining tail defects solve
       // on their active stars instead of iterating over the whole mesh.

@@ -23,9 +23,7 @@ namespace {
 
 inline double clean_zero(double x) noexcept { return x == 0.0 ? 0.0 : x; }
 
-inline double snap_tiny(double x) noexcept {
-  return std::fabs(x) < 0x1p-110 ? 0.0 : clean_zero(x);
-}
+inline double snap_tiny(double x) noexcept { return std::fabs(x) < 0x1p-110 ? 0.0 : clean_zero(x); }
 
 inline double dist2_2d(const double a[2], const double b[2]) noexcept {
   const double dx = a[0] - b[0];
@@ -96,10 +94,10 @@ class FlatBvh2D {
     std::vector<int64_t> level_offsets(cap);
     int64_t level_count = 0;
 
-    const int32_t status = phx_mc_bvh_build(
-        PHX_MC_BVH_BUILD_MEDIAN, item_count_, 2, lo_.data(), hi_.data(), nullptr, 8, 16,
-        order_.data(), start_.data(), stop_.data(), left_.data(), right_.data(),
-        level_offsets.data(), &node_count_, &level_count);
+    const int32_t status =
+        phx_mc_bvh_build(PHX_MC_BVH_BUILD_MEDIAN, item_count_, 2, lo_.data(), hi_.data(), nullptr,
+                         8, 16, order_.data(), start_.data(), stop_.data(), left_.data(),
+                         right_.data(), level_offsets.data(), &node_count_, &level_count);
     if (status != PHX_MC_OK) {
       item_count_ = 0;
       node_count_ = 0;
@@ -140,16 +138,16 @@ class FlatBvh2D {
         node_hi_[u * 2 + 0] = std::max(node_hi_[l * 2 + 0], node_hi_[r * 2 + 0]);
         node_hi_[u * 2 + 1] = std::max(node_hi_[l * 2 + 1], node_hi_[r * 2 + 1]);
       }
-      node_size_[u] = (node_hi_[u * 2 + 0] - node_lo_[u * 2 + 0]) +
-                      (node_hi_[u * 2 + 1] - node_lo_[u * 2 + 1]);
+      node_size_[u] =
+          (node_hi_[u * 2 + 0] - node_lo_[u * 2 + 0]) + (node_hi_[u * 2 + 1] - node_lo_[u * 2 + 1]);
     }
     return PHX_MC_OK;
   }
 
   static bool overlap2(const double* amin, const double* amax, const double* bmin,
                        const double* bmax, double tol) noexcept {
-    return amin[0] <= bmax[0] + tol && bmin[0] <= amax[0] + tol &&
-           amin[1] <= bmax[1] + tol && bmin[1] <= amax[1] + tol;
+    return amin[0] <= bmax[0] + tol && bmin[0] <= amax[0] + tol && amin[1] <= bmax[1] + tol &&
+           bmin[1] <= amax[1] + tol;
   }
 
   std::vector<std::pair<int32_t, int32_t>> self_pairs(double tol) const {
@@ -210,25 +208,23 @@ class FlatBvh2D {
         const int64_t l = left_[u];
         const int64_t r = right_[u];
         if (overlap2(&node_lo_[static_cast<std::size_t>(r) * 2],
-                     &node_hi_[static_cast<std::size_t>(r) * 2],
-                     &node_lo_[v * 2], &node_hi_[v * 2], tol)) {
+                     &node_hi_[static_cast<std::size_t>(r) * 2], &node_lo_[v * 2], &node_hi_[v * 2],
+                     tol)) {
           stack.emplace_back(r, v_s);
         }
         if (overlap2(&node_lo_[static_cast<std::size_t>(l) * 2],
-                     &node_hi_[static_cast<std::size_t>(l) * 2],
-                     &node_lo_[v * 2], &node_hi_[v * 2], tol)) {
+                     &node_hi_[static_cast<std::size_t>(l) * 2], &node_lo_[v * 2], &node_hi_[v * 2],
+                     tol)) {
           stack.emplace_back(l, v_s);
         }
       } else {
         const int64_t l = left_[v];
         const int64_t r = right_[v];
-        if (overlap2(&node_lo_[u * 2], &node_hi_[u * 2],
-                     &node_lo_[static_cast<std::size_t>(r) * 2],
+        if (overlap2(&node_lo_[u * 2], &node_hi_[u * 2], &node_lo_[static_cast<std::size_t>(r) * 2],
                      &node_hi_[static_cast<std::size_t>(r) * 2], tol)) {
           stack.emplace_back(u_s, r);
         }
-        if (overlap2(&node_lo_[u * 2], &node_hi_[u * 2],
-                     &node_lo_[static_cast<std::size_t>(l) * 2],
+        if (overlap2(&node_lo_[u * 2], &node_hi_[u * 2], &node_lo_[static_cast<std::size_t>(l) * 2],
                      &node_hi_[static_cast<std::size_t>(l) * 2], tol)) {
           stack.emplace_back(u_s, l);
         }
@@ -290,8 +286,8 @@ class FlatBvh2D {
 // Never collapses a full-period span (where |delta| is already a nonzero integer multiple
 // of the period within `tol`).
 std::array<double, 2> unwrap_step(const std::array<double, 2>& prev,
-                                  const std::array<double, 2>& curr,
-                                  const double periods[2], double tol) noexcept {
+                                  const std::array<double, 2>& curr, const double periods[2],
+                                  double tol) noexcept {
   std::array<double, 2> out = curr;
   for (int a = 0; a < 2; ++a) {
     if (periods[a] > 0.0) {
@@ -312,9 +308,9 @@ std::array<double, 2> unwrap_step(const std::array<double, 2>& prev,
 // Compute a guaranteed strictly-interior point for a polygon with holes:
 // O(1) fast path for triangles and convex quads, O(n) scanline for general polygons/holes,
 // and ear-clipping fallback.
-std::array<double, 2> compute_interior_point(
-    const std::vector<std::array<double, 2>>& vertices, const std::vector<int32_t>& outer_vids,
-    const std::vector<std::vector<int32_t>>& hole_vids) {
+std::array<double, 2> compute_interior_point(const std::vector<std::array<double, 2>>& vertices,
+                                             const std::vector<int32_t>& outer_vids,
+                                             const std::vector<std::vector<int32_t>>& hole_vids) {
   // O(1) zero-allocation fast path for triangles and convex quads without holes.
   if (hole_vids.empty() && outer_vids.size() == 3) {
     const auto& a = vertices[static_cast<std::size_t>(outer_vids[0])];
@@ -339,7 +335,8 @@ std::array<double, 2> compute_interior_point(
 
   std::vector<std::array<double, 2>> outer_poly;
   outer_poly.reserve(outer_vids.size());
-  for (int32_t v : outer_vids) outer_poly.push_back(vertices[static_cast<std::size_t>(v)]);
+  for (int32_t v : outer_vids)
+    outer_poly.push_back(vertices[static_cast<std::size_t>(v)]);
 
   std::vector<std::vector<std::array<double, 2>>> hole_polys(hole_vids.size());
   for (std::size_t h = 0; h < hole_vids.size(); ++h) {
@@ -361,9 +358,11 @@ std::array<double, 2> compute_interior_point(
   {
     std::vector<double> ys;
     ys.reserve(outer_poly.size());
-    for (const auto& p : outer_poly) ys.push_back(p[1]);
+    for (const auto& p : outer_poly)
+      ys.push_back(p[1]);
     for (const auto& hp : hole_polys) {
-      for (const auto& p : hp) ys.push_back(p[1]);
+      for (const auto& p : hp)
+        ys.push_back(p[1]);
     }
     std::sort(ys.begin(), ys.end());
     ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
@@ -373,8 +372,8 @@ std::array<double, 2> compute_interior_point(
     const std::size_t nbands = ys.size() >= 2 ? ys.size() - 1 : 0;
     const std::size_t mid_band = nbands / 2;
     for (std::size_t offset = 0; offset < nbands; ++offset) {
-      const std::size_t yi = (offset % 2 == 0) ? (mid_band + offset / 2)
-                                               : (mid_band - (offset + 1) / 2);
+      const std::size_t yi =
+          (offset % 2 == 0) ? (mid_band + offset / 2) : (mid_band - (offset + 1) / 2);
       if (yi + 1 >= ys.size()) continue;
       const double y_mid = 0.5 * (ys[yi] + ys[yi + 1]);
       if (y_mid == ys[yi] || y_mid == ys[yi + 1]) continue;
@@ -391,7 +390,8 @@ std::array<double, 2> compute_interior_point(
         }
       };
       collect_crossings(outer_poly);
-      for (const auto& hp : hole_polys) collect_crossings(hp);
+      for (const auto& hp : hole_polys)
+        collect_crossings(hp);
       std::sort(xs.begin(), xs.end());
       // Pick widest interior interval on this scanline for maximum boundary clearance.
       double best_gap = 0.0;
@@ -564,8 +564,8 @@ std::size_t lexicographically_min_rotation(const std::vector<int32_t>& seq) noex
 TrimArrangeStatus arrange_stage1_unwrap_and_lift(
     const TrimArrangeInput& input, double tol, double tol2, const double periods[2],
     std::vector<AtomicSeg>& segments,
-    std::vector<std::vector<std::array<double, 2>>>& lifted_boundary_loops,
-    double sheet_min[2], double sheet_max[2]) {
+    std::vector<std::vector<std::array<double, 2>>>& lifted_boundary_loops, double sheet_min[2],
+    double sheet_max[2]) {
   std::vector<int32_t> loop_ids;
   for (const TrimArc2D& arc : input.boundary_arcs) {
     if (arc.uv_points.size() < 2) return TrimArrangeStatus::kInvalidInput;
@@ -673,11 +673,10 @@ TrimArrangeStatus arrange_stage1_unwrap_and_lift(
         if (ai > 0) {
           for (int a = 0; a < 2; ++a) {
             if (periods[a] > 0.0) {
-              junction_shift[a] =
-                  std::round((cur[static_cast<std::size_t>(a)] -
-                              a_start[static_cast<std::size_t>(a)]) /
-                             periods[a]) *
-                  periods[a];
+              junction_shift[a] = std::round((cur[static_cast<std::size_t>(a)] -
+                                              a_start[static_cast<std::size_t>(a)]) /
+                                             periods[a]) *
+                                  periods[a];
               a_start[static_cast<std::size_t>(a)] += junction_shift[a];
             }
           }
@@ -697,7 +696,8 @@ TrimArrangeStatus arrange_stage1_unwrap_and_lift(
         }
       }
       cur = pts.back();
-      for (std::size_t k = 0; k + 1 < pts.size(); ++k) loop_poly.push_back(pts[k]);
+      for (std::size_t k = 0; k + 1 < pts.size(); ++k)
+        loop_poly.push_back(pts[k]);
       emit_polyline_segments(pts, *arc, true);
     }
 
@@ -900,8 +900,7 @@ TrimArrangeStatus arrange_stage1_unwrap_and_lift(
   for (int a = 0; a < 2; ++a) {
     if (periods[a] > 0.0) {
       const double span = sheet_max[a] - sheet_min[a];
-      if (!std::isfinite(span) ||
-          span > static_cast<double>(kMaxPeriodicCopies) * periods[a]) {
+      if (!std::isfinite(span) || span > static_cast<double>(kMaxPeriodicCopies) * periods[a]) {
         return TrimArrangeStatus::kUnresolved;
       }
     }
@@ -995,9 +994,8 @@ TrimArrangeStatus arrange_stage1_unwrap_and_lift(
 
 // Stage 2: BVH broad-phase and exact Shewchuk orient2d segment splitting.
 TrimArrangeStatus arrange_stage2_split_segments(const TrimArrangeInput& input,
-                                                const std::vector<AtomicSeg>& segments,
-                                                double tol, double tol2,
-                                                std::vector<RawVertex>& raw_verts,
+                                                const std::vector<AtomicSeg>& segments, double tol,
+                                                double tol2, std::vector<RawVertex>& raw_verts,
                                                 std::vector<std::vector<SplitPoint>>& seg_splits) {
   const std::size_t nseg = segments.size();
   std::vector<std::pair<int32_t, int32_t>> cand_pairs;
@@ -1188,9 +1186,8 @@ TrimArrangeStatus arrange_stage3_weld_and_dedup(const std::vector<AtomicSeg>& se
     uniq_reps.reserve(nv_raw / 2 + 16);
     for (std::size_t k = 0; k < nv_raw; ++k) {
       const int32_t cur = order[k];
-      if (!uniq_reps.empty() &&
-          raw_verts[static_cast<std::size_t>(cur)].pt ==
-              raw_verts[static_cast<std::size_t>(uniq_reps.back())].pt) {
+      if (!uniq_reps.empty() && raw_verts[static_cast<std::size_t>(cur)].pt ==
+                                    raw_verts[static_cast<std::size_t>(uniq_reps.back())].pt) {
         unite_v(uniq_reps.back(), cur);
       } else {
         uniq_reps.push_back(cur);
@@ -1290,7 +1287,8 @@ TrimArrangeStatus arrange_stage3_weld_and_dedup(const std::vector<AtomicSeg>& se
   uedges.reserve(raw_edges.size());
   for (std::size_t i = 0; i < raw_edges.size();) {
     std::size_t j = i + 1;
-    while (j < raw_edges.size() && raw_edges[j].key == raw_edges[i].key) ++j;
+    while (j < raw_edges.size() && raw_edges[j].key == raw_edges[i].key)
+      ++j;
     const RawSubEdge& best = raw_edges[i];
     UndirectedEdge ue;
     ue.key = best.key;
@@ -1548,9 +1546,11 @@ TrimArrangeStatus arrange_stage5_extract_and_emit_cells(
 
     if (use_pos_bvh) {
       pos_bvh.query_point(hole.poly[0].data(), tol, cand_parents);
-      for (int32_t pi : cand_parents) test_parent(static_cast<std::size_t>(pi));
+      for (int32_t pi : cand_parents)
+        test_parent(static_cast<std::size_t>(pi));
     } else {
-      for (std::size_t pi = 0; pi < pos_cycles.size(); ++pi) test_parent(pi);
+      for (std::size_t pi = 0; pi < pos_cycles.size(); ++pi)
+        test_parent(pi);
     }
     if (best_parent < pos_cycles.size()) {
       cell_holes[best_parent].push_back(hi);
@@ -1599,7 +1599,8 @@ TrimArrangeStatus arrange_stage5_extract_and_emit_cells(
     }
     if (net_area <= area_eps) continue;
 
-    const std::array<double, 2> sample = compute_interior_point(result.vertices, outer.vids, h_vids);
+    const std::array<double, 2> sample =
+        compute_interior_point(result.vertices, outer.vids, h_vids);
     int32_t orig_winding = 0;
     for (const auto& bloop : lifted_boundary_loops) {
       orig_winding += exact_winding_number_2d(sample.data(), bloop);

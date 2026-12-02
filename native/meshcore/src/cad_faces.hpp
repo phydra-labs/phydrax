@@ -40,7 +40,6 @@ struct CadPoleSectors {
   int64_t free;
 };
 
-
 struct CadFaceMesh {
   std::vector<CadFaceVertex> vertices;
   std::vector<std::array<int32_t, 3>> triangles;
@@ -173,8 +172,7 @@ double polar_trim_span(const SphereChart& chart, double line, double direction, 
 // over the trim's rows). direction is the face's side of the line. The
 // p-curve must be constant in v.
 bool polar_trim_line(const cad::CadGeometry& geometry, int32_t face, double line,
-                     cad::EvaluationWorkspace& workspace, SphereChart& chart,
-                     double& direction);
+                     cad::EvaluationWorkspace& workspace, SphereChart& chart, double& direction);
 
 // Meshes one native chart, preserving curve samples and collapsed-pole records.
 // The chart kernel's angle pass receives the face position hook, which yields
@@ -184,9 +182,8 @@ bool polar_trim_line(const cad::CadGeometry& geometry, int32_t face, double line
 // graded_pole_rings (solid route) starts pole rings at the graded base size
 // and grows them ring by ring (seed_poles). proximity (solid route, null:
 // none) bounds the base size at each face point (cad_proximity.hpp).
-int32_t cad_mesh_face(const cad::CadGeometry& geometry,
-                      const CadCurveDiscretization& curves, int32_t face,
-                      double size, double tolerance, double theta,
+int32_t cad_mesh_face(const cad::CadGeometry& geometry, const CadCurveDiscretization& curves,
+                      int32_t face, double size, double tolerance, double theta,
                       CadFaceMesh& result,
                       std::vector<std::array<double, 2>>* metric_points = nullptr,
                       std::vector<std::array<double, 5>>* position_calls = nullptr,
@@ -203,10 +200,9 @@ struct CadFaceStageDeleter {
 using CadFaceStagePtr = std::unique_ptr<CadFaceStage, CadFaceStageDeleter>;
 
 int32_t cad_refine_face_stage(const cad::CadGeometry& geometry,
-                              const CadCurveDiscretization& curves, int32_t face,
-                              double size, double tolerance, double theta,
-                              CadFaceStagePtr& stage, CadFaceMesh& early_result,
-                              bool& has_curve_encroachment,
+                              const CadCurveDiscretization& curves, int32_t face, double size,
+                              double tolerance, double theta, CadFaceStagePtr& stage,
+                              CadFaceMesh& early_result, bool& has_curve_encroachment,
                               bool graded_pole_rings = false,
                               const cad::ProximityField* proximity = nullptr);
 

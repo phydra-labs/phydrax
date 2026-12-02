@@ -35,13 +35,12 @@ void exact_lengths() {
 void stated_order() {
   // (x, y, z), the length, and its neighbor, which x^2 + (y^2 + z^2),
   // (x^2 + z^2) + y^2 and the correctly rounded length all give.
-  const double triples[3][5] = {
-      {-0x1.5272b0fdbf6f8p+0, 0x1.3f2f8fc65d974p+0, -0x1.d578fb07018ccp+0, 0x1.4a774c43bf407p+1,
-       0x1.4a774c43bf408p+1},
-      {-0x1.49d4b729c96a0p-2, 0x1.3a6700fb09a60p-3, 0x1.72cc90a579648p-1, 0x1.9d5c5b01b8e7ap-1,
-       0x1.9d5c5b01b8e7bp-1},
-      {0x1.887f3e3e90db6p+0, 0x1.a5591e75f2aacp+0, -0x1.1270d5b6daba0p-4, 0x1.200bd1a01d57ep+1,
-       0x1.200bd1a01d57fp+1}};
+  const double triples[3][5] = {{-0x1.5272b0fdbf6f8p+0, 0x1.3f2f8fc65d974p+0, -0x1.d578fb07018ccp+0,
+                                 0x1.4a774c43bf407p+1, 0x1.4a774c43bf408p+1},
+                                {-0x1.49d4b729c96a0p-2, 0x1.3a6700fb09a60p-3, 0x1.72cc90a579648p-1,
+                                 0x1.9d5c5b01b8e7ap-1, 0x1.9d5c5b01b8e7bp-1},
+                                {0x1.887f3e3e90db6p+0, 0x1.a5591e75f2aacp+0, -0x1.1270d5b6daba0p-4,
+                                 0x1.200bd1a01d57ep+1, 0x1.200bd1a01d57fp+1}};
   for (const auto& row : triples) {
     const double x = row[0], y = row[1], z = row[2];
     PHX_CHECK(bits(length(row)) == bits(row[3]));

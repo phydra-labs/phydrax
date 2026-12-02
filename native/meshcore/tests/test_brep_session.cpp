@@ -42,25 +42,21 @@ bool bitwise_equal_sessions(const BrepSession& a, const BrepSession& b) {
          a.coedge_uv_offset() == b.coedge_uv_offset() &&
          a.coedge_uv_count() == b.coedge_uv_count() &&
          bitwise_equal_doubles(a.coedge_uv_points(), b.coedge_uv_points()) &&
-         a.loop_face() == b.loop_face() &&
-         a.loop_coedge_offset() == b.loop_coedge_offset() &&
-         a.loop_coedge_count() == b.loop_coedge_count() &&
-         a.loop_is_outer() == b.loop_is_outer() &&
+         a.loop_face() == b.loop_face() && a.loop_coedge_offset() == b.loop_coedge_offset() &&
+         a.loop_coedge_count() == b.loop_coedge_count() && a.loop_is_outer() == b.loop_is_outer() &&
          a.face_orientation() == b.face_orientation() &&
          bitwise_equal_doubles(a.face_plane_normal(), b.face_plane_normal()) &&
          bitwise_equal_doubles(a.face_plane_offset(), b.face_plane_offset()) &&
          a.face_loop_offset() == b.face_loop_offset() &&
          a.face_loop_count() == b.face_loop_count() &&
          a.shell_face_offset() == b.shell_face_offset() &&
-         a.shell_face_count() == b.shell_face_count() &&
-         a.shell_faces() == b.shell_faces() &&
+         a.shell_face_count() == b.shell_face_count() && a.shell_faces() == b.shell_faces() &&
          a.shell_face_orientations() == b.shell_face_orientations() &&
          a.shell_is_closed() == b.shell_is_closed() &&
          a.shell_signed_volume_sign() == b.shell_signed_volume_sign() &&
          bitwise_equal_doubles(a.shell_signed_volume(), b.shell_signed_volume()) &&
          a.solid_shell_offset() == b.solid_shell_offset() &&
-         a.solid_shell_count() == b.solid_shell_count() &&
-         a.solid_shells() == b.solid_shells() &&
+         a.solid_shell_count() == b.solid_shell_count() && a.solid_shells() == b.solid_shells() &&
          bitwise_equal_doubles(a.face_bvh().node_min(), b.face_bvh().node_min()) &&
          bitwise_equal_doubles(a.face_bvh().node_max(), b.face_bvh().node_max()) &&
          a.face_bvh().order() == b.face_bvh().order();
@@ -179,9 +175,8 @@ void test_uv_trim_arrangement() {
         saw_annulus = true;
         PHX_CHECK_NEAR(c.signed_area, 1.5, 1e-12);
         // Verify interior_point is strictly outside the inner square!
-        const bool in_hole =
-            c.interior_point[0] >= 0.5 && c.interior_point[0] <= 1.5 &&
-            c.interior_point[1] >= 0.25 && c.interior_point[1] <= 0.75;
+        const bool in_hole = c.interior_point[0] >= 0.5 && c.interior_point[0] <= 1.5 &&
+                             c.interior_point[1] >= 0.25 && c.interior_point[1] <= 0.75;
         PHX_CHECK(!in_hole);
       } else {
         saw_inner = true;
@@ -292,7 +287,8 @@ void test_uv_trim_arrangement() {
     PHX_CHECK(res.status == TrimArrangeStatus::kOk);
     PHX_CHECK(res.cells.size() == 400);
     double sum_area = 0.0;
-    for (const auto& c : res.cells) sum_area += c.signed_area;
+    for (const auto& c : res.cells)
+      sum_area += c.signed_area;
     PHX_CHECK_NEAR(sum_area, 1.0, 1e-11);
   }
 }
@@ -313,7 +309,8 @@ void test_bvh_broad_phase_parity() {
         const BrepSession box = make_box_session(mn, mx);
         const int32_t v_off = s.vertex_count();
         const int32_t e_off = s.edge_count();
-        for (int32_t v = 0; v < box.vertex_count(); ++v) s.add_vertex(box.vertex_point(v));
+        for (int32_t v = 0; v < box.vertex_count(); ++v)
+          s.add_vertex(box.vertex_point(v));
         for (int32_t e = 0; e < box.edge_count(); ++e) {
           s.add_edge(box.edge_v0()[static_cast<std::size_t>(e)] + v_off,
                      box.edge_v1()[static_cast<std::size_t>(e)] + v_off);
@@ -348,8 +345,8 @@ void test_bvh_broad_phase_parity() {
     return s;
   };
 
-  const BrepSession a = make_box_grid_session(5, 4, 0.0, 0.0, 0.0);    // 120 faces
-  const BrepSession b = make_box_grid_session(5, 4, 0.6, 0.6, 0.2);    // 120 faces
+  const BrepSession a = make_box_grid_session(5, 4, 0.0, 0.0, 0.0);  // 120 faces
+  const BrepSession b = make_box_grid_session(5, 4, 0.6, 0.6, 0.2);  // 120 faces
   PHX_CHECK(a.generation() >= 1);
   PHX_CHECK(a.face_count() == 120);
   PHX_CHECK(b.face_count() == 120);
@@ -370,9 +367,8 @@ void test_bvh_broad_phase_parity() {
     for (int32_t fb = 0; fb < b.face_count(); ++fb) {
       const double* bmin = &b.face_bbox_min()[static_cast<std::size_t>(fb) * 3];
       const double* bmax = &b.face_bbox_max()[static_cast<std::size_t>(fb) * 3];
-      if (amin[0] <= bmax[0] + tol && bmin[0] <= amax[0] + tol &&
-          amin[1] <= bmax[1] + tol && bmin[1] <= amax[1] + tol &&
-          amin[2] <= bmax[2] + tol && bmin[2] <= amax[2] + tol) {
+      if (amin[0] <= bmax[0] + tol && bmin[0] <= amax[0] + tol && amin[1] <= bmax[1] + tol &&
+          bmin[1] <= amax[1] + tol && amin[2] <= bmax[2] + tol && bmin[2] <= amax[2] + tol) {
         brute_cross.push_back({fa, fb});
       }
     }
@@ -392,9 +388,8 @@ void test_bvh_broad_phase_parity() {
     for (int32_t j = i + 1; j < a.face_count(); ++j) {
       const double* bmin = &a.face_bbox_min()[static_cast<std::size_t>(j) * 3];
       const double* bmax = &a.face_bbox_max()[static_cast<std::size_t>(j) * 3];
-      if (amin[0] <= bmax[0] + tol && bmin[0] <= amax[0] + tol &&
-          amin[1] <= bmax[1] + tol && bmin[1] <= amax[1] + tol &&
-          amin[2] <= bmax[2] + tol && bmin[2] <= amax[2] + tol) {
+      if (amin[0] <= bmax[0] + tol && bmin[0] <= amax[0] + tol && amin[1] <= bmax[1] + tol &&
+          bmin[1] <= amax[1] + tol && amin[2] <= bmax[2] + tol && bmin[2] <= amax[2] + tol) {
         brute_self.push_back({i, j});
       }
     }
@@ -469,8 +464,7 @@ void test_box_booleans_and_cavity() {
     PHX_CHECK(diff.session.vertex_count() == 14);
     PHX_CHECK(diff.session.edge_count() == 21);
     PHX_CHECK(diff.session.face_count() == 9);
-    PHX_CHECK(diff.session.vertex_count() - diff.session.edge_count() +
-                  diff.session.face_count() ==
+    PHX_CHECK(diff.session.vertex_count() - diff.session.edge_count() + diff.session.face_count() ==
               2);
     PHX_CHECK_NEAR(diff.session.total_volume(), 7.0, 1e-11);
   }
@@ -520,9 +514,9 @@ void test_box_booleans_and_cavity() {
 
     // Point location inside cavity vs wall vs boundary vs exterior!
     const double pts[12] = {
-        5.0, 5.0, 5.0,   // cavity interior -> outside solid
-        1.0, 5.0, 5.0,   // wall interior -> inside solid 0
-        0.0, 5.0, 5.0,   // outer boundary
+        5.0,  5.0, 5.0,  // cavity interior -> outside solid
+        1.0,  5.0, 5.0,  // wall interior -> inside solid 0
+        0.0,  5.0, 5.0,  // outer boundary
         -2.0, 5.0, 5.0,  // exterior
     };
     const auto locs = hollow.session.locate_point_in_solids(pts, 4, 2);
@@ -581,7 +575,8 @@ void test_box_booleans_and_cavity() {
   }
 }
 
-// ------------------------------------------------------------------ Test 4: 1,000-Face Industrial Benchmark
+// ------------------------------------------------------------------ Test 4: 1,000-Face Industrial
+// Benchmark
 
 // Build a single watertight ribbed/notched comb solid with `4 * num_fins + 6` faces.
 // Base spans [x0, x0 + L] x [y0, y0 + base_h] x [z_min, z_max], with `num_fins` rectangular
@@ -606,7 +601,8 @@ BrepSession make_ribbed_comb_solid(int num_fins, double pitch, double fin_w, dou
   poly.push_back({ox, oy + base_h});
 
   if (transpose_xy) {
-    for (auto& p : poly) std::swap(p[0], p[1]);
+    for (auto& p : poly)
+      std::swap(p[0], p[1]);
     std::reverse(poly.begin(), poly.end());
   }
   return make_extruded_prism_session(poly, {}, z_min, z_max);
@@ -617,8 +613,10 @@ void test_curved_ssi_hook() {
   // and invoke the supplied CurvedSsiCallback cleanly when provided.
   BrepSession nonplanar;
   const double pts[4][3] = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {1.0, 1.0, 0.0}, {0.0, 1.0, 0.0}};
-  for (int i = 0; i < 4; ++i) nonplanar.add_vertex(pts[i]);
-  for (int i = 0; i < 4; ++i) nonplanar.add_edge(i, (i + 1) % 4);
+  for (int i = 0; i < 4; ++i)
+    nonplanar.add_vertex(pts[i]);
+  for (int i = 0; i < 4; ++i)
+    nonplanar.add_edge(i, (i + 1) % 4);
   for (int i = 0; i < 4; ++i) {
     const double uv[4] = {pts[i][0], pts[i][1], pts[(i + 1) % 4][0], pts[(i + 1) % 4][1]};
     nonplanar.add_coedge(i, 1, uv, 2);
@@ -638,7 +636,8 @@ void test_curved_ssi_hook() {
       boolean_brep_sessions(nonplanar, box, BooleanOp::kUnion, {1, 1e-9, nullptr});
   PHX_CHECK(no_cb.status == BooleanStatus::kUnresolved);
 
-  // With callback returning false -> kUnresolved; returning true -> invoked for every broad-phase pair.
+  // With callback returning false -> kUnresolved; returning true -> invoked for every broad-phase
+  // pair.
   int call_count = 0;
   BooleanOptions opts;
   opts.parallelism = 1;
@@ -687,14 +686,14 @@ void test_industrial_1000_face_boolean_benchmark() {
   PHX_CHECK_NEAR(solid_b.total_volume(), vol_b, 1e-6);
 
   // Exact analytic 2D overlap area between solid_a and shifted solid_b:
-  //   y in [15, 20] (height 5): A=base [0, len_a], B=base [0.25, len_a + 0.25] -> overlap (len_a - 0.25) * 5
-  //   y in [20, 25] (height 5): A=125 fins (all inside [0.25, len_a]), B=base [0.25, len_a + 0.25]
+  //   y in [15, 20] (height 5): A=base [0, len_a], B=base [0.25, len_a + 0.25] -> overlap (len_a -
+  //   0.25) * 5 y in [20, 25] (height 5): A=125 fins (all inside [0.25, len_a]), B=base [0.25,
+  //   len_a + 0.25]
   //     -> each fin of A [0.25+i, 0.75+i] lies completely inside B's base -> 125 * 0.5 * 5
   //   y in [25, 45] (height 20): A fins [0.25+i, 0.75+i] overlap B fins [0.5+i, 1.0+i]
   //     -> overlap per fin = 0.25 -> 125 * 0.25 * 20
-  const double overlap_area =
-      (len_a - dx) * 5.0 + static_cast<double>(n_fins) * fin_w * 5.0 +
-      static_cast<double>(n_fins) * 0.25 * 20.0;
+  const double overlap_area = (len_a - dx) * 5.0 + static_cast<double>(n_fins) * fin_w * 5.0 +
+                              static_cast<double>(n_fins) * 0.25 * 20.0;
   const double z_overlap = 4.0 - 2.0;  // z in [2, 4] -> 2.0
   const double expected_inter_vol = overlap_area * z_overlap;
   const double expected_union_vol = vol_a + vol_b - expected_inter_vol;
@@ -719,7 +718,8 @@ void test_industrial_1000_face_boolean_benchmark() {
     if (workers == 1) {
       baseline_union = std::move(res);
       std::printf(
-          "  [1012-face Industrial Union] w=1: %.2f ms (pairs=%lld, out_F=%d, out_E=%d, out_V=%d)\n",
+          "  [1012-face Industrial Union] w=1: %.2f ms (pairs=%lld, out_F=%d, out_E=%d, "
+          "out_V=%d)\n",
           ms, static_cast<long long>(baseline_union.broad_phase_pairs),
           baseline_union.session.face_count(), baseline_union.session.edge_count(),
           baseline_union.session.vertex_count());
@@ -733,8 +733,10 @@ void test_industrial_1000_face_boolean_benchmark() {
 
   // Verify Intersection, Difference, and Partition on the 1,012-face industrial assembly.
   {
-    const auto inter1 = boolean_brep_sessions(solid_a, solid_b, BooleanOp::kIntersection, {1, 1e-9});
-    const auto inter4 = boolean_brep_sessions(solid_a, solid_b, BooleanOp::kIntersection, {4, 1e-9});
+    const auto inter1 =
+        boolean_brep_sessions(solid_a, solid_b, BooleanOp::kIntersection, {1, 1e-9});
+    const auto inter4 =
+        boolean_brep_sessions(solid_a, solid_b, BooleanOp::kIntersection, {4, 1e-9});
     PHX_CHECK(inter1.status == BooleanStatus::kOk && is_watertight_manifold(inter1.session));
     PHX_CHECK_NEAR(inter1.session.total_volume(), expected_inter_vol, 1e-6);
     PHX_CHECK(bitwise_equal_sessions(inter1.session, inter4.session));
@@ -749,9 +751,9 @@ void test_industrial_1000_face_boolean_benchmark() {
     PHX_CHECK(part4.status == BooleanStatus::kOk);
     PHX_CHECK(part4.session.solid_count() == 3);
     PHX_CHECK_NEAR(part4.session.total_volume(), expected_union_vol, 1e-6);
-    std::printf("  [1012-face Industrial Inter/Diff/Part] inter_vol=%.3f, diff_vol=%.3f, part_solids=%d\n",
-                inter1.session.total_volume(), diff1.session.total_volume(),
-                part4.session.solid_count());
+    std::printf(
+        "  [1012-face Industrial Inter/Diff/Part] inter_vol=%.3f, diff_vol=%.3f, part_solids=%d\n",
+        inter1.session.total_volume(), diff1.session.total_volume(), part4.session.solid_count());
   }
 
 #ifndef PHX_MC_SANITIZE
@@ -761,7 +763,8 @@ void test_industrial_1000_face_boolean_benchmark() {
   (void)best_ms;
 #endif
 
-  // Part B: High-genus transverse crossing waffle stress test (32 x 32 crossing fins -> ~1,500 output faces!).
+  // Part B: High-genus transverse crossing waffle stress test (32 x 32 crossing fins -> ~1,500
+  // output faces!).
   {
     const int wfins = 32;
     const double wbase = 5.0;
@@ -789,9 +792,10 @@ void test_industrial_1000_face_boolean_benchmark() {
     PHX_CHECK(wu1.status == BooleanStatus::kOk && is_watertight_manifold(wu1.session));
     PHX_CHECK_NEAR(wu1.session.total_volume(), w_union_vol, 1e-6);
     PHX_CHECK(bitwise_equal_sessions(wu1.session, wu4.session));
-    std::printf("  [High-Genus 32x32 Waffle Union] out_F=%d, out_E=%d, out_V=%d, vol=%.3f (bitwise ok)\n",
-                wu1.session.face_count(), wu1.session.edge_count(), wu1.session.vertex_count(),
-                wu1.session.total_volume());
+    std::printf(
+        "  [High-Genus 32x32 Waffle Union] out_F=%d, out_E=%d, out_V=%d, vol=%.3f (bitwise ok)\n",
+        wu1.session.face_count(), wu1.session.edge_count(), wu1.session.vertex_count(),
+        wu1.session.total_volume());
   }
 }
 
@@ -882,7 +886,8 @@ void test_brep_session_edge_case_regressions() {
 
     // Export with valid vertex_points but null coedge_uv_offsets must NOT overwrite sentinel!
     double sentinel[9];
-    for (int i = 0; i < 9; ++i) sentinel[i] = -777.0;
+    for (int i = 0; i < 9; ++i)
+      sentinel[i] = -777.0;
     phx_mc_brep_session_export_arrays earr{};
     earr.vertex_capacity = 3;
     earr.vertex_points = sentinel;
@@ -891,7 +896,8 @@ void test_brep_session_edge_case_regressions() {
     earr.loop_capacity = 1;
     earr.face_capacity = 1;
     PHX_CHECK(phx_mc_brep_session_export_topology(h, &earr) == PHX_MC_INVALID_ARGUMENT);
-    for (int i = 0; i < 9; ++i) PHX_CHECK(sentinel[i] == -777.0);
+    for (int i = 0; i < 9; ++i)
+      PHX_CHECK(sentinel[i] == -777.0);
 
     // Broad-phase NaN and negative tolerances must be rejected.
     int64_t pair_count = -1;
@@ -993,7 +999,7 @@ void test_brep_session_edge_case_regressions() {
     const double per0[2] = {0.0, 0.0};
     const double dom0[4] = {0.0, 1.0, 0.0, 1.0};
     const double inf_bb[6] = {-std::numeric_limits<double>::infinity(), -1.0, -1.0,
-                              std::numeric_limits<double>::infinity(), 1.0, 1.0};
+                              std::numeric_limits<double>::infinity(),  1.0,  1.0};
     inf_s.add_face(-1, 1, per0, dom0, 0, 0, false, nullptr, 0.0, inf_bb, inf_bb + 3);
     PHX_CHECK(inf_s.commit() == PHX_MC_OK);
     PHX_CHECK(std::isinf(inf_s.face_bbox_min()[0]) && inf_s.face_bbox_min()[0] < 0.0);
@@ -1031,7 +1037,8 @@ void test_brep_session_edge_case_regressions() {
   {
     BrepSession open_sheet;
     const double p[4][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
-    for (int i = 0; i < 4; ++i) open_sheet.add_vertex(p[i]);
+    for (int i = 0; i < 4; ++i)
+      open_sheet.add_vertex(p[i]);
     const int32_t e0 = open_sheet.add_edge(0, 1);
     const int32_t e1 = open_sheet.add_edge(1, 2);
     const int32_t e2 = open_sheet.add_edge(2, 3);

@@ -61,8 +61,7 @@ struct ModelBuilder {
   int32_t add_cylinder(double ox, double oy, double oz, double e1x, double e1y, double e1z,
                        double e2x, double e2y, double e2z, double ax, double ay, double az,
                        double radius) {
-    return add_template("cylinder",
-                        {ox, oy, oz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, radius});
+    return add_template("cylinder", {ox, oy, oz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, radius});
   }
 
   int32_t add_cone(double ox, double oy, double oz, double e1x, double e1y, double e1z, double e2x,
@@ -81,8 +80,8 @@ struct ModelBuilder {
   int32_t add_torus(double cx, double cy, double cz, double e1x, double e1y, double e1z, double e2x,
                     double e2y, double e2z, double ax, double ay, double az, double major_r,
                     double minor_r) {
-    return add_template(
-        "torus", {cx, cy, cz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, major_r, minor_r});
+    return add_template("torus",
+                        {cx, cy, cz, e1x, e1y, e1z, e2x, e2y, e2z, ax, ay, az, major_r, minor_r});
   }
 
   int32_t add_offset_surface(int32_t base_surf, double offset) {
@@ -106,7 +105,8 @@ struct ModelBuilder {
         r.push_back(z0 + s * (sq_ctrl[i] + sq_ctrl[j]));
       }
     }
-    for (int k = 0; k < 9; ++k) r.push_back(1.0);
+    for (int k = 0; k < 9; ++k)
+      r.push_back(1.0);
     return add_node(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 2, 3, 3}, r);
   }
 
@@ -160,8 +160,8 @@ void verify_all_branches_on_surfaces(const CadGeometry& geom, int32_t s1, int32_
   }
 }
 
-void eval_cubic_bspline(const std::vector<double>& knots, const std::vector<double>& ctrl,
-                        int dim, double t, double* out) {
+void eval_cubic_bspline(const std::vector<double>& knots, const std::vector<double>& ctrl, int dim,
+                        double t, double* out) {
   const auto n_ctrl = static_cast<int>(ctrl.size()) / dim;
   const int span = std::clamp(
       static_cast<int>(std::upper_bound(knots.begin(), knots.end(), t) - knots.begin()) - 1, 3,
@@ -180,7 +180,8 @@ void eval_cubic_bspline(const std::vector<double>& knots, const std::vector<doub
     }
     b[j] = saved;
   }
-  for (int c = 0; c < dim; ++c) out[c] = 0.0;
+  for (int c = 0; c < dim; ++c)
+    out[c] = 0.0;
   for (int j = 0; j < 4; ++j) {
     const auto row = static_cast<std::size_t>(span - 3 + j);
     for (int c = 0; c < dim; ++c) {
@@ -200,8 +201,8 @@ bool ssi_result_bit_equal(const SsiResult& a, const SsiResult& b) {
       !double_bit_eq(a.overlap.max_residual_upper, b.overlap.max_residual_upper)) {
     return false;
   }
-  if (a.singularities.size() != b.singularities.size() ||
-      a.branches.size() != b.branches.size() || a.unresolved.size() != b.unresolved.size()) {
+  if (a.singularities.size() != b.singularities.size() || a.branches.size() != b.branches.size() ||
+      a.unresolved.size() != b.unresolved.size()) {
     return false;
   }
   for (std::size_t i = 0; i < a.singularities.size(); ++i) {
@@ -281,7 +282,8 @@ void test_sturm_polynomial_isolation() {
     PHX_CHECK_NEAR(roots[1], -0.5, 1e-12);
     PHX_CHECK_NEAR(roots[2], 1.0, 1e-12);
     PHX_CHECK_NEAR(roots[3], 3.0, 1e-12);
-    for (bool m : mult) PHX_CHECK(!m);
+    for (bool m : mult)
+      PHX_CHECK(!m);
   }
 
   // 2. Quartic with exact double root: (t - 1)^2 * (t + 2)^2.
@@ -407,14 +409,16 @@ void test_equal_and_unequal_cylinders() {
     PHX_CHECK(res_cc.status == SsiStatus::kComplete);
     PHX_CHECK(res_cc.unresolved.empty());
     PHX_CHECK(res_cc.branches.size() == 2);
-    for (const auto& br : res_cc.branches) PHX_CHECK(br.branch.closed);
+    for (const auto& br : res_cc.branches)
+      PHX_CHECK(br.branch.closed);
     verify_all_branches_on_surfaces(geom_extra, cone_z, cyl_x05, res_cc);
   }
 }
 
 void test_tangent_elliptic_and_parabolic() {
   ModelBuilder mb;
-  // Elliptic: externally tangent spheres of radius 1 at (0, 0, 0), axis = X so contact is at equator.
+  // Elliptic: externally tangent spheres of radius 1 at (0, 0, 0), axis = X so contact is at
+  // equator.
   const int32_t sph_low =
       mb.add_sphere(0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0);
   const int32_t sph_high =
@@ -495,7 +499,8 @@ void test_torus_ssi_matrix() {
   const int32_t plane_horiz = mb.add_plane(0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
   // Tilted Cassini/Spiric plane z = 0.1 * x -> 2 closed loops (outer + inner).
   const int32_t plane_cassini = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 1.0, 0.0);
-  // Exact Villarceau bitangent plane for R=2.0, r=0.5: tan(alpha) = r / sqrt(R^2 - r^2) = 1/sqrt(15).
+  // Exact Villarceau bitangent plane for R=2.0, r=0.5: tan(alpha) = r / sqrt(R^2 - r^2) =
+  // 1/sqrt(15).
   const double slope_v = 0.5 / std::sqrt(2.0 * 2.0 - 0.5 * 0.5);
   const int32_t plane_villarceau = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, slope_v, 0.0, 1.0, 0.0);
   // Cylinder piercing torus tube at (2.0, 0, 0), radius 0.35, axis Z.
@@ -531,7 +536,8 @@ void test_torus_ssi_matrix() {
     PHX_CHECK(res.status == SsiStatus::kComplete);
     PHX_CHECK(res.unresolved.empty());
     PHX_CHECK(res.branches.size() == 2);
-    for (const auto& br : res.branches) PHX_CHECK(br.branch.closed);
+    for (const auto& br : res.branches)
+      PHX_CHECK(br.branch.closed);
     verify_all_branches_on_surfaces(geom, torus1, plane_horiz, res);
   }
 
@@ -546,7 +552,8 @@ void test_torus_ssi_matrix() {
     PHX_CHECK(res.status == SsiStatus::kComplete);
     PHX_CHECK(res.unresolved.empty());
     PHX_CHECK(res.branches.size() == 2);
-    for (const auto& br : res.branches) PHX_CHECK(br.branch.closed);
+    for (const auto& br : res.branches)
+      PHX_CHECK(br.branch.closed);
     verify_all_branches_on_surfaces(geom, torus1, plane_cassini, res);
   }
 
@@ -583,7 +590,8 @@ void test_torus_ssi_matrix() {
     PHX_CHECK(res.status == SsiStatus::kComplete);
     PHX_CHECK(res.unresolved.empty());
     PHX_CHECK(res.branches.size() == 2);
-    for (const auto& br : res.branches) PHX_CHECK(br.branch.closed);
+    for (const auto& br : res.branches)
+      PHX_CHECK(br.branch.closed);
     verify_all_branches_on_surfaces(geom, torus1, cyl_pierce, res);
   }
 
@@ -600,7 +608,8 @@ void test_torus_ssi_matrix() {
     PHX_CHECK(res.status == SsiStatus::kComplete);
     PHX_CHECK(res.unresolved.empty());
     PHX_CHECK(res.branches.size() == 2);
-    for (const auto& br : res.branches) PHX_CHECK(br.branch.closed);
+    for (const auto& br : res.branches)
+      PHX_CHECK(br.branch.closed);
     verify_all_branches_on_surfaces(geom, torus1, sph_torus, res);
   }
 
@@ -632,7 +641,8 @@ void test_torus_ssi_matrix() {
     PHX_CHECK(res.status == SsiStatus::kComplete);
     PHX_CHECK(res.unresolved.empty());
     PHX_CHECK(res.branches.size() == 2);
-    for (const auto& br : res.branches) PHX_CHECK(br.branch.closed);
+    for (const auto& br : res.branches)
+      PHX_CHECK(br.branch.closed);
     verify_all_branches_on_surfaces(geom, torus1, cone_pierce, res);
   }
 }
@@ -749,7 +759,8 @@ void test_freeform_nurbs_interior_loop_and_offset() {
     PHX_CHECK(res.status == SsiStatus::kComplete);
     PHX_CHECK(res.unresolved.empty());
     PHX_CHECK(res.branches.size() == 2);
-    for (const auto& br : res.branches) PHX_CHECK(br.branch.closed);
+    for (const auto& br : res.branches)
+      PHX_CHECK(br.branch.closed);
     verify_all_branches_on_surfaces(geom, cyl_offset, cyl_x06, res);
   }
 }
@@ -844,7 +855,8 @@ void test_certified_spline_fitting() {
 
   auto check_fitted_case = [&](int32_t s1, const double b1_lo[2], const double b1_hi[2],
                                const double p1[2], int32_t s2, const double b2_lo[2],
-                               const double b2_hi[2], const double p2[2], std::size_t exp_branches) {
+                               const double b2_hi[2], const double p2[2],
+                               std::size_t exp_branches) {
     SsiOptions opts;
     opts.step_size = 0.25;
     opts.fit_splines = true;
@@ -905,10 +917,10 @@ void test_brep_boolean_callback_bridge() {
   const double no_per[2] = {0.0, 0.0};
   const double dom_plane[4] = {-2.0, 2.0, -2.0, 2.0};
   const double bbox_min[3] = {-2.0, -2.0, -2.0}, bbox_max[3] = {2.0, 2.0, 2.0};
-  const int32_t fa = sess_a.add_face(cyl_a, 1, p_cyl, dom_cyl, 0, 0, false, nullptr, 0.0,
-                                     bbox_min, bbox_max);
-  const int32_t fb_plane = sess_b.add_face(plane_b, 1, no_per, dom_plane, 0, 0, true, nullptr, 0.0,
-                                           bbox_min, bbox_max);
+  const int32_t fa =
+      sess_a.add_face(cyl_a, 1, p_cyl, dom_cyl, 0, 0, false, nullptr, 0.0, bbox_min, bbox_max);
+  const int32_t fb_plane =
+      sess_b.add_face(plane_b, 1, no_per, dom_plane, 0, 0, true, nullptr, 0.0, bbox_min, bbox_max);
   const int32_t fb_coinc = sess_b.add_face(cyl_b_same, -1, p_cyl, dom_cyl, 0, 0, false, nullptr,
                                            0.0, bbox_min, bbox_max);
 
@@ -1087,9 +1099,9 @@ void test_edge_case_regressions() {
     opts.step_size = 0.2;
     opts.max_steps = 2;
     SsiResult res;
-    const int32_t rc = intersect_surfaces(geom, plane_xy, p1_lo, p1_hi, no_per, plane_xz, p2_lo,
-                                          p2_hi, no_per, mb.reals.data(), mb.reals.data(), nreals,
-                                          opts, res);
+    const int32_t rc =
+        intersect_surfaces(geom, plane_xy, p1_lo, p1_hi, no_per, plane_xz, p2_lo, p2_hi, no_per,
+                           mb.reals.data(), mb.reals.data(), nreals, opts, res);
     PHX_CHECK(rc == PHX_MC_UNRESOLVED);
     PHX_CHECK(res.status == SsiStatus::kUnresolved);
     PHX_CHECK(!res.unresolved.empty());
@@ -1114,10 +1126,9 @@ void test_edge_case_regressions() {
       synthetic.charts.push_back(ch);
     }
     SsiFittedSpline fitted;
-    const bool cert = fit_ssi_branch_spline(geom, cyl_tan, plane_y0, mb.reals.data(),
-                                            mb.reals.data(), nreals, synthetic,
-                                            /*is_parabolic=*/false, nullptr, nullptr, no_per,
-                                            no_per, 1e-6, 1e-4, fitted);
+    const bool cert = fit_ssi_branch_spline(
+        geom, cyl_tan, plane_y0, mb.reals.data(), mb.reals.data(), nreals, synthetic,
+        /*is_parabolic=*/false, nullptr, nullptr, no_per, no_per, 1e-6, 1e-4, fitted);
     PHX_CHECK(!cert);
     PHX_CHECK(!fitted.certified);
   }
@@ -1170,8 +1181,10 @@ void test_edge_case_regressions() {
         r_flat.push_back(0.0);
       }
     }
-    for (int k = 0; k < 9; ++k) r_flat.push_back(1.0);
-    const int32_t s_flat = mb_corner.add_node(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 2, 3, 3}, r_flat);
+    for (int k = 0; k < 9; ++k)
+      r_flat.push_back(1.0);
+    const int32_t s_flat =
+        mb_corner.add_node(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 2, 3, 3}, r_flat);
 
     std::vector<double> r_tilt;
     r_tilt.insert(r_tilt.end(), knots11, knots11 + 6);
@@ -1183,8 +1196,10 @@ void test_edge_case_regressions() {
         r_tilt.push_back(ctrl[j]);
       }
     }
-    for (int k = 0; k < 9; ++k) r_tilt.push_back(1.0);
-    const int32_t s_tilt = mb_corner.add_node(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 2, 3, 3}, r_tilt);
+    for (int k = 0; k < 9; ++k)
+      r_tilt.push_back(1.0);
+    const int32_t s_tilt =
+        mb_corner.add_node(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 2, 3, 3}, r_tilt);
 
     CadGeometry g_corner;
     PHX_CHECK(g_corner.bind(mb_corner.view()) == PHX_MC_OK);
@@ -1199,9 +1214,9 @@ void test_edge_case_regressions() {
     SsiOptions opts;
     opts.step_size = 0.15;
     SsiResult res;
-    const int32_t rc = intersect_surfaces(g_corner, s_flat, b1_lo, b1_hi, no_per, s_tilt, b2_lo,
-                                          b2_hi, no_per, clo.data(), chi.data(),
-                                          static_cast<int64_t>(clo.size()), opts, res);
+    const int32_t rc =
+        intersect_surfaces(g_corner, s_flat, b1_lo, b1_hi, no_per, s_tilt, b2_lo, b2_hi, no_per,
+                           clo.data(), chi.data(), static_cast<int64_t>(clo.size()), opts, res);
     PHX_CHECK(rc == PHX_MC_OK);
     PHX_CHECK(res.status == SsiStatus::kComplete);
     PHX_CHECK(res.unresolved.empty());

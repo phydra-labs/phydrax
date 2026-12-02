@@ -15,8 +15,7 @@
 namespace phx::mc {
 
 std::int32_t refine_mesh(TetMesh& mesh, double radius_edge_bound,
-                         std::span<const double> vertex_sizes,
-                         std::int64_t& inserted_vertices,
+                         std::span<const double> vertex_sizes, std::int64_t& inserted_vertices,
                          std::int64_t& unmet_cells, std::uint32_t parallelism = 1);
 
 // Circumradius size target of a cell from its corners' targets: their mean,
@@ -36,7 +35,8 @@ inline double cell_size_target(const std::array<double, 4>& corner_sizes) noexce
   }
   // Normalized by the largest target so the sum cannot overflow.
   double normalized_sum = 0.0;
-  for (double size : corner_sizes) normalized_sum += size / scale;
+  for (double size : corner_sizes)
+    normalized_sum += size / scale;
   return std::min(scale, scale * (0.25 * normalized_sum));
 }
 

@@ -37,16 +37,16 @@ inline Interval point(double value) { return {value, value}; }
 template <class... Rest>
 double least(double first, Rest... rest) {
   double result = first;
-  ((result = std::isnan(result) ? result
-             : (std::isnan(rest) ? rest : (rest < result ? rest : result))),
+  ((result =
+        std::isnan(result) ? result : (std::isnan(rest) ? rest : (rest < result ? rest : result))),
    ...);
   return result;
 }
 template <class... Rest>
 double greatest(double first, Rest... rest) {
   double result = first;
-  ((result = std::isnan(result) ? result
-             : (std::isnan(rest) ? rest : (result < rest ? rest : result))),
+  ((result =
+        std::isnan(result) ? result : (std::isnan(rest) ? rest : (result < rest ? rest : result))),
    ...);
   return result;
 }
@@ -77,8 +77,7 @@ inline Interval subtract(const Interval& a, const Interval& b) {
   return {geometry::next_down(lo), geometry::next_up(hi)};
 }
 inline Interval multiply(const Interval& a, const Interval& b) {
-  const double p[4] = {a.lower * b.lower, a.lower * b.upper, a.upper * b.lower,
-                       a.upper * b.upper};
+  const double p[4] = {a.lower * b.lower, a.lower * b.upper, a.upper * b.lower, a.upper * b.upper};
   const double lo = least(p[0], p[1], p[2], p[3]);
   const double hi = greatest(p[0], p[1], p[2], p[3]);
   if (std::isnan(lo) || std::isnan(hi)) {
@@ -104,8 +103,7 @@ using IntervalVector = std::array<Interval, 3>;
 
 // Certified lower bound of |v| over a componentwise enclosure.
 inline double norm_lower(const IntervalVector& vector) {
-  const double least_parts[3] = {mignitude(vector[0]), mignitude(vector[1]),
-                                 mignitude(vector[2])};
+  const double least_parts[3] = {mignitude(vector[0]), mignitude(vector[1]), mignitude(vector[2])};
   return geometry::norm_lower(least_parts);
 }
 // Certified upper bound of |v| over a componentwise enclosure.
@@ -145,8 +143,8 @@ inline double angle_upper(const IntervalVector& first, const IntervalVector& sec
   const IntervalVector normal = cross(first, second);
   const Interval along = dot(first, second);
   if (std::isnan(along.lower) || std::isnan(along.upper) || std::isnan(normal[0].lower) ||
-      std::isnan(normal[0].upper) || std::isnan(normal[1].lower) ||
-      std::isnan(normal[1].upper) || std::isnan(normal[2].lower) || std::isnan(normal[2].upper)) {
+      std::isnan(normal[0].upper) || std::isnan(normal[1].lower) || std::isnan(normal[1].upper) ||
+      std::isnan(normal[2].lower) || std::isnan(normal[2].upper)) {
     return kPiUpper;
   }
   // Acute: atan(|u x v| / (u . v)) with the quotient at its largest.

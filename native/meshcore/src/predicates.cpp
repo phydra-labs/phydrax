@@ -104,14 +104,12 @@ inline void product_difference_4(double p, double q, double r, double s, double*
 
 // Stages B and C of orient3d_shewchuk (out of line: the expansions would
 // otherwise enlarge the stack frame of every filtered call).
-[[gnu::noinline, gnu::cold]] int orient3d_adapt(const double* a, const double* b,
-                                                const double* c, const double* d,
-                                                double permanent) {
+[[gnu::noinline, gnu::cold]] int orient3d_adapt(const double* a, const double* b, const double* c,
+                                                const double* d, double permanent) {
   const double adx = a[0] - d[0], bdx = b[0] - d[0], cdx = c[0] - d[0];
   const double ady = a[1] - d[1], bdy = b[1] - d[1], cdy = c[1] - d[1];
   const double adz = a[2] - d[2], bdz = b[2] - d[2], cdz = c[2] - d[2];
-  if ((adx == 0.0 && ady == 0.0 && adz == 0.0) ||
-      (bdx == 0.0 && bdy == 0.0 && bdz == 0.0) ||
+  if ((adx == 0.0 && ady == 0.0 && adz == 0.0) || (bdx == 0.0 && bdy == 0.0 && bdz == 0.0) ||
       (cdx == 0.0 && cdy == 0.0 && cdz == 0.0)) {
     return 0;
   }
@@ -128,7 +126,8 @@ inline void product_difference_4(double p, double q, double r, double s, double*
   const int ablen = fast_expansion_sum_zeroelim(alen, adet, blen, bdet, abdet);
   const int finlen = fast_expansion_sum_zeroelim(ablen, abdet, clen, cdet, fin);
   double estimate = 0.0;
-  for (int i = 0; i < finlen; ++i) estimate += fin[i];
+  for (int i = 0; i < finlen; ++i)
+    estimate += fin[i];
   const double errbound_b = kO3dErrBoundB * permanent;
   if (estimate >= errbound_b || -estimate >= errbound_b) {
     return sign_of(estimate);
@@ -168,9 +167,9 @@ int orient3d_shewchuk(const double* a, const double* b, const double* c, const d
   if (det > errbound_a || -det > errbound_a) {
     return sign_of(det);
   }
-  if (det == 0.0 && ((adz == 0.0 && bdz == 0.0 && cdz == 0.0) ||
-                     (ady == 0.0 && bdy == 0.0 && cdy == 0.0) ||
-                     (adx == 0.0 && bdx == 0.0 && cdx == 0.0))) {
+  if (det == 0.0 &&
+      ((adz == 0.0 && bdz == 0.0 && cdz == 0.0) || (ady == 0.0 && bdy == 0.0 && cdy == 0.0) ||
+       (adx == 0.0 && bdx == 0.0 && cdx == 0.0))) {
     return 0;
   }
   return orient3d_adapt(a, b, c, d, permanent);
@@ -303,7 +302,8 @@ IncircleDecision incircle_expansion_stages(const double* const* p, double perman
   const int ablen = fast_expansion_sum_zeroelim(alen, adet, blen, bdet, abdet);
   const int finlen = fast_expansion_sum_zeroelim(ablen, abdet, clen, cdet, fin);
   double det = 0.0;
-  for (int k = 0; k < finlen; ++k) det += fin[k];
+  for (int k = 0; k < finlen; ++k)
+    det += fin[k];
   const double errbound_b = kIccErrBoundB * permanent;
   if (det >= errbound_b || -det >= errbound_b) {
     return {sign_of(det), IncircleStage::kBExpansion};
@@ -314,8 +314,8 @@ IncircleDecision incircle_expansion_stages(const double* const* p, double perman
   const double bdytail = two_diff_tail(b[1], d[1], bdy);
   const double cdxtail = two_diff_tail(c[0], d[0], cdx);
   const double cdytail = two_diff_tail(c[1], d[1], cdy);
-  if (adxtail == 0.0 && bdxtail == 0.0 && cdxtail == 0.0 && adytail == 0.0 &&
-      bdytail == 0.0 && cdytail == 0.0) {
+  if (adxtail == 0.0 && bdxtail == 0.0 && cdxtail == 0.0 && adytail == 0.0 && bdytail == 0.0 &&
+      cdytail == 0.0) {
     return {sign_of(fin[finlen - 1]), IncircleStage::kBExpansion};
   }
   const double errbound_c = kIccErrBoundC * permanent + kResultErrBound * std::fabs(det);
@@ -353,7 +353,8 @@ IncircleDecision incircle_adapt(const double* const* p, double permanent) {
   const double blift = bdx * bdx + bdy * bdy;
   const double adxbdy = adx * bdy, bdxady = bdx * ady;
   const double clift = cdx * cdx + cdy * cdy;
-  const double det = alift * (bdxcdy - cdxbdy) + blift * (cdxady - adxcdy) + clift * (adxbdy - bdxady);
+  const double det =
+      alift * (bdxcdy - cdxbdy) + blift * (cdxady - adxcdy) + clift * (adxbdy - bdxady);
   const double permanent = (std::fabs(bdxcdy) + std::fabs(cdxbdy)) * alift +
                            (std::fabs(cdxady) + std::fabs(adxcdy)) * blift +
                            (std::fabs(adxbdy) + std::fabs(bdxady)) * clift;
@@ -462,8 +463,10 @@ void store_wide(UnsignedWide wide, std::uint64_t (&value)[2]) {
 #else
 // value = a * b as a two's-complement 128-bit value, exact for |a|, |b| < 2^63.
 void signed_product(std::int64_t a, std::int64_t b, std::uint64_t (&value)[2]) {
-  const std::uint64_t ua = a < 0 ? ~static_cast<std::uint64_t>(a) + 1 : static_cast<std::uint64_t>(a);
-  const std::uint64_t ub = b < 0 ? ~static_cast<std::uint64_t>(b) + 1 : static_cast<std::uint64_t>(b);
+  const std::uint64_t ua =
+      a < 0 ? ~static_cast<std::uint64_t>(a) + 1 : static_cast<std::uint64_t>(a);
+  const std::uint64_t ub =
+      b < 0 ? ~static_cast<std::uint64_t>(b) + 1 : static_cast<std::uint64_t>(b);
   value[0] = phx::mc::multiply_wide(ua, ub, value[1]);
   if ((a < 0) != (b < 0)) {
     std::uint64_t zero[2]{};
@@ -478,9 +481,9 @@ void signed_product(std::int64_t a, std::int64_t b, std::uint64_t (&value)[2]) {
 void signed_minor(std::int64_t a, std::int64_t b, std::int64_t c, std::int64_t d,
                   std::uint64_t (&value)[2]) {
 #if defined(__SIZEOF_INT128__)
-  store_wide(static_cast<UnsignedWide>(static_cast<SignedWide>(a) * d -
-                                       static_cast<SignedWide>(b) * c),
-             value);
+  store_wide(
+      static_cast<UnsignedWide>(static_cast<SignedWide>(a) * d - static_cast<SignedWide>(b) * c),
+      value);
 #else
   std::uint64_t right[2];
   signed_product(a, d, value);
@@ -492,10 +495,10 @@ void signed_minor(std::int64_t a, std::int64_t b, std::int64_t c, std::int64_t d
 // value = x^2 + y^2 + z^2 as an unsigned 128-bit value, exact for |x|, |y|, |z| < 2^62.
 void square_sum(std::int64_t x, std::int64_t y, std::int64_t z, std::uint64_t (&value)[2]) {
 #if defined(__SIZEOF_INT128__)
-  store_wide(static_cast<UnsignedWide>(static_cast<SignedWide>(x) * x +
-                                       static_cast<SignedWide>(y) * y +
-                                       static_cast<SignedWide>(z) * z),
-             value);
+  store_wide(
+      static_cast<UnsignedWide>(static_cast<SignedWide>(x) * x + static_cast<SignedWide>(y) * y +
+                                static_cast<SignedWide>(z) * z),
+      value);
 #else
   value[0] = 0;
   value[1] = 0;
@@ -589,11 +592,12 @@ int insphere_integer_rows(const std::int64_t* x, const std::int64_t* y, const st
 
 // The exact insphere sign by integers: on the coordinates (differences then
 // below 2^62) or on exact differences; false when neither fits.
-bool insphere_integer(const double* const* p, const double* x, const double* y,
-                      const double* z, bool exact_differences, int& sign) {
+bool insphere_integer(const double* const* p, const double* x, const double* y, const double* z,
+                      bool exact_differences, int& sign) {
   double coordinates[15];
   for (int k = 0; k < 5; ++k) {
-    for (int axis = 0; axis < 3; ++axis) coordinates[3 * k + axis] = p[k][axis];
+    for (int axis = 0; axis < 3; ++axis)
+      coordinates[3 * k + axis] = p[k][axis];
   }
   std::int64_t integers[15];
   std::int64_t ix[4], iy[4], iz[4];
@@ -660,8 +664,8 @@ static_assert(kInsphereTripleTerms == 24 && kInsphereLiftedTerms == 288 &&
 
 // Exact u p + v q + w r for the 2x2 minors p, q, r; `h` holds
 // kInsphereTripleTerms components.
-int insphere_triple(double u, const double* p, double v, const double* q, double w,
-                    const double* r, double* h) {
+int insphere_triple(double u, const double* p, double v, const double* q, double w, const double* r,
+                    double* h) {
   double up[2 * kInspherePairTerms], vq[2 * kInspherePairTerms], wr[2 * kInspherePairTerms];
   double sum[4 * kInspherePairTerms];
   const int uplen = scale_expansion_zeroelim(kInspherePairTerms, p, u, up);
@@ -727,7 +731,8 @@ InsphereDecision insphere_expansion(const double* const* p, const double* x, con
       fast_expansion_sum_zeroelim(lengths[2], terms[2], lengths[3], terms[3], second);
   const int totallen = fast_expansion_sum_zeroelim(firstlen, first, secondlen, second, total);
   double estimate = 0.0;
-  for (int k = 0; k < totallen; ++k) estimate += total[k];
+  for (int k = 0; k < totallen; ++k)
+    estimate += total[k];
   const double errbound = kIspErrBoundB * permanent;
   if (estimate >= errbound || -estimate >= errbound) {
     return {sign_of(estimate), InsphereStage::kB};
@@ -763,26 +768,21 @@ InsphereDecision insphere_expansion(const double* const* p, const double* x, con
   const double errbound_c = kIspErrBoundC * permanent + kResultErrBound * std::fabs(estimate);
   const double det =
       estimate +
-      ((((bex * bex + bey * bey + bez * bez) *
-             ((cez * daeps + dez * aceps + aez * cdeps) +
-              (ceztail * da3 + deztail * ac3 + aeztail * cd3)) +
-         (dex * dex + dey * dey + dez * dez) *
-             ((aez * bceps - bez * aceps + cez * abeps) +
-              (aeztail * bc3 - beztail * ac3 + ceztail * ab3))) -
-        ((aex * aex + aey * aey + aez * aez) *
-             ((bez * cdeps - cez * bdeps + dez * bceps) +
-              (beztail * cd3 - ceztail * bd3 + deztail * bc3)) +
-         (cex * cex + cey * cey + cez * cez) *
-             ((dez * abeps + aez * bdeps + bez * daeps) +
-              (deztail * ab3 + aeztail * bd3 + beztail * da3)))) +
-       2.0 * (((bex * bextail + bey * beytail + bez * beztail) *
-                   (cez * da3 + dez * ac3 + aez * cd3) +
-               (dex * dextail + dey * deytail + dez * deztail) *
-                   (aez * bc3 - bez * ac3 + cez * ab3)) -
-              ((aex * aextail + aey * aeytail + aez * aeztail) *
-                   (bez * cd3 - cez * bd3 + dez * bc3) +
-               (cex * cextail + cey * ceytail + cez * ceztail) *
-                   (dez * ab3 + aez * bd3 + bez * da3))));
+      ((((bex * bex + bey * bey + bez * bez) * ((cez * daeps + dez * aceps + aez * cdeps) +
+                                                (ceztail * da3 + deztail * ac3 + aeztail * cd3)) +
+         (dex * dex + dey * dey + dez * dez) * ((aez * bceps - bez * aceps + cez * abeps) +
+                                                (aeztail * bc3 - beztail * ac3 + ceztail * ab3))) -
+        ((aex * aex + aey * aey + aez * aez) * ((bez * cdeps - cez * bdeps + dez * bceps) +
+                                                (beztail * cd3 - ceztail * bd3 + deztail * bc3)) +
+         (cex * cex + cey * cey + cez * cez) * ((dez * abeps + aez * bdeps + bez * daeps) +
+                                                (deztail * ab3 + aeztail * bd3 + beztail * da3)))) +
+       2.0 *
+           (((bex * bextail + bey * beytail + bez * beztail) * (cez * da3 + dez * ac3 + aez * cd3) +
+             (dex * dextail + dey * deytail + dez * deztail) *
+                 (aez * bc3 - bez * ac3 + cez * ab3)) -
+            ((aex * aextail + aey * aeytail + aez * aeztail) * (bez * cd3 - cez * bd3 + dez * bc3) +
+             (cex * cextail + cey * ceytail + cez * ceztail) *
+                 (dez * ab3 + aez * bd3 + bez * da3))));
   if (det >= errbound_c || -det >= errbound_c) {
     return {sign_of(det), InsphereStage::kC};
   }
@@ -800,9 +800,12 @@ InsphereDecision insphere_expansion(const double* const* p, const double* x, con
 // deciding stage.
 InsphereDecision insphere_shewchuk(const double* const* p) {
   const double* e = p[4];
-  const double aex = p[0][0] - e[0], bex = p[1][0] - e[0], cex = p[2][0] - e[0], dex = p[3][0] - e[0];
-  const double aey = p[0][1] - e[1], bey = p[1][1] - e[1], cey = p[2][1] - e[1], dey = p[3][1] - e[1];
-  const double aez = p[0][2] - e[2], bez = p[1][2] - e[2], cez = p[2][2] - e[2], dez = p[3][2] - e[2];
+  const double aex = p[0][0] - e[0], bex = p[1][0] - e[0], cex = p[2][0] - e[0],
+               dex = p[3][0] - e[0];
+  const double aey = p[0][1] - e[1], bey = p[1][1] - e[1], cey = p[2][1] - e[1],
+               dey = p[3][1] - e[1];
+  const double aez = p[0][2] - e[2], bez = p[1][2] - e[2], cez = p[2][2] - e[2],
+               dez = p[3][2] - e[2];
 
   const double aexbey = aex * bey, bexaey = bex * aey;
   const double ab = aexbey - bexaey;
@@ -974,7 +977,8 @@ std::vector<SosMonomial> build_sos_monomials(int dimension) {
       bool distinct = true;
       int used = 0;
       for (int k = 0; k < count; ++k) {
-        selection[static_cast<std::size_t>(k)] = columns[static_cast<std::size_t>(remainder % dimension)];
+        selection[static_cast<std::size_t>(k)] =
+            columns[static_cast<std::size_t>(remainder % dimension)];
         remainder /= dimension;
         const int bit = 1 << selection[static_cast<std::size_t>(k)];
         if (used & bit) {
@@ -997,7 +1001,8 @@ std::vector<SosMonomial> build_sos_monomials(int dimension) {
       all.push_back(keyed);
     }
   }
-  std::sort(all.begin(), all.end(), [](const Keyed& left, const Keyed& right) { return left.key < right.key; });
+  std::sort(all.begin(), all.end(),
+            [](const Keyed& left, const Keyed& right) { return left.key < right.key; });
   std::vector<SosMonomial> result;
   for (const Keyed& keyed : all) {
     result.push_back(keyed.monomial);
@@ -1228,8 +1233,8 @@ int insphere_sos(const double* a, const double* b, const double* c, const double
 }
 
 int power2d_sos(const double* a, const double* b, const double* c, const double* d, double wa,
-                double wb, double wc, double wd, std::int64_t ia, std::int64_t ib,
-                std::int64_t ic, std::int64_t id) {
+                double wb, double wc, double wd, std::int64_t ia, std::int64_t ib, std::int64_t ic,
+                std::int64_t id) {
   const int base = power2d(a, b, c, d, wa, wb, wc, wd);
   if (base != 0) {
     return base;
@@ -1239,10 +1244,9 @@ int power2d_sos(const double* a, const double* b, const double* c, const double*
   return lifted_sos_2d(p, ids);
 }
 
-int power3d_sos(const double* a, const double* b, const double* c, const double* d,
-                const double* e, double wa, double wb, double wc, double wd, double we,
-                std::int64_t ia, std::int64_t ib, std::int64_t ic, std::int64_t id,
-                std::int64_t ie) {
+int power3d_sos(const double* a, const double* b, const double* c, const double* d, const double* e,
+                double wa, double wb, double wc, double wd, double we, std::int64_t ia,
+                std::int64_t ib, std::int64_t ic, std::int64_t id, std::int64_t ie) {
   const int base = power3d(a, b, c, d, e, wa, wb, wc, wd, we);
   if (base != 0) {
     return base;
@@ -1294,8 +1298,7 @@ namespace {
 
 // Determinant of the n x n submatrix of m (expansion entries) selected by
 // rows[0..n) and cols[0..n), by Laplace expansion along the first row.
-Expansion determinant_expansion(const Expansion m[4][4], const int* rows, const int* cols,
-                                int n) {
+Expansion determinant_expansion(const Expansion m[4][4], const int* rows, const int* cols, int n) {
   if (n == 1) return m[rows[0]][cols[0]];
   Expansion total;
   int minor_cols[4];
@@ -1324,7 +1327,8 @@ int orientation_sos_sign_expansion(const Expansion* const* points, const std::in
   for (const SosMonomial& monomial : sos_monomials(dimension)) {
     Expansion matrix[4][4];
     for (int r = 0; r < points_count; ++r) {
-      for (int j = 0; j < dimension; ++j) matrix[r][j] = points[order[r]][j];
+      for (int j = 0; j < dimension; ++j)
+        matrix[r][j] = points[order[r]][j];
       matrix[r][dimension] = Expansion(1.0);
     }
     for (int k = 0; k < monomial.count; ++k) {
@@ -1345,16 +1349,15 @@ int orient2d_sign(const Expansion* a, const Expansion* b, const Expansion* c) {
   return ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).sign();
 }
 
-int orient3d_sign(const Expansion* a, const Expansion* b, const Expansion* c,
-                  const Expansion* d) {
+int orient3d_sign(const Expansion* a, const Expansion* b, const Expansion* c, const Expansion* d) {
   const Expansion x[3] = {a[0] - d[0], b[0] - d[0], c[0] - d[0]};
   const Expansion y[3] = {a[1] - d[1], b[1] - d[1], c[1] - d[1]};
   const Expansion z[3] = {a[2] - d[2], b[2] - d[2], c[2] - d[2]};
   return -orient3d_rows(x, y, z).sign();
 }
 
-int insphere_sign(const Expansion* a, const Expansion* b, const Expansion* c,
-                  const Expansion* d, const Expansion* e) {
+int insphere_sign(const Expansion* a, const Expansion* b, const Expansion* c, const Expansion* d,
+                  const Expansion* e) {
   const Expansion* p[4] = {a, b, c, d};
   Expansion x[4], y[4], z[4], lift[4];
   for (int k = 0; k < 4; ++k) {
@@ -1379,8 +1382,8 @@ int orient3d_sos_sign(const Expansion* a, const Expansion* b, const Expansion* c
 }
 
 int insphere_sos_sign(const Expansion* a, const Expansion* b, const Expansion* c,
-                      const Expansion* d, const Expansion* e, std::int64_t ia,
-                      std::int64_t ib, std::int64_t ic, std::int64_t id, std::int64_t ie) {
+                      const Expansion* d, const Expansion* e, std::int64_t ia, std::int64_t ib,
+                      std::int64_t ic, std::int64_t id, std::int64_t ie) {
   const int base = insphere_sign(a, b, c, d, e);
   if (base != 0) return base;
   const Expansion* p[5] = {a, b, c, d, e};

@@ -38,10 +38,9 @@ bool resolve_capi_coeffs(const phx_mc_cad_model& model, const double* req_lo, co
     out_count = req_count;
     return true;
   }
-  const int64_t total_reals =
-      (model.node_count > 0 && model.node_real_offsets != nullptr)
-          ? model.node_real_offsets[model.node_count]
-          : 0;
+  const int64_t total_reals = (model.node_count > 0 && model.node_real_offsets != nullptr)
+                                  ? model.node_real_offsets[model.node_count]
+                                  : 0;
   if (total_reals < 0) return false;
   out_count = total_reals;
   if (total_reals == 0) {
@@ -158,13 +157,14 @@ int32_t phx_mc_cad_intersect_surfaces(const phx_mc_cad_ssi_request* request,
   });
 }
 
-int32_t phx_mc_cad_ssi_export(
-    const phx_mc_cad_ssi_result* result, int64_t branch_capacity,
-    phx_mc_cad_ssi_branch_row* branches, int64_t chart_capacity, phx_mc_ssi_chart_row* charts,
-    int64_t knot_capacity, double* knots, int64_t ctrl_capacity, double* ctrl_3d,
-    double* ctrl_uv1, double* ctrl_uv2, int64_t singularity_capacity,
-    phx_mc_cad_ssi_singularity_row* singularities, int64_t unresolved_capacity,
-    phx_mc_cad_ssi_unresolved_row* unresolved) {
+int32_t phx_mc_cad_ssi_export(const phx_mc_cad_ssi_result* result, int64_t branch_capacity,
+                              phx_mc_cad_ssi_branch_row* branches, int64_t chart_capacity,
+                              phx_mc_ssi_chart_row* charts, int64_t knot_capacity, double* knots,
+                              int64_t ctrl_capacity, double* ctrl_3d, double* ctrl_uv1,
+                              double* ctrl_uv2, int64_t singularity_capacity,
+                              phx_mc_cad_ssi_singularity_row* singularities,
+                              int64_t unresolved_capacity,
+                              phx_mc_cad_ssi_unresolved_row* unresolved) {
   return phx::mc::guarded([&]() -> int32_t {
     if (result == nullptr || branch_capacity < 0 || chart_capacity < 0 || knot_capacity < 0 ||
         ctrl_capacity < 0 || singularity_capacity < 0 || unresolved_capacity < 0) {
@@ -367,8 +367,8 @@ int32_t phx_mc_cad_trace_blend_ribbon(const phx_mc_cad_blend_request* request,
     opts.parallelism = static_cast<uint32_t>(workers_i32);
 
     auto handle = std::make_unique<phx_mc_cad_blend_result>();
-    handle->result = phx::mc::cad::trace_rolling_ball_ribbon(
-        geom, request->surf1, request->surf2, guide, opts, clo, chi, ccount);
+    handle->result = phx::mc::cad::trace_rolling_ball_ribbon(geom, request->surf1, request->surf2,
+                                                             guide, opts, clo, chi, ccount);
 
     const auto& r = handle->result;
     summary->status = static_cast<int32_t>(r.status);

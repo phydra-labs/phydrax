@@ -83,8 +83,7 @@ int32_t IntervalBoxProgram::bind(const int64_t* instructions, int64_t instructio
                                  const double* parameters, int64_t parameter_count,
                                  const double* workspace_lower, const double* workspace_upper,
                                  int64_t workspace_size, const int64_t* outputs,
-                                 int64_t output_count, const int64_t* guards,
-                                 int64_t guard_count) {
+                                 int64_t output_count, const int64_t* guards, int64_t guard_count) {
   program_.reset();
   evidence_ = nullptr;
   if (instruction_count < 0 || index_count < 0 || parameter_count < 0 || workspace_size < 3 ||
@@ -136,14 +135,12 @@ bool IntervalBoxProgram::load(const Point& lower, const Point& upper) const {
 
 bool IntervalBoxProgram::flags(const Point& lower, const Point& upper, bool& smooth,
                                bool& continuous) const {
-  return load(lower, upper) &&
-         program_.execute_branches(lower_.data(), upper_.data(),
-                                   static_cast<int64_t>(lower_.size()), smooth,
-                                   continuous) == PHX_MC_OK;
+  return load(lower, upper) && program_.execute_branches(lower_.data(), upper_.data(),
+                                                         static_cast<int64_t>(lower_.size()),
+                                                         smooth, continuous) == PHX_MC_OK;
 }
 
-bool IntervalBoxProgram::evaluate(const Point& lower, const Point& upper,
-                                  Interval* result) const {
+bool IntervalBoxProgram::evaluate(const Point& lower, const Point& upper, Interval* result) const {
   // A required continuity comes from the same execution when this program
   // carries the evidence, else from one execution of the evidence program.
   bool smooth = true, continuous = true;
@@ -152,9 +149,8 @@ bool IntervalBoxProgram::evaluate(const Point& lower, const Point& upper,
     return false;
   if (!load(lower, upper)) return false;
   const auto size = static_cast<int64_t>(lower_.size());
-  const int32_t status = evidence_ == this ? program_.execute_branches(lower_.data(),
-                                                                       upper_.data(), size,
-                                                                       smooth, continuous)
+  const int32_t status = evidence_ == this ? program_.execute_branches(lower_.data(), upper_.data(),
+                                                                       size, smooth, continuous)
                                            : program_.execute(lower_.data(), upper_.data(), size);
   if (status != PHX_MC_OK || !continuous) return false;
   // A real-power base outside its nonnegative domain leaves f undefined there.
@@ -175,9 +171,8 @@ VertexEvidence ZeroSetBandAdmission::evaluate(const Point& position) const {
   return {value.lower, value.upper};
 }
 
-double ZeroSetBandAdmission::piece_distance(
-    const Point& a, const Point& b, const Point& c,
-    const std::array<VertexEvidence, 3>& evidence) const {
+double ZeroSetBandAdmission::piece_distance(const Point& a, const Point& b, const Point& c,
+                                            const std::array<VertexEvidence, 3>& evidence) const {
   Point lower{}, upper{};
   bounding_box(a, b, c, lower, upper);
   std::array<Interval, 3> gradient{};
@@ -214,8 +209,8 @@ double ZeroSetBandAdmission::piece_distance(
 }
 
 bool ZeroSetBandAdmission::translated_field(const Point& a, const Point& b, const Point& c,
-                                           const Point& displacement, double sign,
-                                           Interval& field) const {
+                                            const Point& displacement, double sign,
+                                            Interval& field) const {
   Point lower{}, upper{};
   bounding_box(a, b, c, lower, upper);
   for (int d = 0; d < 3; ++d) {
@@ -224,8 +219,8 @@ bool ZeroSetBandAdmission::translated_field(const Point& a, const Point& b, cons
     upper[d] = next_up(upper[d] + shift);
   }
   std::array<Interval, 3> gradient{};
-  if (!gradient_over(gradient_, lower, upper, gradient) ||
-      !value_.evaluate(lower, upper, &field) || !finite(field))
+  if (!gradient_over(gradient_, lower, upper, gradient) || !value_.evaluate(lower, upper, &field) ||
+      !finite(field))
     return false;
   std::array<VertexEvidence, 3> evidence{};
   const std::array<const Point*, 3> corners{&a, &b, &c};
@@ -242,12 +237,13 @@ bool ZeroSetBandAdmission::translated_field(const Point& a, const Point& b, cons
   return tighten_triangle_field(a, b, c, evidence, gradient, field);
 }
 
-double ZeroSetBandAdmission::extrusion_distance(const Point& a, const Point& b,
-                                                const Point& c, double radius) const {
+double ZeroSetBandAdmission::extrusion_distance(const Point& a, const Point& b, const Point& c,
+                                                double radius) const {
   if (!(radius > 0) || !std::isfinite(radius)) return kInfinity;
   Point lower{}, upper{}, center{}, direction{}, displacement{};
   bounding_box(a, b, c, lower, upper);
-  for (int d = 0; d < 3; ++d) center[d] = std::midpoint(lower[d], upper[d]);
+  for (int d = 0; d < 3; ++d)
+    center[d] = std::midpoint(lower[d], upper[d]);
   std::array<Interval, 3> gradient{};
   if (!gradient_over(gradient_, center, center, gradient)) return kInfinity;
   double scale = 0;
@@ -268,8 +264,7 @@ double ZeroSetBandAdmission::extrusion_distance(const Point& a, const Point& b,
     const double component = length * direction[d];
     // Each magnitude is no larger than the exact product; length is no
     // larger than radius / norm, so the real displacement norm is <= radius.
-    displacement[d] =
-        std::copysign(std::max(0.0, next_down(std::fabs(component))), component);
+    displacement[d] = std::copysign(std::max(0.0, next_down(std::fabs(component))), component);
     lower[d] = next_down(lower[d] - std::fabs(displacement[d]));
     upper[d] = next_up(upper[d] + std::fabs(displacement[d]));
   }
@@ -332,7 +327,8 @@ AdmissionMemo::Entry* ZeroSetBandAdmission::memo_entry(
   AdmissionMemo::Key key{};
   size_t at = 0;
   for (const Point* p : {&a, &b, &c})
-    for (const double coordinate : *p) key[at++] = coordinate;
+    for (const double coordinate : *p)
+      key[at++] = coordinate;
   for (const VertexEvidence& value : evidence) {
     key[at++] = value.lower;
     key[at++] = value.upper;
@@ -340,19 +336,21 @@ AdmissionMemo::Entry* ZeroSetBandAdmission::memo_entry(
   return &memo_->slot(key);
 }
 
-double ZeroSetBandAdmission::distance_bound(
-    const Point& a, const Point& b, const Point& c,
-    const std::array<VertexEvidence, 3>& evidence) const {
+double ZeroSetBandAdmission::distance_bound(const Point& a, const Point& b, const Point& c,
+                                            const std::array<VertexEvidence, 3>& evidence) const {
   AdmissionMemo::Entry* entry = memo_entry(a, b, c, evidence);
   if (entry != nullptr && entry->has_bound) {
-    if (entry->has_sample) distance_barycentric_ = entry->sample;
-    else distance_barycentric_.reset();
+    if (entry->has_sample)
+      distance_barycentric_ = entry->sample;
+    else
+      distance_barycentric_.reset();
     return entry->bound;
   }
   distance_barycentric_.reset();
   double scale = 0;
   for (const Point* p : {&a, &b, &c})
-    for (double coordinate : *p) scale = std::max(scale, std::fabs(coordinate));
+    for (double coordinate : *p)
+      scale = std::max(scale, std::fabs(coordinate));
   const double slack = next_up(2 * std::numeric_limits<double>::epsilon() * scale);
   const double bound = split_distance(a, b, c, evidence, slack);
   if (entry != nullptr) {
@@ -367,8 +365,7 @@ double ZeroSetBandAdmission::distance_bound(
 // No point of the piece lies within the tolerance of Z: otherwise a zero of f
 // lies in the tolerance-widened box B within the tolerance of that point, so
 // |f| <= max |grad f| over B times the tolerance there.
-bool ZeroSetBandAdmission::piece_refuted(const Point& a, const Point& b,
-                                         const Point& c) const {
+bool ZeroSetBandAdmission::piece_refuted(const Point& a, const Point& b, const Point& c) const {
   Point lower{}, upper{};
   bounding_box(a, b, c, lower, upper);
   Interval field{};
@@ -453,7 +450,8 @@ std::optional<Point> ZeroSetBandAdmission::uncertifiable_point(
     double selected_residual = -1;
     for (size_t child = 0; child < children.size(); ++child) {
       double largest = 0;
-      for (const Corner& corner : children[child]) largest = std::max(largest, corner.residual);
+      for (const Corner& corner : children[child])
+        largest = std::max(largest, corner.residual);
       if (largest > selected_residual) {
         selected_residual = largest;
         selected = child;
@@ -484,8 +482,7 @@ double ZeroSetBandAdmission::split_distance(const Point& a, const Point& b, cons
   const auto record_sample = [&](const Piece& piece) {
     Point sample{};
     for (int d = 0; d < 3; ++d)
-      sample[d] = (piece.barycentric[0][d] + piece.barycentric[1][d] +
-                   piece.barycentric[2][d]) / 3;
+      sample[d] = (piece.barycentric[0][d] + piece.barycentric[1][d] + piece.barycentric[2][d]) / 3;
     distance_barycentric_ = sample;
   };
   std::vector<Piece> stack{{a, b, c, evidence, 0, reference}};
@@ -572,8 +569,7 @@ double ZeroSetBandAdmission::split_distance(const Point& a, const Point& b, cons
   return worst;
 }
 
-int ZeroSetBandAdmission::transversal_sign(const Point& a, const Point& b,
-                                           const Point& c) const {
+int ZeroSetBandAdmission::transversal_sign(const Point& a, const Point& b, const Point& c) const {
   Point lower{}, upper{};
   bounding_box(a, b, c, lower, upper);
   std::array<Interval, 3> gradient{};
@@ -592,8 +588,7 @@ int ZeroSetBandAdmission::transversal_sign(const Point& a, const Point& b,
   Interval product{0, 0};
   for (int d = 0; d < 3; ++d) {
     const size_t i = static_cast<size_t>((d + 1) % 3), j = static_cast<size_t>((d + 2) % 3);
-    const Interval normal =
-        subtract(multiply(first[i], second[j]), multiply(first[j], second[i]));
+    const Interval normal = subtract(multiply(first[i], second[j]), multiply(first[j], second[i]));
     product = add(product, multiply(normal, gradient[static_cast<size_t>(d)]));
   }
   if (!finite(product)) return 0;
@@ -650,9 +645,10 @@ class ImplicitOracle final : public SurfaceOracle {
                   : std::isfinite(upper)                       ? upper
                                                                : 0.0;
     }
-    view_ = phx::mc::ProgramView{value.instructions, value.instruction_count, value.indices,
-                                 seeds_.data(),      value.workspace_size,    3,
-                                 value.outputs,      1};
+    view_ = phx::mc::ProgramView{value.instructions,   value.instruction_count,
+                                 value.indices,        seeds_.data(),
+                                 value.workspace_size, 3,
+                                 value.outputs,        1};
     return PHX_MC_OK;
   }
   void set_orientation(int orientation) { orientation_ = orientation; }
@@ -695,12 +691,14 @@ class ImplicitOracle final : public SurfaceOracle {
     found.assign(n, 0);
     std::vector<Point> current = positions;
     std::vector<size_t> active(n);
-    for (size_t i = 0; i < n; ++i) active[i] = i;
+    for (size_t i = 0; i < n; ++i)
+      active[i] = i;
     std::vector<Point> batch;
     std::vector<double> jets;
     for (int iteration = 0; iteration < kProjectionSteps && !active.empty(); ++iteration) {
       batch.resize(active.size());
-      for (size_t k = 0; k < active.size(); ++k) batch[k] = current[active[k]];
+      for (size_t k = 0; k < active.size(); ++k)
+        batch[k] = current[active[k]];
       jets.resize(10 * batch.size());
       phx::mc::evaluate_jet(view_, batch.data()->data(), static_cast<int64_t>(batch.size()),
                             jets.data(), workspace_);
@@ -726,8 +724,8 @@ class ImplicitOracle final : public SurfaceOracle {
   void distances(const std::vector<Point>& positions, std::vector<double>& out) const override {
     std::vector<double> jets(10 * positions.size());
     if (!positions.empty())
-      phx::mc::evaluate_jet(view_, positions.data()->data(),
-                            static_cast<int64_t>(positions.size()), jets.data(), workspace_);
+      phx::mc::evaluate_jet(view_, positions.data()->data(), static_cast<int64_t>(positions.size()),
+                            jets.data(), workspace_);
     out.resize(positions.size());
     for (size_t i = 0; i < positions.size(); ++i) {
       const double* row = jets.data() + 10 * i;
@@ -754,7 +752,8 @@ class ImplicitOracle final : public SurfaceOracle {
     if (std::abs(t) * std::sqrt(g2) <=
         0x1p-36 * (1 + std::abs(x[0]) + std::abs(x[1]) + std::abs(x[2])))
       return Step::kConverged;
-    for (int d = 0; d < 3; ++d) x[d] -= t * row[1 + d];
+    for (int d = 0; d < 3; ++d)
+      x[d] -= t * row[1 + d];
     return Step::kMoved;
   }
   // The surface point at x from the jet there: oriented unit normal and the
@@ -763,19 +762,19 @@ class ImplicitOracle final : public SurfaceOracle {
   bool surface_point(const double* row, const Point& position, const Point& x,
                      SurfacePoint& out) const {
     double moved = 0;
-    for (int d = 0; d < 3; ++d) moved += (x[d] - position[d]) * (x[d] - position[d]);
+    for (int d = 0; d < 3; ++d)
+      moved += (x[d] - position[d]) * (x[d] - position[d]);
     if (!(std::sqrt(moved) <= reach_)) return false;
     const double g2 = row[1] * row[1] + row[2] * row[2] + row[3] * row[3];
     const double length = std::sqrt(g2);
     const Point n{row[1] / length, row[2] / length, row[3] / length};
     // Hessian upper triangle: xx, xy, xz, yy, yz, zz.
-    const double hxx = row[4], hxy = row[5], hxz = row[6], hyy = row[7], hyz = row[8],
-                 hzz = row[9];
+    const double hxx = row[4], hxy = row[5], hxz = row[6], hyy = row[7], hyz = row[8], hzz = row[9];
     const Point hn{hxx * n[0] + hxy * n[1] + hxz * n[2], hxy * n[0] + hyy * n[1] + hyz * n[2],
                    hxz * n[0] + hyz * n[1] + hzz * n[2]};
     const double nhn = n[0] * hn[0] + n[1] * hn[1] + n[2] * hn[2];
-    const double frobenius = hxx * hxx + hyy * hyy + hzz * hzz +
-                             2 * (hxy * hxy + hxz * hxz + hyz * hyz);
+    const double frobenius =
+        hxx * hxx + hyy * hyy + hzz * hzz + 2 * (hxy * hxy + hxz * hxz + hyz * hyz);
     const double trace = (hxx + hyy + hzz - nhn) / length;
     const double squares =
         (frobenius - 2 * (hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2]) + nhn * nhn) / g2;
@@ -800,11 +799,12 @@ class ImplicitOracle final : public SurfaceOracle {
 
 // Floating-point construction (see phx_mc_zero_set_remesh): no interval
 // program is bound and nothing is proved.
-int32_t remesh_zero_set(const phx_mc_zero_set_remesh_request& request,
-                        SurfaceResult& result, int64_t* counters, bool indices_i32) {
+int32_t remesh_zero_set(const phx_mc_zero_set_remesh_request& request, SurfaceResult& result,
+                        int64_t* counters, bool indices_i32) {
   if (request.vertex_count < 3 || request.triangle_count < 1 ||
       !phx::mc::addressable(request.vertex_count, 3, sizeof(double)) ||
-      !phx::mc::addressable(request.triangle_count, 3, indices_i32 ? sizeof(int32_t) : sizeof(int64_t)) ||
+      !phx::mc::addressable(request.triangle_count, 3,
+                            indices_i32 ? sizeof(int32_t) : sizeof(int64_t)) ||
       request.vertices == nullptr || request.triangles == nullptr)
     return PHX_MC_INVALID_ARGUMENT;
   if (!(request.tolerance > 0) || !std::isfinite(request.tolerance) ||
@@ -842,7 +842,8 @@ int32_t remesh_zero_set(const phx_mc_zero_set_remesh_request& request,
     const Point& b = points[static_cast<size_t>(t[1])];
     const Point& c = points[static_cast<size_t>(t[2])];
     Point centroid{};
-    for (int d = 0; d < 3; ++d) centroid[d] = (a[d] + b[d] + c[d]) / 3;
+    for (int d = 0; d < 3; ++d)
+      centroid[d] = (a[d] + b[d] + c[d]) / 3;
     double f = 0;
     Point g{};
     if (!oracle.gradient(centroid, f, g)) continue;
@@ -859,10 +860,10 @@ int32_t remesh_zero_set(const phx_mc_zero_set_remesh_request& request,
   oracle.set_orientation(orientation);
   oracle.set_reach(request.edge_length + request.carrier_distance);
   AdaptCounters adapted{};
-  status = adapt_surface(points, triangles, oracle,
-                         AdaptTargets{request.edge_length, request.tolerance,
-                                      request.minimum_angle_degrees},
-                         nullptr, adapted);
+  status = adapt_surface(
+      points, triangles, oracle,
+      AdaptTargets{request.edge_length, request.tolerance, request.minimum_angle_degrees}, nullptr,
+      adapted);
   if (status != PHX_MC_OK) return status;
   counters[0] = adapted.splits;
   counters[1] = adapted.collapses;
@@ -913,7 +914,8 @@ double witness_bound(const Point& a, const Point& b, const Point& c, const Point
   bool negative = false, positive = false;
   for (int corner = 0; corner < 8 && !(negative && positive); ++corner) {
     Point at{};
-    for (int d = 0; d < 3; ++d) at[d] = (corner >> d) & 1 ? upper[d] : lower[d];
+    for (int d = 0; d < 3; ++d)
+      at[d] = (corner >> d) & 1 ? upper[d] : lower[d];
     Interval enclosure{};
     if (!value.evaluate(at, at, &enclosure) || !finite(enclosure)) continue;
     negative = negative || enclosure.upper < 0;
@@ -946,10 +948,9 @@ int32_t cover_within(const phx_mc_zero_set_certify_request& request, const MeshS
   const double* upper = request.domain + 3;
   const phx_mc_interval_box_program& field = request.value;
   const phx::mc::IntervalProgramView interval{
-      field.instructions,    field.instruction_count, field.indices,
-      field.index_count,     field.parameters,        field.parameter_count,
-      field.workspace_lower, field.workspace_upper,   field.workspace_size,
-      field.outputs[0],      field.guards,            field.guard_count};
+      field.instructions,   field.instruction_count, field.indices,         field.index_count,
+      field.parameters,     field.parameter_count,   field.workspace_lower, field.workspace_upper,
+      field.workspace_size, field.outputs[0],        field.guards,          field.guard_count};
   const auto reach = [&](const std::array<double, 6>& box) {
     return box_reach(surface, {box[0], box[1], box[2]}, {box[3], box[4], box[5]});
   };
@@ -1058,8 +1059,8 @@ int32_t zero_set_reverse(const phx_mc_zero_set_certify_request& request,
       return PHX_MC_UNRESOLVED;
     }
   }
-  status = cover_within(request, surface, request.tolerance, forward, counters[1], bound,
-                        counters[3]);
+  status =
+      cover_within(request, surface, request.tolerance, forward, counters[1], bound, counters[3]);
   if (status != PHX_MC_OK) return status;
   if (counters[1] != 0) return PHX_MC_UNRESOLVED;
   reverse = bound;
@@ -1069,15 +1070,14 @@ int32_t zero_set_reverse(const phx_mc_zero_set_certify_request& request,
 
 // Certification with local repair of a closed surface against the zero set
 // (see phx_mc_zero_set_certify).
-int32_t certify_zero_set(const phx_mc_zero_set_certify_request& request,
-                         SurfaceResult& result) {
+int32_t certify_zero_set(const phx_mc_zero_set_certify_request& request, SurfaceResult& result) {
   if (request.vertex_count < 3 || request.triangle_count < 1 ||
       !phx::mc::addressable(request.vertex_count, 3, sizeof(double)) ||
       !phx::mc::addressable(request.triangle_count, 3, sizeof(int64_t)) ||
-      request.vertices == nullptr || request.triangles == nullptr ||
-      !(request.tolerance > 0) || !std::isfinite(request.tolerance) ||
-      (request.orientation != 1 && request.orientation != -1) ||
-      request.carrier_vertex_count < 0 || request.carrier_triangle_count < 0 ||
+      request.vertices == nullptr || request.triangles == nullptr || !(request.tolerance > 0) ||
+      !std::isfinite(request.tolerance) ||
+      (request.orientation != 1 && request.orientation != -1) || request.carrier_vertex_count < 0 ||
+      request.carrier_triangle_count < 0 ||
       !phx::mc::addressable(request.carrier_vertex_count, 3, sizeof(double)) ||
       !phx::mc::addressable(request.carrier_triangle_count, 3, sizeof(int64_t)) ||
       (request.carrier_vertex_count > 0 && request.carrier_vertices == nullptr) ||
@@ -1102,8 +1102,7 @@ int32_t certify_zero_set(const phx_mc_zero_set_certify_request& request,
     return program.bind(source.instructions, source.instruction_count, source.indices,
                         source.index_count, source.parameters, source.parameter_count,
                         source.workspace_lower, source.workspace_upper, source.workspace_size,
-                        source.outputs, source.output_count, source.guards,
-                        source.guard_count);
+                        source.outputs, source.output_count, source.guards, source.guard_count);
   };
   int32_t status = bind(value, request.value, 1);
   if (status != PHX_MC_OK) return status;
@@ -1153,8 +1152,8 @@ int32_t certify_zero_set(const phx_mc_zero_set_certify_request& request,
     const Point& b = carrier_points[static_cast<size_t>(carrier_triangles[t][1])];
     const Point& c = carrier_points[static_cast<size_t>(carrier_triangles[t][2])];
     const double* box = request.carrier_boxes + 6 * t;
-    const double bound = witness_bound(a, b, c, {box[0], box[1], box[2]},
-                                       {box[3], box[4], box[5]}, value);
+    const double bound =
+        witness_bound(a, b, c, {box[0], box[1], box[2]}, {box[3], box[4], box[5]}, value);
     if (!(bound < kInfinity)) continue;
     carrier.entries.push_back({triangle_key(a, b, c), bound});
     reach = std::max(reach, bound);
@@ -1166,8 +1165,7 @@ int32_t certify_zero_set(const phx_mc_zero_set_certify_request& request,
                                        &memo);
   const ZeroSetCertifier certifier(admission);
   // Once a repair is needed, triangles are held to the tighter band too.
-  const ZeroSetBandAdmission repair_admission(value, gradient,
-                                              kRepairFraction * request.tolerance,
+  const ZeroSetBandAdmission repair_admission(value, gradient, kRepairFraction * request.tolerance,
                                               request.orientation, &repair_memo);
   const ZeroSetCertifier repair_certifier(repair_admission);
   CertifyCounters certified;
@@ -1194,9 +1192,9 @@ int32_t certify_zero_set(const phx_mc_zero_set_certify_request& request,
   // repaired into the tighter band once (before any cover-alone run) and
   // both directions are decided again.
   bool wants_room = false;
-  status = zero_set_reverse(request, points, triangles, value, gradient, certified.distance,
-                            reverse, request.counters + 6,
-                            certified.rounds == 1 ? &wants_room : nullptr);
+  status =
+      zero_set_reverse(request, points, triangles, value, gradient, certified.distance, reverse,
+                       request.counters + 6, certified.rounds == 1 ? &wants_room : nullptr);
   if (wants_room) {
     status = forward(true);
     if (status != PHX_MC_OK) return status;

@@ -23,9 +23,8 @@ bool TetMesh::apply_relocation_edit(const TetEdit& operation, TetEditStatus& sta
   // probe_relocation_edit's domain. Outside it the probe returns false without
   // having validated anything, which is not an admission.
   if (operation.kind != TetEditKind::kRelocate || periodic_identity_.bound ||
-      !periodic_orbits_.empty() || !quotient_cells_.empty() ||
-      !periodic_entity_maps_.empty() || !operation.periodic_members.empty() ||
-      !operation.removed_periodic_orbit_ids.empty() ||
+      !periodic_orbits_.empty() || !quotient_cells_.empty() || !periodic_entity_maps_.empty() ||
+      !operation.periodic_members.empty() || !operation.removed_periodic_orbit_ids.empty() ||
       !operation.replacement_periodic_orbits.empty() ||
       !operation.removed_quotient_cell_ids.empty() ||
       !operation.replacement_quotient_cells.empty() ||

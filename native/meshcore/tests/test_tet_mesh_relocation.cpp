@@ -10,10 +10,9 @@
 namespace {
 
 // A tetrahedron split at one interior vertex: four cells around vertex 14.
-constexpr std::array<double, 15> kPoints{
-    0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.25, 0.25, 0.25};
-constexpr std::array<int32_t, 16> kTetrahedra{
-    4, 1, 2, 3, 0, 4, 2, 3, 0, 1, 4, 3, 0, 1, 2, 4};
+constexpr std::array<double, 15> kPoints{0.0, 0.0, 0.0, 1.0, 0.0,  0.0,  0.0, 1.0,
+                                         0.0, 0.0, 0.0, 1.0, 0.25, 0.25, 0.25};
+constexpr std::array<int32_t, 16> kTetrahedra{4, 1, 2, 3, 0, 4, 2, 3, 0, 1, 4, 3, 0, 1, 2, 4};
 constexpr std::array<int32_t, 12> kFaces{1, 3, 2, 0, 2, 3, 0, 3, 1, 0, 1, 2};
 constexpr std::array<int32_t, 4> kFaceSources{0, 1, 2, 3};
 constexpr std::array<uint64_t, 5> kVertexIds{10, 11, 12, 13, 14};
@@ -77,12 +76,12 @@ void batched_probe_matches_the_single_request_probe() {
   if (mesh == nullptr) return;
   constexpr uint64_t moved = 14;
   // Admissible, inverted, incomplete star, coincident with vertex 10.
-  constexpr std::array<double, 12> points{
-      0.3, 0.25, 0.25, 2.0, 2.0, 2.0, 0.3, 0.25, 0.25, 0.0, 0.0, 0.0};
+  constexpr std::array<double, 12> points{0.3, 0.25, 0.25, 2.0, 2.0, 2.0,
+                                          0.3, 0.25, 0.25, 0.0, 0.0, 0.0};
   constexpr std::array<uint64_t, 4> vertices{moved, moved, moved, moved};
   constexpr std::array<int64_t, 5> vertex_offsets{0, 1, 2, 3, 4};
-  constexpr std::array<uint64_t, 15> cells{
-      100, 101, 102, 103, 100, 101, 102, 103, 100, 101, 102, 100, 101, 102, 103};
+  constexpr std::array<uint64_t, 15> cells{100, 101, 102, 103, 100, 101, 102, 103,
+                                           100, 101, 102, 100, 101, 102, 103};
   constexpr std::array<int64_t, 5> cell_offsets{0, 4, 8, 11, 15};
   constexpr std::array<int32_t, 4> expected_decided{0, 1, 1, 1};
   constexpr std::array<int32_t, 4> expected_status{
@@ -90,10 +89,10 @@ void batched_probe_matches_the_single_request_probe() {
       PHX_MC_TET_EDIT_REJECTED_TOPOLOGY, PHX_MC_TET_EDIT_INVALID_GEOMETRY};
   std::array<int32_t, 4> decided{-1, -1, -1, -1};
   std::array<int32_t, 4> statuses{-1, -1, -1, -1};
-  PHX_CHECK(phx_mc_tet_mesh_probe_relocations(
-                mesh, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 4,
-                vertex_offsets.data(), vertices.data(), points.data(), cell_offsets.data(),
-                cells.data(), decided.data(), statuses.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_tet_mesh_probe_relocations(mesh, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0,
+                                              nullptr, 0, 4, vertex_offsets.data(), vertices.data(),
+                                              points.data(), cell_offsets.data(), cells.data(),
+                                              decided.data(), statuses.data()) == PHX_MC_OK);
   PHX_CHECK(decided == expected_decided);
   PHX_CHECK(statuses == expected_status);
   PHX_CHECK(generation_of(mesh) == 0);
@@ -136,8 +135,7 @@ void batched_probe_guards_its_arguments() {
   int32_t decided = -1;
   int32_t status = -1;
   const auto probe = [&](uint64_t generation, int32_t bound, const char* text, int64_t length,
-                         int64_t groups, const int64_t* vertex_starts,
-                         const int64_t* cell_starts) {
+                         int64_t groups, const int64_t* vertex_starts, const int64_t* cell_starts) {
     return phx_mc_tet_mesh_probe_relocations(
         mesh, generation, bound, text, length, text, length, text, length, text, length, groups,
         vertex_starts, &moved, point.data(), cell_starts, kCellIds.data(), &decided, &status);
@@ -148,10 +146,10 @@ void batched_probe_guards_its_arguments() {
   PHX_CHECK(decided == 0);
   // An unbound mesh carries no source identity.
   constexpr char named[] = "revision";
-  PHX_CHECK(probe(0, 1, named, sizeof(named) - 1, 1, vertex_offsets.data(),
-                  cell_offsets.data()) == PHX_MC_STALE_GENERATION);
-  PHX_CHECK(probe(0, 0, named, sizeof(named) - 1, 1, vertex_offsets.data(),
-                  cell_offsets.data()) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(probe(0, 1, named, sizeof(named) - 1, 1, vertex_offsets.data(), cell_offsets.data()) ==
+            PHX_MC_STALE_GENERATION);
+  PHX_CHECK(probe(0, 0, named, sizeof(named) - 1, 1, vertex_offsets.data(), cell_offsets.data()) ==
+            PHX_MC_INVALID_ARGUMENT);
   constexpr std::array<int64_t, 2> shifted{1, 1};
   constexpr std::array<int64_t, 2> decreasing{0, -1};
   PHX_CHECK(probe(0, 0, nullptr, 0, 1, shifted.data(), cell_offsets.data()) ==
@@ -162,8 +160,8 @@ void batched_probe_guards_its_arguments() {
   PHX_CHECK(probe(0, 0, nullptr, 0, -1, vertex_offsets.data(), cell_offsets.data()) ==
             PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_tet_mesh_probe_relocations(
-                nullptr, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0, nullptr,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == PHX_MC_INVALID_ARGUMENT);
+                nullptr, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(generation_of(mesh) == 0);
   phx_mc_tet_mesh_free(mesh);
 }
@@ -171,8 +169,8 @@ void batched_probe_guards_its_arguments() {
 void in_place_relocation_matches_the_request_apply() {
   constexpr uint64_t moved = 14;
   // Admissible, inverted, incomplete star, coincident with vertex 10.
-  constexpr std::array<double, 12> points{
-      0.3, 0.25, 0.25, 2.0, 2.0, 2.0, 0.3, 0.25, 0.25, 0.0, 0.0, 0.0};
+  constexpr std::array<double, 12> points{0.3, 0.25, 0.25, 2.0, 2.0, 2.0,
+                                          0.3, 0.25, 0.25, 0.0, 0.0, 0.0};
   constexpr std::array<int64_t, 4> cell_counts{4, 4, 3, 4};
   // Relocations probed afterwards: back to the start, and inverted.
   constexpr std::array<double, 6> later_points{0.25, 0.25, 0.25, 2.0, 2.0, 2.0};
@@ -192,10 +190,10 @@ void in_place_relocation_matches_the_request_apply() {
     PHX_CHECK((staged_status == PHX_MC_TET_EDIT_APPLIED) == (row == 0));
     int32_t decided = -1;
     int32_t direct_status = -1;
-    PHX_CHECK(phx_mc_tet_mesh_apply_relocation(
-                  direct, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 1, &moved,
-                  points.data() + 3 * row, cell_counts[row], kCellIds.data(), &decided,
-                  &direct_status) == PHX_MC_OK);
+    PHX_CHECK(phx_mc_tet_mesh_apply_relocation(direct, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0,
+                                               nullptr, 0, 1, &moved, points.data() + 3 * row,
+                                               cell_counts[row], kCellIds.data(), &decided,
+                                               &direct_status) == PHX_MC_OK);
     PHX_CHECK(decided == 1);
     PHX_CHECK(direct_status == staged_status);
     const uint64_t generation = generation_of(staged);
@@ -208,8 +206,8 @@ void in_place_relocation_matches_the_request_apply() {
     const std::array<phx_mc_tet_mesh*, 2> meshes{staged, direct};
     for (std::size_t side = 0; side < meshes.size(); ++side) {
       PHX_CHECK(phx_mc_tet_mesh_probe_relocations(
-                    meshes[side], generation, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-                    2, later_vertex_offsets.data(), later_vertices.data(), later_points.data(),
+                    meshes[side], generation, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 2,
+                    later_vertex_offsets.data(), later_vertices.data(), later_points.data(),
                     later_cell_offsets.data(), later_cells.data(), later_decided[side].data(),
                     later_status[side].data()) == PHX_MC_OK);
     }
@@ -220,10 +218,10 @@ void in_place_relocation_matches_the_request_apply() {
     // The consumed generation is stale for a second in-place relocation.
     if (row == 0) {
       decided = -1;
-      PHX_CHECK(phx_mc_tet_mesh_apply_relocation(
-                    direct, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 1, &moved,
-                    later_points.data(), 4, kCellIds.data(), &decided, &direct_status) ==
-                PHX_MC_STALE_GENERATION);
+      PHX_CHECK(phx_mc_tet_mesh_apply_relocation(direct, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0,
+                                                 nullptr, 0, 1, &moved, later_points.data(), 4,
+                                                 kCellIds.data(), &decided,
+                                                 &direct_status) == PHX_MC_STALE_GENERATION);
       PHX_CHECK(decided == 0);
       PHX_CHECK(generation_of(direct) == 1);
     }
@@ -234,8 +232,7 @@ void in_place_relocation_matches_the_request_apply() {
   int32_t status = -1;
   PHX_CHECK(phx_mc_tet_mesh_apply_relocation(
                 nullptr, 0, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 1, &moved,
-                points.data(), 4, kCellIds.data(), &decided, &status) ==
-            PHX_MC_INVALID_ARGUMENT);
+                points.data(), 4, kCellIds.data(), &decided, &status) == PHX_MC_INVALID_ARGUMENT);
 }
 
 }  // namespace

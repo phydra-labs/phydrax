@@ -42,9 +42,8 @@ class AxisCoordinates {
     const int64_t denominator = int64_t{1} << finest_;
     if (index <= 0) return {lower_, lower_, lower_};
     if (index >= denominator) return {upper_, upper_, upper_};
-    const Dyadic numerator =
-        Dyadic(lower_) * Dyadic(static_cast<double>(denominator - index)) +
-        Dyadic(upper_) * Dyadic(static_cast<double>(index));
+    const Dyadic numerator = Dyadic(lower_) * Dyadic(static_cast<double>(denominator - index)) +
+                             Dyadic(upper_) * Dyadic(static_cast<double>(index));
     const Dyadic scale(static_cast<double>(denominator));
     const exact::QuotientBounds bounds = exact::directed_quotient_bounds(numerator, scale);
     return {bounds.lower, bounds.upper, exact::rounded_quotient(numerator, scale)};
@@ -80,8 +79,10 @@ int32_t straddling(const IntervalProgramView& program, const PreparedIntervalPro
     lower.resize(chunk * width);
     upper.resize(chunk * width);
     for (std::size_t b = 0; b < chunk; ++b) {
-      std::copy_n(program.seed_lower, width, lower.begin() + static_cast<std::ptrdiff_t>(b * width));
-      std::copy_n(program.seed_upper, width, upper.begin() + static_cast<std::ptrdiff_t>(b * width));
+      std::copy_n(program.seed_lower, width,
+                  lower.begin() + static_cast<std::ptrdiff_t>(b * width));
+      std::copy_n(program.seed_upper, width,
+                  upper.begin() + static_cast<std::ptrdiff_t>(b * width));
       for (std::size_t d = 0; d < 3; ++d) {
         lower[b * width + d] = boxes[6 * (first + b) + d];
         upper[b * width + d] = boxes[6 * (first + b) + 3 + d];
@@ -132,10 +133,9 @@ int32_t possible_leaves(const IntervalProgramView& interval, Axes& axes, int32_t
   PreparedIntervalProgram general;
   const bool batch = batch_admissible(interval.instructions, interval.instruction_count);
   if (!batch) {
-    const int32_t status =
-        general.bind(interval.instructions, interval.instruction_count, interval.indices,
-                     interval.index_count, interval.parameters, interval.parameter_count,
-                     interval.workspace_size);
+    const int32_t status = general.bind(interval.instructions, interval.instruction_count,
+                                        interval.indices, interval.index_count, interval.parameters,
+                                        interval.parameter_count, interval.workspace_size);
     if (status != PHX_MC_OK) return status;
   }
   std::vector<Index> frontier{{0, 0, 0}}, children;
@@ -213,7 +213,9 @@ int32_t dyadic_target_level(const double* lower, const double* upper, double dia
   }
   const double diagonal = geometry::next_up(std::sqrt(squares));
   int32_t level = 0;
-  while (level < kMaximumBoxTreeLevel + 1 && geometry::next_up(std::ldexp(diagonal, -level)) > diameter) ++level;
+  while (level < kMaximumBoxTreeLevel + 1 &&
+         geometry::next_up(std::ldexp(diagonal, -level)) > diameter)
+    ++level;
   return level;
 }
 
@@ -221,18 +223,19 @@ int32_t possible_zero_boxes(const IntervalProgramView& interval, const ProgramVi
                             const double* lower, const double* upper, int32_t target_level,
                             PossibleZeroBoxes& out) {
   if (target_level < 0 || target_level > kMaximumBoxTreeLevel) return PHX_MC_INVALID_ARGUMENT;
-  Axes axes{AxisCoordinates(lower[0], upper[0], target_level), AxisCoordinates(lower[1], upper[1], target_level),
+  Axes axes{AxisCoordinates(lower[0], upper[0], target_level),
+            AxisCoordinates(lower[1], upper[1], target_level),
             AxisCoordinates(lower[2], upper[2], target_level)};
   int64_t evaluated_boxes = 0;
-  int32_t status = possible_leaves(interval, axes, target_level, nullptr,
-                                   std::numeric_limits<int64_t>::max(), evaluated_boxes,
-                                   out.leaves);
+  int32_t status =
+      possible_leaves(interval, axes, target_level, nullptr, std::numeric_limits<int64_t>::max(),
+                      evaluated_boxes, out.leaves);
   if (status != PHX_MC_OK) return status;
   // The lattice vertices of the leaves, each once, keyed by their index at
   // the target level, at their nearest binary64 coordinates.
   const auto key_of = [](const Index& index) {
-    return (static_cast<std::uint64_t>(index[0]) << 42) | (static_cast<std::uint64_t>(index[1]) << 21) |
-           static_cast<std::uint64_t>(index[2]);
+    return (static_cast<std::uint64_t>(index[0]) << 42) |
+           (static_cast<std::uint64_t>(index[1]) << 21) | static_cast<std::uint64_t>(index[2]);
   };
   KeyMap vertex_rows(4 * out.leaves.size());
   std::vector<double> vertex_points;
@@ -241,12 +244,14 @@ int32_t possible_zero_boxes(const IntervalProgramView& interval, const ProgramVi
     const DyadicLeaf& leaf = out.leaves[b];
     const int32_t shift = target_level - leaf.level;
     for (int c = 0; c < 8; ++c) {
-      const Index index{(leaf.index[0] + (c & 1)) << shift, (leaf.index[1] + ((c >> 1) & 1)) << shift,
+      const Index index{(leaf.index[0] + (c & 1)) << shift,
+                        (leaf.index[1] + ((c >> 1) & 1)) << shift,
                         (leaf.index[2] + ((c >> 2) & 1)) << shift};
       int64_t& row = vertex_rows.slot(key_of(index));
       if (row < 0) {
         row = static_cast<int64_t>(vertex_points.size() / 3);
-        for (std::size_t d = 0; d < 3; ++d) vertex_points.push_back(axes[d].at(target_level, index[d])[2]);
+        for (std::size_t d = 0; d < 3; ++d)
+          vertex_points.push_back(axes[d].at(target_level, index[d])[2]);
       }
       leaf_vertices[b][static_cast<std::size_t>(c)] = row;
     }
@@ -296,13 +301,14 @@ int32_t possible_zero_boxes(const IntervalProgramView& interval, const ProgramVi
 }
 
 int32_t possible_zero_leaves(const IntervalProgramView& interval, const double* lower,
-                             const double* upper, int32_t target_level,
-                             const BoxAcceptance* accept, int64_t budget,
-                             int64_t& evaluated_boxes, std::vector<DyadicLeaf>& leaves) {
+                             const double* upper, int32_t target_level, const BoxAcceptance* accept,
+                             int64_t budget, int64_t& evaluated_boxes,
+                             std::vector<DyadicLeaf>& leaves) {
   evaluated_boxes = 0;
   if (target_level < 0 || target_level > kMaximumBoxTreeLevel || budget < 1)
     return PHX_MC_INVALID_ARGUMENT;
-  Axes axes{AxisCoordinates(lower[0], upper[0], target_level), AxisCoordinates(lower[1], upper[1], target_level),
+  Axes axes{AxisCoordinates(lower[0], upper[0], target_level),
+            AxisCoordinates(lower[1], upper[1], target_level),
             AxisCoordinates(lower[2], upper[2], target_level)};
   return possible_leaves(interval, axes, target_level, accept, budget, evaluated_boxes, leaves);
 }

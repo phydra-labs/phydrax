@@ -49,10 +49,9 @@ struct FacePairSsiResult {
 
 // Extensible general curved surface-surface intersection callback (cad_ssi hook).
 // Return true on valid evaluation (even if no intersection), false on unresolved failure.
-using CurvedSsiCallback = std::function<bool(
-    const BrepSession& session_a, int32_t face_a,
-    const BrepSession& session_b, int32_t face_b,
-    FacePairSsiResult& out)>;
+using CurvedSsiCallback =
+    std::function<bool(const BrepSession& session_a, int32_t face_a, const BrepSession& session_b,
+                       int32_t face_b, FacePairSsiResult& out)>;
 
 struct FaceLineage {
   int8_t source_operand = 0;  // 0 = A, 1 = B

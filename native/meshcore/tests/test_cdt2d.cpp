@@ -82,12 +82,12 @@ Result run(const Input& in) {
   PHX_CHECK(phx_mc_mesh_copy_cells(mesh, cell_count, r.cells.data()) == PHX_MC_OK);
   PHX_CHECK(phx_mc_mesh_copy_cell_segments(mesh, cell_count, r.segments.data()) == PHX_MC_OK);
   PHX_CHECK(phx_mc_mesh_copy_vertex_map(mesh, input_count, r.vertex_map.data()) == PHX_MC_OK);
-  PHX_CHECK(phx_mc_mesh_copy_constraint_sources(
-                mesh, point_count, r.constraint_sources.data()) == PHX_MC_OK);
-  PHX_CHECK(phx_mc_mesh_copy_constraint_parents(
-                mesh, point_count, r.constraint_parents.data()) == PHX_MC_OK);
-  PHX_CHECK(phx_mc_mesh_copy_constraint_ratios(
-                mesh, point_count, r.constraint_ratios.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_mesh_copy_constraint_sources(mesh, point_count, r.constraint_sources.data()) ==
+            PHX_MC_OK);
+  PHX_CHECK(phx_mc_mesh_copy_constraint_parents(mesh, point_count, r.constraint_parents.data()) ==
+            PHX_MC_OK);
+  PHX_CHECK(phx_mc_mesh_copy_constraint_ratios(mesh, point_count, r.constraint_ratios.data()) ==
+            PHX_MC_OK);
   // The fused shape query and copy agree with the per-bank calls.
   int64_t shape[4] = {-1, -1, -1, -1};
   PHX_CHECK(phx_mc_mesh_shape(mesh, shape) == PHX_MC_OK);
@@ -101,23 +101,18 @@ Result run(const Input& in) {
   fused.constraint_sources.resize(r.constraint_sources.size());
   fused.constraint_parents.resize(r.constraint_parents.size());
   fused.constraint_ratios.resize(r.constraint_ratios.size());
-  PHX_CHECK(phx_mc_mesh_copy_all(mesh, point_count, cell_count, input_count,
-                                 fused.points.data(), fused.cells.data(),
-                                 fused.vertex_map.data(), fused.segments.data(),
-                                 fused.constraint_sources.data(),
-                                 fused.constraint_parents.data(),
+  PHX_CHECK(phx_mc_mesh_copy_all(mesh, point_count, cell_count, input_count, fused.points.data(),
+                                 fused.cells.data(), fused.vertex_map.data(), fused.segments.data(),
+                                 fused.constraint_sources.data(), fused.constraint_parents.data(),
                                  fused.constraint_ratios.data()) == PHX_MC_OK);
   PHX_CHECK(fused.points == r.points && fused.cells == r.cells && fused.segments == r.segments &&
-            fused.vertex_map == r.vertex_map &&
-            fused.constraint_sources == r.constraint_sources &&
+            fused.vertex_map == r.vertex_map && fused.constraint_sources == r.constraint_sources &&
             fused.constraint_parents == r.constraint_parents &&
             fused.constraint_ratios == r.constraint_ratios);
   PHX_CHECK(phx_mc_mesh_copy_all(mesh, point_count, cell_count - 1, input_count,
-                                 fused.points.data(), fused.cells.data(),
-                                 fused.vertex_map.data(), fused.segments.data(),
-                                 fused.constraint_sources.data(),
-                                 fused.constraint_parents.data(),
-                                 fused.constraint_ratios.data()) ==
+                                 fused.points.data(), fused.cells.data(), fused.vertex_map.data(),
+                                 fused.segments.data(), fused.constraint_sources.data(),
+                                 fused.constraint_parents.data(), fused.constraint_ratios.data()) ==
             (cell_count > 0 ? PHX_MC_CAPACITY_EXCEEDED : PHX_MC_INVALID_ARGUMENT));
   PHX_CHECK(phx_mc_mesh_shape(nullptr, shape) == PHX_MC_INVALID_ARGUMENT);
   phx_mc_mesh_free(mesh);
@@ -198,7 +193,8 @@ bool segment_preserved(const Result& r, const Input& in, int32_t s) {
     const std::set<int32_t>& next = adjacency[current];
     if (current != a && next.size() != 2) return false;
     int32_t chosen = -1;
-    for (int32_t v : next) if (v != previous) chosen = v;
+    for (int32_t v : next)
+      if (v != previous) chosen = v;
     if (chosen < 0) return false;
     previous = current;
     current = chosen;
@@ -269,13 +265,16 @@ void test_random_segments() {
   std::uint64_t seed = 99;
   Input in;
   const int n = 300;
-  for (int i = 0; i < 2 * n; ++i) in.points.push_back(uniform(seed));
+  for (int i = 0; i < 2 * n; ++i)
+    in.points.push_back(uniform(seed));
   // Greedily keep non-crossing random segments (exact proper-crossing test).
   auto crosses = [&](int a, int b, int c, int d) {
     if (a == c || a == d || b == c || b == d) return false;
     const double* p = in.points.data();
-    return orient2d(p + 2 * a, p + 2 * b, p + 2 * c) * orient2d(p + 2 * a, p + 2 * b, p + 2 * d) < 0 &&
-           orient2d(p + 2 * c, p + 2 * d, p + 2 * a) * orient2d(p + 2 * c, p + 2 * d, p + 2 * b) < 0;
+    return orient2d(p + 2 * a, p + 2 * b, p + 2 * c) * orient2d(p + 2 * a, p + 2 * b, p + 2 * d) <
+               0 &&
+           orient2d(p + 2 * c, p + 2 * d, p + 2 * a) * orient2d(p + 2 * c, p + 2 * d, p + 2 * b) <
+               0;
   };
   for (int attempt = 0; attempt < 400; ++attempt) {
     const int a = static_cast<int>(uniform(seed) * n), b = static_cast<int>(uniform(seed) * n);
@@ -349,7 +348,8 @@ void test_hole_carving() {
   in.keep_hull = 1;
   const Result hull = run(in);
   PHX_CHECK_NEAR(total_area(hull), 16.0, 1e-12);
-  PHX_CHECK(std::all_of(hull.segments.begin(), hull.segments.end(), [](int32_t s) { return s == -1; }));
+  PHX_CHECK(
+      std::all_of(hull.segments.begin(), hull.segments.end(), [](int32_t s) { return s == -1; }));
 }
 
 void check_quality(const Result& r, double min_angle, double max_area) {
@@ -362,7 +362,9 @@ void check_quality(const Result& r, double min_angle, double max_area) {
 void test_cavity_legalization_predicate_order() {
   const double w[2] = {0.0, 0.0}, u[2] = {1.0, 0.0}, x[2] = {0.0, 1.0};
   const std::array<std::array<double, 2>, 3> candidates = {{
-      {{0.75, 0.75}}, {{1.25, 1.25}}, {{1.0, 1.0}},
+      {{0.75, 0.75}},
+      {{1.25, 1.25}},
+      {{1.0, 1.0}},
   }};
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     const double* m = candidates[i].data();
@@ -377,9 +379,8 @@ void test_cavity_legalization_predicate_order() {
 
 void test_ghost_layout() {
   // Begin with one triangle, then insert outside each side and on hull edges.
-  const std::vector<double> points = {
-      0, 0, 2, 0, 0, 2, 1, -1, 2, 2, -1, 1, 1, 0, 0, 1,
-      3, -1, -1, 3, 3, 3};
+  const std::vector<double> points = {0, 0, 2, 0, 0, 2, 1,  -1, 2, 2, -1,
+                                      1, 1, 0, 0, 1, 3, -1, -1, 3, 3, 3};
   Triangulation2D tri;
   tri.reset(points.data(), static_cast<int64_t>(points.size() / 2), nullptr);
   tri.initialize(0, 1, 2);
@@ -397,7 +398,8 @@ void test_ghost_layout() {
         PHX_CHECK(tri.live[static_cast<std::size_t>(neighbor)] != 0);
         const int opposite = tri.edge_index(neighbor, ghost.v[prev3(k)], ghost.v[next3(k)]);
         PHX_CHECK(opposite >= 0);
-        if (opposite >= 0) PHX_CHECK(tri.triangles[neighbor].n[opposite] == static_cast<int32_t>(t));
+        if (opposite >= 0)
+          PHX_CHECK(tri.triangles[neighbor].n[opposite] == static_cast<int32_t>(t));
         PHX_CHECK(tri.is_ghost(neighbor) == (k != 2));
       }
     }
@@ -411,7 +413,10 @@ void test_ghost_layout() {
 }
 
 void test_spatial_queue_order() {
-  struct Entry { int priority; int id; };
+  struct Entry {
+    int priority;
+    int id;
+  };
   struct Worse {
     bool operator()(const Entry& a, const Entry& b) const {
       return a.priority != b.priority ? a.priority < b.priority : a.id > b.id;
@@ -435,7 +440,8 @@ void test_spatial_queue_order() {
   PHX_CHECK(sequence(false) == sequence(true));
   SpatialRefinementQueue<Entry, Worse> spatial(0.0, 0.0, 1.0, 1.0, 10000.0, 4);
   for (int pass = 0; pass < 2; ++pass) {
-    for (int i = 0; i < 10; ++i) spatial.push({i, i}, 0.1, 0.1);
+    for (int i = 0; i < 10; ++i)
+      spatial.push({i, i}, 0.1, 0.1);
     for (int i = 9; i >= 0; --i) {
       PHX_CHECK(spatial.top().id == i);
       spatial.pop();
@@ -457,16 +463,16 @@ void test_refinement_determinism() {
   // Generic-position points from a fixed seed; unlike a square, these avoid
   // index-dependent simulation-of-simplicity choices on cocircular vertices.
   in.points = {
-      0.77395604855596334, 0.43887843975205232, 0.85859791991138246, 0.6973680290593639,
-      0.094177347887649532, 0.97562235163675592, 0.76113970199035297, 0.78606430527695381,
-      0.12811363267554587, 0.45038593789556713, 0.37079802423258124, 0.92676498884860181,
-      0.64386512008066454, 0.82276161327082997, 0.44341419882733113, 0.22723872178477689,
-      0.5545847870158348, 0.063817256104175324, 0.82763117199258207, 0.63166439912206485,
-      0.75808774008537383, 0.35452596812986836, 0.97069802439490327, 0.89312112132219768,
-      0.77838349707376187, 0.19463870785196757, 0.46672100372703418, 0.043803765787228777,
-      0.15428949206754783, 0.68304895324245463, 0.74476215590781714, 0.96750973243421001,
-      0.32582535813815194, 0.37045970603486889, 0.46955581127580792, 0.1894713590842857,
-      0.12992150533547164, 0.47570492622593374, 0.22690934905088411, 0.66981399468251035};
+      0.77395604855596334,  0.43887843975205232,  0.85859791991138246, 0.6973680290593639,
+      0.094177347887649532, 0.97562235163675592,  0.76113970199035297, 0.78606430527695381,
+      0.12811363267554587,  0.45038593789556713,  0.37079802423258124, 0.92676498884860181,
+      0.64386512008066454,  0.82276161327082997,  0.44341419882733113, 0.22723872178477689,
+      0.5545847870158348,   0.063817256104175324, 0.82763117199258207, 0.63166439912206485,
+      0.75808774008537383,  0.35452596812986836,  0.97069802439490327, 0.89312112132219768,
+      0.77838349707376187,  0.19463870785196757,  0.46672100372703418, 0.043803765787228777,
+      0.15428949206754783,  0.68304895324245463,  0.74476215590781714, 0.96750973243421001,
+      0.32582535813815194,  0.37045970603486889,  0.46955581127580792, 0.1894713590842857,
+      0.12992150533547164,  0.47570492622593374,  0.22690934905088411, 0.66981399468251035};
   in.segments = {0, 1, 2, 3};
   in.keep_hull = 1;
   in.max_area = 0.0003;
@@ -512,8 +518,7 @@ void test_refinement_determinism() {
       for (int k = 0; k < 3; ++k) {
         const int32_t source = r.segments[i + k];
         if (source < 0) continue;
-        Edge edge{point(at(r, r.cells[i + (k + 1) % 3])),
-                  point(at(r, r.cells[i + (k + 2) % 3]))};
+        Edge edge{point(at(r, r.cells[i + (k + 1) % 3])), point(at(r, r.cells[i + (k + 2) % 3]))};
         Edge original{point(input.points.data() + 2 * input.segments[2 * source]),
                       point(input.points.data() + 2 * input.segments[2 * source + 1])};
         std::sort(edge.begin(), edge.end());
@@ -526,7 +531,6 @@ void test_refinement_determinism() {
   PHX_CHECK(triangles(a) == triangles(b));
   PHX_CHECK(labeled_edges(a, in) == labeled_edges(b, permuted));
 }
-
 
 void test_ruppert_square() {
   Input in;
@@ -542,7 +546,8 @@ void test_ruppert_square() {
   check_quality(r, 20.7, 0.01);
   PHX_CHECK_NEAR(total_area(r), 1.0, 1e-12);
   PHX_CHECK(r.points.size() / 2 > 4);
-  for (int i = 0; i < 8; ++i) PHX_CHECK(r.points[i] == in.points[i]);
+  for (int i = 0; i < 8; ++i)
+    PHX_CHECK(r.points[i] == in.points[i]);
 }
 
 void test_dense_planar_refinement_retains_hole_and_authored_vertices() {
@@ -760,7 +765,6 @@ void test_acute_input_corner_retains_its_constraints() {
   PHX_CHECK_NEAR(total_area(result), 0.3, 1e-12);
 }
 
-
 void test_arguments() {
   Input in = square_with_hole();
   Input bad = in;
@@ -794,9 +798,9 @@ void test_arguments() {
                                            kInf, &mesh) == PHX_MC_INVALID_ARGUMENT);
   const int32_t one_segment[2] = {0, 1};
   constexpr int64_t unrepresentable_segment_count = (int64_t{1} << 31) + 1;
-  PHX_CHECK(phx_mc_constrained_delaunay_2d(
-                4, in.points.data(), unrepresentable_segment_count, one_segment, 0, nullptr, 0,
-                0.0, kInf, &mesh) == PHX_MC_INDEX_RANGE_ERROR);
+  PHX_CHECK(phx_mc_constrained_delaunay_2d(4, in.points.data(), unrepresentable_segment_count,
+                                           one_segment, 0, nullptr, 0, 0.0, kInf,
+                                           &mesh) == PHX_MC_INDEX_RANGE_ERROR);
   PHX_CHECK(mesh == nullptr);
   PHX_CHECK(phx_mc_constrained_delaunay_2d(4, in.points.data(), 0, nullptr, 0, nullptr, 0, 0.0,
                                            kInf, nullptr) == PHX_MC_INVALID_ARGUMENT);
@@ -812,9 +816,8 @@ void test_arguments() {
 }
 
 bool same_result(const Result& left, const Result& right) {
-  return left.status == right.status && left.points == right.points &&
-         left.cells == right.cells && left.segments == right.segments &&
-         left.vertex_map == right.vertex_map &&
+  return left.status == right.status && left.points == right.points && left.cells == right.cells &&
+         left.segments == right.segments && left.vertex_map == right.vertex_map &&
          left.constraint_sources == right.constraint_sources &&
          left.constraint_parents == right.constraint_parents &&
          left.constraint_ratios == right.constraint_ratios;
@@ -889,7 +892,10 @@ void test_dense_planar_seed_respects_predicate_coordinate_minimum() {
 // block of one bucket handed to another while still in use, changes the pop
 // sequence against std::priority_queue under the same strict total order.
 void test_wide_heap_matches_binary_heap() {
-  struct Entry { int priority; int id; };
+  struct Entry {
+    int priority;
+    int id;
+  };
   struct Worse {
     bool operator()(const Entry& a, const Entry& b) const {
       return a.priority != b.priority ? a.priority < b.priority : a.id > b.id;
@@ -934,7 +940,10 @@ void test_wide_heap_matches_binary_heap() {
 // Fault caught: a rank that lets a worse entry sit in a later bucket, or a
 // bucket scan that skips a refilled earlier bucket, changes the pop sequence
 // against one std::priority_queue under the same strict total order.
-struct RankedEntry { int priority; int id; };
+struct RankedEntry {
+  int priority;
+  int id;
+};
 struct RankedWorse {
   bool operator()(const RankedEntry& a, const RankedEntry& b) const {
     return a.priority != b.priority ? a.priority < b.priority : a.id > b.id;

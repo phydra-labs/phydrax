@@ -22,9 +22,9 @@
 
 namespace {
 
-using phx::mc::GradualNearestScope;
 using phx::mc::addressable;
 using phx::mc::coordinate_in_domain;
+using phx::mc::GradualNearestScope;
 using phx::mc::guarded;
 
 int32_t validate_coordinates(int64_t count, int width, const double* const* arrays, int arity) {
@@ -103,13 +103,13 @@ int32_t phx_mc_parallel_for(int64_t count, int64_t chunk_size, int32_t paralleli
     }
     const phx::mc::ParallelRequest request{static_cast<std::size_t>(chunk_size),
                                            static_cast<uint32_t>(parallelism)};
-    return phx::mc::parallel_for(
-        static_cast<std::size_t>(count), request,
-        [callback, context](std::size_t begin, std::size_t end,
-                            phx::mc::ChunkContext& chunk) -> int32_t {
-          return callback(context, static_cast<int64_t>(begin), static_cast<int64_t>(end),
-                          static_cast<int64_t>(chunk.chunk_index));
-        });
+    return phx::mc::parallel_for(static_cast<std::size_t>(count), request,
+                                 [callback, context](std::size_t begin, std::size_t end,
+                                                     phx::mc::ChunkContext& chunk) -> int32_t {
+                                   return callback(context, static_cast<int64_t>(begin),
+                                                   static_cast<int64_t>(end),
+                                                   static_cast<int64_t>(chunk.chunk_index));
+                                 });
   });
 }
 
@@ -141,16 +141,15 @@ int32_t phx_mc_orient3d(int64_t count, const double* a, const double* b, const d
       return status;
     }
     for (int64_t i = 0; i < count; ++i) {
-      signs[i] = static_cast<int8_t>(
-          phx::mc::orient3d(a + 3 * i, b + 3 * i, c + 3 * i, d + 3 * i));
+      signs[i] = static_cast<int8_t>(phx::mc::orient3d(a + 3 * i, b + 3 * i, c + 3 * i, d + 3 * i));
     }
     return PHX_MC_OK;
   });
 }
 
-int32_t phx_mc_tetrahedra_positive_orientation(
-    int64_t point_count, const double* points, int64_t cell_count,
-    const int32_t* cells, int32_t parallelism, int8_t* positive) {
+int32_t phx_mc_tetrahedra_positive_orientation(int64_t point_count, const double* points,
+                                               int64_t cell_count, const int32_t* cells,
+                                               int32_t parallelism, int8_t* positive) {
   return guarded([&]() -> int32_t {
     if (point_count <= 0 || cell_count <= 0 || parallelism < 1 || points == nullptr ||
         cells == nullptr || positive == nullptr || !addressable(point_count, 3, sizeof(double)) ||
@@ -212,8 +211,7 @@ int32_t phx_mc_incircle(int64_t count, const double* a, const double* b, const d
       return status;
     }
     for (int64_t i = 0; i < count; ++i) {
-      signs[i] = static_cast<int8_t>(
-          phx::mc::incircle(a + 2 * i, b + 2 * i, c + 2 * i, d + 2 * i));
+      signs[i] = static_cast<int8_t>(phx::mc::incircle(a + 2 * i, b + 2 * i, c + 2 * i, d + 2 * i));
     }
     return PHX_MC_OK;
   });
@@ -274,8 +272,8 @@ int32_t phx_mc_orient3d_sos(int64_t count, const double* a, const double* b, con
     }
     for (int64_t i = 0; i < count; ++i) {
       const int64_t* r = ids + 4 * i;
-      signs[i] = static_cast<int8_t>(phx::mc::orient3d_sos(
-          a + 3 * i, b + 3 * i, c + 3 * i, d + 3 * i, r[0], r[1], r[2], r[3]));
+      signs[i] = static_cast<int8_t>(phx::mc::orient3d_sos(a + 3 * i, b + 3 * i, c + 3 * i,
+                                                           d + 3 * i, r[0], r[1], r[2], r[3]));
     }
     return PHX_MC_OK;
   });
@@ -296,16 +294,15 @@ int32_t phx_mc_incircle_sos(int64_t count, const double* a, const double* b, con
     }
     for (int64_t i = 0; i < count; ++i) {
       const int64_t* r = ids + 4 * i;
-      signs[i] = static_cast<int8_t>(phx::mc::incircle_sos(
-          a + 2 * i, b + 2 * i, c + 2 * i, d + 2 * i, r[0], r[1], r[2], r[3]));
+      signs[i] = static_cast<int8_t>(phx::mc::incircle_sos(a + 2 * i, b + 2 * i, c + 2 * i,
+                                                           d + 2 * i, r[0], r[1], r[2], r[3]));
     }
     return PHX_MC_OK;
   });
 }
 
 int32_t phx_mc_insphere_sos(int64_t count, const double* a, const double* b, const double* c,
-                            const double* d, const double* e, const int64_t* ids,
-                            int8_t* signs) {
+                            const double* d, const double* e, const int64_t* ids, int8_t* signs) {
   return guarded([&]() -> int32_t {
     const GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -319,9 +316,8 @@ int32_t phx_mc_insphere_sos(int64_t count, const double* a, const double* b, con
     }
     for (int64_t i = 0; i < count; ++i) {
       const int64_t* r = ids + 5 * i;
-      signs[i] = static_cast<int8_t>(phx::mc::insphere_sos(a + 3 * i, b + 3 * i, c + 3 * i,
-                                                           d + 3 * i, e + 3 * i, r[0], r[1],
-                                                           r[2], r[3], r[4]));
+      signs[i] = static_cast<int8_t>(phx::mc::insphere_sos(
+          a + 3 * i, b + 3 * i, c + 3 * i, d + 3 * i, e + 3 * i, r[0], r[1], r[2], r[3], r[4]));
     }
     return PHX_MC_OK;
   });

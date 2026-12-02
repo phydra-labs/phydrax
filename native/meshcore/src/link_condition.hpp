@@ -66,8 +66,7 @@ inline void add_vertex_link(const Tetrahedron& tet, std::int32_t vertex,
   for (std::size_t i = 0; i < count; ++i) {
     vertices.push_back(remainder[i]);
     for (std::size_t j = i + 1; j < count; ++j) {
-      edges.push_back(
-          {std::min(remainder[i], remainder[j]), std::max(remainder[i], remainder[j])});
+      edges.push_back({std::min(remainder[i], remainder[j]), std::max(remainder[i], remainder[j])});
     }
   }
   if (count == 3) {
@@ -229,11 +228,10 @@ inline bool collect_source_regions(const TetMesh& mesh, std::span<const TetSnaps
             });
   const auto bind_region = [&](const FacetKey& key, int direction, std::int32_t source,
                                std::int32_t region) {
-    auto found = std::lower_bound(
-        indexed_facets.begin(), indexed_facets.end(), key,
-        [](const IndexedFacet& facet, const FacetKey& requested) {
-          return facet.first < requested;
-        });
+    auto found = std::lower_bound(indexed_facets.begin(), indexed_facets.end(), key,
+                                  [](const IndexedFacet& facet, const FacetKey& requested) {
+                                    return facet.first < requested;
+                                  });
     for (; found != indexed_facets.end() && found->first == key; ++found) {
       const TetSnapshotFacet& facet = *found->second;
       if (facet.source != source) continue;

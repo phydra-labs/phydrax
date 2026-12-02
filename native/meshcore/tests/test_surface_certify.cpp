@@ -27,36 +27,40 @@ void exact_contact_parity() {
   std::mt19937_64 generator(461);
   std::uniform_real_distribution<double> coordinate(-2.0, 2.0);
   for (int sample = 0; sample < 2000; ++sample) {
-    std::array<Point, 3> second{{first[1], first[0],
+    std::array<Point, 3> second{{first[1],
+                                 first[0],
                                  {coordinate(generator), coordinate(generator),
                                   sample % 4 == 0 ? 0.0 : coordinate(generator)}}};
     Triangle second_ids{1, 0, 3};
-    if (sample % 17 == 0) second[0][0] += 0.25;  // inconsistent shared ID
+    if (sample % 17 == 0) second[0][0] += 0.25;           // inconsistent shared ID
     if (sample % 19 == 0) second_ids[2] = second_ids[1];  // repeated ID
     const double* a[3] = {first[0].data(), first[1].data(), first[2].data()};
     const double* b[3] = {second[0].data(), second[1].data(), second[2].data()};
     phx::mc::Contact contact;
-    const auto status = phx::mc::intersect_triangles(a, b, first_ids.data(), second_ids.data(), contact);
-    const bool expected = status == PHX_MC_OK &&
-        (contact.kind == PHX_MC_DISJOINT || contact.kind == PHX_MC_SHARED_VERTEX ||
-         contact.kind == PHX_MC_SHARED_EDGE);
+    const auto status =
+        phx::mc::intersect_triangles(a, b, first_ids.data(), second_ids.data(), contact);
+    const bool expected = status == PHX_MC_OK && (contact.kind == PHX_MC_DISJOINT ||
+                                                  contact.kind == PHX_MC_SHARED_VERTEX ||
+                                                  contact.kind == PHX_MC_SHARED_EDGE);
     PHX_CHECK(legal_triangle_contact(first, first_ids, second, second_ids) == expected);
   }
   for (int sample = 0; sample < 2000; ++sample) {
-    std::array<Point, 3> second{{first[0],
-                                 {coordinate(generator), coordinate(generator), coordinate(generator)},
-                                 {coordinate(generator), coordinate(generator), coordinate(generator)}}};
+    std::array<Point, 3> second{
+        {first[0],
+         {coordinate(generator), coordinate(generator), coordinate(generator)},
+         {coordinate(generator), coordinate(generator), coordinate(generator)}}};
     Triangle second_ids{0, 3, 4};
-    if (sample % 5 == 0) second[2] = second[1];  // degenerate face
+    if (sample % 5 == 0) second[2] = second[1];            // degenerate face
     if (sample % 7 == 0) second[1][2] = second[2][2] = 0;  // coplanar
-    if (sample % 17 == 0) second[0][0] += 0.25;  // inconsistent shared ID
+    if (sample % 17 == 0) second[0][0] += 0.25;            // inconsistent shared ID
     const double* a[3] = {first[0].data(), first[1].data(), first[2].data()};
     const double* b[3] = {second[0].data(), second[1].data(), second[2].data()};
     phx::mc::Contact contact;
-    const auto status = phx::mc::intersect_triangles(a, b, first_ids.data(), second_ids.data(), contact);
-    const bool expected = status == PHX_MC_OK &&
-        (contact.kind == PHX_MC_DISJOINT || contact.kind == PHX_MC_SHARED_VERTEX ||
-         contact.kind == PHX_MC_SHARED_EDGE);
+    const auto status =
+        phx::mc::intersect_triangles(a, b, first_ids.data(), second_ids.data(), contact);
+    const bool expected = status == PHX_MC_OK && (contact.kind == PHX_MC_DISJOINT ||
+                                                  contact.kind == PHX_MC_SHARED_VERTEX ||
+                                                  contact.kind == PHX_MC_SHARED_EDGE);
     PHX_CHECK(legal_triangle_contact(first, first_ids, second, second_ids) == expected);
   }
 }
@@ -67,8 +71,8 @@ void exact_contact_parity() {
 // (S_o + S_other - S_k)^2 with S the squared sides. Returns numerator and
 // denominator.
 std::pair<phx::mc::Dyadic, phx::mc::Dyadic> exact_free_radius_squared(const Point& a,
-                                                                     const Point& b,
-                                                                     const Point& c) {
+                                                                      const Point& b,
+                                                                      const Point& c) {
   using phx::mc::Dyadic;
   std::array<Dyadic, 3> ab, ac, bc;
   for (int axis = 0; axis < 3; ++axis) {
@@ -106,7 +110,8 @@ bool covers(double radius, const std::pair<phx::mc::Dyadic, phx::mc::Dyadic>& ex
 double envelope_roundoff(const Point& a, const Point& b, const Point& c) {
   double scale = 0;
   for (const Point* p : {&a, &b, &c})
-    for (double v : *p) scale = std::max(scale, std::abs(v));
+    for (double v : *p)
+      scale = std::max(scale, std::abs(v));
   return std::nextafter(std::max(256 * std::numeric_limits<double>::epsilon() * scale,
                                  256 * std::numeric_limits<double>::denorm_min()),
                         std::numeric_limits<double>::infinity());
@@ -160,9 +165,8 @@ void certified_free_radius_is_exact() {
   }
   // An exactly zero cross product or a nonfinite corner has no free radius.
   PHX_CHECK(std::isinf(certified_free_radius({0, 0, 0}, {0.25, 0.5, 1}, {0.5, 1, 2}, 0x1p-60)));
-  PHX_CHECK(std::isinf(certified_free_radius({0, 0, 0}, {1, 0, 0},
-                                             {0, std::numeric_limits<double>::quiet_NaN(), 0},
-                                             0x1p-60)));
+  PHX_CHECK(std::isinf(certified_free_radius(
+      {0, 0, 0}, {1, 0, 0}, {0, std::numeric_limits<double>::quiet_NaN(), 0}, 0x1p-60)));
   std::mt19937_64 generator(20261106);
   std::uniform_real_distribution<double> unit(-1.0, 1.0), exponent(0.0, 1.0);
   std::normal_distribution<double> normal;
@@ -170,15 +174,17 @@ void certified_free_radius_is_exact() {
   for (int sample = 0; sample < 20000; ++sample) {
     const Point apex{unit(generator), unit(generator), unit(generator)};
     Point direction{normal(generator), normal(generator), normal(generator)};
-    const double direction_length = std::sqrt(direction[0] * direction[0] +
-                                              direction[1] * direction[1] +
-                                              direction[2] * direction[2]);
-    for (double& v : direction) v /= direction_length;
+    const double direction_length = std::sqrt(
+        direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
+    for (double& v : direction)
+      v /= direction_length;
     Point side{normal(generator), normal(generator), normal(generator)};
     const double along = side[0] * direction[0] + side[1] * direction[1] + side[2] * direction[2];
-    for (int axis = 0; axis < 3; ++axis) side[axis] -= along * direction[axis];
+    for (int axis = 0; axis < 3; ++axis)
+      side[axis] -= along * direction[axis];
     const double side_length = std::sqrt(side[0] * side[0] + side[1] * side[1] + side[2] * side[2]);
-    for (double& v : side) v /= side_length;
+    for (double& v : side)
+      v /= side_length;
     const double length = std::pow(10.0, -3.0 * exponent(generator));
     const double theta = std::pow(10.0, -9.0 + 8.0 * exponent(generator));
     Point b, c;
@@ -211,8 +217,8 @@ void append_tetrahedron(const Point& origin, std::vector<Point>& points,
     corner[static_cast<size_t>(d)] += size;
     points.push_back(corner);
   }
-  for (const Triangle& face : {Triangle{0, 2, 1}, Triangle{0, 1, 3}, Triangle{0, 3, 2},
-                               Triangle{1, 2, 3}})
+  for (const Triangle& face :
+       {Triangle{0, 2, 1}, Triangle{0, 1, 3}, Triangle{0, 3, 2}, Triangle{1, 2, 3}})
     triangles.push_back({base + face[0], base + face[1], base + face[2]});
 }
 
@@ -247,8 +253,8 @@ void closed_manifold_cases() {
   for (const Point& corner : {Point{-1, 0, 0}, Point{0, -1, 0}, Point{0, 0, -1}})
     pinched.push_back(corner);
   std::vector<Triangle> pinched_triangles = triangles;
-  for (const Triangle& face : {Triangle{0, 4, 5}, Triangle{0, 6, 4}, Triangle{0, 5, 6},
-                               Triangle{4, 6, 5}})
+  for (const Triangle& face :
+       {Triangle{0, 4, 5}, Triangle{0, 6, 4}, Triangle{0, 5, 6}, Triangle{4, 6, 5}})
     pinched_triangles.push_back(face);
   PHX_CHECK(!closed_manifold(pinched_triangles, pinched.size()));
   PHX_CHECK(!closed_manifold(triangles, 3));  // an index outside the vertices
@@ -270,7 +276,8 @@ void illegal_contact_cases() {
   const std::vector<uint8_t> unchanged(triangles.size(), 0);
   PHX_CHECK(refuse_illegal_contacts(points, triangles, &unchanged, refused) == 0);
   std::vector<uint8_t> second(triangles.size(), 0);
-  for (size_t t = 4; t < triangles.size(); ++t) second[t] = 1;
+  for (size_t t = 4; t < triangles.size(); ++t)
+    second[t] = 1;
   PHX_CHECK(refuse_illegal_contacts(points, triangles, &second, refused) == crossing);
   std::vector<Point> apart_points;
   std::vector<Triangle> apart;
@@ -286,7 +293,8 @@ void illegal_contact_cases() {
   // any listed triangle may) crossing one small tetrahedron among many apart.
   std::vector<Point> graded_points;
   std::vector<Triangle> graded;
-  for (int k = 0; k < 40; ++k) append_tetrahedron({3.0 * k, 0, 0}, graded_points, graded);
+  for (int k = 0; k < 40; ++k)
+    append_tetrahedron({3.0 * k, 0, 0}, graded_points, graded);
   PHX_CHECK(refuse_illegal_contacts(graded_points, graded, nullptr, refused) == 0);
   append_tetrahedron({30.25, 0.25, 0.25}, graded_points, graded, 60);
   const int64_t graded_crossing = refuse_illegal_contacts(graded_points, graded, nullptr, refused);
@@ -312,7 +320,8 @@ void out_of_domain_corners_are_refused() {
   points[9][1] = 0x1p-130;
   std::vector<uint8_t> refused;
   PHX_CHECK(refuse_illegal_contacts(points, triangles, nullptr, refused) > 0);
-  for (size_t t = 0; t < 4; ++t) PHX_CHECK(refused[t] == 0);
+  for (size_t t = 0; t < 4; ++t)
+    PHX_CHECK(refused[t] == 0);
   PHX_CHECK(refused[4] + refused[5] + refused[6] + refused[7] == 3);
   PHX_CHECK(refused[8] + refused[9] + refused[10] + refused[11] == 3);
 }

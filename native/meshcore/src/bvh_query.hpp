@@ -91,9 +91,8 @@ struct LocateOutput {
   double* candidate_reference;
 };
 
-int32_t tetrahedron_locate(const LocateItems& tree, const LocateTree& nodes,
-                           const double* vertices, const int32_t* cells,
-                           const uint8_t* cell_mask, double tolerance,
+int32_t tetrahedron_locate(const LocateItems& tree, const LocateTree& nodes, const double* vertices,
+                           const int32_t* cells, const uint8_t* cell_mask, double tolerance,
                            int64_t count, const double* points, int32_t capacity,
                            const LocateOutput& output, int32_t parallelism);
 

@@ -32,15 +32,16 @@ bool TetMesh::protect_facet_sources(std::span<const std::int32_t> sources) {
       const std::int32_t slot = vertex_slot(facet.vertices[corner]);
       if (!live_vertex(slot)) return false;
       vertices.push_back(slot);
-      std::array<std::uint64_t, 2> edge{
-          facet.vertices[corner], facet.vertices[(corner + 1) % 3]};
+      std::array<std::uint64_t, 2> edge{facet.vertices[corner], facet.vertices[(corner + 1) % 3]};
       std::sort(edge.begin(), edge.end());
       edges.insert(edge);
     }
   }
   if (found != requested) return false;
-  for (std::size_t row : facet_rows) facets_[row].protected_facet = true;
-  for (std::int32_t vertex : vertices) protected_vertices_[static_cast<std::size_t>(vertex)] = 1;
+  for (std::size_t row : facet_rows)
+    facets_[row].protected_facet = true;
+  for (std::int32_t vertex : vertices)
+    protected_vertices_[static_cast<std::size_t>(vertex)] = 1;
   for (TetSnapshotSegment& segment : segments_) {
     auto edge = segment.vertices;
     std::sort(edge.begin(), edge.end());
@@ -51,10 +52,8 @@ bool TetMesh::protect_facet_sources(std::span<const std::int32_t> sources) {
   return true;
 }
 
-bool TetMesh::bind_source_identity(std::string_view source_id,
-                                   std::string_view source_revision,
-                                   std::string_view source_map_id,
-                                   std::string_view frame_id,
+bool TetMesh::bind_source_identity(std::string_view source_id, std::string_view source_revision,
+                                   std::string_view source_map_id, std::string_view frame_id,
                                    bool identity_bound) {
   clear_implicit_facet_refusal();
   const auto& implicit = implicit_source_ ? implicit_source_ : pending_implicit_source_;
@@ -65,8 +64,10 @@ bool TetMesh::bind_source_identity(std::string_view source_id,
   }
   identity_bound_ = identity_bound;
   auto copy = [](std::string& destination, std::string_view source) {
-    if (source.empty()) destination.clear();
-    else destination.assign(source.data(), source.size());
+    if (source.empty())
+      destination.clear();
+    else
+      destination.assign(source.data(), source.size());
   };
   if (!identity_bound_) {
     copy(source_id_, {});
@@ -88,17 +89,15 @@ bool TetMesh::bind_periodic_identity(const TetPeriodicIdentity& identity) {
   return true;
 }
 
-int32_t TetMesh::assign_initial_ids(
-    std::span<const std::uint64_t> vertex_ids,
-    std::span<const std::uint64_t> cell_ids,
-    std::span<const std::uint64_t> facet_ids,
-    std::span<const std::uint64_t> segment_ids,
-    std::span<const double> initial_vertex_sizes) {
+int32_t TetMesh::assign_initial_ids(std::span<const std::uint64_t> vertex_ids,
+                                    std::span<const std::uint64_t> cell_ids,
+                                    std::span<const std::uint64_t> facet_ids,
+                                    std::span<const std::uint64_t> segment_ids,
+                                    std::span<const double> initial_vertex_sizes) {
   clear_implicit_facet_refusal();
   try {
     const std::size_t finite_cells = static_cast<std::size_t>(complex_.finite_count);
-    if (generation_ != 0 ||
-        (!vertex_ids.empty() && vertex_ids.size() != vertex_ids_.size()) ||
+    if (generation_ != 0 || (!vertex_ids.empty() && vertex_ids.size() != vertex_ids_.size()) ||
         (!cell_ids.empty() && cell_ids.size() != finite_cells) ||
         (!facet_ids.empty() && facet_ids.size() != facets_.size()) ||
         (!segment_ids.empty() && segment_ids.size() != segments_.size())) {
@@ -112,13 +111,16 @@ int32_t TetMesh::assign_initial_ids(
     std::vector<std::uint64_t> staged_cells = cell_ids_;
     std::vector<TetSnapshotFacet> staged_facets = facets_;
     std::vector<TetSnapshotSegment> staged_segments = segments_;
-    if (!vertex_ids.empty()) std::copy(vertex_ids.begin(), vertex_ids.end(), staged_vertices.begin());
+    if (!vertex_ids.empty())
+      std::copy(vertex_ids.begin(), vertex_ids.end(), staged_vertices.begin());
     if (!cell_ids.empty()) std::copy(cell_ids.begin(), cell_ids.end(), staged_cells.begin());
     if (!facet_ids.empty()) {
-      for (std::size_t row = 0; row < facet_ids.size(); ++row) staged_facets[row].id = facet_ids[row];
+      for (std::size_t row = 0; row < facet_ids.size(); ++row)
+        staged_facets[row].id = facet_ids[row];
     }
     if (!segment_ids.empty()) {
-      for (std::size_t row = 0; row < segment_ids.size(); ++row) staged_segments[row].id = segment_ids[row];
+      for (std::size_t row = 0; row < segment_ids.size(); ++row)
+        staged_segments[row].id = segment_ids[row];
     }
 
     TetIdIndex staged_vertex_index;
@@ -143,8 +145,8 @@ int32_t TetMesh::assign_initial_ids(
     for (std::size_t row = 0; row < finite_cells; ++row) {
       const std::uint64_t id = staged_cells[row];
       if (id == std::numeric_limits<std::uint64_t>::max() ||
-          !complex_.live(static_cast<std::int32_t>(row)) ||
-          is_ghost(complex_.tets[row]) || staged_cell_index.used(id)) {
+          !complex_.live(static_cast<std::int32_t>(row)) || is_ghost(complex_.tets[row]) ||
+          staged_cell_index.used(id)) {
         return PHX_MC_INVALID_INPUT;
       }
       staged_cell_index.bind(id, static_cast<std::int32_t>(row));
@@ -153,7 +155,8 @@ int32_t TetMesh::assign_initial_ids(
     std::uint64_t next_facet = 0;
     for (TetSnapshotFacet& facet : staged_facets) {
       if (facet.id == std::numeric_limits<std::uint64_t>::max() ||
-          staged_facet_index.used(facet.id)) return PHX_MC_INVALID_INPUT;
+          staged_facet_index.used(facet.id))
+        return PHX_MC_INVALID_INPUT;
       staged_facet_index.mark_used(facet.id);
       for (std::uint64_t& vertex : facet.vertices) {
         const std::int32_t slot = vertex_slot(vertex);
@@ -165,7 +168,8 @@ int32_t TetMesh::assign_initial_ids(
     std::uint64_t next_segment = 0;
     for (TetSnapshotSegment& segment : staged_segments) {
       if (segment.id == std::numeric_limits<std::uint64_t>::max() ||
-          staged_segment_index.used(segment.id)) return PHX_MC_INVALID_INPUT;
+          staged_segment_index.used(segment.id))
+        return PHX_MC_INVALID_INPUT;
       staged_segment_index.mark_used(segment.id);
       for (std::uint64_t& vertex : segment.vertices) {
         const std::int32_t slot = vertex_slot(vertex);
@@ -217,7 +221,8 @@ void TetIdIndex::reserve(std::size_t count) { dense_.reserve(count); }
 
 void TetIdIndex::assign_identity(std::size_t count) {
   dense_.resize(count);
-  for (std::size_t id = 0; id < count; ++id) dense_[id] = static_cast<std::int32_t>(id);
+  for (std::size_t id = 0; id < count; ++id)
+    dense_[id] = static_cast<std::int32_t>(id);
   sparse_.clear();
   used_ = count;
   live_ = count;
@@ -230,9 +235,9 @@ void TetIdIndex::write(std::uint64_t id, std::int32_t value) {
     // Dense while the table stays within a constant factor of the used IDs.
     const std::uint64_t limit = 4 * static_cast<std::uint64_t>(used_) + 65536;
     if (id < limit && sparse_.empty()) {
-      dense_.resize(std::max<std::size_t>(static_cast<std::size_t>(id) + 1,
-                                          std::min<std::size_t>(2 * dense_.size(),
-                                                                static_cast<std::size_t>(limit))),
+      dense_.resize(std::max<std::size_t>(
+                        static_cast<std::size_t>(id) + 1,
+                        std::min<std::size_t>(2 * dense_.size(), static_cast<std::size_t>(limit))),
                     kUnused);
     }
   }
@@ -265,7 +270,8 @@ void TetIdIndex::bind_new_contiguous(std::uint64_t first, std::span<const std::i
     live_ += slots.size();
     return;
   }
-  for (std::size_t i = 0; i < slots.size(); ++i) bind(first + i, slots[i]);
+  for (std::size_t i = 0; i < slots.size(); ++i)
+    bind(first + i, slots[i]);
 }
 
 void TetIdIndex::mark_used(std::uint64_t id) {

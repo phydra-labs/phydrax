@@ -18,6 +18,7 @@ add_library(phydrax_cuda_collective SHARED
   "${CMAKE_CURRENT_LIST_DIR}/../common/collective_lease.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/../common/identity.cpp")
 target_compile_features(phydrax_cuda_collective PUBLIC cxx_std_17)
+target_compile_options(phydrax_cuda_collective PRIVATE ${PHX_CUDA_CXX_WARNING_FLAGS})
 target_include_directories(phydrax_cuda_collective PUBLIC
   "${CMAKE_CURRENT_LIST_DIR}/../common" "${PHX_SITE_MPI_INCLUDE}"
   PRIVATE "${PHX_CUDA_SOURCE_DIR}/include")

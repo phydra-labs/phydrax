@@ -50,13 +50,10 @@ struct Power final {
 
 // Complete power basis through degree three in deterministic graded order.
 constexpr std::array<Power, 20> kPowers{{
-    {0, 0, 0, 0},
-    {1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1},
-    {2, 0, 0, 2}, {1, 1, 0, 2}, {1, 0, 1, 2},
-    {0, 2, 0, 2}, {0, 1, 1, 2}, {0, 0, 2, 2},
-    {3, 0, 0, 3}, {2, 1, 0, 3}, {2, 0, 1, 3},
-    {1, 2, 0, 3}, {1, 1, 1, 3}, {1, 0, 2, 3},
-    {0, 3, 0, 3}, {0, 2, 1, 3}, {0, 1, 2, 3}, {0, 0, 3, 3},
+    {0, 0, 0, 0}, {1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {2, 0, 0, 2},
+    {1, 1, 0, 2}, {1, 0, 1, 2}, {0, 2, 0, 2}, {0, 1, 1, 2}, {0, 0, 2, 2},
+    {3, 0, 0, 3}, {2, 1, 0, 3}, {2, 0, 1, 3}, {1, 2, 0, 3}, {1, 1, 1, 3},
+    {1, 0, 2, 3}, {0, 3, 0, 3}, {0, 2, 1, 3}, {0, 1, 2, 3}, {0, 0, 3, 3},
 }};
 
 int power_index(int x, int y, int z) noexcept {
@@ -79,13 +76,12 @@ int power_index(int x, int y, int z) noexcept {
 int falling(int value, int order) noexcept {
   if (order > value) return 0;
   int result = 1;
-  for (int factor = 0; factor < order; ++factor) result *= value - factor;
+  for (int factor = 0; factor < order; ++factor)
+    result *= value - factor;
   return result;
 }
 
-int bernstein_count(int degree) noexcept {
-  return (degree + 1) * (degree + 2) * (degree + 3) / 6;
-}
+int bernstein_count(int degree) noexcept { return (degree + 1) * (degree + 2) * (degree + 3) / 6; }
 
 int compare_absolute(const Dyadic& first, const Dyadic& second) {
   const int first_sign = first.sign();
@@ -116,10 +112,9 @@ struct VertexBlend final {
 };
 
 Dyadic determinant(const Jacobian& jacobian, int first, int second, int third) {
-  return phx::mc::exact::det3(
-      jacobian[first], jacobian[4 + second], jacobian[8 + third],
-      jacobian[12 + first], jacobian[16 + second], jacobian[20 + third],
-      jacobian[24 + first], jacobian[28 + second], jacobian[32 + third]);
+  return phx::mc::exact::det3(jacobian[first], jacobian[4 + second], jacobian[8 + third],
+                              jacobian[12 + first], jacobian[16 + second], jacobian[20 + third],
+                              jacobian[24 + first], jacobian[28 + second], jacobian[32 + third]);
 }
 
 std::array<Dyadic, 20> determinant_power_coefficients(const Jacobian& jacobian) {
@@ -160,9 +155,8 @@ int actual_degree(const std::array<Dyadic, 20>& coefficients) noexcept {
 }
 
 const std::array<Dyadic, 7>& small_integer_dyadics() {
-  static const std::array<Dyadic, 7> values{{Dyadic(0.0), Dyadic(1.0), Dyadic(2.0),
-                                              Dyadic(3.0), Dyadic(4.0), Dyadic(5.0),
-                                              Dyadic(6.0)}};
+  static const std::array<Dyadic, 7> values{
+      {Dyadic(0.0), Dyadic(1.0), Dyadic(2.0), Dyadic(3.0), Dyadic(4.0), Dyadic(5.0), Dyadic(6.0)}};
   return values;
 }
 
@@ -184,9 +178,9 @@ Controls determinant_bernstein_controls(const std::array<Dyadic, 20>& coefficien
     for (int beta = 0; beta < count; ++beta) {
       const Power& exponent = kPowers[beta];
       const int denominator = falling(degree, exponent.degree);
-      const int multiplier =
-          (6 / denominator) * falling(alphas[alpha].x, exponent.x) *
-          falling(alphas[alpha].y, exponent.y) * falling(alphas[alpha].z, exponent.z);
+      const int multiplier = (6 / denominator) * falling(alphas[alpha].x, exponent.x) *
+                             falling(alphas[alpha].y, exponent.y) *
+                             falling(alphas[alpha].z, exponent.z);
       const Dyadic& coefficient = coefficients[beta];
       if (multiplier == 0 || coefficient.sign() == 0) continue;
       const Dyadic value = coefficient * small_integer_dyadics()[multiplier];
@@ -197,8 +191,7 @@ Controls determinant_bernstein_controls(const std::array<Dyadic, 20>& coefficien
         has_term = true;
       }
     }
-    controls[power_index(alphas[alpha].x, alphas[alpha].y, alphas[alpha].z)] =
-        std::move(control);
+    controls[power_index(alphas[alpha].x, alphas[alpha].y, alphas[alpha].z)] = std::move(control);
   }
   return controls;
 }
@@ -209,7 +202,8 @@ JacobianCorners jacobian_corners(const Jacobian& jacobian) {
     const int active_power = vertex;
     for (int entry = 0; entry < 9; ++entry) {
       const Dyadic& constant = jacobian[entry * 4];
-      corners[vertex][entry] = vertex == 0 ? constant : constant + jacobian[entry * 4 + active_power];
+      corners[vertex][entry] =
+          vertex == 0 ? constant : constant + jacobian[entry * 4 + active_power];
     }
   }
   return corners;
@@ -228,8 +222,8 @@ Dyadic squared_hadamard_scale(const JacobianCorners& corners) {
   }
   std::array<Dyadic, 3> column_norms;
   for (int column = 0; column < 3; ++column) {
-    column_norms[column] = squared_maxima[column] + squared_maxima[3 + column] +
-                           squared_maxima[6 + column];
+    column_norms[column] =
+        squared_maxima[column] + squared_maxima[3 + column] + squared_maxima[6 + column];
   }
   return (column_norms[0] * column_norms[1]) * column_norms[2];
 }
@@ -294,7 +288,7 @@ bool has_parameter_resolution(const ParameterVertices& vertices,
 }
 
 std::array<Dyadic, 20> subdivide_controls(const Controls& controls, int degree,
-                                         const std::array<VertexBlend, 4>& child_vertices) {
+                                          const std::array<VertexBlend, 4>& child_vertices) {
   std::array<Dyadic, 20> output;
   const int output_count = bernstein_count(degree);
   for (int output_index = 0; output_index < output_count; ++output_index) {
@@ -309,15 +303,14 @@ std::array<Dyadic, 20> subdivide_controls(const Controls& controls, int degree,
         const VertexBlend blend = child_vertices[vertex];
         for (int beta_index = 0; beta_index < next_count; ++beta_index) {
           const Power& beta = kPowers[beta_index];
-          const int first = power_index(beta.x + (blend.first == 1),
-                                        beta.y + (blend.first == 2),
+          const int first = power_index(beta.x + (blend.first == 1), beta.y + (blend.first == 2),
                                         beta.z + (blend.first == 3));
           if (blend.first == blend.second) {
             next[beta_index] = current[first];
           } else {
-            const int second = power_index(beta.x + (blend.second == 1),
-                                           beta.y + (blend.second == 2),
-                                           beta.z + (blend.second == 3));
+            const int second =
+                power_index(beta.x + (blend.second == 1), beta.y + (blend.second == 2),
+                            beta.z + (blend.second == 3));
             next[beta_index] = (current[first] + current[second]).scaled_power(-1);
           }
         }
@@ -332,7 +325,8 @@ std::array<Dyadic, 20> subdivide_controls(const Controls& controls, int degree,
 
 ParameterVertex midpoint(const ParameterVertex& first, const ParameterVertex& second) {
   ParameterVertex result;
-  for (int axis = 0; axis < 3; ++axis) result[axis] = (first[axis] + second[axis]).scaled_power(-1);
+  for (int axis = 0; axis < 3; ++axis)
+    result[axis] = (first[axis] + second[axis]).scaled_power(-1);
   return result;
 }
 
@@ -365,7 +359,8 @@ Split longest_splittable_edge(const ParameterVertices& vertices,
 }
 
 std::array<ValidityCell, 2> bisect_cell(const ValidityCell& parent, int degree, Split split) {
-  const ParameterVertex center = midpoint(parent.vertices[split.first], parent.vertices[split.second]);
+  const ParameterVertex center =
+      midpoint(parent.vertices[split.first], parent.vertices[split.second]);
   std::array<VertexBlend, 4> first_blends{};
   std::array<VertexBlend, 4> second_blends{};
   ParameterVertices first_vertices = parent.vertices;
@@ -430,8 +425,7 @@ std::int32_t classify_univariate_validity(const Controls& root_controls, int deg
     if (maximum.sign() <= 0 || (maximum * maximum - threshold).sign() < 0) {
       return kValidityInvalid;
     }
-    if (!terminal_unresolved && minimum.sign() > 0 &&
-        (minimum * minimum - threshold).sign() > 0) {
+    if (!terminal_unresolved && minimum.sign() > 0 && (minimum * minimum - threshold).sign() > 0) {
       continue;
     }
     if (terminal_unresolved || !has_representable_interior(cell.lower, cell.upper)) {
@@ -507,8 +501,7 @@ std::int32_t classify_continuous_validity(const Controls& root_controls, int deg
     if (maximum.sign() <= 0 || (maximum * maximum - threshold).sign() < 0) {
       return kValidityInvalid;
     }
-    if (!terminal_unresolved && minimum.sign() > 0 &&
-        (minimum * minimum - threshold).sign() > 0) {
+    if (!terminal_unresolved && minimum.sign() > 0 && (minimum * minimum - threshold).sign() > 0) {
       continue;
     }
     if (terminal_unresolved || !has_parameter_resolution(cell.vertices, active_axes)) {
@@ -579,7 +572,8 @@ ValidityResult evaluate_validity_cell(const double* nodes, const std::int32_t* d
 
 int32_t validate_validity_inputs(std::int64_t count, const double* nodes,
                                  const std::int32_t* derivative_weights, double relative_floor,
-                                 std::int32_t* decisions, double* lower, double* upper) noexcept {
+                                 const std::int32_t* decisions, const double* lower,
+                                 const double* upper) noexcept {
   if (count < 0 || !std::isfinite(relative_floor) || relative_floor < 0.0 ||
       relative_floor >= 1.0 || !phx::mc::addressable(count, 30, sizeof(double)) ||
       !phx::mc::addressable(count, 1, sizeof(ValidityResult)) ||
@@ -599,7 +593,8 @@ int32_t validate_validity_inputs(std::int64_t count, const double* nodes,
 
 void sum_barycentric_minus_one(const double* values, int count, int& sign) {
   phx::mc::Expansion total(values[0]);
-  for (int index = 1; index < count; ++index) total = total + phx::mc::Expansion(values[index]);
+  for (int index = 1; index < count; ++index)
+    total = total + phx::mc::Expansion(values[index]);
   sign = (total - phx::mc::Expansion(1.0)).sign();
 }
 
@@ -684,9 +679,9 @@ void enclose_item(int m, int components, const double* q_lower, const double* q_
   }
 }
 
-int32_t validate_quadratic_bounds(int64_t count, int m, int components,
-                                  const double* q_lower, const double* q_upper,
-                                  const double* l_lower, const double* l_upper) {
+int32_t validate_quadratic_bounds(int64_t count, int m, int components, const double* q_lower,
+                                  const double* q_upper, const double* l_lower,
+                                  const double* l_upper) {
   const int64_t q_width = static_cast<int64_t>(components) * m * m;
   const int64_t l_width = static_cast<int64_t>(m) * m;
   bool invalid = false;
@@ -704,8 +699,7 @@ int32_t validate_quadratic_bounds(int64_t count, int m, int components,
       const double* cu = qu + component * m * m;
       for (int i = 0; i < m; ++i) {
         for (int j = i + 1; j < m; ++j) {
-          invalid = invalid || cl[i * m + j] != cl[j * m + i] ||
-                    cu[i * m + j] != cu[j * m + i];
+          invalid = invalid || cl[i * m + j] != cl[j * m + i] || cu[i * m + j] != cu[j * m + i];
         }
       }
     }
@@ -809,10 +803,9 @@ const ScreenTable& screen_table() {
         built.term_offsets[control++] = term;
         for (int beta = 0; beta < bernstein_count(degree); ++beta) {
           const Power& exponent = kPowers[beta];
-          const int multiplier = (6 / falling(degree, exponent.degree)) *
-                                 falling(kPowers[alpha].x, exponent.x) *
-                                 falling(kPowers[alpha].y, exponent.y) *
-                                 falling(kPowers[alpha].z, exponent.z);
+          const int multiplier =
+              (6 / falling(degree, exponent.degree)) * falling(kPowers[alpha].x, exponent.x) *
+              falling(kPowers[alpha].y, exponent.y) * falling(kPowers[alpha].z, exponent.z);
           if (multiplier != 0) built.terms[term++] = {beta, static_cast<double>(multiplier)};
         }
       }
@@ -828,7 +821,8 @@ const ScreenTable& screen_table() {
 
 bool quadratic_affine_neighborhood_screen(const double* nodes, double relative_floor) noexcept {
   double magnitude = 0.0;
-  for (int i = 0; i < 30; ++i) magnitude = std::max(magnitude, std::abs(nodes[i]));
+  for (int i = 0; i < 30; ++i)
+    magnitude = std::max(magnitude, std::abs(nodes[i]));
   if (!(magnitude >= 0x1p-100 && magnitude <= 0x1p100)) return false;
 
   // J = A + E(x), with A the binary64 corner-edge columns. For an edge
@@ -842,8 +836,7 @@ bool quadratic_affine_neighborhood_screen(const double* nodes, double relative_f
   double residual = 0.0;
   for (int e = 0; e < 6; ++e) {
     for (int axis = 0; axis < 3; ++axis) {
-      const double middle = 0.5 * (nodes[3 * edges[e][0] + axis] +
-                                   nodes[3 * edges[e][1] + axis]);
+      const double middle = 0.5 * (nodes[3 * edges[e][0] + axis] + nodes[3 * edges[e][1] + axis]);
       residual += std::abs(nodes[12 + 3 * e + axis] - middle);
     }
   }
@@ -867,9 +860,9 @@ bool quadratic_affine_neighborhood_screen(const double* nodes, double relative_f
   geometry::cross(columns[1], columns[2], cross);
   const double lower = geometry::next_down(geometry::dot(columns[0], cross) - error);
   if (!(lower > 0.0)) return false;
-  const double bound = geometry::next_up(
-      geometry::next_up(geometry::next_up(a + e) * geometry::next_up(b + e)) *
-      geometry::next_up(c + e));
+  const double bound =
+      geometry::next_up(geometry::next_up(geometry::next_up(a + e) * geometry::next_up(b + e)) *
+                        geometry::next_up(c + e));
   return lower > geometry::next_up(relative_floor * bound);
 }
 
@@ -937,9 +930,9 @@ bool quadratic_validity_screen(const double* nodes, const QuadraticDerivativeSte
         const double* entry_magnitude = magnitude[row * 3 + column];
         double largest = screen_corner_bound(entry[0], entry_magnitude[0]);
         for (int vertex = 1; vertex < 4; ++vertex) {
-          largest = std::max(largest, screen_corner_bound(entry[0] + entry[vertex],
-                                                          entry_magnitude[0] +
-                                                              entry_magnitude[vertex]));
+          largest =
+              std::max(largest, screen_corner_bound(entry[0] + entry[vertex],
+                                                    entry_magnitude[0] + entry_magnitude[vertex]));
         }
         norm = next_up(norm + next_up(largest * largest));
       }
@@ -950,12 +943,11 @@ bool quadratic_validity_screen(const double* nodes, const QuadraticDerivativeSte
 
   const ScreenTable& table = screen_table();
   for (int degree = lowest; degree <= highest; ++degree) {
-    for (int control = table.control_offsets[degree];
-         control < table.control_offsets[degree + 1]; ++control) {
+    for (int control = table.control_offsets[degree]; control < table.control_offsets[degree + 1];
+         ++control) {
       double sum = 0.0;
       double absolute = 0.0;
-      for (int term = table.term_offsets[control]; term < table.term_offsets[control + 1];
-           ++term) {
+      for (int term = table.term_offsets[control]; term < table.term_offsets[control + 1]; ++term) {
         const ScreenTerm& entry = table.terms[term];
         sum += entry.multiplier * coefficient[entry.beta];
         absolute += entry.multiplier * coefficient_magnitude[entry.beta];
@@ -998,8 +990,8 @@ int32_t phx_mc_simplex_quadratic_bounds(int64_t count, int32_t dimension, int32_
                       barycentric_upper == nullptr || lower == nullptr || upper == nullptr)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    const int32_t validation = validate_quadratic_bounds(
-        count, m, components, q_lower, q_upper, barycentric_lower, barycentric_upper);
+    const int32_t validation = validate_quadratic_bounds(count, m, components, q_lower, q_upper,
+                                                         barycentric_lower, barycentric_upper);
     if (validation != PHX_MC_OK) return validation;
     for (int64_t item = 0; item < count; ++item) {
       enclose_item(m, components, q_lower + item * q_width, q_upper + item * q_width,
@@ -1017,8 +1009,8 @@ int32_t phx_mc_quadratic_tetrahedron_validity(int64_t count, const double* nodes
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-    const int32_t validation = validate_validity_inputs(
-        count, nodes, derivative_weights, relative_floor, decisions, lower, upper);
+    const int32_t validation = validate_validity_inputs(count, nodes, derivative_weights,
+                                                        relative_floor, decisions, lower, upper);
     if (validation != PHX_MC_OK) return validation;
     // Without requested bounds only verdicts are produced, so the binary64
     // screen may decide VALID; every other cell takes the exact path.

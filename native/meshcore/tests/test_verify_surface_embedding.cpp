@@ -17,16 +17,15 @@ struct Mesh {
 };
 
 Mesh tetrahedron() {
-  return {{0,0,0, 1,0,0, 0,1,0, 0,0,1},
-          {1,2,3, 0,3,2, 0,1,3, 0,2,1}};
+  return {{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}, {1, 2, 3, 0, 3, 2, 0, 1, 3, 0, 2, 1}};
 }
 
 std::vector<phx_mc_surface_finding> verify(const Mesh& mesh, int32_t expected) {
   std::vector<phx_mc_surface_finding> findings(256);
   phx_mc_surface_embedding_verdict verdict{};
-  PHX_CHECK(phx_mc_verify_surface_embedding(mesh.points.size()/3, mesh.points.data(),
-      mesh.triangles.size()/3, mesh.triangles.data(), findings.size(), findings.data(),
-      &verdict) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_verify_surface_embedding(
+                mesh.points.size() / 3, mesh.points.data(), mesh.triangles.size() / 3,
+                mesh.triangles.data(), findings.size(), findings.data(), &verdict) == PHX_MC_OK);
   PHX_CHECK(verdict.status == expected);
   findings.resize(static_cast<size_t>(verdict.finding_count));
   return findings;
@@ -50,8 +49,8 @@ void check_closed_and_edges() {
 void check_vertex_link() {
   Mesh mesh = tetrahedron();
   // Two closed tetrahedral shells touching at exactly one shared vertex.
-  mesh.points.insert(mesh.points.end(), {-1,0,0, 0,-1,0, 0,0,-1});
-  mesh.triangles.insert(mesh.triangles.end(), {4,6,5, 0,5,6, 0,6,4, 0,4,5});
+  mesh.points.insert(mesh.points.end(), {-1, 0, 0, 0, -1, 0, 0, 0, -1});
+  mesh.triangles.insert(mesh.triangles.end(), {4, 6, 5, 0, 5, 6, 0, 6, 4, 0, 4, 5});
   const auto findings = verify(mesh, PHX_MC_VERDICT_VIOLATED);
   PHX_CHECK(has(findings, PHX_MC_SURFACE_VERTEX_LINK));
 }
@@ -59,53 +58,52 @@ void check_vertex_link() {
 void check_contacts() {
   Mesh mesh = tetrahedron();
   // An independently indexed tetrahedron intersects the first shell.
-  mesh.points.insert(mesh.points.end(), {0.25,0.25,-0.5, 0.75,0.25,-0.5,
-                                        0.25,0.75,-0.5, 0.25,0.25,0.5});
-  mesh.triangles.insert(mesh.triangles.end(), {5,6,7, 4,7,6, 4,5,7, 4,6,5});
+  mesh.points.insert(mesh.points.end(),
+                     {0.25, 0.25, -0.5, 0.75, 0.25, -0.5, 0.25, 0.75, -0.5, 0.25, 0.25, 0.5});
+  mesh.triangles.insert(mesh.triangles.end(), {5, 6, 7, 4, 7, 6, 4, 5, 7, 4, 6, 5});
   PHX_CHECK(has(verify(mesh, PHX_MC_VERDICT_VIOLATED), PHX_MC_SURFACE_CONTACT));
   mesh = tetrahedron();
   // Equal coordinates with distinct identities are not combinatorial adjacency.
-  mesh.points.insert(mesh.points.end(), {0,0,0, -1,0,0, 0,-1,0, 0,0,-1});
-  mesh.triangles.insert(mesh.triangles.end(), {5,7,6, 4,6,7, 4,7,5, 4,5,6});
+  mesh.points.insert(mesh.points.end(), {0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1});
+  mesh.triangles.insert(mesh.triangles.end(), {5, 7, 6, 4, 6, 7, 4, 7, 5, 4, 5, 6});
   PHX_CHECK(has(verify(mesh, PHX_MC_VERDICT_VIOLATED), PHX_MC_SURFACE_CONTACT));
 }
 
 void check_adjacent_contacts() {
   // Each pair is deliberately open; inspect contact evidence independently of
   // the expected boundary-edge findings.
-  Mesh mesh{{0,0,0, 2,0,0, 0,2,0, 0.5,0.5,-1, 0.5,0.5,1},
-            {0,1,2, 0,3,4}};
+  Mesh mesh{{0, 0, 0, 2, 0, 0, 0, 2, 0, 0.5, 0.5, -1, 0.5, 0.5, 1}, {0, 1, 2, 0, 3, 4}};
   auto findings = verify(mesh, PHX_MC_VERDICT_VIOLATED);
   PHX_CHECK(has(findings, PHX_MC_SURFACE_CONTACT));  // shared-vertex piercing
   // Reverse the pair: the first triangle's opposite edge now pierces.
-  mesh.triangles = {0,3,4, 0,1,2};
+  mesh.triangles = {0, 3, 4, 0, 1, 2};
   PHX_CHECK(has(verify(mesh, PHX_MC_VERDICT_VIOLATED), PHX_MC_SURFACE_CONTACT));
 
   // One opposite vertex lies in the first triangle's plane; this must use
   // the full exact classifier, and the two triangles overlap along a segment.
-  mesh = {{0,0,0, 2,0,0, 0,2,0, 1,0,0, 0,0,1}, {0,1,2, 0,3,4}};
+  mesh = {{0, 0, 0, 2, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1}, {0, 1, 2, 0, 3, 4}};
   PHX_CHECK(has(verify(mesh, PHX_MC_VERDICT_VIOLATED), PHX_MC_SURFACE_CONTACT));
 
   // Both planes cut the opposite triangle, but their cut segments miss.
-  mesh = {{0,0,0, 1,0,0, 0,1,0, -1,0,1, 0,-1,-1}, {0,1,2, 0,3,4}};
+  mesh = {{0, 0, 0, 1, 0, 0, 0, 1, 0, -1, 0, 1, 0, -1, -1}, {0, 1, 2, 0, 3, 4}};
   PHX_CHECK(!has(verify(mesh, PHX_MC_VERDICT_VIOLATED), PHX_MC_SURFACE_CONTACT));
 
-  mesh = {{0,0,0, 2,0,0, 0,2,0, 1,1,0}, {0,1,2, 0,1,3}};
+  mesh = {{0, 0, 0, 2, 0, 0, 0, 2, 0, 1, 1, 0}, {0, 1, 2, 0, 1, 3}};
   findings = verify(mesh, PHX_MC_VERDICT_VIOLATED);
   PHX_CHECK(has(findings, PHX_MC_SURFACE_CONTACT));  // coplanar shared-edge fold
 
-  mesh = {{0,0,0, 2,0,0, 0,2,0, 1,0,0, 0,1,0}, {0,1,2, 0,3,4}};
+  mesh = {{0, 0, 0, 2, 0, 0, 0, 2, 0, 1, 0, 0, 0, 1, 0}, {0, 1, 2, 0, 3, 4}};
   findings = verify(mesh, PHX_MC_VERDICT_VIOLATED);
   PHX_CHECK(has(findings, PHX_MC_SURFACE_CONTACT));  // coplanar shared-vertex overlap
 
-  mesh = {{0,0,0, 2,0,0, 0,2,0, 0,0,1}, {0,1,2, 0,1,3}};
+  mesh = {{0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1}, {0, 1, 2, 0, 1, 3}};
   findings = verify(mesh, PHX_MC_VERDICT_VIOLATED);
   PHX_CHECK(!has(findings, PHX_MC_SURFACE_CONTACT));  // noncoplanar shared edge
 }
 
 bool triangle_valid(const double* const triangle[3]) {
   for (int d = 0; d < 3; ++d) {
-    const int u = (d+1)%3, v = (d+2)%3;
+    const int u = (d + 1) % 3, v = (d + 2) % 3;
     const double a[2] = {triangle[0][u], triangle[0][v]};
     const double b[2] = {triangle[1][u], triangle[1][v]};
     const double c[2] = {triangle[2][u], triangle[2][v]};
@@ -127,10 +125,10 @@ void check_random_adjacent_pairs() {
     while (tested < 100000) {
       std::array<std::array<double, 3>, 5> points{};
       for (int i = 1; i < 5; ++i)
-        for (int d = 0; d < 3; ++d) points[i][d] = coordinate();
+        for (int d = 0; d < 3; ++d)
+          points[i][d] = coordinate();
       const double* p[3] = {points[0].data(), points[1].data(), points[2].data()};
-      const double* q[3] = {points[0].data(),
-                            points[shared_edge ? 1 : 3].data(), points[4].data()};
+      const double* q[3] = {points[0].data(), points[shared_edge ? 1 : 3].data(), points[4].data()};
       int64_t first_ids[3] = {0, 1, 2};
       int64_t second_ids[3] = {0, shared_edge ? 1 : 3, 4};
       const int p_shift = tested % 3, q_shift = (tested / 3) % 3;
@@ -152,19 +150,27 @@ void check_random_adjacent_pairs() {
       if (!shared_edge) {
         const int s0 = phx::mc::orient3d_filtered(p[0], p[1], p[2], points[3].data());
         const int s1 = phx::mc::orient3d_filtered(p[0], p[1], p[2], points[4].data());
-        if (s0 == 0 && s1 == 0) ++zeros;  // Coplanar: decided by exact 2D separating lines.
-        else if (s0 == 0 || s1 == 0) { ++zeros; PHX_CHECK(!clear); }
-        else if (s0 != s1) {
+        if (s0 == 0 && s1 == 0)
+          ++zeros;  // Coplanar: decided by exact 2D separating lines.
+        else if (s0 == 0 || s1 == 0) {
+          ++zeros;
+          PHX_CHECK(!clear);
+        } else if (s0 != s1) {
           const int t0 = phx::mc::orient3d_filtered(q[0], q[1], q[2], points[1].data());
           const int t1 = phx::mc::orient3d_filtered(q[0], q[1], q[2], points[2].data());
-          if (t0 == 0 || t1 == 0) { ++zeros; PHX_CHECK(!clear); }
-          else if (t0 != t1) {
+          if (t0 == 0 || t1 == 0) {
+            ++zeros;
+            PHX_CHECK(!clear);
+          } else if (t0 != t1) {
             for (int edge = 0; edge < 3; ++edge) {
-              const int x = phx::mc::orient3d_filtered(points[1].data(), points[2].data(),
-                                                       q[edge], q[(edge+1)%3]);
-              const int y = phx::mc::orient3d_filtered(points[3].data(), points[4].data(),
-                                                       p[edge], p[(edge+1)%3]);
-              if (x == 0 || y == 0) { ++zeros; PHX_CHECK(!clear); }
+              const int x = phx::mc::orient3d_filtered(points[1].data(), points[2].data(), q[edge],
+                                                       q[(edge + 1) % 3]);
+              const int y = phx::mc::orient3d_filtered(points[3].data(), points[4].data(), p[edge],
+                                                       p[(edge + 1) % 3]);
+              if (x == 0 || y == 0) {
+                ++zeros;
+                PHX_CHECK(!clear);
+              }
             }
           }
         }
@@ -192,40 +198,48 @@ void check_random_coplanar_pairs() {
     return static_cast<double>(static_cast<int>(state % 9) - 4);
   };
   for (int plane = 0; plane < 4; ++plane)
-  for (int shared = 0; shared < 3; ++shared) {
-    int tested = 0, cleared = 0, failures = 0;
-    while (tested < 50000) {
-      std::array<std::array<double, 3>, 6> points{};
-      for (int i = 0; i < 6; ++i) {
-        const double s = coordinate(), t = coordinate();
-        switch (plane) {
-          case 0: points[i] = {s, t, 0.0}; break;
-          case 1: points[i] = {s, t, s + t}; break;
-          case 2: points[i] = {s, 0.0, t}; break;
-          default: points[i] = {s, t, t}; break;
+    for (int shared = 0; shared < 3; ++shared) {
+      int tested = 0, cleared = 0, failures = 0;
+      while (tested < 50000) {
+        std::array<std::array<double, 3>, 6> points{};
+        for (int i = 0; i < 6; ++i) {
+          const double s = coordinate(), t = coordinate();
+          switch (plane) {
+            case 0:
+              points[i] = {s, t, 0.0};
+              break;
+            case 1:
+              points[i] = {s, t, s + t};
+              break;
+            case 2:
+              points[i] = {s, 0.0, t};
+              break;
+            default:
+              points[i] = {s, t, t};
+              break;
+          }
         }
+        const int64_t first_ids[3] = {0, 1, 2};
+        const int64_t second_ids[3] = {shared >= 1 ? 0 : 3, shared == 2 ? 1 : 4, 5};
+        const double* p[3] = {points[0].data(), points[1].data(), points[2].data()};
+        const double* q[3] = {points[second_ids[0]].data(), points[second_ids[1]].data(),
+                              points[5].data()};
+        if (!triangle_valid(p) || !triangle_valid(q)) continue;
+        // Distinct ids at one location (the chart's -0.0 / +0.0 case) stay in: clearing must
+        // then fail over to the full classifier, which reports the touching contact.
+        const bool clear = phx::mc::surface_embedding_pair_clear(p, q, first_ids, second_ids);
+        phx::mc::Contact contact;
+        PHX_CHECK(phx::mc::intersect_triangles(p, q, first_ids, second_ids, contact) == PHX_MC_OK);
+        const bool violation = contact.kind != PHX_MC_DISJOINT &&
+                               contact.kind != PHX_MC_SHARED_VERTEX &&
+                               contact.kind != PHX_MC_SHARED_EDGE;
+        PHX_CHECK(!(clear && violation));
+        cleared += clear;
+        failures += violation;
+        ++tested;
       }
-      const int64_t first_ids[3] = {0, 1, 2};
-      const int64_t second_ids[3] = {shared >= 1 ? 0 : 3, shared == 2 ? 1 : 4, 5};
-      const double* p[3] = {points[0].data(), points[1].data(), points[2].data()};
-      const double* q[3] = {points[second_ids[0]].data(), points[second_ids[1]].data(),
-                            points[5].data()};
-      if (!triangle_valid(p) || !triangle_valid(q)) continue;
-      // Distinct ids at one location (the chart's -0.0 / +0.0 case) stay in: clearing must
-      // then fail over to the full classifier, which reports the touching contact.
-      const bool clear = phx::mc::surface_embedding_pair_clear(p, q, first_ids, second_ids);
-      phx::mc::Contact contact;
-      PHX_CHECK(phx::mc::intersect_triangles(p, q, first_ids, second_ids, contact) == PHX_MC_OK);
-      const bool violation = contact.kind != PHX_MC_DISJOINT &&
-                             contact.kind != PHX_MC_SHARED_VERTEX &&
-                             contact.kind != PHX_MC_SHARED_EDGE;
-      PHX_CHECK(!(clear && violation));
-      cleared += clear;
-      failures += violation;
-      ++tested;
+      PHX_CHECK(cleared > 0 && failures > 0);
     }
-    PHX_CHECK(cleared > 0 && failures > 0);
-  }
 }
 
 // The tree descent must visit every candidate pair and prune the rest: a soup of >= 200
@@ -254,14 +268,15 @@ void check_random_soup() {
     return std::clamp(base + offset, int64_t{0}, extent - 1);
   };
   std::vector<int64_t> triangles;
-  while (triangles.size() < 3*240) {
+  while (triangles.size() < 3 * 240) {
     const int64_t x = static_cast<int64_t>(next() % nx), y = static_cast<int64_t>(next() % ny);
     const int64_t z = static_cast<int64_t>(next() % nz);
     int64_t ids[3];
-    ids[0] = x + nx*(y + ny*z);
-    for (int k = 1; k < 3; ++k) ids[k] = near(x, nx) + nx*(near(y, ny) + ny*near(z, nz));
+    ids[0] = x + nx * (y + ny * z);
+    for (int k = 1; k < 3; ++k)
+      ids[k] = near(x, nx) + nx * (near(y, ny) + ny * near(z, nz));
     if (ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0]) continue;
-    const double* p[3] = {&points[3*ids[0]], &points[3*ids[1]], &points[3*ids[2]]};
+    const double* p[3] = {&points[3 * ids[0]], &points[3 * ids[1]], &points[3 * ids[2]]};
     if (!triangle_valid(p)) continue;
     triangles.insert(triangles.end(), ids, ids + 3);
   }
@@ -277,11 +292,11 @@ void check_random_soup() {
       const double* p[3];
       const double* q[3];
       for (int j = 0; j < 3; ++j) {
-        p[j] = &points[3*triangles[3*a+j]];
-        q[j] = &points[3*triangles[3*b+j]];
+        p[j] = &points[3 * triangles[3 * a + j]];
+        q[j] = &points[3 * triangles[3 * b + j]];
       }
       phx::mc::Contact contact;
-      PHX_CHECK(phx::mc::intersect_triangles(p, q, &triangles[3*a], &triangles[3*b], contact) ==
+      PHX_CHECK(phx::mc::intersect_triangles(p, q, &triangles[3 * a], &triangles[3 * b], contact) ==
                 PHX_MC_OK);
       if (contact.kind != PHX_MC_DISJOINT && contact.kind != PHX_MC_SHARED_VERTEX &&
           contact.kind != PHX_MC_SHARED_EDGE)
@@ -304,17 +319,17 @@ void check_refusal() {
   mesh.triangles.resize(9);
   phx_mc_surface_embedding_verdict verdict{123, 456};
   phx_mc_surface_finding sentinel{123, 456, 789, 42};
-  PHX_CHECK(phx_mc_verify_surface_embedding(4, mesh.points.data(), 3, mesh.triangles.data(),
-      0, &sentinel, &verdict) == PHX_MC_CAPACITY_EXCEEDED);
+  PHX_CHECK(phx_mc_verify_surface_embedding(4, mesh.points.data(), 3, mesh.triangles.data(), 0,
+                                            &sentinel, &verdict) == PHX_MC_CAPACITY_EXCEEDED);
   PHX_CHECK(verdict.status == 123 && verdict.finding_count == 456);
   PHX_CHECK(sentinel.kind == 123 && sentinel.first == 456 && sentinel.second == 789);
   // Edge keys pack two 32-bit vertex ids; larger point sets are refused before any read.
-  PHX_CHECK(phx_mc_verify_surface_embedding((int64_t{1} << 32) + 1, mesh.points.data(), 0,
-      nullptr, 1, &sentinel, &verdict) == PHX_MC_INDEX_RANGE_ERROR);
+  PHX_CHECK(phx_mc_verify_surface_embedding((int64_t{1} << 32) + 1, mesh.points.data(), 0, nullptr,
+                                            1, &sentinel, &verdict) == PHX_MC_INDEX_RANGE_ERROR);
   PHX_CHECK(verdict.status == 123 && sentinel.kind == 123);
   mesh.triangles[0] = 99;
-  PHX_CHECK(phx_mc_verify_surface_embedding(4, mesh.points.data(), 3, mesh.triangles.data(),
-      1, &sentinel, &verdict) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_verify_surface_embedding(4, mesh.points.data(), 3, mesh.triangles.data(), 1,
+                                            &sentinel, &verdict) == PHX_MC_INVALID_INPUT);
   PHX_CHECK(verdict.status == 123 && sentinel.kind == 123);
   mesh = tetrahedron();
   mesh.points[0] = 0x1p-121;

@@ -32,7 +32,8 @@ inline bool prepare_box_rate(const std::array<std::array<double, 3>, 4>& p,
   const double scale = geometry::length(a) * geometry::length(b) * geometry::length(c);
   if (!(std::abs(det) > 64 * std::numeric_limits<double>::epsilon() * scale)) return false;
   for (int k = 0; k < 3; ++k) {
-    for (int i = 1; i < 4; ++i) g[i][k] /= det;
+    for (int i = 1; i < 4; ++i)
+      g[i][k] /= det;
     g[0][k] = -g[1][k] - g[2][k] - g[3][k];
     gradient[k] = (rate[1] - rate[0]) * g[1][k] + (rate[2] - rate[0]) * g[2][k] +
                   (rate[3] - rate[0]) * g[3][k];

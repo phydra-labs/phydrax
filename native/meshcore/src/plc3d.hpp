@@ -328,12 +328,11 @@ struct EdgeCavityScratch {
 // endpoint, edge, face, and coplanar contacts. The complex adjacency is updated
 // by every cavity commit, so no stale side index or per-edge slot scan is used.
 // Exact contact classification remains the caller's narrow phase.
-inline bool edge_cavity_candidates(const TetrahedralComplex& complex,
-                                   const double* points, int32_t first,
-                                   int32_t second, int32_t start,
+inline bool edge_cavity_candidates(const TetrahedralComplex& complex, const double* points,
+                                   int32_t first, int32_t second, int32_t start,
                                    EdgeCavityScratch& scratch) {
-  if (points == nullptr || first < 0 || second < 0 || first == second ||
-      !complex.live(start) || is_ghost(complex.tets[static_cast<std::size_t>(start)]) ||
+  if (points == nullptr || first < 0 || second < 0 || first == second || !complex.live(start) ||
+      is_ghost(complex.tets[static_cast<std::size_t>(start)]) ||
       vertex_slot(complex.tets[static_cast<std::size_t>(start)], first) < 0) {
     return false;
   }
@@ -382,9 +381,9 @@ inline bool edge_cavity_candidates(const TetrahedralComplex& complex,
 }
 
 // Exact narrow phase over the complete adjacency-derived broad-phase set.
-int32_t collect_edge_cavity(const TetrahedralComplex& complex, const double* points,
-                            int32_t first, int32_t second, int32_t start,
-                            EdgeCavityScratch& scratch, std::vector<int32_t>& cavity);
+int32_t collect_edge_cavity(const TetrahedralComplex& complex, const double* points, int32_t first,
+                            int32_t second, int32_t start, EdgeCavityScratch& scratch,
+                            std::vector<int32_t>& cavity);
 
 int32_t recover_plc(const PlcInput& input, PlcRecovery& result);
 int32_t prepare_plc_source(const PlcInput& input, PlcRecovery& result);

@@ -345,7 +345,8 @@ class Expansion {
   }
 
   // Shewchuk's fast_expansion_sum_zeroelim; negate_right computes e - f.
-  static Expansion fast_sum(const double* e, int elen, const double* f, int flen, bool negate_right) {
+  static Expansion fast_sum(const double* e, int elen, const double* f, int flen,
+                            bool negate_right) {
     Expansion result;
     if (elen == 0 && flen == 0) {
       return result;

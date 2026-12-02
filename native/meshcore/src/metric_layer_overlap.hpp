@@ -39,7 +39,8 @@ class CommonSigns {
   bool same() const { return same_; }
 
   int orientation(PointRef a, PointRef b, PointRef c, PointRef d) {
-    if (a.stencil == nullptr && b.stencil == nullptr && c.stencil == nullptr && d.stencil == nullptr) {
+    if (a.stencil == nullptr && b.stencil == nullptr && c.stencil == nullptr &&
+        d.stencil == nullptr) {
       return orient3d(a.rounded, b.rounded, c.rounded, d.rounded);
     }
     const int interval = determinant<Approx>(a, b, a, c, a, d).certified_sign();
@@ -55,9 +56,7 @@ class CommonSigns {
     const int sign = determinant<Expansion>(a, b, c, d, o, x).sign();
     if (same_ && (a.stencil || b.stencil || c.stencil || d.stencil || o.stencil || x.stencil)) {
       a.stencil = b.stencil = c.stencil = d.stencil = o.stencil = x.stencil = nullptr;
-      same_ = sign == clip::exact_sign([&]<class T>() {
-        return determinant<T>(a, b, c, d, o, x);
-      });
+      same_ = sign == clip::exact_sign([&]<class T>() { return determinant<T>(a, b, c, d, o, x); });
     }
     return sign;
   }
@@ -204,8 +203,10 @@ inline bool certified_crossing(const double (&distance)[4][4], double error) {
         break;
       }
       const double t = (margin - a) / (b - a);
-      if (a <= margin) low = std::max(low, t);
-      else high = std::min(high, t);
+      if (a <= margin)
+        low = std::max(low, t);
+      else
+        high = std::min(high, t);
       if (low >= high) break;
     }
     if (!(low < high)) continue;
@@ -239,7 +240,8 @@ inline bool certified_edge_separation(const Tet& first, const Tet& second, doubl
     const double* origin = first[p[0]].rounded;
     double u[3], relative[4][3];
     geometry::difference(first[p[1]].rounded, origin, u);
-    for (int j = 0; j < 4; ++j) geometry::difference(second[j].rounded, origin, relative[j]);
+    for (int j = 0; j < 4; ++j)
+      geometry::difference(second[j].rounded, origin, relative[j]);
     for (int i = 0; i < count; ++i) {
       const auto& q = kEdges[i];
       double normal[3];

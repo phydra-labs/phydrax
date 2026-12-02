@@ -43,7 +43,8 @@ bool cholesky3(const double* matrix, double* factor) noexcept {
   const double u22 = std::sqrt(pivot2);
   if (!(finite(u01) && finite(u02) && finite(u12))) return false;
   const double result[9] = {u00, u01, u02, 0.0, u11, u12, 0.0, 0.0, u22};
-  for (std::size_t index = 0; index < 9; ++index) factor[index] = result[index];
+  for (std::size_t index = 0; index < 9; ++index)
+    factor[index] = result[index];
   return true;
 }
 
@@ -101,7 +102,8 @@ int symmetric_pseudo_solve(int order, const double* matrix, const double* rhs,
   for (int row = 0; row < order; ++row) {
     if (!finite(result[row])) return -1;
   }
-  for (int row = 0; row < order; ++row) solution[row] = result[row];
+  for (int row = 0; row < order; ++row)
+    solution[row] = result[row];
   return used;
 }
 
@@ -121,7 +123,8 @@ int orthonormal_basis3(int count, const double* vectors, double* basis) noexcept
     const double left = dot3(remainder, remainder);
     if (!(left > own * kRankCutoff)) continue;
     const double length = std::sqrt(left);
-    for (std::size_t axis = 0; axis < 3; ++axis) basis[3 * size + axis] = remainder[axis] / length;
+    for (std::size_t axis = 0; axis < 3; ++axis)
+      basis[3 * size + axis] = remainder[axis] / length;
     ++size;
   }
   return size;
@@ -150,17 +153,20 @@ bool invert_small_matrix(int dim, const double* matrix, double* inverse) noexcep
     }
     if (!(best > 0.0) || !std::isfinite(best)) return false;
     if (pivot_row != col) {
-      for (int j = 0; j < 2 * dim; ++j) std::swap(aug[col][j], aug[pivot_row][j]);
+      for (int j = 0; j < 2 * dim; ++j)
+        std::swap(aug[col][j], aug[pivot_row][j]);
     }
     const double inv_pivot = 1.0 / aug[col][col];
     if (!std::isfinite(inv_pivot)) return false;
-    for (int j = 0; j < 2 * dim; ++j) aug[col][j] *= inv_pivot;
+    for (int j = 0; j < 2 * dim; ++j)
+      aug[col][j] *= inv_pivot;
     aug[col][col] = 1.0;
     for (int row = 0; row < dim; ++row) {
       if (row == col) continue;
       const double factor = aug[row][col];
       if (factor == 0.0) continue;
-      for (int j = 0; j < 2 * dim; ++j) aug[row][j] -= factor * aug[col][j];
+      for (int j = 0; j < 2 * dim; ++j)
+        aug[row][j] -= factor * aug[col][j];
     }
   }
   for (int i = 0; i < dim; ++i) {

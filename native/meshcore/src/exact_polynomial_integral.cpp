@@ -13,10 +13,13 @@
 
 namespace {
 using Key = std::array<int32_t, 3>;
-template <size_t N> using Word = phx::mc::WideInt<N>;
-template <size_t N> using Poly = std::map<Key, Word<N>>;
+template <size_t N>
+using Word = phx::mc::WideInt<N>;
+template <size_t N>
+using Poly = std::map<Key, Word<N>>;
 
-template <size_t N> bool accumulate(Poly<N>& out, const Key& key, Word<N> value, int sign) {
+template <size_t N>
+bool accumulate(Poly<N>& out, const Key& key, Word<N> value, int sign) {
   if (sign < 0 && !value.zero()) {
     const bool was_negative = value.negative();
     value = phx::mc::wrapping_negate(value);
@@ -32,7 +35,8 @@ template <size_t N> bool accumulate(Poly<N>& out, const Key& key, Word<N> value,
   return true;
 }
 
-template <size_t N> bool multiply(const Poly<N>& a, const Poly<N>& b, Poly<N>& out) {
+template <size_t N>
+bool multiply(const Poly<N>& a, const Poly<N>& b, Poly<N>& out) {
   for (const auto& [x, u] : a) {
     for (const auto& [y, v] : b) {
       Key key{};
@@ -41,8 +45,7 @@ template <size_t N> bool multiply(const Poly<N>& a, const Poly<N>& b, Poly<N>& o
         key[k] = x[k] + y[k];
       }
       Word<N> product;
-      if (!phx::mc::checked_multiply(u, v, product) ||
-          !accumulate(out, key, product, 1)) {
+      if (!phx::mc::checked_multiply(u, v, product) || !accumulate(out, key, product, 1)) {
         return false;
       }
     }
@@ -73,8 +76,8 @@ bool determinant(const std::array<Poly<N>, 9>& entries, int d, Poly<N>& result) 
   return true;
 }
 
-bool shape(int d, int domain, const std::vector<int32_t>& exponents,
-           std::array<int32_t, 3>& degree, int64_t& count) {
+bool shape(int d, int domain, const std::vector<int32_t>& exponents, std::array<int32_t, 3>& degree,
+           int64_t& count) {
   for (size_t t = 0; t < exponents.size(); t += d) {
     if (domain == PHX_MC_BERNSTEIN_BOX) {
       for (int k = 0; k < d; ++k) {
@@ -117,9 +120,8 @@ bool shape(int d, int domain, const std::vector<int32_t>& exponents,
 }
 
 template <size_t N>
-int32_t item(int64_t row, int d, int domain, const int64_t* offsets,
-             const int32_t* exponents, const uint8_t* coefficients, uint8_t* sums,
-             int64_t* denominators, int64_t* counts) {
+int32_t item(int64_t row, int d, int domain, const int64_t* offsets, const int32_t* exponents,
+             const uint8_t* coefficients, uint8_t* sums, int64_t* denominators, int64_t* counts) {
   std::array<Poly<N>, 9> entries;
   for (int e = 0; e < d * d; ++e) {
     int64_t slot = row * d * d + e;
@@ -156,17 +158,15 @@ int32_t item(int64_t row, int d, int domain, const int64_t* offsets,
   const int32_t empty_power = 0;
   const uint8_t empty_word = 0;
   const int32_t call = phx_mc_bernstein_controls(
-      1, domain, d, degree.data(), term_offsets,
-      powers.empty() ? &empty_power : powers.data(), words.empty() ? &empty_word : words.data(),
-      control_offsets, controls.data(), &denominator, extremes, &status, static_cast<int32_t>(N),
-      1);
+      1, domain, d, degree.data(), term_offsets, powers.empty() ? &empty_power : powers.data(),
+      words.empty() ? &empty_word : words.data(), control_offsets, controls.data(), &denominator,
+      extremes, &status, static_cast<int32_t>(N), 1);
   if (call != PHX_MC_OK) return call;
   if (status != PHX_MC_OK) return status;
   Word<N> sum;
   for (int64_t i = 0; i < count; ++i) {
     Word<N> next;
-    if (!phx::mc::checked_add(sum, Word<N>::load(controls.data() + i * Word<N>::kBytes),
-                              next)) {
+    if (!phx::mc::checked_add(sum, Word<N>::load(controls.data() + i * Word<N>::kBytes), next)) {
       return PHX_MC_RANGE_ERROR;
     }
     sum = next;
@@ -178,24 +178,24 @@ int32_t item(int64_t row, int d, int domain, const int64_t* offsets,
 }
 
 template <size_t N>
-int32_t run(int64_t count, int d, int domain, const int64_t* offsets,
-            const int32_t* exponents, const uint8_t* coefficients, uint8_t* sums,
-            int64_t* denominators, int64_t* counts, int32_t* statuses, int32_t workers) {
-  return phx::mc::parallel_for(
-      static_cast<size_t>(count), {16, static_cast<uint32_t>(workers)},
-      [&](size_t first, size_t last, phx::mc::ChunkContext&) {
-        for (size_t i = first; i < last; ++i) {
-          statuses[i] = item<N>(static_cast<int64_t>(i), d, domain, offsets, exponents,
-                                coefficients, sums, denominators, counts);
-        }
-      });
+int32_t run(int64_t count, int d, int domain, const int64_t* offsets, const int32_t* exponents,
+            const uint8_t* coefficients, uint8_t* sums, int64_t* denominators, int64_t* counts,
+            int32_t* statuses, int32_t workers) {
+  return phx::mc::parallel_for(static_cast<size_t>(count), {16, static_cast<uint32_t>(workers)},
+                               [&](size_t first, size_t last, phx::mc::ChunkContext&) {
+                                 for (size_t i = first; i < last; ++i) {
+                                   statuses[i] =
+                                       item<N>(static_cast<int64_t>(i), d, domain, offsets,
+                                               exponents, coefficients, sums, denominators, counts);
+                                 }
+                               });
 }
 }  // namespace
 
 extern "C" PHX_MC_API int32_t phx_mc_polynomial_jacobian_integrals(
     int64_t count, int32_t dimension, int32_t domain, const int64_t* offsets,
-    const int32_t* exponents, const uint8_t* coefficients, uint8_t* sums,
-    int64_t* denominators, int64_t* counts, int32_t* statuses, int32_t limbs, int32_t workers) {
+    const int32_t* exponents, const uint8_t* coefficients, uint8_t* sums, int64_t* denominators,
+    int64_t* counts, int32_t* statuses, int32_t limbs, int32_t workers) {
   return phx::mc::guarded([&]() -> int32_t {
     if (count < 0 || count > (INT64_MAX - 1) / 9 || dimension < 1 || dimension > 3 ||
         domain < PHX_MC_BERNSTEIN_SIMPLEX || domain > PHX_MC_BERNSTEIN_PRISM ||
@@ -206,8 +206,8 @@ extern "C" PHX_MC_API int32_t phx_mc_polynomial_jacobian_integrals(
     if (count == 0) return PHX_MC_OK;
     const int64_t entries = count * dimension * dimension;
     if (!phx::mc::addressable(entries + 1, 1, sizeof(int64_t)) ||
-        !phx::mc::addressable(count, 8 * limbs, 1) || !offsets || !exponents ||
-        !coefficients || !sums || !denominators || !counts || !statuses || offsets[0] != 0) {
+        !phx::mc::addressable(count, 8 * limbs, 1) || !offsets || !exponents || !coefficients ||
+        !sums || !denominators || !counts || !statuses || offsets[0] != 0) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     for (int64_t i = 0; i < entries; ++i) {
@@ -220,15 +220,20 @@ extern "C" PHX_MC_API int32_t phx_mc_polynomial_jacobian_integrals(
     for (int64_t i = 0; i < offsets[entries] * dimension; ++i) {
       if (exponents[i] < 0) return PHX_MC_INVALID_ARGUMENT;
     }
-#define PHX_RUN(N) \
-    run<N>(count, dimension, domain, offsets, exponents, coefficients, sums, denominators, \
-           counts, statuses, workers)
+#define PHX_RUN(N)                                                                               \
+  run<N>(count, dimension, domain, offsets, exponents, coefficients, sums, denominators, counts, \
+         statuses, workers)
     switch (limbs) {
-      case 4: return PHX_RUN(4);
-      case 8: return PHX_RUN(8);
-      case 16: return PHX_RUN(16);
-      case 32: return PHX_RUN(32);
-      default: return PHX_RUN(64);
+      case 4:
+        return PHX_RUN(4);
+      case 8:
+        return PHX_RUN(8);
+      case 16:
+        return PHX_RUN(16);
+      case 32:
+        return PHX_RUN(32);
+      default:
+        return PHX_RUN(64);
     }
 #undef PHX_RUN
   });

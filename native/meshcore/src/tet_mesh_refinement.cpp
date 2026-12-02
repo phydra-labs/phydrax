@@ -15,8 +15,7 @@ namespace phx::mc::geometry {
 namespace {
 
 template <bool WithRelocationCache>
-bool tetrahedron_shape_impl(const double* const points[4],
-                            const RelocationMetricCache* cache,
+bool tetrahedron_shape_impl(const double* const points[4], const RelocationMetricCache* cache,
                             TetrahedronShape& shape) noexcept {
   if constexpr (WithRelocationCache) {
     if (cache == nullptr || !cache->prepared) return false;
@@ -26,8 +25,7 @@ bool tetrahedron_shape_impl(const double* const points[4],
     if constexpr (WithRelocationCache) {
       if (cache->moved_corner != 0 && cache->moved_corner != row + 1) {
         std::copy(cache->fixed_shape_rows[static_cast<std::size_t>(row)].begin(),
-                  cache->fixed_shape_rows[static_cast<std::size_t>(row)].end(),
-                  matrix[row]);
+                  cache->fixed_shape_rows[static_cast<std::size_t>(row)].end(), matrix[row]);
         continue;
       }
     }
@@ -48,10 +46,12 @@ bool tetrahedron_shape_impl(const double* const points[4],
     }
     if (matrix[pivot][column] == 0.0 || !std::isfinite(matrix[pivot][column])) return false;
     if (pivot != column) {
-      for (int entry = column; entry < 4; ++entry) std::swap(matrix[column][entry], matrix[pivot][entry]);
+      for (int entry = column; entry < 4; ++entry)
+        std::swap(matrix[column][entry], matrix[pivot][entry]);
     }
     const double diagonal = matrix[column][column];
-    for (int entry = column; entry < 4; ++entry) matrix[column][entry] /= diagonal;
+    for (int entry = column; entry < 4; ++entry)
+      matrix[column][entry] /= diagonal;
     for (int row = 0; row < 3; ++row) {
       if (row == column) continue;
       const double factor = matrix[row][column];
@@ -80,7 +80,7 @@ bool tetrahedron_shape_impl(const double* const points[4],
       if constexpr (WithRelocationCache) {
         if (first != cache->moved_corner && second != cache->moved_corner) {
           squared = cache->fixed_edge_squared[static_cast<std::size_t>(first)]
-                                              [static_cast<std::size_t>(second)];
+                                             [static_cast<std::size_t>(second)];
         } else {
           for (int axis = 0; axis < 3; ++axis) {
             const double delta = points[first][axis] - points[second][axis];
@@ -111,8 +111,7 @@ bool tetrahedron_shape(const double* const points[4], TetrahedronShape& shape) n
   return tetrahedron_shape_impl<false>(points, nullptr, shape);
 }
 
-bool relocation_tetrahedron_shape(const double* const points[4],
-                                  const RelocationMetricCache& cache,
+bool relocation_tetrahedron_shape(const double* const points[4], const RelocationMetricCache& cache,
                                   TetrahedronShape& shape) noexcept {
   return tetrahedron_shape_impl<true>(points, &cache, shape);
 }

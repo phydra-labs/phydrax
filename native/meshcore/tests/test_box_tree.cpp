@@ -23,25 +23,34 @@ constexpr int64_t kUnbounded = std::numeric_limits<int64_t>::max();
 
 // f = x^2 + y^2 + z^2 - 1, hand-lowered: box at [0, 3), the seed 1 at 3.
 struct Sphere {
-  std::vector<int64_t> rows{kSquare,     4, 3, 0, -1, -1, -1, 0,  //
-                            kReduceSum,  7, 1, 4, -1, -1, 0,  3,  //
-                            kSubtract,   8, 1, 7, -1, 3,  -1, 0};
+  std::vector<int64_t> rows{kSquare,    4, 3, 0, -1, -1, -1, 0,  //
+                            kReduceSum, 7, 1, 4, -1, -1, 0,  3,  //
+                            kSubtract,  8, 1, 7, -1, 3,  -1, 0};
   std::vector<double> parameters{kGamma};
   std::vector<double> seeds{0, 0, 0, 1, 0, 0, 0, 0, 0};
   std::vector<int64_t> outputs{8};
 
   phx::mc::IntervalProgramView interval() const {
-    return {rows.data(),       static_cast<int64_t>(rows.size() / 8),
-            nullptr,           0,
-            parameters.data(), static_cast<int64_t>(parameters.size()),
-            seeds.data(),      seeds.data(),
-            static_cast<int64_t>(seeds.size()), outputs[0]};
+    return {rows.data(),
+            static_cast<int64_t>(rows.size() / 8),
+            nullptr,
+            0,
+            parameters.data(),
+            static_cast<int64_t>(parameters.size()),
+            seeds.data(),
+            seeds.data(),
+            static_cast<int64_t>(seeds.size()),
+            outputs[0]};
   }
   phx::mc::ProgramView point() const {
-    return {rows.data(),  static_cast<int64_t>(rows.size() / 8),
-            nullptr,      seeds.data(),
-            static_cast<int64_t>(seeds.size()), 3,
-            outputs.data(), 1};
+    return {rows.data(),
+            static_cast<int64_t>(rows.size() / 8),
+            nullptr,
+            seeds.data(),
+            static_cast<int64_t>(seeds.size()),
+            3,
+            outputs.data(),
+            1};
   }
 };
 
@@ -66,11 +75,8 @@ void acceptance_stops_subdivision() {
   PHX_CHECK(plain.size() == full.leaves.size() && !plain.empty());
   for (size_t b = 0; b < std::min(plain.size(), full.leaves.size()); ++b)
     PHX_CHECK(plain[b].level == full.leaves[b].level && plain[b].index == full.leaves[b].index &&
-              plain[b].box == full.leaves[b].box && !plain[b].accepted &&
-              !full.leaves[b].accepted);
-  const phx::mc::BoxAcceptance below = [](const std::array<double, 6>& box) {
-    return box[5] < 0;
-  };
+              plain[b].box == full.leaves[b].box && !plain[b].accepted && !full.leaves[b].accepted);
+  const phx::mc::BoxAcceptance below = [](const std::array<double, 6>& box) { return box[5] < 0; };
   std::vector<phx::mc::DyadicLeaf> stopped;
   int64_t stopped_boxes = 0;
   PHX_CHECK(phx::mc::possible_zero_leaves(interval, lower, upper, level, &below, kUnbounded,
@@ -86,9 +92,9 @@ void acceptance_stops_subdivision() {
       PHX_CHECK(leaf.box[5] < 0 && !leaf.representability);
       // Its parent (offered one level up, unaccepted) reaches z >= 0; the
       // lattice coordinates of [-2, 2] are exact dyadics.
-      PHX_CHECK(leaf.level >= 1 &&
-                -2 + 4.0 * static_cast<double>((leaf.index[2] >> 1) + 1) /
-                             std::ldexp(1.0, leaf.level - 1) >= 0);
+      PHX_CHECK(leaf.level >= 1 && -2 + 4.0 * static_cast<double>((leaf.index[2] >> 1) + 1) /
+                                               std::ldexp(1.0, leaf.level - 1) >=
+                                       0);
     } else {
       PHX_CHECK(leaf.box[5] >= 0 && leaf.level == level);
     }
@@ -154,11 +160,10 @@ void general_executor_matches_batch() {
   dead.rows.insert(dead.rows.end(), {kReciprocal, 9, 1, 3, -1, -1, -1, 0});
   dead.seeds.push_back(0);
   std::vector<double> low = dead.seeds, high = dead.seeds;
-  PHX_CHECK(phx_mc_interval_program_batch(dead.rows.data(),
-                                           static_cast<int64_t>(dead.rows.size() / 8), nullptr, 0,
-                                           dead.parameters.data(), 1, low.data(), high.data(),
-                                           static_cast<int64_t>(dead.seeds.size()), 1,
-                                           1) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_interval_program_batch(
+                dead.rows.data(), static_cast<int64_t>(dead.rows.size() / 8), nullptr, 0,
+                dead.parameters.data(), 1, low.data(), high.data(),
+                static_cast<int64_t>(dead.seeds.size()), 1, 1) == PHX_MC_INVALID_INPUT);
   const double lower[3]{-1.3, -1.1, -0.9}, upper[3]{1.7, 1.2, 1.4};
   for (const int32_t level : {3, 6}) {
     phx::mc::PossibleZeroBoxes batch, general;

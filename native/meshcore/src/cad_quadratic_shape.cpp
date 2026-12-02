@@ -29,9 +29,7 @@ constexpr std::uint8_t kScaled = 1, kRatio = 2;
 struct Targets {
   double scaled, ratio;
 
-  std::uint8_t enabled() const {
-    return (scaled > 0.0 ? kScaled : 0) | (ratio > 0.0 ? kRatio : 0);
-  }
+  std::uint8_t enabled() const { return (scaled > 0.0 ? kScaled : 0) | (ratio > 0.0 ? kRatio : 0); }
 };
 
 struct Proposal {
@@ -51,10 +49,12 @@ struct ActiveCell {
 // contributes only 4*displacement times dl_j, and vice versa at corner j.
 void add_column(Jacobian& j, int corner, const Point& d, double scale) {
   if (corner != 0) {
-    for (int v = 0; v < 3; ++v) j[corner - 1][v] += scale * d[v];
+    for (int v = 0; v < 3; ++v)
+      j[corner - 1][v] += scale * d[v];
   } else {
     for (auto& column : j)
-      for (int v = 0; v < 3; ++v) column[v] -= scale * d[v];
+      for (int v = 0; v < 3; ++v)
+        column[v] -= scale * d[v];
   }
 }
 
@@ -76,19 +76,21 @@ bool corner_maps(const CadQuadraticInput& input, const CadQuadraticMesh& mesh, s
                          local[i].data());
   const auto& edges = mesh.cell_edges[id];
   for (int e = 0; e < 6; ++e) {
-    const Point& p = cell != nullptr && cell->slots[e] != kFixed
-                         ? proposal[cell->slots[e]].point : mesh.nodes[edges[e]];
+    const Point& p = cell != nullptr && cell->slots[e] != kFixed ? proposal[cell->slots[e]].point
+                                                                 : mesh.nodes[edges[e]];
     geometry::difference(p.data(), origin, local[4 + e].data());
   }
   scale = 0.0;
   for (int i = 1; i < 10; ++i)
-    for (double x : local[i]) scale = std::max(scale, std::abs(x));
+    for (double x : local[i])
+      scale = std::max(scale, std::abs(x));
   if (!(scale > 0.0) || !std::isfinite(scale)) return false;
   const double inverse = 1.0 / scale;
   const auto normalize = [=](double x) { return std::isfinite(inverse) ? x * inverse : x / scale; };
   Jacobian affine;
   for (int c = 0; c < 3; ++c)
-    for (int v = 0; v < 3; ++v) affine[c][v] = normalize(local[c + 1][v]);
+    for (int v = 0; v < 3; ++v)
+      affine[c][v] = normalize(local[c + 1][v]);
   maps.fill(affine);
   for (int e = 0; e < 6; ++e) {
     const auto [i, j] = kEdgeCorners[e];
@@ -101,8 +103,7 @@ bool corner_maps(const CadQuadraticInput& input, const CadQuadraticMesh& mesh, s
 }
 
 Jacobian cofactor(const Jacobian& j) {
-  return {geometry::cross(j[1], j[2]), geometry::cross(j[2], j[0]),
-          geometry::cross(j[0], j[1])};
+  return {geometry::cross(j[1], j[2]), geometry::cross(j[2], j[0]), geometry::cross(j[0], j[1])};
 }
 
 struct Sample {
@@ -116,11 +117,13 @@ Sample measure(const Jacobian& j, bool scaled) {
   Sample sample{};
   sample.det = geometry::dot(j[0].data(), geometry::cross(j[1], j[2]).data());
   if (scaled) {
-    for (int d = 0; d < 3; ++d) sample.squares[d] = geometry::dot(j[d].data(), j[d].data());
+    for (int d = 0; d < 3; ++d)
+      sample.squares[d] = geometry::dot(j[d].data(), j[d].data());
     const auto [a, b, c] = sample.squares;
     const double product = a * b * c;
     sample.norm_product = product >= std::numeric_limits<double>::min()
-                              ? std::sqrt(product) : std::sqrt(a) * std::sqrt(b) * std::sqrt(c);
+                              ? std::sqrt(product)
+                              : std::sqrt(a) * std::sqrt(b) * std::sqrt(c);
     sample.scaled = sample.norm_product > 0.0 ? kSqrtTwo * (sample.det / sample.norm_product)
                                               : std::numeric_limits<double>::quiet_NaN();
   }
@@ -140,7 +143,7 @@ struct Corners {
       finite_determinants &= std::isfinite(s.det);
       if (scaled)
         scaled_min = std::isfinite(s.scaled) ? std::min(scaled_min, s.scaled)
-                                              : -std::numeric_limits<double>::infinity();
+                                             : -std::numeric_limits<double>::infinity();
       if (s.det < samples[low].det) low = i;
       if (s.det > samples[high].det) high = i;
     }
@@ -237,11 +240,14 @@ constexpr auto kLattice = [] {
 std::uint8_t sampled_misses(const CornerMaps& maps, const Corners& corners, Targets targets) {
   std::uint8_t missed = corners.misses(targets);
   std::uint8_t pending = targets.enabled() & ~missed;
-  if (pending == 0 || (pending = screen(maps, corners, targets, pending)) == 0) return missed;
+  if (pending == 0) return missed;
+  pending = screen(maps, corners, targets, pending);
+  if (pending == 0) return missed;
 
   std::array<Jacobian, 3> delta;
   for (int a = 0; a < 3; ++a)
-    for (int c = 0; c < 3; ++c) delta[a][c] = geometry::difference(maps[a + 1][c], maps[0][c]);
+    for (int c = 0; c < 3; ++c)
+      delta[a][c] = geometry::difference(maps[a + 1][c], maps[0][c]);
   double lo = corners.samples[corners.low].det, hi = corners.samples[corners.high].det;
   for (const Point& weights : kLattice) {
     Jacobian j;
@@ -278,9 +284,11 @@ void accumulate(const ActiveCell& cell, int corner, const Jacobian& adjoint, dou
     if (other < 0) continue;
     double* g = gradient.data() + 3 * cell.slots[e];
     if (other == 0) {
-      for (int v = 0; v < 3; ++v) g[v] -= weight * (adjoint[0][v] + adjoint[1][v] + adjoint[2][v]);
+      for (int v = 0; v < 3; ++v)
+        g[v] -= weight * (adjoint[0][v] + adjoint[1][v] + adjoint[2][v]);
     } else {
-      for (int v = 0; v < 3; ++v) g[v] += weight * adjoint[other - 1][v];
+      for (int v = 0; v < 3; ++v)
+        g[v] += weight * adjoint[other - 1][v];
     }
   }
 }
@@ -333,27 +341,29 @@ double merit(std::span<const ActiveCell> cells, Targets targets, std::span<const
 }  // namespace
 
 std::int32_t polish_cad_quadratic_shape(const CadQuadraticInput& input, double length_scale,
-                                       double minimum_scaled, double minimum_ratio,
-                                       CadQuadraticMesh& mesh,
-                                       std::vector<std::int64_t>& touched_cells,
-                                       std::array<std::int64_t, 2>& unmet,
-                                       std::vector<std::int64_t>* moved_edges) {
+                                        double minimum_scaled, double minimum_ratio,
+                                        CadQuadraticMesh& mesh,
+                                        std::vector<std::int64_t>& touched_cells,
+                                        std::array<std::int64_t, 2>& unmet,
+                                        std::vector<std::int64_t>* moved_edges) {
   touched_cells.clear();
   if (moved_edges != nullptr) moved_edges->clear();
   unmet = {};
-  if (!(minimum_scaled >= 0.0 && std::isfinite(minimum_scaled) &&
-        minimum_ratio >= 0.0 && std::isfinite(minimum_ratio))) return PHX_MC_INVALID_ARGUMENT;
+  if (!(minimum_scaled >= 0.0 && std::isfinite(minimum_scaled) && minimum_ratio >= 0.0 &&
+        std::isfinite(minimum_ratio)))
+    return PHX_MC_INVALID_ARGUMENT;
   const Targets targets{minimum_scaled, minimum_ratio};
   if (targets.enabled() == 0) return PHX_MC_OK;
   if (!(length_scale > 0.0 && std::isfinite(length_scale))) return PHX_MC_INVALID_ARGUMENT;
 
   // Keep a small gap between the corner merit and the sampled acceptance so
   // convergence tolerance is not mistaken for meeting a requested threshold.
-  const Targets goals{
-      minimum_scaled > 0.0 && minimum_scaled < kSqrtTwo
-          ? std::min(kSqrtTwo, minimum_scaled + kMeritMargin) : minimum_scaled,
-      minimum_ratio > 0.0 && minimum_ratio < 1.0
-          ? std::min(1.0, minimum_ratio + kMeritMargin) : minimum_ratio};
+  const Targets goals{minimum_scaled > 0.0 && minimum_scaled < kSqrtTwo
+                          ? std::min(kSqrtTwo, minimum_scaled + kMeritMargin)
+                          : minimum_scaled,
+                      minimum_ratio > 0.0 && minimum_ratio < 1.0
+                          ? std::min(1.0, minimum_ratio + kMeritMargin)
+                          : minimum_ratio};
   std::vector<std::int64_t> failing;
   std::vector<std::int64_t> edges;
   for (std::int64_t id = 0; id < input.tetrahedron_count; ++id) {
@@ -382,7 +392,8 @@ std::int32_t polish_cad_quadratic_shape(const CadQuadraticInput& input, double l
   std::sort(edges.begin(), edges.end());
   edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
   std::vector<std::size_t> slots(mesh.nodes.size(), kFixed);
-  for (std::size_t i = 0; i < edges.size(); ++i) slots[edges[i]] = i;
+  for (std::size_t i = 0; i < edges.size(); ++i)
+    slots[edges[i]] = i;
 
   // Scan in cell order to take the full incidence closure, including cells
   // which already satisfy both targets but share an eligible edge.
@@ -412,10 +423,11 @@ std::int32_t polish_cad_quadratic_shape(const CadQuadraticInput& input, double l
   // acceptance, including non-corner sites and near-limit targets.
   const double stop = gap > 0.0 ? 0.25 * gap * gap : 1e-14;
   std::vector<double> position(3 * edges.size(), 0.0);
-  const auto result = detail::bounded_lbfgs(position, kComponentBound, .02, 20, stop,
-      [&](std::span<const double> q, std::span<double> gradient) {
-        return merit(active, goals, q, gradient);
-      });
+  const auto result =
+      detail::bounded_lbfgs(position, kComponentBound, .02, 20, stop,
+                            [&](std::span<const double> q, std::span<double> gradient) {
+                              return merit(active, goals, q, gradient);
+                            });
   if (result.status == detail::BoundedLbfgsStatus::kInvalidObjective || result.steps == 0)
     return PHX_MC_UNRESOLVED;
 
@@ -440,9 +452,9 @@ std::int32_t polish_cad_quadratic_shape(const CadQuadraticInput& input, double l
   auto failed = failing.begin();
   std::vector<std::int64_t> touched;
   for (const ActiveCell& cell : active) {
-    if (std::none_of(cell.slots.begin(), cell.slots.end(), [&](std::size_t slot) {
-          return slot != kFixed && proposal[slot].changed;
-        })) continue;
+    if (std::none_of(cell.slots.begin(), cell.slots.end(),
+                     [&](std::size_t slot) { return slot != kFixed && proposal[slot].changed; }))
+      continue;
     if (failed != failing.end() && *failed < cell.id) return PHX_MC_UNRESOLVED;
     if (failed != failing.end() && *failed == cell.id) ++failed;
     CornerMaps maps;

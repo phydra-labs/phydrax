@@ -63,8 +63,8 @@
 
 namespace phx::mc {
 
-bool add_volume_ray_crossing(const double* a, const double* b, const double* c,
-                             const double* x, std::int64_t& winding) {
+bool add_volume_ray_crossing(const double* a, const double* b, const double* c, const double* x,
+                             std::int64_t& winding) {
   if (std::max({a[2], b[2], c[2]}) < x[2] || std::min({a[0], b[0], c[0]}) > x[0] ||
       std::max({a[0], b[0], c[0]}) < x[0] || std::min({a[1], b[1], c[1]}) > x[1] ||
       std::max({a[1], b[1], c[1]}) < x[1]) {
@@ -140,9 +140,8 @@ bool face_less(const FaceRecord& first, const FaceRecord& second) {
 // Face records of every cell (and surface triangle), grouped by vertex set:
 // bucketed by the smallest vertex, each bucket ordered by the other two and
 // then by owner, so surface records (negative owners) lead their group.
-std::vector<FaceRecord> sorted_faces(int64_t point_count, int64_t cell_count,
-                                     const int32_t* cells, int64_t surface_count,
-                                     const int32_t* surface) {
+std::vector<FaceRecord> sorted_faces(int64_t point_count, int64_t cell_count, const int32_t* cells,
+                                     int64_t surface_count, const int32_t* surface) {
   std::vector<FaceRecord> records;
   records.reserve(static_cast<std::size_t>(4 * cell_count + surface_count));
   for (int64_t cell = 0; cell < cell_count; ++cell) {
@@ -157,7 +156,8 @@ std::vector<FaceRecord> sorted_faces(int64_t point_count, int64_t cell_count,
     records.push_back(make_record(v[0], v[1], v[2], -1 - triangle, -1));
   }
   std::vector<int64_t> offsets(static_cast<std::size_t>(point_count) + 1, 0);
-  for (const FaceRecord& record : records) ++offsets[static_cast<std::size_t>(record.sorted[0]) + 1];
+  for (const FaceRecord& record : records)
+    ++offsets[static_cast<std::size_t>(record.sorted[0]) + 1];
   std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
   std::vector<FaceRecord> sorted(records.size());
   std::vector<int64_t> cursor(offsets.begin(), offsets.end() - 1);
@@ -184,7 +184,8 @@ const double* point_at(const double* points, int32_t vertex) { return points + 3
 bool used_points_in_domain(int64_t point_count, const double* points, int64_t cell_count,
                            const int32_t* cells, int64_t& outside, int64_t& first_outside) {
   std::vector<uint8_t> used(static_cast<std::size_t>(point_count), 0);
-  for (int64_t k = 0; k < 4 * cell_count; ++k) used[static_cast<std::size_t>(cells[k])] = 1;
+  for (int64_t k = 0; k < 4 * cell_count; ++k)
+    used[static_cast<std::size_t>(cells[k])] = 1;
   for (int64_t vertex = 0; vertex < point_count; ++vertex) {
     if (used[static_cast<std::size_t>(vertex)] == 0) continue;
     const double* x = points + 3 * vertex;
@@ -249,7 +250,8 @@ class ContactSearch {
   ContactSearch(const double* points, const std::vector<BoundaryFace>& faces)
       : points_(points), faces_(faces) {
     boxes_.reserve(faces.size());
-    for (const BoundaryFace& face : faces) boxes_.push_back(triangle_box(points, face.v));
+    for (const BoundaryFace& face : faces)
+      boxes_.push_back(triangle_box(points, face.v));
   }
 
   // Counts the pairs of triangles that meet in anything but shared vertices or
@@ -266,8 +268,10 @@ class ContactSearch {
  private:
   bool separated(const std::array<int32_t, 3>& a, const std::array<int32_t, 3>& b) const {
     int shared = 0;
-    for (int32_t vertex : a) shared += std::find(b.begin(), b.end(), vertex) != b.end() ? 1 : 0;
-    const auto apart = [&](const std::array<int32_t, 3>& plane, const std::array<int32_t, 3>& other) {
+    for (int32_t vertex : a)
+      shared += std::find(b.begin(), b.end(), vertex) != b.end() ? 1 : 0;
+    const auto apart = [&](const std::array<int32_t, 3>& plane,
+                           const std::array<int32_t, 3>& other) {
       int side = 0;
       for (int32_t vertex : other) {
         if (std::find(plane.begin(), plane.end(), vertex) != plane.end()) continue;
@@ -301,7 +305,7 @@ class ContactSearch {
          contact.kind == PHX_MC_SHARED_EDGE)) {
       return;
     }
-    std::pair<std::size_t, std::size_t> pair = std::minmax(i, j);
+    const std::pair<std::size_t, std::size_t> pair = std::minmax(i, j);
     const auto key = [&](const std::pair<std::size_t, std::size_t>& value) {
       return std::make_tuple(faces_[value.first].cell, faces_[value.second].cell, value.first,
                              value.second);
@@ -344,7 +348,7 @@ class ContactSearch {
     const auto cell = [&](double value, int axis) {
       const double quotient = std::floor((value - origin[axis]) / size);
       return quotient < static_cast<double>(kAxisCells) ? static_cast<int64_t>(quotient)
-                                                         : kAxisCells;
+                                                        : kAxisCells;
     };
     std::vector<std::pair<uint64_t, uint32_t>> entries;
     std::vector<std::size_t> large;
@@ -365,8 +369,8 @@ class ContactSearch {
       for (int64_t x = low[0]; x <= high[0]; ++x) {
         for (int64_t y = low[1]; y <= high[1]; ++y) {
           for (int64_t z = low[2]; z <= high[2]; ++z) {
-            entries.push_back({static_cast<uint64_t>(x << 40 | y << 20 | z),
-                               static_cast<uint32_t>(row)});
+            entries.push_back(
+                {static_cast<uint64_t>(x << 40 | y << 20 | z), static_cast<uint32_t>(row)});
           }
         }
       }
@@ -375,7 +379,8 @@ class ContactSearch {
     std::sort(entries.begin(), entries.end());
     for (std::size_t begin = 0; begin < entries.size();) {
       std::size_t end = begin + 1;
-      while (end < entries.size() && entries[end].first == entries[begin].first) ++end;
+      while (end < entries.size() && entries[end].first == entries[begin].first)
+        ++end;
       for (std::size_t a = begin; a < end; ++a) {
         for (std::size_t b = a + 1; b < end; ++b) {
           const Box& first = boxes_[entries[a].second];
@@ -391,7 +396,8 @@ class ContactSearch {
       begin = end;
     }
     std::vector<uint8_t> is_large(n, 0);
-    for (std::size_t row : large) is_large[row] = 1;
+    for (std::size_t row : large)
+      is_large[row] = 1;
     for (std::size_t row : large) {
       for (std::size_t other = 0; other < n; ++other) {
         if (other == row || (is_large[other] != 0 && other < row)) continue;
@@ -496,7 +502,8 @@ void boundary_findings(const double* points, int64_t point_count,
   std::iota(parent.begin(), parent.end(), std::size_t{0});
   for (std::size_t begin = 0; begin < uses.size();) {
     std::size_t end = begin + 1;
-    while (end < uses.size() && uses[end].key == uses[begin].key) ++end;
+    while (end < uses.size() && uses[end].key == uses[begin].key)
+      ++end;
     if (end - begin == 2 && uses[begin].forward != uses[begin + 1].forward) {
       const std::size_t a = find_root(parent, uses[begin].face);
       const std::size_t b = find_root(parent, uses[begin + 1].face);
@@ -523,8 +530,8 @@ void boundary_findings(const double* points, int64_t point_count,
   }
   verdict.boundary_shells = static_cast<int64_t>(shells.size());
 
-  ContactSearch(points, faces).run(verdict.boundary_contacts, verdict.first_contact_cell,
-                                   verdict.second_contact_cell);
+  ContactSearch(points, faces)
+      .run(verdict.boundary_contacts, verdict.first_contact_cell, verdict.second_contact_cell);
   if (verdict.nonmanifold_boundary_edges != 0 || verdict.boundary_contacts != 0 ||
       shells.size() < 2) {
     return;
@@ -578,7 +585,8 @@ void validity_values(const double* a, const double* b, const double* c, const do
   const double* p[3] = {b, c, d};
   T e[3][3];
   for (int k = 0; k < 3; ++k) {
-    for (int axis = 0; axis < 3; ++axis) e[k][axis] = difference(p[k][axis], a[axis]);
+    for (int axis = 0; axis < 3; ++axis)
+      e[k][axis] = difference(p[k][axis], a[axis]);
   }
   determinant = e[0][0] * (e[1][1] * e[2][2] - e[1][2] * e[2][1]) -
                 e[0][1] * (e[1][0] * e[2][2] - e[1][2] * e[2][0]) +
@@ -595,12 +603,14 @@ double directed(const Expansion& value, bool upper) {
   double x = value.estimate();
   const auto below = [&](double y) { return (value - Expansion(y)).sign(); };
   if (upper) {
-    while (below(x) > 0) x = std::nextafter(x, std::numeric_limits<double>::infinity());
+    while (below(x) > 0)
+      x = std::nextafter(x, std::numeric_limits<double>::infinity());
     while (below(std::nextafter(x, -std::numeric_limits<double>::infinity())) <= 0) {
       x = std::nextafter(x, -std::numeric_limits<double>::infinity());
     }
   } else {
-    while (below(x) < 0) x = std::nextafter(x, -std::numeric_limits<double>::infinity());
+    while (below(x) < 0)
+      x = std::nextafter(x, -std::numeric_limits<double>::infinity());
     while (below(std::nextafter(x, std::numeric_limits<double>::infinity())) >= 0) {
       x = std::nextafter(x, std::numeric_limits<double>::infinity());
     }
@@ -642,7 +652,8 @@ extern "C" int32_t phx_mc_verify_tetrahedra(int64_t point_count, const double* p
       std::vector<BoundaryFace> boundary;
       for (std::size_t begin = 0; begin < records.size();) {
         std::size_t end = begin + 1;
-        while (end < records.size() && same_face(records[begin], records[end])) ++end;
+        while (end < records.size() && same_face(records[begin], records[end]))
+          ++end;
         if (end - begin == 1) {
           const FaceRecord& record = records[begin];
           const int32_t* v = cells + 4 * record.owner;
@@ -661,8 +672,7 @@ extern "C" int32_t phx_mc_verify_tetrahedra(int64_t point_count, const double* p
     const bool violated = result.nonpositive_cells != 0 || result.nonmanifold_faces != 0 ||
                           result.boundary_contacts != 0 || result.misnested_shells != 0;
     const bool unresolved = result.outside_domain_points != 0 ||
-                            result.nonmanifold_boundary_edges != 0 ||
-                            result.unresolved_shells != 0;
+                            result.nonmanifold_boundary_edges != 0 || result.unresolved_shells != 0;
     result.status = violated ? PHX_MC_VERDICT_VIOLATED
                              : (unresolved ? PHX_MC_VERDICT_UNRESOLVED : PHX_MC_VERDICT_CERTIFIED);
     *verdict = result;
@@ -695,10 +705,9 @@ extern "C" int32_t phx_mc_verify_volume(int64_t point_count, const double* point
     // Declared regions on the two sides: the normal of the oriented triangle
     // points from the first into the second; -1 is the exterior.
     const auto sides = [&](int64_t triangle) {
-      return surface_regions == nullptr
-                 ? std::array<int32_t, 2>{0, -1}
-                 : std::array<int32_t, 2>{surface_regions[2 * triangle],
-                                          surface_regions[2 * triangle + 1]};
+      return surface_regions == nullptr ? std::array<int32_t, 2>{0, -1}
+                                        : std::array<int32_t, 2>{surface_regions[2 * triangle],
+                                                                 surface_regions[2 * triangle + 1]};
     };
     for (int64_t cell = 0; cell < cell_count; ++cell) {
       if (region_of(cell) < 0) return PHX_MC_INVALID_INPUT;
@@ -725,10 +734,12 @@ extern "C" int32_t phx_mc_verify_volume(int64_t point_count, const double* point
         sorted_faces(point_count, cell_count, cells, surface_count, surface);
     for (std::size_t begin = 0; begin < records.size();) {
       std::size_t end = begin + 1;
-      while (end < records.size() && same_face(records[begin], records[end])) ++end;
+      while (end < records.size() && same_face(records[begin], records[end]))
+        ++end;
       // Within a group, surface records (owner < 0) precede cell records.
       std::size_t first_cell = begin;
-      while (first_cell < end && records[first_cell].owner < 0) ++first_cell;
+      while (first_cell < end && records[first_cell].owner < 0)
+        ++first_cell;
       const std::size_t surface_records = first_cell - begin;
       const std::size_t cell_records = end - first_cell;
       for (std::size_t k = begin + 1; k < first_cell; ++k) {
@@ -780,13 +791,12 @@ extern "C" int32_t phx_mc_verify_volume(int64_t point_count, const double* point
       }
       begin = end;
     }
-    result.certified = result.outside_domain_points == 0 && result.nonpositive_cells == 0 &&
-                               result.nonmanifold_faces == 0 &&
-                               result.unmatched_boundary_faces == 0 &&
-                               result.unmatched_surface_triangles == 0 &&
-                               result.region_mismatches == 0
-                           ? 1
-                           : 0;
+    result.certified =
+        result.outside_domain_points == 0 && result.nonpositive_cells == 0 &&
+                result.nonmanifold_faces == 0 && result.unmatched_boundary_faces == 0 &&
+                result.unmatched_surface_triangles == 0 && result.region_mismatches == 0
+            ? 1
+            : 0;
     *verdict = result;
     return PHX_MC_OK;
   });
@@ -805,8 +815,8 @@ extern "C" int32_t phx_mc_tetrahedra_validity(int64_t point_count, const double*
       return magnitude == 0.0 || (magnitude >= 0x1p-60 && magnitude <= 0x1p60);
     };
     if (point_count < 0 || cell_count < 0 || (point_count > 0 && points == nullptr) ||
-        (cell_count > 0 && (cells == nullptr || valid == nullptr || lower == nullptr ||
-                            upper == nullptr)) ||
+        (cell_count > 0 &&
+         (cells == nullptr || valid == nullptr || lower == nullptr || upper == nullptr)) ||
         !phx::mc::addressable(point_count, 3, sizeof(double)) ||
         !phx::mc::addressable(cell_count, 4, sizeof(int32_t)) || !(floor >= 0.0) ||
         !(floor < 1.0) || !validity_domain(floor)) {

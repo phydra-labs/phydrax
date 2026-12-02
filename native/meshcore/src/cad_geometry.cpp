@@ -35,19 +35,18 @@ constexpr double kSettled = 16.0;
 
 ProgramView view(const ProgramData& data, const std::vector<double>& seeds,
                  int64_t input_dimension) noexcept {
-  return {data.instructions, data.instruction_count, data.indices,    seeds.data(),
-          data.workspace_size, input_dimension,      data.outputs,    data.output_count};
+  return {data.instructions,   data.instruction_count, data.indices, seeds.data(),
+          data.workspace_size, input_dimension,        data.outputs, data.output_count};
 }
 
 bool templates_valid() {
   for (int32_t id = 0; id < kTemplateCount; ++id) {
     const TemplateDefinition& definition = kTemplates[id];
-    for (const ProgramData* data :
-         {&definition.value, &definition.tangent, &definition.hessian}) {
+    for (const ProgramData* data : {&definition.value, &definition.tangent, &definition.hessian}) {
       if (validate_point_program(data->instructions, data->instruction_count, data->indices,
                                  data->index_count, data->parameters, data->parameter_count,
-                                 data->workspace_size, definition.input_dimension,
-                                 data->outputs, data->output_count) != PHX_MC_OK)
+                                 data->workspace_size, definition.input_dimension, data->outputs,
+                                 data->output_count) != PHX_MC_OK)
         return false;
       for (int32_t k = 0; k < definition.coefficient_count; ++k)
         if (data->coefficients[k] < definition.input_dimension ||
@@ -76,7 +75,8 @@ bool nondecreasing(const double* values, int64_t count) noexcept {
 
 double factorial(int n) noexcept {
   double value = 1.0;
-  for (int k = 2; k <= n; ++k) value *= k;
+  for (int k = 2; k <= n; ++k)
+    value *= k;
   return value;
 }
 
@@ -99,7 +99,8 @@ void basis_derivatives(const double* knots, int span, int degree, double u, int 
     }
     ndu[j][j] = saved;
   }
-  for (int j = 0; j <= degree; ++j) ders[0][j] = ndu[j][degree];
+  for (int j = 0; j <= degree; ++j)
+    ders[0][j] = ndu[j][degree];
   const int top = std::min(order, degree);
   double a[2][kMaxDegree + 1];
   for (int r = 0; r <= degree; ++r) {
@@ -128,11 +129,13 @@ void basis_derivatives(const double* knots, int span, int degree, double u, int 
   }
   double factor = degree;
   for (int k = 1; k <= top; ++k) {
-    for (int j = 0; j <= degree; ++j) ders[k][j] *= factor;
+    for (int j = 0; j <= degree; ++j)
+      ders[k][j] *= factor;
     factor *= degree - k;
   }
   for (int k = top + 1; k <= order; ++k)
-    for (int j = 0; j <= degree; ++j) ders[k][j] = 0.0;
+    for (int j = 0; j <= degree; ++j)
+      ders[k][j] = 0.0;
 }
 
 // Knot span of u as searchsorted(knots, u, "right") - 1, clipped to the
@@ -172,27 +175,28 @@ bool spline_basis(const double* knot_lower, const double* knot_upper, int span, 
       for (int side = 0; side < 2; ++side) {
         const int old = j + side;
         if (old < degree - d + 1 || old > degree) continue;
-        const SplineInterval denominator = side == 0
-            ? subtract(knot(i + d), knot(i))
-            : subtract(knot(i + d + 1), knot(i + 1));
+        const SplineInterval denominator =
+            side == 0 ? subtract(knot(i + d), knot(i)) : subtract(knot(i + d + 1), knot(i + 1));
         SplineInterval factor, slope;
-        const SplineInterval numerator = side == 0
-            ? subtract(parameter, knot(i)) : subtract(knot(i + d + 1), parameter);
+        const SplineInterval numerator =
+            side == 0 ? subtract(parameter, knot(i)) : subtract(knot(i + d + 1), parameter);
         if (!spline_divide(numerator, denominator, factor) ||
             !spline_divide(point(side == 0 ? 1.0 : -1.0), denominator, slope))
           return false;
         next[0][j] = add(next[0][j], multiply(factor, previous[0][old]));
-        next[1][j] = add(next[1][j], add(multiply(factor, previous[1][old]),
-                                           multiply(slope, previous[0][old])));
+        next[1][j] = add(
+            next[1][j], add(multiply(factor, previous[1][old]), multiply(slope, previous[0][old])));
         next[2][j] = add(next[2][j], add(multiply(factor, previous[2][old]),
-            multiply(point(2.0), multiply(slope, previous[1][old]))));
+                                         multiply(point(2.0), multiply(slope, previous[1][old]))));
       }
     }
     for (int n = 0; n < 3; ++n)
-      for (int j = 0; j <= degree; ++j) previous[n][j] = next[n][j];
+      for (int j = 0; j <= degree; ++j)
+        previous[n][j] = next[n][j];
   }
   for (int n = 0; n < 3; ++n)
-    for (int j = 0; j <= degree; ++j) basis[n][j] = previous[n][j];
+    for (int j = 0; j <= degree; ++j)
+      basis[n][j] = previous[n][j];
   return true;
 }
 
@@ -220,12 +224,12 @@ int32_t spline_interval_jets(bool surface, const int64_t* ints, const double* lo
   if (surface) {
     const int first[2] = {p, uk + q}, last[2] = {nu, uk + nv};
     for (int axis = 0; axis < 2; ++axis) {
-      clamped[axis] = input_lower[axis] < upper[first[axis]] ||
-                      input_upper[axis] > lower[last[axis]];
-      box_lower[axis] = std::max(lower[first[axis]],
-                                 std::min(input_lower[axis], lower[last[axis]]));
-      box_upper[axis] = std::min(upper[last[axis]],
-                                 std::max(input_upper[axis], upper[first[axis]]));
+      clamped[axis] =
+          input_lower[axis] < upper[first[axis]] || input_upper[axis] > lower[last[axis]];
+      box_lower[axis] =
+          std::max(lower[first[axis]], std::min(input_lower[axis], lower[last[axis]]));
+      box_upper[axis] =
+          std::min(upper[last[axis]], std::max(input_upper[axis], upper[first[axis]]));
     }
   }
   const int terms = surface ? (order + 1) * (order + 2) / 2 : order + 1;
@@ -234,24 +238,22 @@ int32_t spline_interval_jets(bool surface, const int64_t* ints, const double* lo
   bool found = false;
   for (int us = p; us < nu; ++us) {
     if (box_upper[0] < lower[us] || box_lower[0] > upper[us + 1]) continue;
-    if (lower[us] == upper[us] && lower[us + 1] == upper[us + 1] &&
-        lower[us] == lower[us + 1]) continue;
+    if (lower[us] == upper[us] && lower[us + 1] == upper[us + 1] && lower[us] == lower[us + 1])
+      continue;
     const SplineInterval u{std::max(box_lower[0], lower[us]),
                            std::min(box_upper[0], upper[us + 1])};
     SplineInterval ub[3][kMaxDegree + 1];
     if (!spline_basis(lower, upper, us, p, u, ub)) return PHX_MC_UNRESOLVED;
     for (int vs = q; vs < (surface ? nv : 1); ++vs) {
-      if (surface && (box_upper[1] < lower[uk + vs] ||
-                      box_lower[1] > upper[uk + vs + 1])) continue;
-      if (surface && lower[uk + vs] == upper[uk + vs] &&
-          lower[uk + vs + 1] == upper[uk + vs + 1] &&
-          lower[uk + vs] == lower[uk + vs + 1]) continue;
+      if (surface && (box_upper[1] < lower[uk + vs] || box_lower[1] > upper[uk + vs + 1])) continue;
+      if (surface && lower[uk + vs] == upper[uk + vs] && lower[uk + vs + 1] == upper[uk + vs + 1] &&
+          lower[uk + vs] == lower[uk + vs + 1])
+        continue;
       SplineInterval vb[3][kMaxDegree + 1]{};
       if (surface) {
         const SplineInterval v{std::max(box_lower[1], lower[uk + vs]),
                                std::min(box_upper[1], upper[uk + vs + 1])};
-        if (!spline_basis(lower + uk, upper + uk, vs, q, v, vb))
-          return PHX_MC_UNRESOLVED;
+        if (!spline_basis(lower + uk, upper + uk, vs, q, v, vb)) return PHX_MC_UNRESOLVED;
       } else {
         vb[0][0] = point(1.0);
       }
@@ -269,8 +271,9 @@ int32_t spline_interval_jets(bool surface, const int64_t* ints, const double* lo
             const SplineInterval weighted = multiply(basis, weight);
             denominator[t] = add(denominator[t], weighted);
             for (int c = 0; c < dim; ++c)
-              numerator[t][c] = add(numerator[t][c], multiply(weighted,
-                  {lower[points + row * dim + c], upper[points + row * dim + c]}));
+              numerator[t][c] =
+                  add(numerator[t][c], multiply(weighted, {lower[points + row * dim + c],
+                                                           upper[points + row * dim + c]}));
           }
         }
       // Positive B-spline basis functions form a partition of unity.
@@ -288,8 +291,7 @@ int32_t spline_interval_jets(bool surface, const int64_t* ints, const double* lo
               return PHX_MC_UNRESOLVED;
           continue;
         }
-        if (!spline_divide(numerator[0][c], denominator[0], result[0][c]))
-          return PHX_MC_UNRESOLVED;
+        if (!spline_divide(numerator[0][c], denominator[0], result[0][c])) return PHX_MC_UNRESOLVED;
         for (int t = 1; t < terms; ++t) {
           SplineInterval rhs = subtract(numerator[t][c], multiply(denominator[t], result[0][c]));
           if (du[t] == 2)
@@ -327,14 +329,16 @@ int32_t spline_interval_jets(bool surface, const int64_t* ints, const double* lo
 // Enclosure of a univariate Bernstein polynomial's coefficients restricted to
 // [a, b] within [0, 1]: coefficient k is the blossom at (a^(n-k), b^k),
 // evaluated by de Casteljau steps in interval arithmetic.
-void restrict_bernstein(const SplineInterval* in, int degree, double a, double b,
-                        int stride, SplineInterval* out) {
+void restrict_bernstein(const SplineInterval* in, int degree, double a, double b, int stride,
+                        SplineInterval* out) {
   using namespace phx::mc::remesh;
   SplineInterval source[4];
-  for (int i = 0; i <= degree; ++i) source[i] = in[i * stride];
+  for (int i = 0; i <= degree; ++i)
+    source[i] = in[i * stride];
   for (int k = 0; k <= degree; ++k) {
     SplineInterval work[4];
-    for (int i = 0; i <= degree; ++i) work[i] = source[i];
+    for (int i = 0; i <= degree; ++i)
+      work[i] = source[i];
     for (int step = 0; step < degree; ++step) {
       const double t = step < degree - k ? a : b;
       const SplineInterval weight = point(t), complement = subtract(point(1.0), point(t));
@@ -396,7 +400,8 @@ int32_t tspline_interval_jets(const int64_t* ints, const double* lower, const do
       min_weight = std::min(min_weight, weight.lower);
       max_weight = std::max(max_weight, weight.upper);
       SplineInterval homogeneous[4];
-      for (int c = 0; c < 3; ++c) homogeneous[c] = multiply(weight, at(points + 3 * row + c));
+      for (int c = 0; c < 3; ++c)
+        homogeneous[c] = multiply(weight, at(points + 3 * row + c));
       homogeneous[3] = weight;
       const int64_t op = operators + 16 * (piece * width + l);
       for (int i = 0; i < 4; ++i)
@@ -414,8 +419,10 @@ int32_t tspline_interval_jets(const int64_t* ints, const double* lower, const do
       // chain-rule factor of the piece's parameter scaling.
       SplineInterval factor = point(du[t] == 0 ? 1.0 : du[t] == 1 ? 3.0 : 6.0);
       factor = multiply(factor, point(dv[t] == 0 ? 1.0 : dv[t] == 1 ? 3.0 : 6.0));
-      for (int k = 0; k < du[t]; ++k) factor = multiply(factor, scale[0]);
-      for (int k = 0; k < dv[t]; ++k) factor = multiply(factor, scale[1]);
+      for (int k = 0; k < du[t]; ++k)
+        factor = multiply(factor, scale[0]);
+      for (int k = 0; k < dv[t]; ++k)
+        factor = multiply(factor, scale[1]);
       for (int c = 0; c < 4; ++c) {
         SplineInterval d[4][4];
         for (int i = 0; i <= nu; ++i)
@@ -442,8 +449,10 @@ int32_t tspline_interval_jets(const int64_t* ints, const double* lower, const do
             hull = {std::min(hull.lower, restricted[i][j].lower),
                     std::max(hull.upper, restricted[i][j].upper)};
         hull = multiply(hull, factor);
-        if (c == 3) denominator[t] = hull;
-        else numerator[t][c] = hull;
+        if (c == 3)
+          denominator[t] = hull;
+        else
+          numerator[t][c] = hull;
       }
     }
     // The extracted basis is a nonnegative partition of unity on the piece.
@@ -451,8 +460,7 @@ int32_t tspline_interval_jets(const int64_t* ints, const double* lower, const do
     denominator[0].upper = std::min(denominator[0].upper, max_weight);
     SplineInterval result[6][3]{};
     for (int c = 0; c < 3; ++c) {
-      if (!spline_divide(numerator[0][c], denominator[0], result[0][c]))
-        return PHX_MC_UNRESOLVED;
+      if (!spline_divide(numerator[0][c], denominator[0], result[0][c])) return PHX_MC_UNRESOLVED;
       for (int t = 1; t < terms; ++t) {
         SplineInterval rhs = subtract(numerator[t][c], multiply(denominator[t], result[0][c]));
         if (du[t] == 2)
@@ -469,10 +477,10 @@ int32_t tspline_interval_jets(const int64_t* ints, const double* lower, const do
     for (int t = 0; t < terms; ++t)
       for (int c = 0; c < 3; ++c) {
         const int slot = t * 3 + c;
-        output_lower[slot] = found ? std::min(output_lower[slot], result[t][c].lower)
-                                   : result[t][c].lower;
-        output_upper[slot] = found ? std::max(output_upper[slot], result[t][c].upper)
-                                   : result[t][c].upper;
+        output_lower[slot] =
+            found ? std::min(output_lower[slot], result[t][c].lower) : result[t][c].lower;
+        output_upper[slot] =
+            found ? std::max(output_upper[slot], result[t][c].upper) : result[t][c].upper;
       }
     found = true;
   }
@@ -489,21 +497,24 @@ bool enclose_linear(const SplineInterval a[3][3], const SplineInterval* b, const
   SplineInterval z0[3];
   for (int i = 0; i < 3; ++i) {
     z0[i] = point(0.0);
-    for (int j = 0; j < 3; ++j) z0[i] = add(z0[i], multiply(point(p[3 * i + j]), b[j]));
+    for (int j = 0; j < 3; ++j)
+      z0[i] = add(z0[i], multiply(point(p[3 * i + j]), b[j]));
     SplineInterval row = point(0.0);
     for (int j = 0; j < 3; ++j) {
       SplineInterval e = point(i == j ? 1.0 : 0.0);
-      for (int k = 0; k < 3; ++k) e = subtract(e, multiply(point(p[3 * i + k]), a[k][j]));
+      for (int k = 0; k < 3; ++k)
+        e = subtract(e, multiply(point(p[3 * i + k]), a[k][j]));
       row = add(row, point(magnitude(e)));
     }
     r = std::max(r, row.upper);
     n = std::max(n, magnitude(z0[i]));
   }
   SplineInterval delta;
-  if (!(r < 1.0) || !spline_divide(multiply(point(n), point(r)),
-                                   subtract(point(1.0), point(r)), delta))
+  if (!(r < 1.0) ||
+      !spline_divide(multiply(point(n), point(r)), subtract(point(1.0), point(r)), delta))
     return false;
-  for (int i = 0; i < 3; ++i) z[i] = add(z0[i], SplineInterval{-delta.upper, delta.upper});
+  for (int i = 0; i < 3; ++i)
+    z[i] = add(z0[i], SplineInterval{-delta.upper, delta.upper});
   return true;
 }
 
@@ -523,10 +534,10 @@ bool enclose_linear(const SplineInterval a[3][3], const SplineInterval* b, const
 // both lie in H and coincide; the certified box is then intersected with C.
 // The whole chart box is the last trial. Implicit differentiation with a
 // preconditioned linear enclosure gives first and second derivatives.
-int32_t intersection_chart_jets(const CadGeometry& geometry, const Node& node,
-                                const double* lower, const double* upper, int64_t chart,
-                                const SplineInterval& fraction, int order,
-                                SplineInterval out[3][3], IntervalEvaluationWorkspace& workspace) {
+int32_t intersection_chart_jets(const CadGeometry& geometry, const Node& node, const double* lower,
+                                const double* upper, int64_t chart, const SplineInterval& fraction,
+                                int order, SplineInterval out[3][3],
+                                IntervalEvaluationWorkspace& workspace) {
   using namespace phx::mc::remesh;
   const auto first = static_cast<int32_t>(node.integers[0]);
   const auto second = static_cast<int32_t>(node.integers[1]);
@@ -537,7 +548,8 @@ int32_t intersection_chart_jets(const CadGeometry& geometry, const Node& node,
   for (int k = 0, f = 0; k < 4; ++k)
     if (k != axis) free[f++] = k;
   double precondition[9];
-  for (int i = 0; i < 9; ++i) precondition[i] = lower[base + 16 + i];
+  for (int i = 0; i < 9; ++i)
+    precondition[i] = lower[base + 16 + i];
   const SplineInterval delta = subtract(at(4 + axis), at(axis));
   SplineInterval q[4];
   q[axis] = add(at(axis), multiply(fraction, delta));
@@ -557,17 +569,21 @@ int32_t intersection_chart_jets(const CadGeometry& geometry, const Node& node,
     // Taylor path where it lacks an operation.
     for (const bool direct : {true, false}) {
       workspace.direct_template = direct;
-      ok = geometry.interval_jets(first, lo1, hi1, jet_order, one_lower, one_upper,
-                                  workspace) == PHX_MC_OK &&
-           geometry.interval_jets(second, lo2, hi2, jet_order, two_lower, two_upper,
-                                  workspace) == PHX_MC_OK;
+      ok = geometry.interval_jets(first, lo1, hi1, jet_order, one_lower, one_upper, workspace) ==
+               PHX_MC_OK &&
+           geometry.interval_jets(second, lo2, hi2, jet_order, two_lower, two_upper, workspace) ==
+               PHX_MC_OK;
       if (ok) break;
     }
     workspace.direct_template = previous;
     return ok;
   };
-  const auto one = [&](int t, int c) { return SplineInterval{one_lower[3 * t + c], one_upper[3 * t + c]}; };
-  const auto two = [&](int t, int c) { return SplineInterval{two_lower[3 * t + c], two_upper[3 * t + c]}; };
+  const auto one = [&](int t, int c) {
+    return SplineInterval{one_lower[3 * t + c], one_upper[3 * t + c]};
+  };
+  const auto two = [&](int t, int c) {
+    return SplineInterval{two_lower[3 * t + c], two_upper[3 * t + c]};
+  };
   // Column k of the residual Jacobian: dS1/dq_k or -dS2/dq_(k-2).
   const auto column = [&](int k, int c) {
     return k < 2 ? one(1 + k, c) : subtract(point(0.0), two(1 + k - 2, c));
@@ -580,25 +596,27 @@ int32_t intersection_chart_jets(const CadGeometry& geometry, const Node& node,
         const SplineInterval entry = column(free[f], c);
         m[3 * c + f] = 0.5 * entry.lower + 0.5 * entry.upper;
       }
-    const double cof[9] = {m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8],
-                           m[1] * m[5] - m[2] * m[4], m[5] * m[6] - m[3] * m[8],
-                           m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
-                           m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7],
-                           m[0] * m[4] - m[1] * m[3]};
+    const double cof[9] = {
+        m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
+        m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
+        m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3]};
     const double det = m[0] * cof[0] + m[1] * cof[3] + m[2] * cof[6];
     if (!std::isfinite(det) || det == 0.0) return;
-    for (int i = 0; i < 9; ++i) precondition[i] = cof[i] / det;
+    for (int i = 0; i < 9; ++i)
+      precondition[i] = cof[i] / det;
   };
   // 1: certified (q holds the contracted box), 0: not certified, -1: refusal.
   const auto krawczyk = [&](const SplineInterval* box) {
-    for (int f = 0; f < 3; ++f) q[free[f]] = box[f];
+    for (int f = 0; f < 3; ++f)
+      q[free[f]] = box[f];
     for (int iteration = 0; iteration < 4; ++iteration) {
       SplineInterval middle[4];
       for (int k = 0; k < 4; ++k)
         middle[k] = k == axis ? q[k] : point(0.5 * q[k].lower + 0.5 * q[k].upper);
       if (!surfaces(middle, 0)) return -1;
       SplineInterval residual[3];
-      for (int c = 0; c < 3; ++c) residual[c] = subtract(one(0, c), two(0, c));
+      for (int c = 0; c < 3; ++c)
+        residual[c] = subtract(one(0, c), two(0, c));
       if (!surfaces(q, 1)) return -1;
       if (iteration == 0) refresh_preconditioner();
       SplineInterval next[3];
@@ -648,19 +666,21 @@ int32_t intersection_chart_jets(const CadGeometry& geometry, const Node& node,
         correction[i] = precondition[3 * i] * residual[0] + precondition[3 * i + 1] * residual[1] +
                         precondition[3 * i + 2] * residual[2];
       for (int i = 0; i < 3; ++i) {
-        const double value = std::clamp(at_point[free[i]].lower - correction[i],
-                                        chart_box[i].lower, chart_box[i].upper);
+        const double value = std::clamp(at_point[free[i]].lower - correction[i], chart_box[i].lower,
+                                        chart_box[i].upper);
         if (std::isfinite(value)) at_point[free[i]] = point(value);
       }
     }
-    for (int i = 0; i < 3; ++i) guess[end][i] = at_point[free[i]].lower;
+    for (int i = 0; i < 3; ++i)
+      guess[end][i] = at_point[free[i]].lower;
   }
   // ||I - P J||_inf < 1 over the box with the axis interval of the fraction,
   // P a numerical inverse of the midpoint Jacobian: at most one root per t.
   const auto unique_over = [&](const SplineInterval* box) {
     SplineInterval hull[4];
     hull[axis] = q[axis];
-    for (int f = 0; f < 3; ++f) hull[free[f]] = box[f];
+    for (int f = 0; f < 3; ++f)
+      hull[free[f]] = box[f];
     if (!surfaces(hull, 1)) return false;
     refresh_preconditioner();
     for (int i = 0; i < 3; ++i) {
@@ -682,20 +702,20 @@ int32_t intersection_chart_jets(const CadGeometry& geometry, const Node& node,
       const double low = std::min(guess[0][f], guess[1][f]);
       const double high = std::max(guess[0][f], guess[1][f]);
       // The floor leaves room for rounding in the operator on point intervals.
-      const double margin = std::max(
-          (fraction.upper - fraction.lower) * (chart_box[f].upper - chart_box[f].lower) +
-              (high - low),
-          0x1p-30 * (1.0 + std::fabs(high)));
+      const double margin =
+          std::max((fraction.upper - fraction.lower) * (chart_box[f].upper - chart_box[f].lower) +
+                       (high - low),
+                   0x1p-30 * (1.0 + std::fabs(high)));
       trial[f] = subtract(point(low), multiply(point(scale), point(margin)));
-      trial[f] = {trial[f].lower,
-                  add(point(high), multiply(point(scale), point(margin))).upper};
+      trial[f] = {trial[f].lower, add(point(high), multiply(point(scale), point(margin))).upper};
       hull[f] = {std::min(trial[f].lower, chart_box[f].lower),
                  std::max(trial[f].upper, chart_box[f].upper)};
     }
     // A carrier failing outside C only rejects this trial.
     if (krawczyk(trial) != 1) continue;
     SplineInterval root[3];
-    for (int f = 0; f < 3; ++f) root[f] = q[free[f]];
+    for (int f = 0; f < 3; ++f)
+      root[f] = q[free[f]];
     if (!unique_over(hull)) continue;
     certified = 1;
     for (int f = 0; f < 3; ++f) {
@@ -716,13 +736,15 @@ int32_t intersection_chart_jets(const CadGeometry& geometry, const Node& node,
     refresh_preconditioner();
     SplineInterval jacobian[3][3], rhs[3];
     for (int c = 0; c < 3; ++c) {
-      for (int f = 0; f < 3; ++f) jacobian[c][f] = column(free[f], c);
+      for (int f = 0; f < 3; ++f)
+        jacobian[c][f] = column(free[f], c);
       rhs[c] = subtract(point(0.0), multiply(column(axis, c), delta));
     }
     SplineInterval z[3];
     if (!enclose_linear(jacobian, rhs, precondition, z)) return PHX_MC_UNRESOLVED;
     derivative[axis] = delta;
-    for (int f = 0; f < 3; ++f) derivative[free[f]] = z[f];
+    for (int f = 0; f < 3; ++f)
+      derivative[free[f]] = z[f];
     second_derivative[axis] = point(0.0);
     if (order == 2) {
       for (int c = 0; c < 3; ++c) {
@@ -739,7 +761,8 @@ int32_t intersection_chart_jets(const CadGeometry& geometry, const Node& node,
         rhs[c] = subtract(point(0.0), curvature);
       }
       if (!enclose_linear(jacobian, rhs, precondition, z)) return PHX_MC_UNRESOLVED;
-      for (int f = 0; f < 3; ++f) second_derivative[free[f]] = z[f];
+      for (int f = 0; f < 3; ++f)
+        second_derivative[free[f]] = z[f];
     }
   }
   if (output != 0) {
@@ -756,11 +779,11 @@ int32_t intersection_chart_jets(const CadGeometry& geometry, const Node& node,
     if (order >= 1)
       out[1][c] = add(multiply(one(1, c), derivative[0]), multiply(one(2, c), derivative[1]));
     if (order == 2) {
-      SplineInterval value = add(multiply(one(1, c), second_derivative[0]),
-                                 multiply(one(2, c), second_derivative[1]));
+      SplineInterval value =
+          add(multiply(one(1, c), second_derivative[0]), multiply(one(2, c), second_derivative[1]));
       value = add(value, multiply(one(3, c), multiply(derivative[0], derivative[0])));
-      value = add(value, multiply(point(2.0),
-                                  multiply(one(4, c), multiply(derivative[0], derivative[1]))));
+      value = add(
+          value, multiply(point(2.0), multiply(one(4, c), multiply(derivative[0], derivative[1]))));
       value = add(value, multiply(one(5, c), multiply(derivative[1], derivative[1])));
       out[2][c] = value;
     }
@@ -781,9 +804,9 @@ int32_t intersection_interval_jets(const CadGeometry& geometry, const Node& node
   const int64_t terminal = node.integers[5];
   const bool reversed = node.integers[6] != 0;
   const int dimension = node.outputs;
-  const SplineInterval carrier = reversed
-      ? subtract(SplineInterval{lower[0], upper[0]}, SplineInterval{t_lower, t_upper})
-      : SplineInterval{t_lower, t_upper};
+  const SplineInterval carrier =
+      reversed ? subtract(SplineInterval{lower[0], upper[0]}, SplineInterval{t_lower, t_upper})
+               : SplineInterval{t_lower, t_upper};
   struct Candidate {
     int64_t chart;
     SplineInterval fraction;
@@ -818,16 +841,15 @@ int32_t intersection_interval_jets(const CadGeometry& geometry, const Node& node
     const Candidate candidate = candidates.back();
     candidates.pop_back();
     SplineInterval result[3][3]{};
-    const int32_t status = intersection_chart_jets(geometry, node, lower, upper,
-                                                   candidate.chart, candidate.fraction, order,
-                                                   result, workspace);
+    const int32_t status = intersection_chart_jets(geometry, node, lower, upper, candidate.chart,
+                                                   candidate.fraction, order, result, workspace);
     if (status == PHX_MC_UNRESOLVED && candidate.depth < kMaxBisection) {
       const double middle = 0.5 * candidate.fraction.lower + 0.5 * candidate.fraction.upper;
       if (candidate.fraction.lower < middle && middle < candidate.fraction.upper) {
-        candidates.push_back({candidate.chart, {candidate.fraction.lower, middle},
-                              candidate.depth + 1});
-        candidates.push_back({candidate.chart, {middle, candidate.fraction.upper},
-                              candidate.depth + 1});
+        candidates.push_back(
+            {candidate.chart, {candidate.fraction.lower, middle}, candidate.depth + 1});
+        candidates.push_back(
+            {candidate.chart, {middle, candidate.fraction.upper}, candidate.depth + 1});
         continue;
       }
     }
@@ -862,8 +884,8 @@ IntervalTaylor interval_taylor_multiply(const IntervalTaylor& a, const IntervalT
       const int i = n - j;
       for (int u = 0; u <= i; ++u)
         for (int v = 0; v <= j; ++v)
-          result.c[term(i, j)] = add(result.c[term(i, j)],
-              multiply(a.c[term(u, v)], b.c[term(i - u, j - v)]));
+          result.c[term(i, j)] =
+              add(result.c[term(i, j)], multiply(a.c[term(u, v)], b.c[term(i - u, j - v)]));
     }
   return result;
 }
@@ -909,7 +931,8 @@ bool interval_taylor_unary(int64_t opcode, const IntervalTaylor& input,
     IntervalTaylor sine, cosine, inverse;
     if (!interval_taylor_unary(8, input, truncation, sine) ||
         !interval_taylor_unary(9, input, truncation, cosine) ||
-        !interval_taylor_inverse(cosine, truncation, inverse)) return false;
+        !interval_taylor_inverse(cosine, truncation, inverse))
+      return false;
     result = interval_taylor_multiply(sine, inverse, truncation);
     return true;
   }
@@ -928,14 +951,20 @@ bool interval_taylor_unary(int64_t opcode, const IntervalTaylor& input,
   SplineInterval derivatives[4];
   for (int n = 0; n <= truncation.order; ++n) {
     SplineInterval value;
-    if (opcode == 17) value = exponential;
+    if (opcode == 17)
+      value = exponential;
     else if (opcode == 8)
-      value = n % 4 == 0 ? sine : n % 4 == 1 ? cosine
-              : n % 4 == 2 ? subtract(point(0), sine) : subtract(point(0), cosine);
+      value = n % 4 == 0   ? sine
+              : n % 4 == 1 ? cosine
+              : n % 4 == 2 ? subtract(point(0), sine)
+                           : subtract(point(0), cosine);
     else if (opcode == 9)
-      value = n % 4 == 0 ? cosine : n % 4 == 1 ? subtract(point(0), sine)
-              : n % 4 == 2 ? subtract(point(0), cosine) : sine;
-    else return false;
+      value = n % 4 == 0   ? cosine
+              : n % 4 == 1 ? subtract(point(0), sine)
+              : n % 4 == 2 ? subtract(point(0), cosine)
+                           : sine;
+    else
+      return false;
     if (!spline_divide(value, point(factorial(n)), derivatives[n])) return false;
   }
   result = interval_taylor_compose(input, derivatives, truncation);
@@ -1000,7 +1029,8 @@ int32_t interval_template_jets(const CadGeometry& geometry, int32_t index,
       } else if (op[0] == 5) {
         value = interval_taylor_multiply(a, operand(op[5], op[6]), truncation);
       } else if (op[0] == 6) {
-        for (int k = 0; k < stride; ++k) value.c[k] = subtract(point(0), a.c[k]);
+        for (int k = 0; k < stride; ++k)
+          value.c[k] = subtract(point(0), a.c[k]);
       } else if (op[0] == 25) {
         IntervalTaylor inverse;
         if (!interval_taylor_inverse(operand(op[5], op[6]), truncation, inverse))
@@ -1017,8 +1047,8 @@ int32_t interval_template_jets(const CadGeometry& geometry, int32_t index,
     for (int j = 0; j <= truncation.v_limit(n); ++j)
       for (int component = 0; component < node.outputs; ++component) {
         const IntervalTaylor value = load(program.outputs[component]);
-        const SplineInterval derivative = multiply(value.c[term(n - j, j)],
-                                                    point(factorial(n - j) * factorial(j)));
+        const SplineInterval derivative =
+            multiply(value.c[term(n - j, j)], point(factorial(n - j) * factorial(j)));
         if (!phx::mc::remesh::finite(derivative)) return PHX_MC_UNRESOLVED;
         output_lower[slot] = derivative.lower;
         output_upper[slot++] = derivative.upper;
@@ -1040,11 +1070,12 @@ int32_t offset_interval_jets(const CadGeometry& geometry, const Node& node,
   const bool previous_direct_template = workspace.direct_template;
   workspace.direct_template = true;
   const int32_t status = geometry.node(child).kind == PHX_MC_CAD_NODE_TEMPLATE
-      ? interval_template_jets(geometry, child, input_lower, input_upper, order + 1,
-                               base_lower, base_upper, workspace)
-      : order == 2 ? PHX_MC_UNRESOLVED
-      : geometry.interval_jets(child, input_lower, input_upper, order + 1,
-                               base_lower, base_upper, workspace);
+                             ? interval_template_jets(geometry, child, input_lower, input_upper,
+                                                      order + 1, base_lower, base_upper, workspace)
+                         : order == 2
+                             ? PHX_MC_UNRESOLVED
+                             : geometry.interval_jets(child, input_lower, input_upper, order + 1,
+                                                      base_lower, base_upper, workspace);
   workspace.direct_template = previous_direct_template;
   if (status != PHX_MC_OK) return status;
   const auto base = [&](int term, int coordinate) {
@@ -1054,17 +1085,14 @@ int32_t offset_interval_jets(const CadGeometry& geometry, const Node& node,
   if (surface) {
     for (int c = 0; c < 3; ++c) {
       const int a = (c + 1) % 3, b = (c + 2) % 3;
-      normal[c] = subtract(multiply(base(1, a), base(2, b)),
-                           multiply(base(1, b), base(2, a)));
+      normal[c] = subtract(multiply(base(1, a), base(2, b)), multiply(base(1, b), base(2, a)));
       if (order >= 1) {
-        derivative[0][c] = add(subtract(multiply(base(3, a), base(2, b)),
-                                         multiply(base(3, b), base(2, a))),
-                                subtract(multiply(base(1, a), base(4, b)),
-                                         multiply(base(1, b), base(4, a))));
-        derivative[1][c] = add(subtract(multiply(base(4, a), base(2, b)),
-                                         multiply(base(4, b), base(2, a))),
-                                subtract(multiply(base(1, a), base(5, b)),
-                                         multiply(base(1, b), base(5, a))));
+        derivative[0][c] =
+            add(subtract(multiply(base(3, a), base(2, b)), multiply(base(3, b), base(2, a))),
+                subtract(multiply(base(1, a), base(4, b)), multiply(base(1, b), base(4, a))));
+        derivative[1][c] =
+            add(subtract(multiply(base(4, a), base(2, b)), multiply(base(4, b), base(2, a))),
+                subtract(multiply(base(1, a), base(5, b)), multiply(base(1, b), base(5, a))));
       }
       if (order == 2) {
         const auto cross = [&](int first, int last) {
@@ -1113,11 +1141,11 @@ int32_t offset_interval_jets(const CadGeometry& geometry, const Node& node,
   if (order >= 1) {
     for (int axis = 0; axis < axes; ++axis) {
       for (int c = 0; c < dim; ++c)
-        length_derivative[axis] = add(length_derivative[axis],
-                                       multiply(unit[c], derivative[axis][c]));
+        length_derivative[axis] =
+            add(length_derivative[axis], multiply(unit[c], derivative[axis][c]));
       for (int c = 0; c < dim; ++c) {
-        const SplineInterval tangent = subtract(derivative[axis][c],
-                                               multiply(unit[c], length_derivative[axis]));
+        const SplineInterval tangent =
+            subtract(derivative[axis][c], multiply(unit[c], length_derivative[axis]));
         if (!spline_divide(tangent, length, unit_derivative[axis][c])) return PHX_MC_UNRESOLVED;
       }
     }
@@ -1137,12 +1165,11 @@ int32_t offset_interval_jets(const CadGeometry& geometry, const Node& node,
       const int i = first_axis[k], j = second_axis[k];
       SplineInterval length_second = point(0);
       for (int c = 0; c < dim; ++c)
-        length_second = add(length_second,
-            add(multiply(unit_derivative[j][c], derivative[i][c]),
-                multiply(unit[c], second[k][c])));
+        length_second = add(length_second, add(multiply(unit_derivative[j][c], derivative[i][c]),
+                                               multiply(unit[c], second[k][c])));
       for (int c = 0; c < dim; ++c) {
-        SplineInterval numerator = subtract(second[k][c],
-            multiply(unit_derivative[j][c], length_derivative[i]));
+        SplineInterval numerator =
+            subtract(second[k][c], multiply(unit_derivative[j][c], length_derivative[i]));
         numerator = subtract(numerator, multiply(unit_derivative[i][c], length_derivative[j]));
         numerator = subtract(numerator, multiply(unit[c], length_second));
         SplineInterval direction;
@@ -1186,7 +1213,8 @@ void bernstein_cubic(double t, int derivative, double* out) noexcept {
 bool solve3(const double* matrix, const double* rhs, double* solution) noexcept {
   double a[3][4];
   for (int r = 0; r < 3; ++r) {
-    for (int c = 0; c < 3; ++c) a[r][c] = matrix[3 * r + c];
+    for (int c = 0; c < 3; ++c)
+      a[r][c] = matrix[3 * r + c];
     a[r][3] = rhs[r];
   }
   for (int column = 0; column < 3; ++column) {
@@ -1195,15 +1223,18 @@ bool solve3(const double* matrix, const double* rhs, double* solution) noexcept 
       if (std::fabs(a[r][column]) > std::fabs(a[pivot][column])) pivot = r;
     if (!(std::fabs(a[pivot][column]) > 0.0)) return false;
     if (pivot != column)
-      for (int c = 0; c < 4; ++c) std::swap(a[pivot][c], a[column][c]);
+      for (int c = 0; c < 4; ++c)
+        std::swap(a[pivot][c], a[column][c]);
     for (int r = column + 1; r < 3; ++r) {
       const double factor = a[r][column] / a[column][column];
-      for (int c = column; c < 4; ++c) a[r][c] -= factor * a[column][c];
+      for (int c = column; c < 4; ++c)
+        a[r][c] -= factor * a[column][c];
     }
   }
   for (int r = 2; r >= 0; --r) {
     double value = a[r][3];
-    for (int c = r + 1; c < 3; ++c) value -= a[r][c] * solution[c];
+    for (int c = r + 1; c < 3; ++c)
+      value -= a[r][c] * solution[c];
     solution[r] = value / a[r][r];
   }
   return std::isfinite(solution[0]) && std::isfinite(solution[1]) && std::isfinite(solution[2]);
@@ -1224,7 +1255,8 @@ bool identity_inputs(const Taylor* inputs, int count, const Truncation& t) noexc
 // Reverses a univariate expansion's parameter: f(-t) about its point.
 void reverse(Taylor* values, int count, int order) noexcept {
   for (int k = 0; k < count; ++k)
-    for (int n = 1; n <= order; n += 2) values[k].c[term(n, 0)] = -values[k].c[term(n, 0)];
+    for (int n = 1; n <= order; n += 2)
+      values[k].c[term(n, 0)] = -values[k].c[term(n, 0)];
 }
 
 }  // namespace
@@ -1233,9 +1265,9 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
                                    const double* input_upper, int order, double* output_lower,
                                    double* output_upper,
                                    IntervalEvaluationWorkspace& workspace) const {
-  if (index < 0 || index >= model_.node_count || order < 0 || order > 2 ||
-      input_lower == nullptr || input_upper == nullptr || output_lower == nullptr ||
-      output_upper == nullptr || workspace.coefficient_count < model_.node_real_offsets[model_.node_count] ||
+  if (index < 0 || index >= model_.node_count || order < 0 || order > 2 || input_lower == nullptr ||
+      input_upper == nullptr || output_lower == nullptr || output_upper == nullptr ||
+      workspace.coefficient_count < model_.node_real_offsets[model_.node_count] ||
       (workspace.coefficient_count > 0 &&
        (workspace.coefficient_lower == nullptr || workspace.coefficient_upper == nullptr)))
     return PHX_MC_INVALID_ARGUMENT;
@@ -1261,8 +1293,8 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const int64_t offset = model_.node_real_offsets[index];
-    return spline_interval_jets(current.kind == PHX_MC_CAD_NODE_BSPLINE_SURFACE,
-                                current.integers, workspace.coefficient_lower + offset,
+    return spline_interval_jets(current.kind == PHX_MC_CAD_NODE_BSPLINE_SURFACE, current.integers,
+                                workspace.coefficient_lower + offset,
                                 workspace.coefficient_upper + offset, input_lower, input_upper,
                                 order, output_lower, output_upper);
   }
@@ -1272,8 +1304,7 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
     const int64_t offset = model_.node_real_offsets[index];
     return intersection_interval_jets(*this, current, workspace.coefficient_lower + offset,
                                       workspace.coefficient_upper + offset, input_lower[0],
-                                      input_upper[0], order, output_lower, output_upper,
-                                      workspace);
+                                      input_upper[0], order, output_lower, output_upper, workspace);
   }
   if (current.kind == PHX_MC_CAD_NODE_TSPLINE_SURFACE) {
     const phx::mc::GradualNearestScope mode;
@@ -1288,17 +1319,19 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     namespace interval = phx::mc::remesh;
     double curve_lower[9], curve_upper[9];
-    const int32_t status = interval_jets(static_cast<int32_t>(current.integers[0]),
-                                         input_lower + 1, input_upper + 1, order, curve_lower,
-                                         curve_upper, workspace);
+    const int32_t status =
+        interval_jets(static_cast<int32_t>(current.integers[0]), input_lower + 1, input_upper + 1,
+                      order, curve_lower, curve_upper, workspace);
     if (status != PHX_MC_OK) return status;
     const int64_t offset = model_.node_real_offsets[index];
     interval::Interval origin[3], axis[3];
     for (int i = 0; i < 3; ++i) {
-      origin[i] = {workspace.coefficient_lower[offset + i], workspace.coefficient_upper[offset + i]};
+      origin[i] = {workspace.coefficient_lower[offset + i],
+                   workspace.coefficient_upper[offset + i]};
       axis[i] = {workspace.coefficient_lower[offset + 3 + i],
                  workspace.coefficient_upper[offset + 3 + i]};
-      if (!interval::finite(origin[i]) || !interval::finite(axis[i])) return PHX_MC_INVALID_ARGUMENT;
+      if (!interval::finite(origin[i]) || !interval::finite(axis[i]))
+        return PHX_MC_INVALID_ARGUMENT;
     }
     const auto sin_enclosure = phx::mc::elementary::sin(input_lower[0], input_upper[0]);
     const auto cos_enclosure = phx::mc::elementary::cos(input_lower[0], input_upper[0]);
@@ -1360,11 +1393,11 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     namespace interval = phx::mc::remesh;
     double a_lower[9], a_upper[9], b_lower[9], b_upper[9];
-    int32_t status = interval_jets(static_cast<int32_t>(current.integers[0]),
-                                    input_lower, input_upper, order, a_lower, a_upper, workspace);
+    int32_t status = interval_jets(static_cast<int32_t>(current.integers[0]), input_lower,
+                                   input_upper, order, a_lower, a_upper, workspace);
     if (status != PHX_MC_OK) return status;
-    status = interval_jets(static_cast<int32_t>(current.integers[1]),
-                           input_lower, input_upper, order, b_lower, b_upper, workspace);
+    status = interval_jets(static_cast<int32_t>(current.integers[1]), input_lower, input_upper,
+                           order, b_lower, b_upper, workspace);
     if (status != PHX_MC_OK) return status;
     const interval::Interval v{input_lower[1], input_upper[1]};
     const auto complement = interval::subtract(interval::point(1.0), v);
@@ -1372,9 +1405,8 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
     for (int component = 0; component < 3; ++component) {
       for (int derivative = 0; derivative <= order; ++derivative) {
         const int k = derivative * 3 + component;
-        const auto value = interval::add(
-            interval::multiply(complement, {a_lower[k], a_upper[k]}),
-            interval::multiply(v, {b_lower[k], b_upper[k]}));
+        const auto value = interval::add(interval::multiply(complement, {a_lower[k], a_upper[k]}),
+                                         interval::multiply(v, {b_lower[k], b_upper[k]}));
         if (!interval::finite(value)) return PHX_MC_UNRESOLVED;
         const int out = (derivative == 0 ? 0 : derivative == 1 ? 3 : 9) + component;
         result_lower[out] = value.lower;
@@ -1407,15 +1439,14 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     namespace interval = phx::mc::remesh;
     double curve_lower[9], curve_upper[9], result_lower[18]{}, result_upper[18]{};
-    const int32_t status = interval_jets(static_cast<int32_t>(current.integers[0]),
-                                         input_lower, input_upper, order, curve_lower,
-                                         curve_upper, workspace);
+    const int32_t status = interval_jets(static_cast<int32_t>(current.integers[0]), input_lower,
+                                         input_upper, order, curve_lower, curve_upper, workspace);
     if (status != PHX_MC_OK) return status;
     const int64_t offset = model_.node_real_offsets[index];
     const interval::Interval v{input_lower[1], input_upper[1]};
     for (int component = 0; component < 3; ++component) {
       const interval::Interval direction{workspace.coefficient_lower[offset + component],
-                                          workspace.coefficient_upper[offset + component]};
+                                         workspace.coefficient_upper[offset + component]};
       if (!interval::finite(direction)) return PHX_MC_INVALID_ARGUMENT;
       const auto value = interval::add({curve_lower[component], curve_upper[component]},
                                        interval::multiply(v, direction));
@@ -1446,7 +1477,7 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
     namespace interval = phx::mc::remesh;
     double chart_lower[6], chart_upper[6], surface_lower[18], surface_upper[18];
     int32_t status = interval_jets(static_cast<int32_t>(current.integers[1]), input_lower,
-                                    input_upper, order, chart_lower, chart_upper, workspace);
+                                   input_upper, order, chart_lower, chart_upper, workspace);
     if (status != PHX_MC_OK) return status;
     status = interval_jets(static_cast<int32_t>(current.integers[0]), chart_lower, chart_upper,
                            order, surface_lower, surface_upper, workspace);
@@ -1499,8 +1530,8 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
     lo[1 - fixed] = input_lower[0];
     hi[1 - fixed] = input_upper[0];
     double child_lower[18], child_upper[18];
-    const int32_t status = interval_jets(static_cast<int32_t>(current.integers[0]), lo, hi,
-                                         order, child_lower, child_upper, workspace);
+    const int32_t status = interval_jets(static_cast<int32_t>(current.integers[0]), lo, hi, order,
+                                         child_lower, child_upper, workspace);
     if (status != PHX_MC_OK) return status;
     const int positions[] = {0, fixed == 0 ? 2 : 1, fixed == 0 ? 5 : 3};
     for (int term = 0; term <= order; ++term)
@@ -1529,12 +1560,12 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
     const auto parameter = interval::add(first, interval::multiply(fraction, delta));
     if (!interval::finite(parameter)) return PHX_MC_UNRESOLVED;
     double child_lower[9], child_upper[9], result_lower[9], result_upper[9];
-    const int32_t status = interval_jets(static_cast<int32_t>(current.integers[0]),
-                                         &parameter.lower, &parameter.upper, order, child_lower,
-                                         child_upper, workspace);
+    const int32_t status =
+        interval_jets(static_cast<int32_t>(current.integers[0]), &parameter.lower, &parameter.upper,
+                      order, child_lower, child_upper, workspace);
     if (status != PHX_MC_OK) return status;
-    const interval::Interval slope = reversed ? interval::Interval{-delta.upper, -delta.lower}
-                                               : delta;
+    const interval::Interval slope =
+        reversed ? interval::Interval{-delta.upper, -delta.lower} : delta;
     const auto squared = interval::multiply(slope, slope);
     for (int term = 0; term <= order; ++term) {
       const auto factor = term == 0 ? interval::point(1.0) : term == 1 ? slope : squared;
@@ -1578,10 +1609,10 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
         for (int col = 0; col < dimensions; ++col) {
           const int64_t k = offset + row * dimensions + col;
           value = phx::mc::remesh::add(
-              value, phx::mc::remesh::multiply(
-                         {workspace.coefficient_lower[k], workspace.coefficient_upper[k]},
-                         {child_lower[term * dimensions + col],
-                          child_upper[term * dimensions + col]}));
+              value,
+              phx::mc::remesh::multiply(
+                  {workspace.coefficient_lower[k], workspace.coefficient_upper[k]},
+                  {child_lower[term * dimensions + col], child_upper[term * dimensions + col]}));
         }
         if (!finite(value)) return PHX_MC_UNRESOLVED;
         result_lower[term * dimensions + row] = value.lower;
@@ -1596,16 +1627,17 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
   }
   if (current.kind != PHX_MC_CAD_NODE_TEMPLATE) return PHX_MC_UNRESOLVED;
   if (workspace.direct_template)
-    return interval_template_jets(*this, index, input_lower, input_upper, order,
-                                  output_lower, output_upper, workspace);
+    return interval_template_jets(*this, index, input_lower, input_upper, order, output_lower,
+                                  output_upper, workspace);
   const TemplateDefinition& definition = *current.definition;
-  const ProgramData& data = order == 0 ? definition.value
-                            : order == 1 ? definition.tangent : definition.hessian;
+  const ProgramData& data = order == 0   ? definition.value
+                            : order == 1 ? definition.tangent
+                                         : definition.hessian;
   if (workspace.bound_program[order] != &data) {
     workspace.bound_program[order] = nullptr;
     const int32_t status = workspace.program[order].bind(
-        data.instructions, data.instruction_count, data.indices, data.index_count,
-        data.parameters, data.parameter_count, data.workspace_size);
+        data.instructions, data.instruction_count, data.indices, data.index_count, data.parameters,
+        data.parameter_count, data.workspace_size);
     if (status != PHX_MC_OK) return status;
     workspace.bound_program[order] = &data;
   }
@@ -1624,8 +1656,8 @@ int32_t CadGeometry::interval_jets(int32_t index, const double* input_lower,
     workspace.lower[slot] = lo;
     workspace.upper[slot] = hi;
   }
-  const int32_t status = workspace.program[order].execute(workspace.lower.data(), workspace.upper.data(),
-                                                    data.workspace_size);
+  const int32_t status = workspace.program[order].execute(
+      workspace.lower.data(), workspace.upper.data(), data.workspace_size);
   if (status != PHX_MC_OK) return status;
   for (int64_t i = 0; i < data.output_count; ++i) {
     const auto slot = static_cast<std::size_t>(data.outputs[i]);
@@ -1657,8 +1689,7 @@ int32_t CadGeometry::validate_node(int32_t index) {
   const auto child = [&](int64_t value, int inputs, int outputs) -> const Node* {
     if (value < 0 || value >= index) return nullptr;
     const Node& c = nodes_[static_cast<std::size_t>(value)];
-    if ((inputs > 0 && c.inputs != inputs) || (outputs > 0 && c.outputs != outputs))
-      return nullptr;
+    if ((inputs > 0 && c.inputs != inputs) || (outputs > 0 && c.outputs != outputs)) return nullptr;
     return &c;
   };
   switch (node.kind) {
@@ -1749,8 +1780,8 @@ int32_t CadGeometry::validate_node(int32_t index) {
       for (int64_t piece = 0; piece < pieces; ++piece) {
         const double* b = bounds + 4 * piece;
         const auto index = [](const std::vector<double>& breaks, double value) {
-          return static_cast<std::size_t>(
-              std::lower_bound(breaks.begin(), breaks.end(), value) - breaks.begin());
+          return static_cast<std::size_t>(std::lower_bound(breaks.begin(), breaks.end(), value) -
+                                          breaks.begin());
         };
         for (std::size_t i = index(node.u_breaks, b[0]); i < index(node.u_breaks, b[1]); ++i)
           for (std::size_t j = index(node.v_breaks, b[2]); j < index(node.v_breaks, b[3]); ++j)
@@ -1793,8 +1824,7 @@ int32_t CadGeometry::validate_node(int32_t index) {
       return PHX_MC_OK;
     }
     case PHX_MC_CAD_NODE_RULED:
-      if (ni != 2 || child(ints[0], 1, 3) == nullptr || child(ints[1], 1, 3) == nullptr ||
-          nr != 0)
+      if (ni != 2 || child(ints[0], 1, 3) == nullptr || child(ints[1], 1, 3) == nullptr || nr != 0)
         return PHX_MC_INVALID_INPUT;
       node.inputs = 2;
       node.outputs = 3;
@@ -1808,15 +1838,13 @@ int32_t CadGeometry::validate_node(int32_t index) {
       node.outputs = 3;
       return PHX_MC_OK;
     case PHX_MC_CAD_NODE_SURFACE_MAPPED:
-      if (ni != 2 || child(ints[0], 2, 3) == nullptr || child(ints[1], 1, 2) == nullptr ||
-          nr != 0)
+      if (ni != 2 || child(ints[0], 2, 3) == nullptr || child(ints[1], 1, 2) == nullptr || nr != 0)
         return PHX_MC_INVALID_INPUT;
       node.inputs = 1;
       node.outputs = 3;
       return PHX_MC_OK;
     case PHX_MC_CAD_NODE_ISOPARAMETRIC:
-      if (ni != 2 || child(ints[0], 2, 3) == nullptr || (ints[1] != 0 && ints[1] != 1) ||
-          nr != 1)
+      if (ni != 2 || child(ints[0], 2, 3) == nullptr || (ints[1] != 0 && ints[1] != 1) || nr != 1)
         return PHX_MC_INVALID_INPUT;
       node.inputs = 1;
       node.outputs = 3;
@@ -1852,8 +1880,7 @@ int32_t CadGeometry::bind(const phx_mc_cad_model& m, Evaluators evaluators) {
       m.corner_count < 0 || m.surface_count < 0 || m.curve_count < 0 || m.loop_count < 0 ||
       m.use_count < 0 || m.region_count < 0 || m.node_integer_offsets == nullptr ||
       m.node_real_offsets == nullptr || !present(m.node_count, m.node_kinds) ||
-      !present(m.corner_count, m.corner_points) ||
-      !present(m.surface_count, m.surface_nodes) ||
+      !present(m.corner_count, m.corner_points) || !present(m.surface_count, m.surface_nodes) ||
       !present(m.surface_count, m.surface_orientations) ||
       !present(m.surface_count, m.surface_periods) ||
       !present(m.surface_count, m.surface_parameter_domains) ||
@@ -1864,8 +1891,7 @@ int32_t CadGeometry::bind(const phx_mc_cad_model& m, Evaluators evaluators) {
       !present(m.use_count, m.use_ranges) || !present(m.use_count, m.use_pcurve_nodes) ||
       m.region_surface_offsets == nullptr)
     return PHX_MC_INVALID_ARGUMENT;
-  if (m.node_integer_offsets[0] != 0 || m.node_real_offsets[0] != 0)
-    return PHX_MC_INVALID_INPUT;
+  if (m.node_integer_offsets[0] != 0 || m.node_real_offsets[0] != 0) return PHX_MC_INVALID_INPUT;
   for (int64_t k = 0; k < m.node_count; ++k)
     if (m.node_integer_offsets[k + 1] < m.node_integer_offsets[k] ||
         m.node_real_offsets[k + 1] < m.node_real_offsets[k])
@@ -1910,8 +1936,7 @@ int32_t CadGeometry::bind(const phx_mc_cad_model& m, Evaluators evaluators) {
   }
   if (m.region_surface_offsets[0] != 0) return PHX_MC_INVALID_INPUT;
   for (int64_t r = 0; r < m.region_count; ++r)
-    if (m.region_surface_offsets[r + 1] <= m.region_surface_offsets[r])
-      return PHX_MC_INVALID_INPUT;
+    if (m.region_surface_offsets[r + 1] <= m.region_surface_offsets[r]) return PHX_MC_INVALID_INPUT;
   const int64_t region_rows = m.region_surface_offsets[m.region_count];
   if (region_rows > 0 && (m.region_surfaces == nullptr || m.region_orientations == nullptr))
     return PHX_MC_INVALID_ARGUMENT;
@@ -2023,7 +2048,8 @@ bool CadGeometry::expand_closed(const Node& node, const double* point, int order
                                 Taylor* out) const {
   if (order > kMaxOrder) return false;
   const Truncation local{2, order};
-  for (int i = 0; i < 3; ++i) clear(out[i], local);
+  for (int i = 0; i < 3; ++i)
+    clear(out[i], local);
   const double* data = node.closed_data;
   const double *origin = data, *e1 = data + 3, *e2 = data + 6, *axis = data + 9;
   const double u = point[0], v = point[1];
@@ -2083,8 +2109,7 @@ bool CadGeometry::expand_closed(const Node& node, const double* point, int order
       trigonometric_series(v, order, cv, sv);
       const double ring = major + minor * cv[0];
       for (int i = 0; i < 3; ++i) {
-        out[i].c[0] = origin[i] + ring * (cu[0] * e1[i] + su[0] * e2[i]) +
-                      minor * sv[0] * axis[i];
+        out[i].c[0] = origin[i] + ring * (cu[0] * e1[i] + su[0] * e2[i]) + minor * sv[0] * axis[i];
         for (int n = 1; n <= order; ++n)
           for (int j = 0; j <= n; ++j) {
             const double radial = cu[n - j] * e1[i] + su[n - j] * e2[i];
@@ -2096,8 +2121,7 @@ bool CadGeometry::expand_closed(const Node& node, const double* point, int order
       return true;
     }
     case ClosedForm::kLineRevolution: {
-      const double *p1 = data + 3, *r0 = data + 6, *r1 = data + 9, *c0 = data + 12,
-                   *c1 = data + 15;
+      const double *p1 = data + 3, *r0 = data + 6, *r1 = data + 9, *c0 = data + 12, *c1 = data + 15;
       trigonometric_series(u, order, cu, su);
       for (int i = 0; i < 3; ++i) {
         const double radial = r0[i] + v * r1[i], cross = c0[i] + v * c1[i];
@@ -2121,21 +2145,25 @@ bool CadGeometry::expand_template(const Node& node, const double* point, int ord
   const TemplateDefinition& definition = *node.definition;
   const int k = definition.input_dimension, d = definition.output_dimension;
   const Truncation local{k, order};
-  for (int i = 0; i < d; ++i) clear(out[i], local);
+  for (int i = 0; i < d; ++i)
+    clear(out[i], local);
   if (order == 0) {
     double values[3];
     evaluate_point(view(definition.value, node.value_seeds, k), point, 1, values,
                    workspace.program);
-    for (int i = 0; i < d; ++i) out[i].c[0] = values[i];
+    for (int i = 0; i < d; ++i)
+      out[i].c[0] = values[i];
     return true;
   }
   if (order > kMaxOrder) return false;
   const int64_t components = jet_components(k);
   // Order 3 needs the jets of the first partials, order 4 those of the second.
-  const ProgramData& data =
-      order == 4 ? definition.hessian : order == 3 ? definition.tangent : definition.value;
-  const std::vector<double>& seeds =
-      order == 4 ? node.hessian_seeds : order == 3 ? node.tangent_seeds : node.value_seeds;
+  const ProgramData& data = order == 4   ? definition.hessian
+                            : order == 3 ? definition.tangent
+                                         : definition.value;
+  const std::vector<double>& seeds = order == 4   ? node.hessian_seeds
+                                     : order == 3 ? node.tangent_seeds
+                                                  : node.value_seeds;
   workspace.jets.resize(static_cast<std::size_t>(data.output_count * components));
   double* jet = workspace.jets.data();
   evaluate_jet(view(data, seeds, k), point, 1, jet, workspace.program);
@@ -2190,8 +2218,8 @@ bool CadGeometry::expand_template(const Node& node, const double* point, int ord
   return true;
 }
 
-bool CadGeometry::expand_bspline_curve(const Node& node, double t, int order,
-                                       int span_override, Taylor* out) const {
+bool CadGeometry::expand_bspline_curve(const Node& node, double t, int order, int span_override,
+                                       Taylor* out) const {
   const int degree = static_cast<int>(node.integers[0]);
   const int count = static_cast<int>(node.integers[1]);
   const int dimension = static_cast<int>(node.integers[2]);
@@ -2205,7 +2233,8 @@ bool CadGeometry::expand_bspline_curve(const Node& node, double t, int order,
   basis_derivatives(knots, span, degree, t, order, ders);
   const Truncation local{1, order};
   Taylor numerator[3], denominator = constant(0.0, local);
-  for (int i = 0; i < dimension; ++i) clear(numerator[i], local);
+  for (int i = 0; i < dimension; ++i)
+    clear(numerator[i], local);
   for (int n = 0; n <= order; ++n) {
     const double scale = 1.0 / factorial(n);
     for (int j = 0; j <= degree; ++j) {
@@ -2218,7 +2247,8 @@ bool CadGeometry::expand_bspline_curve(const Node& node, double t, int order,
   }
   Taylor inverse;
   reciprocal(denominator, inverse, local);
-  for (int i = 0; i < dimension; ++i) multiply(numerator[i], inverse, out[i], local);
+  for (int i = 0; i < dimension; ++i)
+    multiply(numerator[i], inverse, out[i], local);
   return true;
 }
 
@@ -2241,7 +2271,8 @@ bool CadGeometry::expand_bspline_surface(const Node& node, const double* point, 
   basis_derivatives(v_knots, v_span, q, v, order, v_ders);
   const Truncation local{2, order};
   Taylor numerator[3], denominator = constant(0.0, local);
-  for (int i = 0; i < 3; ++i) clear(numerator[i], local);
+  for (int i = 0; i < 3; ++i)
+    clear(numerator[i], local);
   for (int n = 0; n <= order; ++n)
     for (int dv = 0; dv <= n; ++dv) {
       const int du = n - dv;
@@ -2255,13 +2286,15 @@ bool CadGeometry::expand_bspline_surface(const Node& node, const double* point, 
           const int64_t control = static_cast<int64_t>(row) * nv + column;
           const double weighted = u_ders[du][a] * v_ders[dv][b] * weights[control] * scale;
           denominator.c[index] += weighted;
-          for (int i = 0; i < 3; ++i) numerator[i].c[index] += weighted * points[3 * control + i];
+          for (int i = 0; i < 3; ++i)
+            numerator[i].c[index] += weighted * points[3 * control + i];
         }
       }
     }
   Taylor inverse;
   reciprocal(denominator, inverse, local);
-  for (int i = 0; i < 3; ++i) multiply(numerator[i], inverse, out[i], local);
+  for (int i = 0; i < 3; ++i)
+    multiply(numerator[i], inverse, out[i], local);
   return true;
 }
 
@@ -2299,7 +2332,8 @@ bool CadGeometry::expand_tspline_surface(const Node& node, const double* point, 
   const double s = (point[0] - b[0]) / u_extent, t = (point[1] - b[2]) / v_extent;
   const Truncation local{2, order};
   Taylor numerator[3], denominator = constant(0.0, local);
-  for (int i = 0; i < 3; ++i) clear(numerator[i], local);
+  for (int i = 0; i < 3; ++i)
+    clear(numerator[i], local);
   const int64_t* piece_rows = rows + piece * width;
   const double* piece_operator = operators + 16 * piece * width;
   for (int n = 0; n <= order; ++n)
@@ -2317,7 +2351,8 @@ bool CadGeometry::expand_tspline_surface(const Node& node, const double* point, 
         if (row < 0) continue;
         double basis = 0.0;
         for (int a = 0; a < 4; ++a)
-          for (int c = 0; c < 4; ++c) basis += bu[a] * bv[c] * piece_operator[16 * l + 4 * a + c];
+          for (int c = 0; c < 4; ++c)
+            basis += bu[a] * bv[c] * piece_operator[16 * l + 4 * a + c];
         basis = basis * width_scale * scale;
         denominator.c[index] += basis * weights[row];
         for (int i = 0; i < 3; ++i)
@@ -2326,7 +2361,8 @@ bool CadGeometry::expand_tspline_surface(const Node& node, const double* point, 
     }
   Taylor inverse;
   reciprocal(denominator, inverse, local);
-  for (int i = 0; i < 3; ++i) multiply(numerator[i], inverse, out[i], local);
+  for (int i = 0; i < 3; ++i)
+    multiply(numerator[i], inverse, out[i], local);
   return true;
 }
 
@@ -2367,11 +2403,11 @@ bool CadGeometry::expand_offset_curve(const Node& node, double t, int order, Tay
   const Node& base_node = this->node(static_cast<int32_t>(node.integers[0]));
   const int dimension = base_node.outputs;
   Taylor base[3];
-  if (!expand(static_cast<int32_t>(node.integers[0]), &t, order + 1, base, workspace))
-    return false;
+  if (!expand(static_cast<int32_t>(node.integers[0]), &t, order + 1, base, workspace)) return false;
   const Truncation local{1, order}, wide{1, order + 1};
   Taylor tangent[3]{}, normal[3];
-  for (int i = 0; i < dimension; ++i) differentiate(base[i], 0, tangent[i], wide);
+  for (int i = 0; i < dimension; ++i)
+    differentiate(base[i], 0, tangent[i], wide);
   if (dimension == 2) {
     normal[0] = tangent[1];
     scale(tangent[0], -1.0, normal[1], local);
@@ -2425,14 +2461,16 @@ bool CadGeometry::expand_intersection(const Node& node, double t, int order, Tay
   const double fraction = carrier - static_cast<double>(chart);
   double q[4];
   const auto interpolate = [&]() {
-    for (int k = 0; k < 4; ++k) q[k] = start[k] + fraction * (end[k] - start[k]);
+    for (int k = 0; k < 4; ++k)
+      q[k] = start[k] + fraction * (end[k] - start[k]);
   };
   Taylor value[3], value_two[3];
   const auto chart_step = [&]() {
     if (!expand(first, q, 0, value, workspace) || !expand(second, q + 2, 0, value_two, workspace))
       return false;
     double residual[3];
-    for (int i = 0; i < 3; ++i) residual[i] = value[i].c[0] - value_two[i].c[0];
+    for (int i = 0; i < 3; ++i)
+      residual[i] = value[i].c[0] - value_two[i].c[0];
     for (int f = 0; f < 3; ++f) {
       const double* row = preconditioner + 3 * f;
       const double correction = row[0] * residual[0] + row[1] * residual[1] + row[2] * residual[2];
@@ -2458,7 +2496,8 @@ bool CadGeometry::expand_intersection(const Node& node, double t, int order, Tay
     if (!expand(first, q, 1, value, workspace) || !expand(second, q + 2, 1, value_two, workspace))
       return false;
     double residual[3], correction[3], jacobian[9];
-    for (int i = 0; i < 3; ++i) residual[i] = value[i].c[0] - value_two[i].c[0];
+    for (int i = 0; i < 3; ++i)
+      residual[i] = value[i].c[0] - value_two[i].c[0];
     free_jacobian(value, value_two, jacobian);
     if (!solve3(jacobian, residual, correction)) break;
     settled = true;
@@ -2479,7 +2518,8 @@ bool CadGeometry::expand_intersection(const Node& node, double t, int order, Tay
   // q(carrier): the chart coordinate moves linearly; the free ones follow
   // the root by Newton steps on the expansion, one order per step.
   Taylor coordinates[4];
-  for (int k = 0; k < 4; ++k) coordinates[k] = constant(q[k], line);
+  for (int k = 0; k < 4; ++k)
+    coordinates[k] = constant(q[k], line);
   Taylor local_first[3], local_second[3];
   if (order >= 1) {
     coordinates[axis].c[term(1, 0)] = end[axis] - start[axis];
@@ -2496,7 +2536,8 @@ bool CadGeometry::expand_intersection(const Node& node, double t, int order, Tay
         for (int i = 0; i < 3; ++i)
           residual[i] = value[i].c[term(n, 0)] - value_two[i].c[term(n, 0)];
         if (!solve3(jacobian, residual, correction)) return false;
-        for (int f = 0; f < 3; ++f) coordinates[free[f]].c[term(n, 0)] -= correction[f];
+        for (int f = 0; f < 3; ++f)
+          coordinates[free[f]].c[term(n, 0)] -= correction[f];
       }
     }
   }
@@ -2526,9 +2567,9 @@ bool CadGeometry::expand(int32_t index, const double* point, int order, Taylor* 
     case PHX_MC_CAD_NODE_TEMPLATE:
       return expand_template(node, point, order, out, workspace);
     case PHX_MC_CAD_NODE_BSPLINE_CURVE:
-      return expand_bspline_curve(node, point[0], order,
-                                  workspace.span_node == &node
-                                      ? static_cast<int>(workspace.span_chart) : -1, out);
+      return expand_bspline_curve(
+          node, point[0], order,
+          workspace.span_node == &node ? static_cast<int>(workspace.span_chart) : -1, out);
     case PHX_MC_CAD_NODE_BSPLINE_SURFACE:
       return expand_bspline_surface(node, point, order, out);
     case PHX_MC_CAD_NODE_TSPLINE_SURFACE:
@@ -2542,7 +2583,8 @@ bool CadGeometry::expand(int32_t index, const double* point, int order, Taylor* 
       const double* offset = node.reals + d * d;
       for (int r = 0; r < d; ++r) {
         out[r] = constant(0.0, local);
-        for (int c = 0; c < d; ++c) axpy(out[r], matrix[d * r + c], source[c], out[r], local);
+        for (int c = 0; c < d; ++c)
+          axpy(out[r], matrix[d * r + c], source[c], out[r], local);
         out[r].c[0] += offset[r];
       }
       return true;
@@ -2553,8 +2595,7 @@ bool CadGeometry::expand(int32_t index, const double* point, int order, Taylor* 
       const double fraction = reversed ? 1.0 - point[0] : point[0];
       Taylor parameter = constant(first + fraction * (last - first), local);
       if (order >= 1) parameter.c[term(1, 0)] = reversed ? -(last - first) : last - first;
-      return substitute(static_cast<int32_t>(node.integers[0]), &parameter, local, out,
-                        workspace);
+      return substitute(static_cast<int32_t>(node.integers[0]), &parameter, local, out, workspace);
     }
     case PHX_MC_CAD_NODE_OFFSET_SURFACE:
       return expand_offset_surface(node, point, order, out, workspace);
@@ -2580,7 +2621,8 @@ bool CadGeometry::expand(int32_t index, const double* point, int order, Taylor* 
       Taylor curve[3];
       if (!substitute(static_cast<int32_t>(node.integers[0]), &u, local, curve, workspace))
         return false;
-      for (int i = 0; i < 3; ++i) axpy(curve[i], node.reals[i], v, out[i], local);
+      for (int i = 0; i < 3; ++i)
+        axpy(curve[i], node.reals[i], v, out[i], local);
       return true;
     }
     case PHX_MC_CAD_NODE_REVOLUTION: {
@@ -2596,7 +2638,8 @@ bool CadGeometry::expand(int32_t index, const double* point, int order, Taylor* 
         relative[i].c[0] -= origin[i];
         axpy(dot, axis[i], relative[i], dot, local);
       }
-      for (int i = 0; i < 3; ++i) axpy(relative[i], -axis[i], dot, radial[i], local);
+      for (int i = 0; i < 3; ++i)
+        axpy(relative[i], -axis[i], dot, radial[i], local);
       sine_cosine(angle, sine, cosine, local);
       for (int i = 0; i < 3; ++i) {
         // Jets hold only the terms of the truncation, so they are written
@@ -2658,7 +2701,8 @@ void CadGeometry::curve_breakpoints(int32_t index, double first, double last,
     case PHX_MC_CAD_NODE_BSPLINE_CURVE: {
       degree = std::max(degree, static_cast<int>(current.integers[0]));
       const int64_t knot_count = current.integers[0] + current.integers[1] + 1;
-      for (int64_t i = 0; i < knot_count; ++i) add(current.reals[i]);
+      for (int64_t i = 0; i < knot_count; ++i)
+        add(current.reals[i]);
       break;
     }
     case PHX_MC_CAD_NODE_INTERSECTION:
@@ -2666,8 +2710,7 @@ void CadGeometry::curve_breakpoints(int32_t index, double first, double last,
         for (int64_t chart = 1; chart < current.integers[2]; ++chart)
           add(current.integers[6] ? current.reals[0] - chart : static_cast<double>(chart));
         if (current.integers[5] >= 0)
-          add(current.integers[6] ? current.reals[0] - current.reals[1]
-                                  : current.reals[1]);
+          add(current.integers[6] ? current.reals[0] - current.reals[1] : current.reals[1]);
       }
       break;
     case PHX_MC_CAD_NODE_REPARAMETERIZED: {
@@ -2676,8 +2719,8 @@ void CadGeometry::curve_breakpoints(int32_t index, double first, double last,
       const auto map = [&](double value) {
         return current.reals[0] + (reversed ? 1 - value : value) * delta;
       };
-      curve_breakpoints(static_cast<int32_t>(current.integers[0]), map(first), map(last),
-                        points, degree);
+      curve_breakpoints(static_cast<int32_t>(current.integers[0]), map(first), map(last), points,
+                        degree);
       break;
     }
     case PHX_MC_CAD_NODE_AFFINE:
@@ -2692,58 +2735,58 @@ void CadGeometry::curve_breakpoints(int32_t index, double first, double last,
   }
 }
 
-bool CadGeometry::jets_in_span(int32_t index, double parameter, double span_interior,
-                               int order, double* result, EvaluationWorkspace& workspace) const {
+bool CadGeometry::jets_in_span(int32_t index, double parameter, double span_interior, int order,
+                               double* result, EvaluationWorkspace& workspace) const {
   if (!std::isfinite(parameter) || !std::isfinite(span_interior)) return false;
-  int32_t current=index;
-  double interior=span_interior;
-  const Node* selected=nullptr;
-  int64_t chart=-1;
+  int32_t current = index;
+  double interior = span_interior;
+  const Node* selected = nullptr;
+  int64_t chart = -1;
   for (;;) {
-    const Node& n=node(current);
-    if (n.kind==PHX_MC_CAD_NODE_INTERSECTION) {
-      const double carrier=n.integers[6] ? n.reals[0]-interior : interior;
-      const int64_t charts=n.integers[2];
-      if (!(carrier>0 && carrier<static_cast<double>(charts)) ||
-          carrier==std::floor(carrier) ||
-          (n.integers[5]>=0 && carrier==n.reals[1])) return false;
-      chart=n.integers[4];
-      if (chart>=0 && !(carrier>chart && carrier<chart+1)) return false;
-      if (chart<0) {
-        chart=std::min(static_cast<int64_t>(std::floor(carrier)),charts-1);
-        if (n.integers[5]>=0 && carrier>=n.reals[1]) chart=n.integers[5];
-      }
-      selected=&n;
-      break;
-    }
-    if (n.kind==PHX_MC_CAD_NODE_BSPLINE_CURVE) {
-      if (!(interior>n.reals[n.integers[0]] && interior<n.reals[n.integers[1]]))
+    const Node& n = node(current);
+    if (n.kind == PHX_MC_CAD_NODE_INTERSECTION) {
+      const double carrier = n.integers[6] ? n.reals[0] - interior : interior;
+      const int64_t charts = n.integers[2];
+      if (!(carrier > 0 && carrier < static_cast<double>(charts)) ||
+          carrier == std::floor(carrier) || (n.integers[5] >= 0 && carrier == n.reals[1]))
         return false;
-      const int64_t knot_count=n.integers[0]+n.integers[1]+1;
-      for (int64_t i=0;i<knot_count;++i) if (interior==n.reals[i]) return false;
-      selected=&n;
-      chart=knot_span(n.reals,static_cast<int>(n.integers[0]),
-                      static_cast<int>(n.integers[1]),interior);
+      chart = n.integers[4];
+      if (chart >= 0 && !(carrier > chart && carrier < chart + 1)) return false;
+      if (chart < 0) {
+        chart = std::min(static_cast<int64_t>(std::floor(carrier)), charts - 1);
+        if (n.integers[5] >= 0 && carrier >= n.reals[1]) chart = n.integers[5];
+      }
+      selected = &n;
       break;
     }
-    if (n.kind==PHX_MC_CAD_NODE_REPARAMETERIZED) {
-      interior=n.reals[0]+(n.integers[1] ? 1-interior : interior)*(n.reals[1]-n.reals[0]);
-      current=static_cast<int32_t>(n.integers[0]);
-    } else if (n.kind==PHX_MC_CAD_NODE_AFFINE || n.kind==PHX_MC_CAD_NODE_OFFSET_CURVE) {
-      current=static_cast<int32_t>(n.integers[0]);
-    } else if (n.kind==PHX_MC_CAD_NODE_SURFACE_MAPPED) {
-      current=static_cast<int32_t>(n.integers[1]);
+    if (n.kind == PHX_MC_CAD_NODE_BSPLINE_CURVE) {
+      if (!(interior > n.reals[n.integers[0]] && interior < n.reals[n.integers[1]])) return false;
+      const int64_t knot_count = n.integers[0] + n.integers[1] + 1;
+      for (int64_t i = 0; i < knot_count; ++i)
+        if (interior == n.reals[i]) return false;
+      selected = &n;
+      chart = knot_span(n.reals, static_cast<int>(n.integers[0]), static_cast<int>(n.integers[1]),
+                        interior);
+      break;
+    }
+    if (n.kind == PHX_MC_CAD_NODE_REPARAMETERIZED) {
+      interior = n.reals[0] + (n.integers[1] ? 1 - interior : interior) * (n.reals[1] - n.reals[0]);
+      current = static_cast<int32_t>(n.integers[0]);
+    } else if (n.kind == PHX_MC_CAD_NODE_AFFINE || n.kind == PHX_MC_CAD_NODE_OFFSET_CURVE) {
+      current = static_cast<int32_t>(n.integers[0]);
+    } else if (n.kind == PHX_MC_CAD_NODE_SURFACE_MAPPED) {
+      current = static_cast<int32_t>(n.integers[1]);
     } else {
       break;
     }
   }
-  const Node* previous_node=workspace.span_node;
-  const int64_t previous_chart=workspace.span_chart;
-  workspace.span_node=selected;
-  workspace.span_chart=chart;
-  const bool ok=jets(index,&parameter,order,result,workspace);
-  workspace.span_node=previous_node;
-  workspace.span_chart=previous_chart;
+  const Node* previous_node = workspace.span_node;
+  const int64_t previous_chart = workspace.span_chart;
+  workspace.span_node = selected;
+  workspace.span_chart = chart;
+  const bool ok = jets(index, &parameter, order, result, workspace);
+  workspace.span_node = previous_node;
+  workspace.span_chart = previous_chart;
   return ok;
 }
 
@@ -2755,7 +2798,8 @@ bool CadGeometry::jets_closed(const Node& node, const double* point, int order,
   const double *origin = data, *e1 = data + 3, *e2 = data + 6, *axis = data + 9;
   switch (node.closed) {
     case ClosedForm::kPlane:
-      for (int i = 0; i < 3; ++i) result[i] = origin[i] + u * e1[i] + v * e2[i];
+      for (int i = 0; i < 3; ++i)
+        result[i] = origin[i] + u * e1[i] + v * e2[i];
       if (order >= 1) {
         for (int i = 0; i < 3; ++i) {
           result[3 + i] = e1[i];
@@ -2763,7 +2807,8 @@ bool CadGeometry::jets_closed(const Node& node, const double* point, int order,
         }
       }
       if (order >= 2) {
-        for (int i = 9; i < 18; ++i) result[i] = 0.0;
+        for (int i = 9; i < 18; ++i)
+          result[i] = 0.0;
       }
       return true;
     case ClosedForm::kCylinder: {
@@ -2843,16 +2888,14 @@ bool CadGeometry::jets_closed(const Node& node, const double* point, int order,
             const double r2 = ((-cu) * 0.5) * e1[i] + ((-su) * 0.5) * e2[i];
             result[9 + i] = 2.0 * (ring * r2);
             result[12 + i] = (minor * (-sv)) * r1;
-            result[15 + i] =
-                2.0 * ((minor * ((-cv) * 0.5)) * r0 + minor * ((-sv) * 0.5) * axis[i]);
+            result[15 + i] = 2.0 * ((minor * ((-cv) * 0.5)) * r0 + minor * ((-sv) * 0.5) * axis[i]);
           }
         }
       }
       return true;
     }
     case ClosedForm::kLineRevolution: {
-      const double *p1 = data + 3, *r0 = data + 6, *r1 = data + 9, *c0 = data + 12,
-                   *c1 = data + 15;
+      const double *p1 = data + 3, *r0 = data + 6, *r1 = data + 9, *c0 = data + 12, *c1 = data + 15;
       const double c = std::cos(u), s = std::sin(u);
       for (int i = 0; i < 3; ++i) {
         const double radial = r0[i] + v * r1[i], cross = c0[i] + v * c1[i];
@@ -2909,7 +2952,8 @@ bool surface_differential(const double* jet, SurfaceDifferential& out) noexcept 
                       su[0] * sv[1] - su[1] * sv[0]};
   const double length = std::sqrt(dot(normal, normal));
   if (!(length > 0.0) || !std::isfinite(length)) return false;
-  for (double& component : normal) component /= length;
+  for (double& component : normal)
+    component /= length;
   const double l = dot(suu, normal), m = dot(suv, normal), n = dot(svv, normal);
   const double determinant = e * g - f * f;
   if (!(determinant > 0.0)) return false;
@@ -2921,7 +2965,8 @@ bool surface_differential(const double* jet, SurfaceDifferential& out) noexcept 
   const double mean = 0.5 * (a + d), half_difference = 0.5 * (a - d);
   const double spread = std::sqrt(std::max(half_difference * half_difference + b * c, 0.0));
   out.first_form[0] = e, out.first_form[1] = f, out.first_form[2] = g;
-  for (int i = 0; i < 3; ++i) out.normal[i] = normal[i];
+  for (int i = 0; i < 3; ++i)
+    out.normal[i] = normal[i];
   out.second_form[0] = l, out.second_form[1] = m, out.second_form[2] = n;
   out.curvatures[0] = mean - spread;
   out.curvatures[1] = mean + spread;
@@ -2949,18 +2994,17 @@ bool curve_differential(const double* jet, double* speed, double* curvature) noe
   const double length = std::sqrt(d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2]);
   if (!(length > 0.0) || !std::isfinite(length)) return false;
   *speed = length;
-  *curvature =
-      std::sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]) /
-      (length * length * length);
+  *curvature = std::sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]) /
+               (length * length * length);
   return true;
 }
 
 }  // namespace phx::mc::cad
 
-extern "C" int32_t phx_mc_cad_geometry_evaluate(const phx_mc_cad_model* model,
-                                                int32_t entity_kind, int64_t entity,
-                                                int64_t count, const double* parameters,
-                                                int32_t quantity, double* result) {
+extern "C" int32_t phx_mc_cad_geometry_evaluate(const phx_mc_cad_model* model, int32_t entity_kind,
+                                                int64_t entity, int64_t count,
+                                                const double* parameters, int32_t quantity,
+                                                double* result) {
   using namespace phx::mc::cad;
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
@@ -2992,8 +3036,7 @@ extern "C" int32_t phx_mc_cad_geometry_evaluate(const phx_mc_cad_model* model,
     }
     const int order = quantity == PHX_MC_CAD_DIFFERENTIAL ? 2 : quantity;
     const int64_t jet_width = outputs * (inputs == 2 ? (order + 1) * (order + 2) / 2 : order + 1);
-    const int64_t width =
-        quantity == PHX_MC_CAD_DIFFERENTIAL ? (inputs == 2 ? 8 : 2) : jet_width;
+    const int64_t width = quantity == PHX_MC_CAD_DIFFERENTIAL ? (inputs == 2 ? 8 : 2) : jet_width;
     if (!phx::mc::addressable(count, inputs, sizeof(double)) ||
         !phx::mc::addressable(count, width, sizeof(double)) ||
         (count > 0 && (parameters == nullptr || result == nullptr)))
@@ -3011,8 +3054,10 @@ extern "C" int32_t phx_mc_cad_geometry_evaluate(const phx_mc_cad_model* model,
       if (inputs == 2) {
         SurfaceDifferential differential;
         if (!surface_differential(jet, differential)) return PHX_MC_INVALID_INPUT;
-        for (int i = 0; i < 3; ++i) row[i] = differential.first_form[i];
-        for (int i = 0; i < 3; ++i) row[3 + i] = differential.normal[i];
+        for (int i = 0; i < 3; ++i)
+          row[i] = differential.first_form[i];
+        for (int i = 0; i < 3; ++i)
+          row[3 + i] = differential.normal[i];
         row[6] = differential.curvatures[0];
         row[7] = differential.curvatures[1];
       } else if (!curve_differential(jet, row, row + 1)) {

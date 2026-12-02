@@ -51,9 +51,9 @@ inline int dot_sign_exact(const double* a, const double* b, const double* v) {
   if (sign != 2) {
     return sign;
   }
-  return dot_value<Expansion>(a, b, v, [](double x, double y) {
-           return Expansion::difference(x, y);
-         }).sign();
+  return dot_value<Expansion>(a, b, v,
+                              [](double x, double y) { return Expansion::difference(x, y); })
+      .sign();
 }
 
 // Plain binary64 stage in front of dot_sign_exact (the same sign whenever it
@@ -171,8 +171,10 @@ inline AreaEstimate estimate_elements(const Triangulation2D& tri, int32_t input_
   double xmin = first[0], xmax = first[0], ymin = first[1], ymax = first[1];
   for (int32_t v = 1; v < input_count; ++v) {
     const double* p = tri.point(v);
-    xmin = std::min(xmin, p[0]); xmax = std::max(xmax, p[0]);
-    ymin = std::min(ymin, p[1]); ymax = std::max(ymax, p[1]);
+    xmin = std::min(xmin, p[0]);
+    xmax = std::max(xmax, p[0]);
+    ymin = std::min(ymin, p[1]);
+    ymax = std::max(ymax, p[1]);
   }
   return {xmin, ymin, xmax, ymax, ((xmax - xmin) * (ymax - ymin)) / max_area};
 }
@@ -195,10 +197,9 @@ class ConstrainedMesher {
         input_count_(input_count),
         max_area_(max_area),
         angle_enabled_(min_angle_degrees > 0.0),
-        sin_min_angle_(
-            angle::sine(min_angle_degrees * (3.14159265358979323846 / 180.0))),
-        bad_queue_(estimate.xmin, estimate.ymin, estimate.xmax, estimate.ymax,
-                   estimate.elements, input_count) {
+        sin_min_angle_(angle::sine(min_angle_degrees * (3.14159265358979323846 / 180.0))),
+        bad_queue_(estimate.xmin, estimate.ymin, estimate.xmax, estimate.ymax, estimate.elements,
+                   input_count) {
     // Size the growing per-vertex and per-slot arrays once from the area
     // bound (measured: about 0.8 Steiner vertices and 1.5 cells per estimated
     // element on a convex domain; the bounding box over-estimates others).
@@ -292,9 +293,8 @@ class ConstrainedMesher {
         continue;
       }
       BadTriangle entry{};
-      if (!bad_queue_.pop_current(entry, [this](const BadTriangle& candidate) {
-            return matches(candidate);
-          })) {
+      if (!bad_queue_.pop_current(
+              entry, [this](const BadTriangle& candidate) { return matches(candidate); })) {
         break;
       }
       process_bad_triangle(entry);
@@ -309,8 +309,7 @@ class ConstrainedMesher {
     }
     for (std::size_t t = 0; t < tri_.triangles.size(); ++t) {
       const int32_t slot = static_cast<int32_t>(t);
-      if (tri_.live[t] != 0 && !tri_.is_ghost(slot) && tri_.region[t] != 0 &&
-          quality(slot).bad) {
+      if (tri_.live[t] != 0 && !tri_.is_ghost(slot) && tri_.region[t] != 0 && quality(slot).bad) {
         return PHX_MC_UNRESOLVED;
       }
     }
@@ -498,8 +497,7 @@ class ConstrainedMesher {
     for (int32_t t : region_triangles) {
       const Triangle2D& triangle = tri_.triangles[static_cast<std::size_t>(t)];
       for (int k = 0; k < 3; ++k) {
-        if (!std::binary_search(region_triangles.begin(), region_triangles.end(),
-                                triangle.n[k])) {
+        if (!std::binary_search(region_triangles.begin(), region_triangles.end(), triangle.n[k])) {
           boundary.push_back({key_of(triangle.v[next3(k)], triangle.v[prev3(k)]), triangle.n[k],
                               tri_.constraint(t, k)});
         }
@@ -662,15 +660,15 @@ class ConstrainedMesher {
       // Below one, the angle cannot make a triangle bad or change the
       // priority of an area-bad triangle; non-bad priorities are not queued.
       if (std::isnormal(twice_area) &&
-          sin_min_angle_ * (0.5 * squared[next3(shortest)] +
-                            0.5 * squared[prev3(shortest)]) < 0.99 * twice_area) {
+          sin_min_angle_ * (0.5 * squared[next3(shortest)] + 0.5 * squared[prev3(shortest)]) <
+              0.99 * twice_area) {
         return result;
       }
       const int32_t apex = triangle.v[shortest];
-      const bool input_angle = (apex < input_count_ && tri_.constraint(t, next3(shortest)) != kFree &&
-                                tri_.constraint(t, prev3(shortest)) != kFree) ||
-                               spans_small_input_angle(triangle.v[next3(shortest)],
-                                                       triangle.v[prev3(shortest)]);
+      const bool input_angle =
+          (apex < input_count_ && tri_.constraint(t, next3(shortest)) != kFree &&
+           tri_.constraint(t, prev3(shortest)) != kFree) ||
+          spans_small_input_angle(triangle.v[next3(shortest)], triangle.v[prev3(shortest)]);
       if (!input_angle) {
         // sin(theta_min) / sin(smallest angle) via the two longer edges.
         const double ratio = twice_area > 0.0
@@ -698,8 +696,8 @@ class ConstrainedMesher {
     int first = 0;
     if (triangle.v[1] < triangle.v[first]) first = 1;
     if (triangle.v[2] < triangle.v[first]) first = 2;
-    return BadTriangle{badness,
-                       {triangle.v[first], triangle.v[next3(first)], triangle.v[prev3(first)]}, t};
+    return BadTriangle{
+        badness, {triangle.v[first], triangle.v[next3(first)], triangle.v[prev3(first)]}, t};
   }
 
   [[gnu::always_inline]] void enqueue_bad(const BadTriangle& entry) {
@@ -709,8 +707,7 @@ class ConstrainedMesher {
     enqueue_bad(entry, p);
   }
 
-  [[gnu::always_inline]] void enqueue_bad(const BadTriangle& entry,
-                                         const double* const (&p)[3]) {
+  [[gnu::always_inline]] void enqueue_bad(const BadTriangle& entry, const double* const (&p)[3]) {
     if (!bad_queue_.spatial()) {
       bad_queue_.push(entry);
       return;
@@ -1030,18 +1027,17 @@ class ConstrainedMesher {
       // A current cavity mark describes the same oriented in-circle
       // determinant as this edge test, up to an even permutation. Marks on
       // replaced triangles are cleared before their slots can be reused.
-      const std::uint64_t mark =
-          cavity_certificates && static_cast<std::size_t>(o) < marks_.size()
-              ? marks_[static_cast<std::size_t>(o)]
-              : 0;
+      const std::uint64_t mark = cavity_certificates && static_cast<std::size_t>(o) < marks_.size()
+                                     ? marks_[static_cast<std::size_t>(o)]
+                                     : 0;
       if (cavity_certificates && mark == epoch_ + 1) continue;
       const int32_t u = told.v[next3(i)];
       const int32_t w = told.v[prev3(i)];
       const int j = tri_.edge_index(o, w, u);
       const int32_t x = tri_.triangles[static_cast<std::size_t>(o)].v[j];
       if (!(cavity_certificates && mark == epoch_) &&
-          incircle_sos_filtered(tri_.point(m), tri_.point(u), tri_.point(w), tri_.point(x), m, u,
-                                w, x) <= 0) {
+          incircle_sos_filtered(tri_.point(m), tri_.point(u), tri_.point(w), tri_.point(x), m, u, w,
+                                x) <= 0) {
         continue;
       }
       const Triangle2D oold = tri_.triangles[static_cast<std::size_t>(o)];
@@ -1151,8 +1147,10 @@ class ConstrainedMesher {
                  : 0;
     };
     auto step = [](double x, int ulps) {
-      for (; ulps > 0; --ulps) x = std::nextafter(x, std::numeric_limits<double>::infinity());
-      for (; ulps < 0; ++ulps) x = std::nextafter(x, -std::numeric_limits<double>::infinity());
+      for (; ulps > 0; --ulps)
+        x = std::nextafter(x, std::numeric_limits<double>::infinity());
+      for (; ulps < 0; ++ulps)
+        x = std::nextafter(x, -std::numeric_limits<double>::infinity());
       return x;
     };
     double chosen[2] = {0.0, 0.0};
@@ -1278,8 +1276,8 @@ class ConstrainedMesher {
       int zero_count = 0;
       int zero_edge = -1;
       for (int k = 0; k < 3; ++k) {
-        if (orient2d_filtered(tri_.point(host.v[next3(k)]), tri_.point(host.v[prev3(k)]),
-                              center) == 0) {
+        if (orient2d_filtered(tri_.point(host.v[next3(k)]), tri_.point(host.v[prev3(k)]), center) ==
+            0) {
           ++zero_count;
           zero_edge = k;
         }

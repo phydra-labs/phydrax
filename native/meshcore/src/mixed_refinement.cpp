@@ -115,7 +115,8 @@ void tetrahedron_red_template(int32_t index, int width, double* references) {
 void tetrahedron_interior_template(const double* source, int width, double* references) {
   for (int child = 0; child < 4; ++child) {
     std::memcpy(references + child * width, source, width * sizeof(double));
-    for (int axis = 0; axis < 3; ++axis) references[child * width + 3 * child + axis] = 0.25;
+    for (int axis = 0; axis < 3; ++axis)
+      references[child * width + 3 * child + axis] = 0.25;
   }
 }
 
@@ -189,8 +190,9 @@ void prism_template(int32_t axial, int32_t index, const double* source, int widt
       for (int vertex = 0; vertex < 6; ++vertex) {
         references[child * width + 3 * vertex] = triangles[triangle][vertex % 3][0];
         references[child * width + 3 * vertex + 1] = triangles[triangle][vertex % 3][1];
+        const int layer_offset = vertex / 3;
         references[child * width + 3 * vertex + 2] =
-            (interval + (vertex / 3)) / static_cast<double>(intervals);
+            (interval + layer_offset) / static_cast<double>(intervals);
       }
       ++child;
     }

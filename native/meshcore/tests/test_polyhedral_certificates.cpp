@@ -15,8 +15,8 @@ namespace {
 const std::vector<int64_t> kCube = {0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0,
                                     0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1};
 // Outward loops (counterclockwise seen from outside).
-const std::vector<std::vector<int64_t>> kFaces = {
-    {0, 2, 3, 1}, {4, 5, 7, 6}, {0, 1, 5, 4}, {2, 6, 7, 3}, {0, 4, 6, 2}, {1, 3, 7, 5}};
+const std::vector<std::vector<int64_t>> kFaces = {{0, 2, 3, 1}, {4, 5, 7, 6}, {0, 1, 5, 4},
+                                                  {2, 6, 7, 3}, {0, 4, 6, 2}, {1, 3, 7, 5}};
 
 struct Bank {
   std::vector<int64_t> offsets{0};
@@ -57,30 +57,33 @@ struct Decomposition {
 Decomposition decompose(const std::vector<int64_t>& points,
                         const std::vector<std::vector<int64_t>>& faces) {
   Bank bank;
-  for (const int64_t value : points) bank.add(value);
+  for (const int64_t value : points)
+    bank.add(value);
   bank.add(1);
   Bank face_bank;
   for (const auto& face : faces) {
     for (const int64_t vertex : face) {
-      for (int axis = 0; axis < 3; ++axis) face_bank.add(points[3 * vertex + axis]);
+      for (int axis = 0; axis < 3; ++axis)
+        face_bank.add(points[3 * vertex + axis]);
     }
   }
   std::vector<int64_t> point_offsets = {0, static_cast<int64_t>(points.size() / 3)};
   const Faces table = faces_of(faces);
   // Rows sized by the face sizes: a fan face has one triangle per vertex.
   int64_t capacity = 0;
-  for (const auto& face : faces) capacity += static_cast<int64_t>(face.size());
+  for (const auto& face : faces)
+    capacity += static_cast<int64_t>(face.size());
   std::vector<int64_t> triangle_offsets = {0, capacity};
   Decomposition result;
   result.reversed.assign(faces.size(), -1);
   result.triangles.assign(static_cast<std::size_t>(4 * capacity), -1);
   int64_t count = -1;
   PHX_CHECK(phx_mc_polyhedral_star_decomposition(
-                1, point_offsets.data(), bank.offsets.data(), bank.words.data(),
-                bank.signs.data(), face_bank.offsets.data(), face_bank.words.data(),
-                face_bank.signs.data(), table.cells.data(), table.offsets.data(),
-                table.values.data(), triangle_offsets.data(), &result.code,
-                result.reversed.data(), result.triangles.data(), &count, 1) == PHX_MC_OK);
+                1, point_offsets.data(), bank.offsets.data(), bank.words.data(), bank.signs.data(),
+                face_bank.offsets.data(), face_bank.words.data(), face_bank.signs.data(),
+                table.cells.data(), table.offsets.data(), table.values.data(),
+                triangle_offsets.data(), &result.code, result.reversed.data(),
+                result.triangles.data(), &count, 1) == PHX_MC_OK);
   result.triangles.resize(static_cast<std::size_t>(4 * std::max<int64_t>(count, 0)));
   return result;
 }
@@ -99,7 +102,8 @@ void test_cube_decomposition() {
 
 void test_inward_cube_is_reoriented() {
   auto faces = kFaces;
-  for (auto& face : faces) std::reverse(face.begin(), face.end());
+  for (auto& face : faces)
+    std::reverse(face.begin(), face.end());
   const Decomposition result = decompose(kCube, faces);
   PHX_CHECK(result.code == 0);
   PHX_CHECK(result.reversed == (std::vector<int8_t>(6, 1)));
@@ -118,7 +122,8 @@ void test_bent_cube_fans() {
   // A vertex moved off the top face's plane (its side faces stay planar):
   // the top face is the fan (apex -1, i, i + 1) from its exact vertex average.
   auto bent = kCube;
-  for (auto& value : bent) value *= 4;
+  for (auto& value : bent)
+    value *= 4;
   bent[3 * 7 + 2] = 5;
   const Decomposition result = decompose(bent, kFaces);
   PHX_CHECK(result.code == 0);
@@ -130,16 +135,16 @@ void test_bent_cube_fans() {
 void test_face_triangulation() {
   // An L-shaped hexagon on z = 0 (ear clipping order of the rational proof),
   // a loop with a repeated vertex and a collinear loop.
-  const std::vector<int64_t> rows = {0, 0, 0, 2, 0, 0, 2, 1, 0, 1, 1, 0, 1, 2, 0, 0, 2, 0,
-                                     0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0,
-                                     0, 0, 0, 1, 1, 1, 2, 2, 2};
+  const std::vector<int64_t> rows = {0, 0, 0, 2, 0, 0, 2, 1, 0, 1, 1, 0, 1, 2, 0, 0, 2, 0, 0, 0,
+                                     0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2};
   Bank bank;
-  for (const int64_t value : rows) bank.add(value);
+  for (const int64_t value : rows)
+    bank.add(value);
   const std::vector<int64_t> offsets = {0, 6, 10, 13};
   std::vector<int32_t> codes(3, -2);
   std::vector<int32_t> triangles(3 * 7, -2);
-  PHX_CHECK(phx_mc_face_triangulation(3, offsets.data(), bank.offsets.data(),
-                                      bank.words.data(), bank.signs.data(), codes.data(),
+  PHX_CHECK(phx_mc_face_triangulation(3, offsets.data(), bank.offsets.data(), bank.words.data(),
+                                      bank.signs.data(), codes.data(),
                                       triangles.data()) == PHX_MC_OK);
   PHX_CHECK(codes[0] == 0 && codes[1] == 8 && codes[2] == 9);
   const std::vector<int32_t> expected = {0, 1, 2, 0, 2, 3, 5, 0, 3, 3, 4, 5};
@@ -157,7 +162,8 @@ struct Validity {
 
 Validity validity(int64_t common, bool inward) {
   Bank bank;
-  for (const int64_t value : kCube) bank.add(value * common);
+  for (const int64_t value : kCube)
+    bank.add(value * common);
   bank.add(common);
   std::vector<int64_t> point_offsets = {0, 8};
   const Faces table = faces_of(kFaces);
@@ -167,17 +173,17 @@ Validity validity(int64_t common, bool inward) {
     for (std::size_t index = 0; index < loop.size(); ++index) {
       const int64_t first = loop[index];
       const int64_t second = loop[(index + 1) % loop.size()];
-      stars.insert(stars.end(), {static_cast<int64_t>(face), inward ? second : first,
-                                 inward ? first : second});
+      stars.insert(stars.end(),
+                   {static_cast<int64_t>(face), inward ? second : first, inward ? first : second});
     }
   }
   std::vector<int64_t> star_offsets = {0, static_cast<int64_t>(stars.size() / 3)};
   Validity result;
   PHX_CHECK(phx_mc_polyhedral_star_validity(
-                1, point_offsets.data(), bank.offsets.data(), bank.words.data(),
-                bank.signs.data(), table.cells.data(), table.offsets.data(), table.values.data(),
-                star_offsets.data(), stars.data(), 1e-6, &result.decided, &result.status,
-                &result.lower, &result.upper, 1) == PHX_MC_OK);
+                1, point_offsets.data(), bank.offsets.data(), bank.words.data(), bank.signs.data(),
+                table.cells.data(), table.offsets.data(), table.values.data(), star_offsets.data(),
+                stars.data(), 1e-6, &result.decided, &result.status, &result.lower, &result.upper,
+                1) == PHX_MC_OK);
   return result;
 }
 
@@ -207,11 +213,11 @@ struct Batch {
       return left.size() == right.size() &&
              std::memcmp(left.data(), right.data(), left.size() * sizeof(left[0])) == 0;
     };
-    return validity_code == other.validity_code &&
-           decomposition_code == other.decomposition_code && bytes(decided, other.decided) &&
-           bytes(reversed, other.reversed) && bytes(status, other.status) &&
-           bytes(codes, other.codes) && bytes(triangles, other.triangles) &&
-           bytes(lower, other.lower) && bytes(upper, other.upper) && bytes(counts, other.counts);
+    return validity_code == other.validity_code && decomposition_code == other.decomposition_code &&
+           bytes(decided, other.decided) && bytes(reversed, other.reversed) &&
+           bytes(status, other.status) && bytes(codes, other.codes) &&
+           bytes(triangles, other.triangles) && bytes(lower, other.lower) &&
+           bytes(upper, other.upper) && bytes(counts, other.counts);
   }
 };
 
@@ -228,10 +234,13 @@ void test_parallelism() {
   std::vector<int64_t> scales;
   for (int64_t cell = 0; cell < kCells; ++cell) {
     std::vector<int64_t> points;
-    for (const int64_t value : kCube) points.push_back(8 * value + next(3) - 1);
+    points.reserve(kCube.size());
+    for (const int64_t value : kCube)
+      points.push_back(8 * value + next(3) - 1);
     if (cell % 7 == 0) points[3 * 7 + 2] += 3;
     const int64_t common = 1 + 2 * next(2);
-    for (const int64_t value : points) bank.add(value * common);
+    for (const int64_t value : points)
+      bank.add(value * common);
     scales.push_back(common);
     point_offsets.push_back(point_offsets.back() + 8);
     const bool inward = cell % 5 == 0;
@@ -241,9 +250,10 @@ void test_parallelism() {
       if (inward) std::reverse(loop.begin(), loop.end());
       for (std::size_t index = 0; index < loop.size(); ++index) {
         face_values.push_back(loop[index]);
-        for (int axis = 0; axis < 3; ++axis) face_bank.add(points[3 * loop[index] + axis]);
-        stars.insert(stars.end(), {static_cast<int64_t>(face), loop[index],
-                                   loop[(index + 1) % loop.size()]});
+        for (int axis = 0; axis < 3; ++axis)
+          face_bank.add(points[3 * loop[index] + axis]);
+        stars.insert(stars.end(),
+                     {static_cast<int64_t>(face), loop[index], loop[(index + 1) % loop.size()]});
       }
       face_offsets.push_back(static_cast<int64_t>(face_values.size()));
       sizes += static_cast<int64_t>(loop.size());
@@ -252,7 +262,8 @@ void test_parallelism() {
     star_offsets.push_back(static_cast<int64_t>(stars.size() / 3));
     triangle_offsets.push_back(triangle_offsets.back() + sizes);
   }
-  for (const int64_t common : scales) bank.add(common);
+  for (const int64_t common : scales)
+    bank.add(common);
   const auto run = [&](int32_t parallelism) {
     Batch batch;
     batch.decided.assign(kCells, -1);
@@ -270,10 +281,9 @@ void test_parallelism() {
         batch.upper.data(), parallelism);
     batch.decomposition_code = phx_mc_polyhedral_star_decomposition(
         kCells, point_offsets.data(), bank.offsets.data(), bank.words.data(), bank.signs.data(),
-        face_bank.offsets.data(), face_bank.words.data(), face_bank.signs.data(),
-        cell_faces.data(), face_offsets.data(), face_values.data(), triangle_offsets.data(),
-        batch.codes.data(), batch.reversed.data(), batch.triangles.data(), batch.counts.data(),
-        parallelism);
+        face_bank.offsets.data(), face_bank.words.data(), face_bank.signs.data(), cell_faces.data(),
+        face_offsets.data(), face_values.data(), triangle_offsets.data(), batch.codes.data(),
+        batch.reversed.data(), batch.triangles.data(), batch.counts.data(), parallelism);
     return batch;
   };
   const Batch serial = run(1);
@@ -285,15 +295,15 @@ void test_parallelism() {
     decomposed += serial.codes[cell] == 0;
   }
   PHX_CHECK(certified > 0 && invalid > 0 && decomposed > 0);
-  for (const int32_t parallelism : {2, 3, 4, 8, 8, 8, 8}) PHX_CHECK(run(parallelism) == serial);
+  for (const int32_t parallelism : {2, 3, 4, 8, 8, 8, 8})
+    PHX_CHECK(run(parallelism) == serial);
   PHX_CHECK(run(0).validity_code == PHX_MC_INVALID_ARGUMENT);
 }
 
 void test_declared_contact_workers() {
   // Two exact tetrahedra share the z=0 face. The third occupies the second
   // tetrahedron's position but claims no shared mesh vertices with the first.
-  constexpr std::array<double, 15> points{
-      0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -1};
+  constexpr std::array<double, 15> points{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -1};
   constexpr std::array<int64_t, 12> corners{0, 1, 2, 3, 0, 2, 1, 4, 0, 2, 1, 4};
   constexpr std::array<int64_t, 12> vertices{0, 1, 2, 3, 0, 2, 1, 4, 10, 11, 12, 13};
   constexpr std::array<int64_t, 4> cells{0, 1, 2, 3};
@@ -301,19 +311,23 @@ void test_declared_contact_workers() {
   constexpr std::array<int64_t, 12> tetrahedron_faces{0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3};
   std::array<int64_t, 13> face_offsets{};
   std::array<int64_t, 36> face_corners{};
-  for (std::size_t i = 0; i < face_offsets.size(); ++i) face_offsets[i] = 3 * i;
+  for (std::size_t i = 0; i < face_offsets.size(); ++i)
+    face_offsets[i] = 3 * i;
   for (std::size_t i = 0; i < face_corners.size(); ++i) {
     face_corners[i] = tetrahedron_faces[i % tetrahedron_faces.size()];
   }
   Bank point_bank, rows;
   for (std::size_t i = 0; i < points.size(); i += 3) {
-    for (std::size_t k = 0; k < 3; ++k) point_bank.add(static_cast<int64_t>(points[i + k]));
+    for (std::size_t k = 0; k < 3; ++k)
+      point_bank.add(static_cast<int64_t>(points[i + k]));
     point_bank.add(1);
   }
   for (const auto corner : corners) {
-    for (int k = 0; k < 3; ++k) rows.add(static_cast<int64_t>(points[3 * corner + k]));
+    for (int k = 0; k < 3; ++k)
+      rows.add(static_cast<int64_t>(points[3 * corner + k]));
   }
-  for (std::size_t cell = 0; cell < 3; ++cell) rows.add(1);
+  for (std::size_t cell = 0; cell < 3; ++cell)
+    rows.add(1);
 
   constexpr std::size_t kPairs = 513;
   std::array<int64_t, 2 * kPairs> pairs;

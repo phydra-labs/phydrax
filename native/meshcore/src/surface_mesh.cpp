@@ -37,7 +37,6 @@
 namespace phx::mc {
 namespace {
 
-
 bool chart_in_domain(const double* uv) {
   return std::isfinite(uv[0]) && std::isfinite(uv[1]) && coordinate_in_domain(uv[0]) &&
          coordinate_in_domain(uv[1]);
@@ -63,12 +62,9 @@ bool reconnect_source_buffers_valid(const phx_mc_surface_reconnect_request& r) {
            (r.vertex_metrics == nullptr) != (r.insert_metrics == nullptr) ||
            (r.vertex_metrics != nullptr &&
             !addressable(r.vertex_count + r.insert_count, 9, sizeof(double))) ||
-           (r.vertex_pole_ids != nullptr &&
-            !addressable(r.vertex_count, 1, sizeof(int64_t))) ||
-           (r.insert_pole_ids != nullptr &&
-            !addressable(r.insert_count, 1, sizeof(int64_t))) ||
-           (r.insert_edges != nullptr &&
-            !addressable(r.insert_count, 2, sizeof(int32_t))));
+           (r.vertex_pole_ids != nullptr && !addressable(r.vertex_count, 1, sizeof(int64_t))) ||
+           (r.insert_pole_ids != nullptr && !addressable(r.insert_count, 1, sizeof(int64_t))) ||
+           (r.insert_edges != nullptr && !addressable(r.insert_count, 2, sizeof(int32_t))));
 }
 
 bool reconnect_result_buffers_valid(const phx_mc_surface_reconnect_request& r) {
@@ -85,14 +81,14 @@ bool reconnect_result_buffers_valid(const phx_mc_surface_reconnect_request& r) {
 int32_t load_surface_vertices(SurfaceTriangulation& surface,
                               const phx_mc_surface_reconnect_request& r) {
   const int64_t vertex_capacity = r.vertex_count + r.insert_count;
-  const int64_t cell_capacity = std::min(r.triangle_capacity, r.triangle_count + 2 * r.insert_count);
+  const int64_t cell_capacity =
+      std::min(r.triangle_capacity, r.triangle_count + 2 * r.insert_count);
   surface.charts.reserve(static_cast<std::size_t>(2 * vertex_capacity));
   surface.points.reserve(static_cast<std::size_t>(3 * vertex_capacity));
   surface.normals.reserve(static_cast<std::size_t>(3 * vertex_capacity));
   surface.pole_ids.reserve(static_cast<std::size_t>(vertex_capacity));
-  if (r.insert_edges != nullptr &&
-      std::any_of(r.insert_edges, r.insert_edges + 2 * r.insert_count,
-                  [](int32_t vertex) { return vertex >= 0; })) {
+  if (r.insert_edges != nullptr && std::any_of(r.insert_edges, r.insert_edges + 2 * r.insert_count,
+                                               [](int32_t vertex) { return vertex >= 0; })) {
     surface.vertex_cells.reserve(static_cast<std::size_t>(vertex_capacity));
     surface.vertex_cells.assign(static_cast<std::size_t>(r.vertex_count), -1);
   }
@@ -184,14 +180,13 @@ bool insertion_coordinates_valid(const SurfaceInsertion& input) {
 bool requested_edge_valid(const int32_t* requested, int64_t vertex_count) {
   return requested == nullptr ||
          ((requested[0] == -1 && requested[1] == -1) ||
-          (requested[0] >= 0 && requested[1] >= 0 &&
-           requested[0] < vertex_count && requested[1] < vertex_count &&
-           requested[0] != requested[1]));
+          (requested[0] >= 0 && requested[1] >= 0 && requested[0] < vertex_count &&
+           requested[1] < vertex_count && requested[0] != requested[1]));
 }
 
 // Validate item metadata before topology changes.
-int32_t insertion_context_status(const SurfaceTriangulation& surface,
-                                 const SurfaceInsertion& input, int64_t vertex_count) {
+int32_t insertion_context_status(const SurfaceTriangulation& surface, const SurfaceInsertion& input,
+                                 int64_t vertex_count) {
   if (surface.insertion_metric != nullptr && !metric_valid(surface.insertion_metric)) {
     return PHX_MC_NONFINITE_INPUT;
   }
@@ -211,20 +206,19 @@ void execute_surface_insertions(SurfaceTriangulation& surface,
                                 const phx_mc_surface_reconnect_request& r) {
   int32_t last = 0;
   for (int64_t item = 0; item < r.insert_count; ++item) {
-    const SurfaceInsertion input{
-        r.insert_charts + 2 * item, r.insert_points + 3 * item,
-        r.insert_normals + 3 * item, r.insert_spacing[item],
-        r.insert_edges == nullptr ? nullptr : r.insert_edges + 2 * item};
-    surface.insertion_metric =
-        r.insert_metrics == nullptr ? nullptr : r.insert_metrics + 9 * item;
+    const SurfaceInsertion input{r.insert_charts + 2 * item, r.insert_points + 3 * item,
+                                 r.insert_normals + 3 * item, r.insert_spacing[item],
+                                 r.insert_edges == nullptr ? nullptr : r.insert_edges + 2 * item};
+    surface.insertion_metric = r.insert_metrics == nullptr ? nullptr : r.insert_metrics + 9 * item;
     surface.insertion_pole_id = r.insert_pole_ids == nullptr ? -1 : r.insert_pole_ids[item];
     const int32_t status = insertion_coordinates_valid(input)
-        ? insertion_context_status(surface, input, r.vertex_count) : PHX_MC_NONFINITE_INPUT;
+                               ? insertion_context_status(surface, input, r.vertex_count)
+                               : PHX_MC_NONFINITE_INPUT;
     SurfaceTriangulation::InsertionResult result{-1, status};
     if (status == PHX_MC_OK) {
       const int32_t hint = r.insert_hints[item] >= 0 ? r.insert_hints[item] : last;
-      result = surface.insert(input.chart, input.point, input.normal, input.spacing,
-                              hint, input.requested, r.sweep != 0, r.triangle_capacity);
+      result = surface.insert(input.chart, input.point, input.normal, input.spacing, hint,
+                              input.requested, r.sweep != 0, r.triangle_capacity);
       if (result.vertex >= 0) {
         last = static_cast<int32_t>(surface.cells.size()) - 1;
       }
@@ -251,8 +245,7 @@ void publish_surface_topology(const SurfaceTriangulation& surface,
 
 extern "C" {
 
-int32_t phx_mc_surface_reconnect(
-    const phx_mc_surface_reconnect_request* request) {
+int32_t phx_mc_surface_reconnect(const phx_mc_surface_reconnect_request* request) {
   if (request == nullptr) return PHX_MC_INVALID_ARGUMENT;
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
@@ -265,8 +258,7 @@ int32_t phx_mc_surface_reconnect(
          r.vertex_count + r.insert_count >= INT32_MAX)) {
       return PHX_MC_INDEX_RANGE_ERROR;
     }
-    if (!phx::mc::reconnect_dimensions_valid(r) ||
-        !phx::mc::reconnect_source_buffers_valid(r) ||
+    if (!phx::mc::reconnect_dimensions_valid(r) || !phx::mc::reconnect_source_buffers_valid(r) ||
         !phx::mc::reconnect_result_buffers_valid(r)) {
       return PHX_MC_INVALID_ARGUMENT;
     }

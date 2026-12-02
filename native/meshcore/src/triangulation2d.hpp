@@ -50,16 +50,16 @@ class Triangulation2D {
  public:
   enum class Insertion { kInserted, kRedundant };
 
-  std::vector<double> coordinates;      // 2 per vertex
-  const double* weights = nullptr;      // per vertex (regular triangulations) or null
+  std::vector<double> coordinates;  // 2 per vertex
+  const double* weights = nullptr;  // per vertex (regular triangulations) or null
   // Input index of each vertex, which orders the symbolic perturbation, when
   // the coordinates are stored in another (insertion) order; null: the
   // vertex index itself.
   const int32_t* identities = nullptr;
-  std::vector<Triangle2D> triangles;    // slots, live or free
-  std::vector<int32_t> constraints;     // 3 per slot
-  std::vector<uint8_t> region;          // per slot, owner-defined flag (CDT domain)
-  std::vector<uint8_t> live;            // per slot
+  std::vector<Triangle2D> triangles;  // slots, live or free
+  std::vector<int32_t> constraints;   // 3 per slot
+  std::vector<uint8_t> region;        // per slot, owner-defined flag (CDT domain)
+  std::vector<uint8_t> live;          // per slot
   std::vector<int32_t> free_slots;
   std::vector<int32_t> vertex_triangle;  // per vertex
   int64_t finite_count = 0;
@@ -253,18 +253,17 @@ class Triangulation2D {
     const Triangle2D& tri = triangles[t];
     // A sign the floating stage decides is the unperturbed sign.
     const int sign = incircle_stage(point(tri.v[0]), point(tri.v[1]), point(tri.v[2]), q);
-    if (sign != 0) [[likely]] return sign > 0;
-    return incircle_sos(point(tri.v[0]), point(tri.v[1]), point(tri.v[2]), q,
-                        identity(tri.v[0]), identity(tri.v[1]), identity(tri.v[2]),
-                        identity(p)) > 0;
+    if (sign != 0) [[likely]]
+      return sign > 0;
+    return incircle_sos(point(tri.v[0]), point(tri.v[1]), point(tri.v[2]), q, identity(tri.v[0]),
+                        identity(tri.v[1]), identity(tri.v[2]), identity(p)) > 0;
   }
 
   bool power_conflict(int32_t t, const double* q, int32_t p) const {
     const Triangle2D& tri = triangles[t];
-    return power2d_sos(point(tri.v[0]), point(tri.v[1]), point(tri.v[2]), q,
-                       weights[tri.v[0]], weights[tri.v[1]], weights[tri.v[2]], weights[p],
-                       identity(tri.v[0]), identity(tri.v[1]), identity(tri.v[2]),
-                       identity(p)) > 0;
+    return power2d_sos(point(tri.v[0]), point(tri.v[1]), point(tri.v[2]), q, weights[tri.v[0]],
+                       weights[tri.v[1]], weights[tri.v[2]], weights[p], identity(tri.v[0]),
+                       identity(tri.v[1]), identity(tri.v[2]), identity(p)) > 0;
   }
 
   // Stochastic visibility walk (edge order from splitmix64 of a step counter).
@@ -342,9 +341,8 @@ class Triangulation2D {
                 static_cast<unsigned>(tri.n[1] != previous) << 1 |
                 static_cast<unsigned>(tri.n[2] != previous) << 2;
     // kExit[first][mask]: the first set bit of mask from `first` on.
-    static constexpr int8_t kExit[3][8] = {{-1, 0, 1, 0, 2, 0, 1, 0},
-                                           {-1, 0, 1, 1, 2, 2, 1, 1},
-                                           {-1, 0, 1, 0, 2, 2, 2, 2}};
+    static constexpr int8_t kExit[3][8] = {
+        {-1, 0, 1, 0, 2, 0, 1, 0}, {-1, 0, 1, 1, 2, 2, 1, 1}, {-1, 0, 1, 0, 2, 2, 2, 2}};
     return kExit[first][negative];
   }
 
@@ -385,7 +383,8 @@ class Triangulation2D {
       cavity = cavity_.data();
       boundary = boundary_.data();
       pops = std::min({(stack_.size() - top) / 4, cavity_.size() - removed,
-                       (boundary_.size() - edges) / 3}) - 1;
+                       (boundary_.size() - edges) / 3}) -
+             1;
     };
     reserve_scratch();
     stack[top++] = start;
@@ -495,7 +494,8 @@ class Triangulation2D {
     for (std::size_t t = 0; t < triangles.size(); ++t) {
       const Triangle2D& tri = triangles[t];
       if (live[t] != 0 && tri.v[2] != kInfiniteVertex) {
-        for (int k = 0; k < 3; ++k) out[k] = static_cast<int32_t>(identity(tri.v[k]));
+        for (int k = 0; k < 3; ++k)
+          out[k] = static_cast<int32_t>(identity(tri.v[k]));
         out += 3;
       }
     }
@@ -572,8 +572,8 @@ inline int32_t build_ordered_delaunay_2d(Triangulation2D& triangulation,
   std::size_t third = 2;
   int side = 0;
   for (; third < order.size(); ++third) {
-    side = orient2d(triangulation.point(a), triangulation.point(b),
-                    triangulation.point(order[third]));
+    side =
+        orient2d(triangulation.point(a), triangulation.point(b), triangulation.point(order[third]));
     if (side != 0) {
       break;
     }

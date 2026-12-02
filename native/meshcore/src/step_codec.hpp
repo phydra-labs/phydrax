@@ -25,16 +25,16 @@ enum class StepSchemaKind : uint8_t {
 };
 
 enum class StepValueKind : uint8_t {
-  kNull = 0,     // $
-  kDerived,      // *
-  kInt,          // signed 64-bit integer literal
-  kReal,         // IEEE-754 binary64 real literal (raw_span keeps exact decimal)
-  kString,       // '...' literal (raw_span keeps exact quoted literal)
-  kEnum,         // .NAME. literal (type_name_id holds interned uppercase NAME)
-  kRef,          // #id entity instance reference (int_val holds positive id)
-  kList,         // (...) list; children in values[child_offset .. +child_count)
-  kTyped,        // TYPE_NAME(val); inner value at values[child_offset]
-  kBinary,       // "hex" binary literal (raw_span keeps exact quoted literal)
+  kNull = 0,  // $
+  kDerived,   // *
+  kInt,       // signed 64-bit integer literal
+  kReal,      // IEEE-754 binary64 real literal (raw_span keeps exact decimal)
+  kString,    // '...' literal (raw_span keeps exact quoted literal)
+  kEnum,      // .NAME. literal (type_name_id holds interned uppercase NAME)
+  kRef,       // #id entity instance reference (int_val holds positive id)
+  kList,      // (...) list; children in values[child_offset .. +child_count)
+  kTyped,     // TYPE_NAME(val); inner value at values[child_offset]
+  kBinary,    // "hex" binary literal (raw_span keeps exact quoted literal)
 };
 
 // Compact POD value stored in StepDocument::values.
@@ -174,8 +174,8 @@ struct StepDocument {
 
 // Parse and (optionally) validate a STEP Part-21 exchange file directly from
 // caller-owned bytes without per-token string allocations or recursion.
-bool parse_step(const char* data, int64_t length, StepDocument& out,
-                StepParseError& error, StepParseOptions options = {});
+bool parse_step(const char* data, int64_t length, StepDocument& out, StepParseError& error,
+                StepParseOptions options = {});
 
 // Decode a Part-21 quoted string literal ('...' with '' doubling and
 // \\, \X2\...\X0\, \X4\...\X0\, \X\HH, \S\c, \P[A-I]\ directives) to UTF-8.
@@ -191,14 +191,14 @@ struct StepTypeCount {
 std::vector<StepTypeCount> count_entities_by_type(const StepDocument& doc);
 
 // Count DATA entities containing a part with the given ASCII type name.
-uint32_t count_entities_of_type(const StepDocument& doc,
-                                std::string_view type_name) noexcept;
+uint32_t count_entities_of_type(const StepDocument& doc, std::string_view type_name) noexcept;
 
 // CSR outgoing reference graph indexed by entity row [0 .. doc.entities.size()).
 struct StepCsrGraph {
-  std::vector<uint32_t> offsets;      // size = doc.entities.size() + 1
-  std::vector<uint32_t> target_rows;  // row index in doc.entities (or kInvalidIndex if unvalidated dangling)
-  std::vector<int64_t> target_ids;    // positive STEP #id of each target
+  std::vector<uint32_t> offsets;  // size = doc.entities.size() + 1
+  std::vector<uint32_t>
+      target_rows;  // row index in doc.entities (or kInvalidIndex if unvalidated dangling)
+  std::vector<int64_t> target_ids;  // positive STEP #id of each target
 };
 
 StepCsrGraph extract_reference_graph(const StepDocument& doc);
@@ -241,7 +241,7 @@ struct StepPackedFaces {
 
 struct StepPackedShells {
   std::vector<int64_t> entity_ids;
-  std::vector<uint32_t> face_offsets;   // CSR offsets into face_refs, size = count + 1
+  std::vector<uint32_t> face_offsets;  // CSR offsets into face_refs, size = count + 1
   std::vector<int64_t> face_refs;
 };
 

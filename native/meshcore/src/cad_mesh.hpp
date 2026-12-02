@@ -26,7 +26,6 @@ struct CadChartEvidence {
   std::vector<std::array<double, 2>> chord_range;
 };
 
-
 struct CadSurfaceMesh {
   std::vector<std::array<double, 3>> points;
   std::vector<int8_t> vertex_dimensions;
@@ -142,8 +141,8 @@ struct CadFaceRetryWindow {
 int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscretization& curves,
                          const double* sizes, const double* tolerances, double theta,
                          CadSurfaceMesh& result, bool graded_pole_rings = false,
-                         const cad::ProximityField* proximity = nullptr,
-                         int32_t parallelism = 1, CadFaceRetryWindow* retry = nullptr,
+                         const cad::ProximityField* proximity = nullptr, int32_t parallelism = 1,
+                         CadFaceRetryWindow* retry = nullptr,
                          const CadCurveDiscretization* previous_curves = nullptr,
                          bool defer_on_encroachment = false);
 

@@ -39,19 +39,22 @@ struct Patch {
 bool form_patches(std::span<const BoxCell> cells, std::size_t point_count,
                   std::span<const Row> seeds, Flags& seeded, std::vector<Patch>& patches) {
   for (const auto& tet : cells) {
-    for (Row v : tet) if (static_cast<std::size_t>(v) >= point_count) return false;
+    for (Row v : tet)
+      if (static_cast<std::size_t>(v) >= point_count) return false;
   }
   Flags front(point_count, 0), next(point_count, 0);
   for (Row row : seeds) {
     if (static_cast<std::size_t>(row) >= cells.size()) return false;
     seeded[row] = 1;
-    for (Row v : cells[row]) front[v] = 1;
+    for (Row v : cells[row])
+      front[v] = 1;
   }
   // Take two simultaneous vertex-star rings. Do not let a newly encountered
   // site extend the current ring as a function of the source cell order.
   for (const auto& tet : cells) {
     if (front[tet[0]] || front[tet[1]] || front[tet[2]] || front[tet[3]]) {
-      for (Row v : tet) next[v] = 1;
+      for (Row v : tet)
+        next[v] = 1;
     }
   }
   std::vector<Row> rows;
@@ -67,8 +70,10 @@ bool form_patches(std::span<const BoxCell> cells, std::size_t point_count,
   std::iota(parent.begin(), parent.end(), Row{0});
   for (std::size_t r = 0; r < rows.size(); ++r) {
     for (Row v : cells[rows[r]]) {
-      if (owner[v] < 0) owner[v] = static_cast<Row>(r);
-      else join(parent, owner[v], static_cast<Row>(r));
+      if (owner[v] < 0)
+        owner[v] = static_cast<Row>(r);
+      else
+        join(parent, owner[v], static_cast<Row>(r));
     }
   }
   std::vector<Row> patch_of_root(rows.size(), -1);
@@ -80,8 +85,10 @@ bool form_patches(std::span<const BoxCell> cells, std::size_t point_count,
       patches.emplace_back();
     }
     auto& patch = patches[id];
-    if (patch.cells.size() == kPatchCells) patch.oversized = true;
-    else patch.cells.push_back(rows[r]);
+    if (patch.cells.size() == kPatchCells)
+      patch.oversized = true;
+    else
+      patch.cells.push_back(rows[r]);
   }
   for (std::size_t v = 0; v < owner.size(); ++v) {
     if (owner[v] < 0) continue;
@@ -121,8 +128,8 @@ struct Face {
 using FaceBank = std::vector<Face>;
 
 bool positive(std::span<const BoxPoint> points, const BoxCell& t) {
-  return orient3d_filtered(points[t[0]].data(), points[t[1]].data(),
-                           points[t[2]].data(), points[t[3]].data()) > 0;
+  return orient3d_filtered(points[t[0]].data(), points[t[1]].data(), points[t[2]].data(),
+                           points[t[3]].data()) > 0;
 }
 
 bool face_bank(std::span<const BoxCell> cells, std::span<const BoxPoint> points, FaceBank& faces) {
@@ -135,9 +142,18 @@ bool face_bank(std::span<const BoxCell> cells, std::span<const BoxPoint> points,
       Face face{{c[ord[0]], c[ord[2]], c[ord[1]]}};
       auto& [a, b, d] = face.key;
       bool reverse = false;
-      if (a > b) { std::swap(a, b); reverse = !reverse; }
-      if (b > d) { std::swap(b, d); reverse = !reverse; }
-      if (a > b) { std::swap(a, b); reverse = !reverse; }
+      if (a > b) {
+        std::swap(a, b);
+        reverse = !reverse;
+      }
+      if (b > d) {
+        std::swap(b, d);
+        reverse = !reverse;
+      }
+      if (a > b) {
+        std::swap(a, b);
+        reverse = !reverse;
+      }
       face.side[reverse] = static_cast<Row>(row);
       faces.push_back(face);
     }
@@ -168,10 +184,12 @@ std::vector<Row> chambers(const FaceBank& faces, const FaceBank& other, std::siz
   auto next = other.begin();
   for (const auto& face : faces) {
     if (face.side[0] < 0 || face.side[1] < 0) continue;
-    while (next != other.end() && next->key < face.key) ++next;
+    while (next != other.end() && next->key < face.key)
+      ++next;
     if (next == other.end() || next->key != face.key) join(parent, face.side[0], face.side[1]);
   }
-  for (std::size_t k = 0; k < count; ++k) parent[k] = topology::find_root(parent, static_cast<Row>(k));
+  for (std::size_t k = 0; k < count; ++k)
+    parent[k] = topology::find_root(parent, static_cast<Row>(k));
   return parent;
 }
 
@@ -194,7 +212,8 @@ bool boundary_chain(const ScalarBoxField& field, std::span<const BoxPoint> point
       const auto& [u, v, w] = face.key;
       const double x = points[u][axis];
       if (x != points[v][axis] || x != points[w][axis] ||
-          (x != field.low[axis] && x != field.high[axis])) continue;
+          (x != field.low[axis] && x != field.high[axis]))
+        continue;
       const int i = (axis + 1) % 3, j = (axis + 2) % 3;
       const double p[2] = {points[u][i], points[u][j]};
       const double q[2] = {points[v][i], points[v][j]};
@@ -215,7 +234,9 @@ bool boundary_chain(const ScalarBoxField& field, std::span<const BoxPoint> point
   for (std::size_t i = 0; i < rim.size();) {
     const auto key = rim[i].first;
     int coefficient = 0;
-    do { coefficient += rim[i++].second; } while (i < rim.size() && rim[i].first == key);
+    do {
+      coefficient += rim[i++].second;
+    } while (i < rim.size() && rim[i].first == key);
     if (coefficient < -1 || coefficient > 1) return false;
     if (coefficient != 0) rim[out++] = {key, coefficient};
   }
@@ -242,7 +263,8 @@ bool exchange_patch(const ScalarBoxField& field, std::span<const BoxPoint> point
                     std::vector<Row>& removed, std::vector<BoxCell>& added) {
   std::vector<BoxCell> before, after;
   before.reserve(patch.cells.size());
-  for (Row row : patch.cells) before.push_back(cells[row]);
+  for (Row row : patch.cells)
+    before.push_back(cells[row]);
   FaceBank old_faces, new_faces;
   if (!face_bank(before, points, old_faces)) return false;
   {
@@ -250,7 +272,8 @@ bool exchange_patch(const ScalarBoxField& field, std::span<const BoxPoint> point
     if (!mesh) return false;
     after.resize(static_cast<std::size_t>(mesh->cell_count()));
     for (std::size_t row = 0; row < after.size(); ++row) {
-      for (int k = 0; k < 4; ++k) after[row][k] = patch.vertices[mesh->cells[4 * row + k]];
+      for (int k = 0; k < 4; ++k)
+        after[row][k] = patch.vertices[mesh->cells[4 * row + k]];
     }
   }
   if (!face_bank(after, points, new_faces)) return false;
@@ -260,18 +283,21 @@ bool exchange_patch(const ScalarBoxField& field, std::span<const BoxPoint> point
   for (std::size_t i = 0; i < before.size(); ++i) {
     if (seeded[patch.cells[i]]) old_selected[old_group[i]] = 1;
   }
-  for (std::size_t i = 0; i < before.size(); ++i) old_selected[i] = old_selected[old_group[i]];
+  for (std::size_t i = 0; i < before.size(); ++i)
+    old_selected[i] = old_selected[old_group[i]];
 
   auto next = new_faces.begin();
   for (const auto& face : old_faces) {
-    while (next != new_faces.end() && next->key < face.key) ++next;
+    while (next != new_faces.end() && next->key < face.key)
+      ++next;
     if (next == new_faces.end() || next->key != face.key) continue;
     for (int side = 0; side < 2; ++side) {
       const Row a = face.side[side], b = next->side[side];
       if (a >= 0 && b >= 0 && old_selected[a]) new_selected[new_group[b]] = 1;
     }
   }
-  for (std::size_t i = 0; i < after.size(); ++i) new_selected[i] = new_selected[new_group[i]];
+  for (std::size_t i = 0; i < after.size(); ++i)
+    new_selected[i] = new_selected[new_group[i]];
   if (std::find(new_selected.begin(), new_selected.end(), 1) == new_selected.end()) return false;
 
   // The entire interface must agree as an oriented triangle chain. Each box
@@ -279,15 +305,16 @@ bool exchange_patch(const ScalarBoxField& field, std::span<const BoxPoint> point
   // difference is a compact planar 2-chain with zero boundary.
   Boundary outgoing, incoming;
   if (!boundary_chain(field, points, old_faces, old_selected, outgoing) ||
-      !boundary_chain(field, points, new_faces, new_selected, incoming) ||
-      !(outgoing == incoming)) return false;
+      !boundary_chain(field, points, new_faces, new_selected, incoming) || !(outgoing == incoming))
+    return false;
 
   before.clear();
   for (std::size_t i = 0; i < old_selected.size(); ++i) {
     if (old_selected[i]) before.push_back(canonical(cells[patch.cells[i]]));
   }
   std::size_t end = 0;
-  for (std::size_t i = 0; i < after.size(); ++i) if (new_selected[i]) after[end++] = after[i];
+  for (std::size_t i = 0; i < after.size(); ++i)
+    if (new_selected[i]) after[end++] = after[i];
   after.resize(end);
   if (before.size() == after.size()) {
     std::sort(before.begin(), before.end());
@@ -312,7 +339,8 @@ bool retile_scalar_defects(const ScalarBoxField& field, std::span<const BoxPoint
   if (!mode.established()) return false;
   for (const auto& p : points) {
     if (!geometry::point_in_domain(p)) return false;
-    for (int i = 0; i < 3; ++i) if (!(p[i] >= field.low[i] && p[i] <= field.high[i])) return false;
+    for (int i = 0; i < 3; ++i)
+      if (!(p[i] >= field.low[i] && p[i] <= field.high[i])) return false;
   }
   Flags seeded(cells.size(), 0);
   std::vector<Patch> patches;
@@ -331,8 +359,10 @@ bool retile_scalar_defects(const ScalarBoxField& field, std::span<const BoxPoint
   result.reserve(count);
   auto skip = removed.begin();
   for (std::size_t row = 0; row < cells.size(); ++row) {
-    if (skip != removed.end() && *skip == static_cast<Row>(row)) ++skip;
-    else result.push_back(canonical(cells[row]));
+    if (skip != removed.end() && *skip == static_cast<Row>(row))
+      ++skip;
+    else
+      result.push_back(canonical(cells[row]));
   }
   const auto retained = static_cast<std::ptrdiff_t>(result.size());
   result.insert(result.end(), added.begin(), added.end());
@@ -345,7 +375,8 @@ bool retile_scalar_defects(const ScalarBoxField& field, std::span<const BoxPoint
   Flags touched(points.size(), 0);
   for (const auto& cell : result) {
     if (!positive(points, cell)) return false;
-    for (Row v : cell) touched[v] = 1;
+    for (Row v : cell)
+      touched[v] = 1;
   }
   if (std::find(touched.begin(), touched.end(), 0) != touched.end()) return false;
   cells.swap(result);

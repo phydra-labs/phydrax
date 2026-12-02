@@ -16,10 +16,10 @@ void test_duplicate_removal_refuses_without_mutation() {
   TetrahedralComplex complex;
   complex.tets.push_back(Tetrahedron{{0, 1, 2, 3}, {-1, -1, -1, -1}, 7, 3});
   complex.finite_count = 1;
-  const std::array<int32_t, 4> original_vertices{
-      complex.tets[0].v[0], complex.tets[0].v[1], complex.tets[0].v[2], complex.tets[0].v[3]};
-  const std::array<int32_t, 4> original_neighbors{
-      complex.tets[0].n[0], complex.tets[0].n[1], complex.tets[0].n[2], complex.tets[0].n[3]};
+  const std::array<int32_t, 4> original_vertices{complex.tets[0].v[0], complex.tets[0].v[1],
+                                                 complex.tets[0].v[2], complex.tets[0].v[3]};
+  const std::array<int32_t, 4> original_neighbors{complex.tets[0].n[0], complex.tets[0].n[1],
+                                                  complex.tets[0].n[2], complex.tets[0].n[3]};
   CavityEdit edit(complex);
   edit.begin();
   PHX_CHECK(edit.remove(0) == EditStatus::kOk);

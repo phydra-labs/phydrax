@@ -27,7 +27,6 @@ using remesh::cross;
 using remesh::dot;
 using remesh::finite;
 using remesh::IntervalVector;
-using remesh::magnitude;
 using remesh::multiply;
 using remesh::norm_lower;
 using remesh::norm_upper;
@@ -189,33 +188,40 @@ using Poly = std::vector<double>;
 
 double poly_max_abs(const Poly& p) noexcept {
   double m = 0.0;
-  for (double c : p) m = std::max(m, std::fabs(c));
+  for (double c : p)
+    m = std::max(m, std::fabs(c));
   return m;
 }
 
 void poly_trim(Poly& p, double tol) {
-  while (!p.empty() && std::fabs(p.back()) <= tol) p.pop_back();
+  while (!p.empty() && std::fabs(p.back()) <= tol)
+    p.pop_back();
 }
 
 Poly poly_normalized(Poly p, double rel_tol = 1e-14) {
   const double m = poly_max_abs(p);
   if (!(m > 0.0) || !std::isfinite(m)) return {};
-  for (double& c : p) c /= m;
+  for (double& c : p)
+    c /= m;
   poly_trim(p, rel_tol);
   return p;
 }
 
 Poly poly_add(const Poly& a, const Poly& b) {
   Poly r(std::max(a.size(), b.size()), 0.0);
-  for (std::size_t i = 0; i < a.size(); ++i) r[i] += a[i];
-  for (std::size_t i = 0; i < b.size(); ++i) r[i] += b[i];
+  for (std::size_t i = 0; i < a.size(); ++i)
+    r[i] += a[i];
+  for (std::size_t i = 0; i < b.size(); ++i)
+    r[i] += b[i];
   return r;
 }
 
 Poly poly_sub(const Poly& a, const Poly& b) {
   Poly r(std::max(a.size(), b.size()), 0.0);
-  for (std::size_t i = 0; i < a.size(); ++i) r[i] += a[i];
-  for (std::size_t i = 0; i < b.size(); ++i) r[i] -= b[i];
+  for (std::size_t i = 0; i < a.size(); ++i)
+    r[i] += a[i];
+  for (std::size_t i = 0; i < b.size(); ++i)
+    r[i] -= b[i];
   return r;
 }
 
@@ -315,7 +321,8 @@ std::vector<Poly> build_sturm_chain(const Poly& sqfree) {
     if (!poly_divmod(chain[chain.size() - 2], chain.back(), q, r)) break;
     const double rmax = poly_max_abs(r);
     if (rmax <= 1e-11) break;
-    for (double& c : r) c = -c / rmax;
+    for (double& c : r)
+      c = -c / rmax;
     poly_trim(r, 1e-12);
     if (r.empty()) break;
     chain.push_back(std::move(r));
@@ -589,8 +596,7 @@ void world_to_local(const ClosedFrame& f, const double p[3], double x[3]) noexce
 
 void world_vec_to_local(const ClosedFrame& f, const double v[3], double x[3]) noexcept {
   for (int r = 0; r < 3; ++r) {
-    x[r] = f.inv_mat[3 * r + 0] * v[0] + f.inv_mat[3 * r + 1] * v[1] +
-           f.inv_mat[3 * r + 2] * v[2];
+    x[r] = f.inv_mat[3 * r + 0] * v[0] + f.inv_mat[3 * r + 1] * v[1] + f.inv_mat[3 * r + 2] * v[2];
   }
 }
 
@@ -611,8 +617,7 @@ void invert_closed_point(const ClosedFrame& f, const double p[3], const double b
       if (std::fabs(x[2]) > tol * scale) return;
       if (x[0] >= b_lo[0] - tol && x[0] <= b_hi[0] + tol && x[1] >= b_lo[1] - tol &&
           x[1] <= b_hi[1] + tol) {
-        uv_list.push_back({std::clamp(x[0], b_lo[0], b_hi[0]),
-                           std::clamp(x[1], b_lo[1], b_hi[1])});
+        uv_list.push_back({std::clamp(x[0], b_lo[0], b_hi[0]), std::clamp(x[1], b_lo[1], b_hi[1])});
       }
       return;
     }
@@ -624,7 +629,8 @@ void invert_closed_point(const ClosedFrame& f, const double p[3], const double b
       const double u0 = std::atan2(sgn * x[1], sgn * x[0]);
       enumerate_periodic_in_range(u0, p_u, b_lo[0], b_hi[0], tol, us);
       const double v = std::clamp(x[2], b_lo[1], b_hi[1]);
-      for (double u : us) uv_list.push_back({u, v});
+      for (double u : us)
+        uv_list.push_back({u, v});
       return;
     }
     case ClosedForm::kCone: {
@@ -641,7 +647,8 @@ void invert_closed_point(const ClosedFrame& f, const double p[3], const double b
       const double sgn = r_v >= 0.0 ? 1.0 : -1.0;
       const double u0 = std::atan2(sgn * x[1], sgn * x[0]);
       enumerate_periodic_in_range(u0, p_u, b_lo[0], b_hi[0], tol, us);
-      for (double u : us) uv_list.push_back({u, vc});
+      for (double u : us)
+        uv_list.push_back({u, vc});
       return;
     }
     case ClosedForm::kSphere: {
@@ -651,9 +658,8 @@ void invert_closed_point(const ClosedFrame& f, const double p[3], const double b
       const double sgn = f.s0 >= 0.0 ? 1.0 : -1.0;
       const double sv = std::clamp((sgn * x[2]) / rad, -1.0, 1.0);
       const double v0 = std::asin(sv);
-      const double u0 = (std::hypot(x[0], x[1]) > 1e-12 * rad)
-                            ? std::atan2(sgn * x[1], sgn * x[0])
-                            : 0.5 * (b_lo[0] + b_hi[0]);
+      const double u0 = (std::hypot(x[0], x[1]) > 1e-12 * rad) ? std::atan2(sgn * x[1], sgn * x[0])
+                                                               : 0.5 * (b_lo[0] + b_hi[0]);
       const double pairs[2][2] = {{u0, v0}, {u0 + kPi, kPi - v0}};
       for (int branch = 0; branch < 2; ++branch) {
         enumerate_periodic_in_range(pairs[branch][0], p_u, b_lo[0], b_hi[0], tol, us);
@@ -676,9 +682,9 @@ void invert_closed_point(const ClosedFrame& f, const double p[3], const double b
         if (std::fabs(tube - std::fabs(r)) > tol * std::max({scale, std::fabs(R), std::fabs(r)})) {
           continue;
         }
-        const double u0 = (rho > 1e-12) ? std::atan2(sign == 0 ? x[1] : -x[1],
-                                                     sign == 0 ? x[0] : -x[0])
-                                        : 0.5 * (b_lo[0] + b_hi[0]);
+        const double u0 = (rho > 1e-12)
+                              ? std::atan2(sign == 0 ? x[1] : -x[1], sign == 0 ? x[0] : -x[0])
+                              : 0.5 * (b_lo[0] + b_hi[0]);
         const double rsgn = r >= 0.0 ? 1.0 : -1.0;
         const double v0 = std::atan2(rsgn * x[2], rsgn * (signed_rho - R));
         enumerate_periodic_in_range(u0, p_u, b_lo[0], b_hi[0], tol, us);
@@ -740,14 +746,16 @@ bool build_quadric_matrix(const ClosedFrame& f, double q_world[16]) noexcept {
   for (int i = 0; i < 4; ++i) {
     for (int j = 0; j < 4; ++j) {
       double s = 0.0;
-      for (int k = 0; k < 4; ++k) s += ql[4 * i + k] * t[4 * k + j];
+      for (int k = 0; k < 4; ++k)
+        s += ql[4 * i + k] * t[4 * k + j];
       tmp[4 * i + j] = s;
     }
   }
   for (int i = 0; i < 4; ++i) {
     for (int j = 0; j < 4; ++j) {
       double s = 0.0;
-      for (int k = 0; k < 4; ++k) s += t[4 * k + i] * tmp[4 * k + j];
+      for (int k = 0; k < 4; ++k)
+        s += t[4 * k + i] * tmp[4 * k + j];
       q_world[4 * i + j] = s;
     }
   }
@@ -759,7 +767,8 @@ double eval_quadric_point(const double q[16], const double p[3]) noexcept {
   double sum = 0.0;
   for (int i = 0; i < 4; ++i) {
     double row = 0.0;
-    for (int j = 0; j < 4; ++j) row += q[4 * i + j] * v[j];
+    for (int j = 0; j < 4; ++j)
+      row += q[4 * i + j] * v[j];
     sum += v[i] * row;
   }
   return sum;
@@ -837,7 +846,8 @@ Poly trig_deg2_to_half_angle_poly(double c0, double cc, double cs, double ccc, d
   const Poly s_p = poly_mul(two_t, one_p_t2);
   Poly out(5, 0.0);
   auto accum = [&](const Poly& basis, double w) {
-    for (std::size_t i = 0; i < basis.size(); ++i) out[i] += w * basis[i];
+    for (std::size_t i = 0; i < basis.size(); ++i)
+      out[i] += w * basis[i];
   };
   accum(p_sq, c0);
   accum(c_p, cc);
@@ -916,7 +926,8 @@ void intersect_line_torus_sturm(const double p0[3], const double dir[3], const C
   isolate_polynomial_roots_sturm(P4, v_lo, v_hi, vs, &multiple);
 }
 
-// Intersects a 3D circle C(theta) = center + radius*(cos*ea + sin*eb) with quadric Q via degree-4 Sturm.
+// Intersects a 3D circle C(theta) = center + radius*(cos*ea + sin*eb) with quadric Q via degree-4
+// Sturm.
 void intersect_circle_quadric_sturm(const double center[3], double radius, const double ea[3],
                                     const double eb[3], const double q[16],
                                     std::vector<double>& angles, std::vector<bool>& multiple) {
@@ -928,7 +939,8 @@ void intersect_circle_quadric_sturm(const double center[3], double radius, const
   auto qform = [&](const double u[4], const double w[4]) {
     double s = 0.0;
     for (int i = 0; i < 4; ++i)
-      for (int j = 0; j < 4; ++j) s += u[i] * q[4 * i + j] * w[j];
+      for (int j = 0; j < 4; ++j)
+        s += u[i] * q[4 * i + j] * w[j];
     return s;
   };
   const double c0 = qform(vc, vc);
@@ -963,7 +975,8 @@ void add_seed_if_valid(const CadGeometry& geom, int32_t s1, int32_t s2, const do
   const double bhi[4] = {b1_hi[0], b1_hi[1], b2_hi[0], b2_hi[1]};
   if (!inside_box4(q_cand, blo, bhi, 1e-6)) return;
   double q[4];
-  for (int k = 0; k < 4; ++k) q[k] = std::clamp(q_cand[k], blo[k], bhi[k]);
+  for (int k = 0; k < 4; ++k)
+    q[k] = std::clamp(q_cand[k], blo[k], bhi[k]);
   double j1[9], j2[9];
   if (!geom.jets(s1, q, 1, j1, ws) || !geom.jets(s2, q + 2, 1, j2, ws)) return;
   const double scale = std::max({1.0, norm3(j1), norm3(j2)});
@@ -990,12 +1003,14 @@ void add_seed_if_valid(const CadGeometry& geom, int32_t s1, int32_t s2, const do
       double q_pol[4] = {q[0], q[1], q[2], q[3]};
       if (newton_polish_ssi_slice(geom, s1, s2, axis, q_pol[axis], q_pol, ws) &&
           inside_box4(q_pol, blo, bhi, 1e-8)) {
-        for (int k = 0; k < 4; ++k) q[k] = std::clamp(q_pol[k], blo[k], bhi[k]);
+        for (int k = 0; k < 4; ++k)
+          q[k] = std::clamp(q_pol[k], blo[k], bhi[k]);
       }
     }
   }
   SsiSeed s;
-  for (int k = 0; k < 4; ++k) s.q[k] = clean_zero(q[k]);
+  for (int k = 0; k < 4; ++k)
+    s.q[k] = clean_zero(q[k]);
   s.is_singular_hint = near_sing;
   seeds.push_back(s);
 }
@@ -1061,10 +1076,10 @@ bool verify_overlap_cell_interval(const CadGeometry& geom, int32_t s1, int32_t s
   }
   const Interval du = subtract(Interval{lo1[0], hi1[0]}, point(m1[0]));
   const Interval dv = subtract(Interval{lo1[1], hi1[1]}, point(m1[1]));
-  const Interval u2_iv = add(point(m2[0]), add(multiply(point(jphi[0]), du),
-                                               multiply(point(jphi[1]), dv)));
-  const Interval v2_iv = add(point(m2[1]), add(multiply(point(jphi[2]), du),
-                                               multiply(point(jphi[3]), dv)));
+  const Interval u2_iv =
+      add(point(m2[0]), add(multiply(point(jphi[0]), du), multiply(point(jphi[1]), dv)));
+  const Interval v2_iv =
+      add(point(m2[1]), add(multiply(point(jphi[2]), du), multiply(point(jphi[3]), dv)));
   if (!finite(u2_iv) || !finite(v2_iv)) return false;
   const double lo2[2] = {u2_iv.lower, v2_iv.lower};
   const double hi2[2] = {u2_iv.upper, v2_iv.upper};
@@ -1081,10 +1096,10 @@ bool verify_overlap_cell_interval(const CadGeometry& geom, int32_t s1, int32_t s
     const Interval s1v{b1_lo[6 + c], b1_hi[6 + c]};
     const Interval s2u{b2_lo[3 + c], b2_hi[3 + c]};
     const Interval s2v{b2_lo[6 + c], b2_hi[6 + c]};
-    const Interval dr_du = subtract(s1u, add(multiply(s2u, point(jphi[0])),
-                                             multiply(s2v, point(jphi[2]))));
-    const Interval dr_dv = subtract(s1v, add(multiply(s2u, point(jphi[1])),
-                                             multiply(s2v, point(jphi[3]))));
+    const Interval dr_du =
+        subtract(s1u, add(multiply(s2u, point(jphi[0])), multiply(s2v, point(jphi[2]))));
+    const Interval dr_dv =
+        subtract(s1v, add(multiply(s2u, point(jphi[1])), multiply(s2v, point(jphi[3]))));
     res[c] = add(r0, add(multiply(dr_du, du), multiply(dr_dv, dv)));
     if (!finite(res[c]) || !interval_contains_zero(res[c])) return false;
   }
@@ -1131,9 +1146,9 @@ bool ssi_node_coeffs_exact(const CadGeometry& geom, int32_t node, const double* 
   return true;
 }
 
-bool compute_reparam_jacobian(const CadGeometry& geom, int32_t s1, const double uv1[2],
-                              int32_t s2, const double uv2[2], EvaluationWorkspace& ws,
-                              double jphi[4], int8_t& normal_sign) {
+bool compute_reparam_jacobian(const CadGeometry& geom, int32_t s1, const double uv1[2], int32_t s2,
+                              const double uv2[2], EvaluationWorkspace& ws, double jphi[4],
+                              int8_t& normal_sign) {
   double j1[9], j2[9];
   if (!geom.jets(s1, uv1, 1, j1, ws) || !geom.jets(s2, uv2, 1, j2, ws)) return false;
   double m1[3], m2[3], n1[3], n2[3];
@@ -1238,11 +1253,12 @@ bool check_closed_carrier_coincidence(const CadGeometry& geom, int32_t s1, const
     default:
       return false;
   }
-  domain_err = geometry::next_up(
-      domain_err + 16.0 * std::numeric_limits<double>::epsilon() * std::max(scale, dom_ext));
+  domain_err = geometry::next_up(domain_err + 16.0 * std::numeric_limits<double>::epsilon() *
+                                                  std::max(scale, dom_ext));
   if (!std::isfinite(domain_err) || domain_err > 1e-8 * std::max(scale, dom_ext)) return false;
 
-  // Determine exact clipped parameter overlap extents and full-vs-partial coverage across both boxes.
+  // Determine exact clipped parameter overlap extents and full-vs-partial coverage across both
+  // boxes.
   EvaluationWorkspace pt_ws;
   double shared_uv1[2]{}, shared_uv2[2]{};
   bool found_interior = false;
@@ -1348,8 +1364,7 @@ bool check_closed_carrier_coincidence(const CadGeometry& geom, int32_t s1, const
   // Verify interval enclosure 0 in S1(uv1) - S2([uv2_lo, uv2_hi]) where [uv2_lo, uv2_hi]
   // soundly encloses binary64 inversion rounding of invert_closed_point (~few ULPs).
   const double pt_tol = 1e-8 * std::max(scale, dom_ext);
-  auto verify_witness_pair = [&](const double uv1[2], const double uv2[2],
-                                 double& ub_out) -> bool {
+  auto verify_witness_pair = [&](const double uv1[2], const double uv2[2], double& ub_out) -> bool {
     double uv2_lo[2], uv2_hi[2];
     for (int k = 0; k < 2; ++k) {
       const double rad =
@@ -1634,19 +1649,83 @@ void seed_boundary_intersections(const CadGeometry& geom, int32_t s1, const doub
     double uv_hi[2];
   };
   const EdgeSpec specs[8] = {
-      {0, 0, false, b1_lo[0], b1_lo[1], b1_hi[1], iso.mapped_s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
-      {1, 0, true,  b1_hi[0], b1_lo[1], b1_hi[1], iso.mapped_s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
-      {2, 1, false, b1_lo[1], b1_lo[0], b1_hi[0], iso.mapped_s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
-      {3, 1, true,  b1_hi[1], b1_lo[0], b1_hi[0], iso.mapped_s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
-      {4, 2, false, b2_lo[0], b2_lo[1], b2_hi[1], iso.mapped_s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
-      {5, 2, true,  b2_hi[0], b2_lo[1], b2_hi[1], iso.mapped_s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
-      {6, 3, false, b2_lo[1], b2_lo[0], b2_hi[0], iso.mapped_s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
-      {7, 3, true,  b2_hi[1], b2_lo[0], b2_hi[0], iso.mapped_s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
+      {0,
+       0,
+       false,
+       b1_lo[0],
+       b1_lo[1],
+       b1_hi[1],
+       iso.mapped_s2,
+       {b2_lo[0], b2_lo[1]},
+       {b2_hi[0], b2_hi[1]}},
+      {1,
+       0,
+       true,
+       b1_hi[0],
+       b1_lo[1],
+       b1_hi[1],
+       iso.mapped_s2,
+       {b2_lo[0], b2_lo[1]},
+       {b2_hi[0], b2_hi[1]}},
+      {2,
+       1,
+       false,
+       b1_lo[1],
+       b1_lo[0],
+       b1_hi[0],
+       iso.mapped_s2,
+       {b2_lo[0], b2_lo[1]},
+       {b2_hi[0], b2_hi[1]}},
+      {3,
+       1,
+       true,
+       b1_hi[1],
+       b1_lo[0],
+       b1_hi[0],
+       iso.mapped_s2,
+       {b2_lo[0], b2_lo[1]},
+       {b2_hi[0], b2_hi[1]}},
+      {4,
+       2,
+       false,
+       b2_lo[0],
+       b2_lo[1],
+       b2_hi[1],
+       iso.mapped_s1,
+       {b1_lo[0], b1_lo[1]},
+       {b1_hi[0], b1_hi[1]}},
+      {5,
+       2,
+       true,
+       b2_hi[0],
+       b2_lo[1],
+       b2_hi[1],
+       iso.mapped_s1,
+       {b1_lo[0], b1_lo[1]},
+       {b1_hi[0], b1_hi[1]}},
+      {6,
+       3,
+       false,
+       b2_lo[1],
+       b2_lo[0],
+       b2_hi[0],
+       iso.mapped_s1,
+       {b1_lo[0], b1_lo[1]},
+       {b1_hi[0], b1_hi[1]}},
+      {7,
+       3,
+       true,
+       b2_hi[1],
+       b2_lo[0],
+       b2_hi[0],
+       iso.mapped_s1,
+       {b1_lo[0], b1_lo[1]},
+       {b1_hi[0], b1_hi[1]}},
   };
 
   for (const EdgeSpec& sp : specs) {
-    const bool full_per = is_full_period_axis(blo[sp.fixed_axis], bhi[sp.fixed_axis],
-                                              per[sp.fixed_axis]);
+    const bool full_per =
+        is_full_period_axis(blo[sp.fixed_axis], bhi[sp.fixed_axis], per[sp.fixed_axis]);
     if (full_per && sp.is_upper) continue;  // Identical to lower seam modulo period.
     if (!(sp.t_hi > sp.t_lo)) continue;
 
@@ -1683,7 +1762,8 @@ void seed_boundary_intersections(const CadGeometry& geom, int32_t s1, const doub
     for (const KrawczykBox& kb : roots) {
       BoundarySeed bs;
       map_3d_to_4d(kb.midpoint, bs.q);
-      for (int k = 0; k < 4; ++k) bs.q[k] = std::clamp(bs.q[k], blo[k], bhi[k]);
+      for (int k = 0; k < 4; ++k)
+        bs.q[k] = std::clamp(bs.q[k], blo[k], bhi[k]);
       bs.boundary_axis = sp.fixed_axis;
       bs.is_upper = sp.is_upper;
       bs.is_periodic_seam = full_per;
@@ -1711,10 +1791,9 @@ void seed_boundary_intersections(const CadGeometry& geom, int32_t s1, const doub
 }
 
 // 4x4 Critical-point system: F(q) = [S1(u1,v1) - S2(u2,v2), (M1 x M2) . dir] = 0.
-bool eval_critical_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2,
-                               const double dir[3], const double* lo, const double* hi,
-                               bool need_jacobian, Interval* f_out, Interval* j_out,
-                               IntervalEvaluationWorkspace& ws) {
+bool eval_critical_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2, const double dir[3],
+                               const double* lo, const double* hi, bool need_jacobian,
+                               Interval* f_out, Interval* j_out, IntervalEvaluationWorkspace& ws) {
   const int order = need_jacobian ? 2 : 1;
   double lo1[18], hi1[18], lo2[18], hi2[18];
   if (!eval_interval_jets_tight(geom, s1, lo, hi, order, lo1, hi1, ws) ||
@@ -1729,7 +1808,8 @@ bool eval_critical_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2,
   const IntervalVector dir_iv = {point(dir[0]), point(dir[1]), point(dir[2])};
 
   if (f_out != nullptr) {
-    for (int c = 0; c < 3; ++c) f_out[c] = subtract(s1p[c], s2p[c]);
+    for (int c = 0; c < 3; ++c)
+      f_out[c] = subtract(s1p[c], s2p[c]);
     f_out[3] = dot(mc, dir_iv);
   }
   if (!need_jacobian || j_out == nullptr) return true;
@@ -1742,17 +1822,18 @@ bool eval_critical_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2,
   const auto add_vec = [](const IntervalVector& u, const IntervalVector& v) -> IntervalVector {
     return {add(u[0], v[0]), add(u[1], v[1]), add(u[2], v[2])};
   };
-  const IntervalVector dm1u = add_vec(cross(jet_iv(lo1, hi1, 3), s1v),
-                                      cross(s1u, jet_iv(lo1, hi1, 4)));
-  const IntervalVector dm1v = add_vec(cross(jet_iv(lo1, hi1, 4), s1v),
-                                      cross(s1u, jet_iv(lo1, hi1, 5)));
-  const IntervalVector dm2u = add_vec(cross(jet_iv(lo2, hi2, 3), s2v),
-                                      cross(s2u, jet_iv(lo2, hi2, 4)));
-  const IntervalVector dm2v = add_vec(cross(jet_iv(lo2, hi2, 4), s2v),
-                                      cross(s2u, jet_iv(lo2, hi2, 5)));
+  const IntervalVector dm1u =
+      add_vec(cross(jet_iv(lo1, hi1, 3), s1v), cross(s1u, jet_iv(lo1, hi1, 4)));
+  const IntervalVector dm1v =
+      add_vec(cross(jet_iv(lo1, hi1, 4), s1v), cross(s1u, jet_iv(lo1, hi1, 5)));
+  const IntervalVector dm2u =
+      add_vec(cross(jet_iv(lo2, hi2, 3), s2v), cross(s2u, jet_iv(lo2, hi2, 4)));
+  const IntervalVector dm2v =
+      add_vec(cross(jet_iv(lo2, hi2, 4), s2v), cross(s2u, jet_iv(lo2, hi2, 5)));
   const IntervalVector dmc[4] = {cross(dm1u, m2), cross(dm1v, m2), cross(m1, dm2u),
                                  cross(m1, dm2v)};
-  for (int k = 0; k < 4; ++k) j_out[12 + k] = dot(dmc[k], dir_iv);
+  for (int k = 0; k < 4; ++k)
+    j_out[12 + k] = dot(dmc[k], dir_iv);
   return true;
 }
 
@@ -1782,21 +1863,26 @@ bool newton_critical_4d_point(const CadGeometry& geom, int32_t s1, int32_t s2, c
     double a[3], b[3], dm1u[3], dm1v[3], dm2u[3], dm2v[3], col[4][3];
     cross3(s1uu, s1v, a);
     cross3(s1u, s1uv, b);
-    for (int c = 0; c < 3; ++c) dm1u[c] = a[c] + b[c];
+    for (int c = 0; c < 3; ++c)
+      dm1u[c] = a[c] + b[c];
     cross3(s1uv, s1v, a);
     cross3(s1u, s1vv, b);
-    for (int c = 0; c < 3; ++c) dm1v[c] = a[c] + b[c];
+    for (int c = 0; c < 3; ++c)
+      dm1v[c] = a[c] + b[c];
     cross3(s2uu, s2v, a);
     cross3(s2u, s2uv, b);
-    for (int c = 0; c < 3; ++c) dm2u[c] = a[c] + b[c];
+    for (int c = 0; c < 3; ++c)
+      dm2u[c] = a[c] + b[c];
     cross3(s2uv, s2v, a);
     cross3(s2u, s2vv, b);
-    for (int c = 0; c < 3; ++c) dm2v[c] = a[c] + b[c];
+    for (int c = 0; c < 3; ++c)
+      dm2v[c] = a[c] + b[c];
     cross3(dm1u, m2, col[0]);
     cross3(dm1v, m2, col[1]);
     cross3(m1, dm2u, col[2]);
     cross3(m1, dm2v, col[3]);
-    for (int k = 0; k < 4; ++k) jac[12 + k] = dot3(col[k], dir);
+    for (int k = 0; k < 4; ++k)
+      jac[12 + k] = dot3(col[k], dir);
 
     double dq[4];
     if (!solve_dense_linear(4, jac, r, dq)) return false;
@@ -1832,14 +1918,16 @@ void isolate_critical_points_in_box(const CadGeometry& geom, int32_t s1, int32_t
   // Test if order-2 interval jets are supported (e.g. templates, B-splines, T-splines,
   // offset-of-template). If not (e.g. offset-of-B-spline), fall back to point Newton + 3D Krawczyk.
   Interval f_test[4], j_test[16];
-  const bool order2_iv_ok = eval_critical_4d_interval(geom, s1, s2, dir, box.lo, box.hi, true,
-                                                      f_test, j_test, iv_ws);
+  const bool order2_iv_ok =
+      eval_critical_4d_interval(geom, s1, s2, dir, box.lo, box.hi, true, f_test, j_test, iv_ws);
   if (!order2_iv_ok) {
     double q[4];
-    for (int k = 0; k < 4; ++k) q[k] = interval_midpoint({box.lo[k], box.hi[k]});
+    for (int k = 0; k < 4; ++k)
+      q[k] = interval_midpoint({box.lo[k], box.hi[k]});
     if (newton_critical_4d_point(geom, s1, s2, dir, box.lo, box.hi, q, pt_ws)) {
       SsiSeed s;
-      for (int k = 0; k < 4; ++k) s.q[k] = clean_zero(q[k]);
+      for (int k = 0; k < 4; ++k)
+        s.q[k] = clean_zero(q[k]);
       s.is_singular_hint = false;
       seeds.push_back(s);
     }
@@ -1858,7 +1946,8 @@ void isolate_critical_points_in_box(const CadGeometry& geom, int32_t s1, int32_t
   };
   std::vector<SubBox> stack;
   SubBox root;
-  for (int k = 0; k < 4; ++k) root.lo[k] = box.lo[k], root.hi[k] = box.hi[k];
+  for (int k = 0; k < 4; ++k)
+    root.lo[k] = box.lo[k], root.hi[k] = box.hi[k];
   root.depth = 0;
   stack.push_back(root);
 
@@ -1869,7 +1958,8 @@ void isolate_critical_points_in_box(const CadGeometry& geom, int32_t s1, int32_t
   auto record_unres = [&](const SubBox& sb) {
     if (unresolved_out == nullptr) return;
     SsiBoxPair bp{};
-    for (int k = 0; k < 4; ++k) bp.lo[k] = sb.lo[k], bp.hi[k] = sb.hi[k];
+    for (int k = 0; k < 4; ++k)
+      bp.lo[k] = sb.lo[k], bp.hi[k] = sb.hi[k];
     bp.depth = box.depth + sb.depth;
     bp.loop_free = false;
     unresolved_out->push_back(bp);
@@ -1885,18 +1975,21 @@ void isolate_critical_points_in_box(const CadGeometry& geom, int32_t s1, int32_t
     if (ks == KrawczykStatus::kEmpty) continue;
     if (ks == KrawczykStatus::kUnique) {
       SsiSeed s;
-      for (int k = 0; k < 4; ++k) s.q[k] = clean_zero(kb.midpoint[k]);
+      for (int k = 0; k < 4; ++k)
+        s.q[k] = clean_zero(kb.midpoint[k]);
       s.is_singular_hint = false;
       seeds.push_back(s);
       continue;
     }
     // Try midpoint Newton + epsilon-inflated 4D Krawczyk certification (handles roots sitting
     // cleanly on shared bisection faces like v1 = 0 where strict interior containment cannot hold).
-    // Only stop subdividing `cur` if the certified Krawczyk uniqueness box `pk` covers all of `cur`.
+    // Only stop subdividing `cur` if the certified Krawczyk uniqueness box `pk` covers all of
+    // `cur`.
     bool cur_fully_covered_by_unique = false;
     {
       double q[4];
-      for (int k = 0; k < 4; ++k) q[k] = interval_midpoint({kb.lower[k], kb.upper[k]});
+      for (int k = 0; k < 4; ++k)
+        q[k] = interval_midpoint({kb.lower[k], kb.upper[k]});
       if (newton_critical_4d_point(geom, s1, s2, dir, cur.lo, cur.hi, q, pt_ws)) {
         for (const double infl : {1e-6, 1e-5, 1e-4}) {
           double plo[4], phi[4];
@@ -1932,10 +2025,12 @@ void isolate_critical_points_in_box(const CadGeometry& geom, int32_t s1, int32_t
     if (cur.depth >= kMaxLocalDepth) {
       // Fallback point Newton check on unresolved leaf (handles planar loops where F_dir is flat).
       double q[4];
-      for (int k = 0; k < 4; ++k) q[k] = interval_midpoint({kb.lower[k], kb.upper[k]});
+      for (int k = 0; k < 4; ++k)
+        q[k] = interval_midpoint({kb.lower[k], kb.upper[k]});
       if (newton_critical_4d_point(geom, s1, s2, dir, box.lo, box.hi, q, pt_ws)) {
         SsiSeed s;
-        for (int k = 0; k < 4; ++k) s.q[k] = clean_zero(q[k]);
+        for (int k = 0; k < 4; ++k)
+          s.q[k] = clean_zero(q[k]);
         s.is_singular_hint = false;
         seeds.push_back(s);
       }
@@ -1998,16 +2093,20 @@ bool setup_parabolic_frame(const CadGeometry& geom, int32_t s1, int32_t s2, cons
   double a[3], b[3], dm1u[3], dm1v[3], dm2u[3], dm2v[3], col[4][3];
   cross3(s1uu, s1v, a);
   cross3(s1u, s1uv, b);
-  for (int c = 0; c < 3; ++c) dm1u[c] = a[c] + b[c];
+  for (int c = 0; c < 3; ++c)
+    dm1u[c] = a[c] + b[c];
   cross3(s1uv, s1v, a);
   cross3(s1u, s1vv, b);
-  for (int c = 0; c < 3; ++c) dm1v[c] = a[c] + b[c];
+  for (int c = 0; c < 3; ++c)
+    dm1v[c] = a[c] + b[c];
   cross3(s2uu, s2v, a);
   cross3(s2u, s2uv, b);
-  for (int c = 0; c < 3; ++c) dm2u[c] = a[c] + b[c];
+  for (int c = 0; c < 3; ++c)
+    dm2u[c] = a[c] + b[c];
   cross3(s2uv, s2v, a);
   cross3(s2u, s2vv, b);
-  for (int c = 0; c < 3; ++c) dm2v[c] = a[c] + b[c];
+  for (int c = 0; c < 3; ++c)
+    dm2v[c] = a[c] + b[c];
   cross3(dm1u, m2, col[0]);
   cross3(dm1v, m2, col[1]);
   cross3(m1, dm2u, col[2]);
@@ -2038,19 +2137,23 @@ bool setup_parabolic_frame(const CadGeometry& geom, int32_t s1, int32_t s2, cons
   for (int i = 0; i < 4; ++i) {
     for (int j = 0; j < 4; ++j) {
       double s = 0.0;
-      for (int r = 0; r < 3; ++r) s += rows[r][i] * rows[r][j];
+      for (int r = 0; r < 3; ++r)
+        s += rows[r][i] * rows[r][j];
       gtg[4 * i + j] = s;
     }
   }
   double evals[4], evecs[16];
   jacobi_eigen_4x4(gtg, evals, evecs);
-  for (int k = 0; k < 4; ++k) dq_tan[k] = evecs[4 * k + 0];
+  for (int k = 0; k < 4; ++k)
+    dq_tan[k] = evecs[4 * k + 0];
   // Scale dq_tan to unit 3D speed.
   double t3[3];
-  for (int c = 0; c < 3; ++c) t3[c] = s1u[c] * dq_tan[0] + s1v[c] * dq_tan[1];
+  for (int c = 0; c < 3; ++c)
+    t3[c] = s1u[c] * dq_tan[0] + s1v[c] * dq_tan[1];
   const double sp = norm3(t3);
   if (!(sp > 1e-13) || !std::isfinite(sp)) return false;
-  for (int k = 0; k < 4; ++k) dq_tan[k] /= sp;
+  for (int k = 0; k < 4; ++k)
+    dq_tan[k] /= sp;
   return true;
 }
 
@@ -2078,16 +2181,20 @@ bool newton_polish_parabolic_slice(const CadGeometry& geom, int32_t s1, int32_t 
     double a[3], b[3], dm1u[3], dm1v[3], dm2u[3], dm2v[3], dmc[4][3];
     cross3(s1uu, s1v, a);
     cross3(s1u, s1uv, b);
-    for (int c = 0; c < 3; ++c) dm1u[c] = a[c] + b[c];
+    for (int c = 0; c < 3; ++c)
+      dm1u[c] = a[c] + b[c];
     cross3(s1uv, s1v, a);
     cross3(s1u, s1vv, b);
-    for (int c = 0; c < 3; ++c) dm1v[c] = a[c] + b[c];
+    for (int c = 0; c < 3; ++c)
+      dm1v[c] = a[c] + b[c];
     cross3(s2uu, s2v, a);
     cross3(s2u, s2uv, b);
-    for (int c = 0; c < 3; ++c) dm2u[c] = a[c] + b[c];
+    for (int c = 0; c < 3; ++c)
+      dm2u[c] = a[c] + b[c];
     cross3(s2uv, s2v, a);
     cross3(s2u, s2vv, b);
-    for (int c = 0; c < 3; ++c) dm2v[c] = a[c] + b[c];
+    for (int c = 0; c < 3; ++c)
+      dm2v[c] = a[c] + b[c];
     cross3(dm1u, m2, dmc[0]);
     cross3(dm1v, m2, dmc[1]);
     cross3(m1, dm2u, dmc[2]);
@@ -2154,7 +2261,8 @@ bool certify_parabolic_chart_tube(const CadGeometry& geom, int32_t s1, int32_t s
     const IntervalVector s2u = jet_iv(lo2, hi2, 1), s2v = jet_iv(lo2, hi2, 2);
     const IntervalVector m1 = cross(s1u, s1v), m2 = cross(s2u, s2v), mc = cross(m1, m2);
     IntervalVector diff;
-    for (int c = 0; c < 3; ++c) diff[c] = subtract(s1p[c], s2p[c]);
+    for (int c = 0; c < 3; ++c)
+      diff[c] = subtract(s1p[c], s2p[c]);
     if (f_out != nullptr) {
       f_out[0] = dot(diff, ea_iv);
       f_out[1] = dot(diff, eb_iv);
@@ -2162,19 +2270,21 @@ bool certify_parabolic_chart_tube(const CadGeometry& geom, int32_t s1, int32_t s
     }
     if (!need_jac || j_out == nullptr) return true;
     const IntervalVector cols_s[4] = {
-        s1u, s1v, {interval_neg(s2u[0]), interval_neg(s2u[1]), interval_neg(s2u[2])},
+        s1u,
+        s1v,
+        {interval_neg(s2u[0]), interval_neg(s2u[1]), interval_neg(s2u[2])},
         {interval_neg(s2v[0]), interval_neg(s2v[1]), interval_neg(s2v[2])}};
     const auto add_vec = [](const IntervalVector& u, const IntervalVector& v) -> IntervalVector {
       return {add(u[0], v[0]), add(u[1], v[1]), add(u[2], v[2])};
     };
-    const IntervalVector dm1u = add_vec(cross(jet_iv(lo1, hi1, 3), s1v),
-                                        cross(s1u, jet_iv(lo1, hi1, 4)));
-    const IntervalVector dm1v = add_vec(cross(jet_iv(lo1, hi1, 4), s1v),
-                                        cross(s1u, jet_iv(lo1, hi1, 5)));
-    const IntervalVector dm2u = add_vec(cross(jet_iv(lo2, hi2, 3), s2v),
-                                        cross(s2u, jet_iv(lo2, hi2, 4)));
-    const IntervalVector dm2v = add_vec(cross(jet_iv(lo2, hi2, 4), s2v),
-                                        cross(s2u, jet_iv(lo2, hi2, 5)));
+    const IntervalVector dm1u =
+        add_vec(cross(jet_iv(lo1, hi1, 3), s1v), cross(s1u, jet_iv(lo1, hi1, 4)));
+    const IntervalVector dm1v =
+        add_vec(cross(jet_iv(lo1, hi1, 4), s1v), cross(s1u, jet_iv(lo1, hi1, 5)));
+    const IntervalVector dm2u =
+        add_vec(cross(jet_iv(lo2, hi2, 3), s2v), cross(s2u, jet_iv(lo2, hi2, 4)));
+    const IntervalVector dm2v =
+        add_vec(cross(jet_iv(lo2, hi2, 4), s2v), cross(s2u, jet_iv(lo2, hi2, 5)));
     const IntervalVector dmc[4] = {cross(dm1u, m2), cross(dm1v, m2), cross(m1, dm2u),
                                    cross(m1, dm2v)};
     for (int f = 0; f < 3; ++f) {
@@ -2237,14 +2347,16 @@ bool certify_parabolic_chart_tube(const CadGeometry& geom, int32_t s1, int32_t s
       }
       chart = SsiChart{};
       chart.axis = axis;
-      for (int k = 0; k < 4; ++k) chart.start[k] = q_a[k], chart.end[k] = q_b[k];
+      for (int k = 0; k < 4; ++k)
+        chart.start[k] = q_a[k], chart.end[k] = q_b[k];
       chart.lower[axis] = ax_lo;
       chart.upper[axis] = ax_hi;
       for (int f = 0; f < 3; ++f) {
         chart.lower[free_axes[f]] = tlo[f];
         chart.upper[free_axes[f]] = thi[f];
       }
-      for (int i = 0; i < 9; ++i) chart.preconditioner[i] = kb.preconditioner[i];
+      for (int i = 0; i < 9; ++i)
+        chart.preconditioner[i] = kb.preconditioner[i];
       chart.contraction = kb.contraction;
       return true;
     }
@@ -2255,7 +2367,8 @@ bool certify_parabolic_chart_tube(const CadGeometry& geom, int32_t s1, int32_t s
 void reverse_branch_in_place(SsiBranch& br) {
   std::reverse(br.charts.begin(), br.charts.end());
   for (SsiChart& ch : br.charts) {
-    for (int k = 0; k < 4; ++k) std::swap(ch.start[k], ch.end[k]);
+    for (int k = 0; k < 4; ++k)
+      std::swap(ch.start[k], ch.end[k]);
   }
 }
 
@@ -2266,7 +2379,8 @@ bool trace_parabolic_half(const CadGeometry& geom, int32_t s1, int32_t s2, const
                           SsiBranch& out) {
   out = SsiBranch{};
   double q_curr[4];
-  for (int k = 0; k < 4; ++k) q_curr[k] = std::clamp(q_start[k], blo[k], bhi[k]);
+  for (int k = 0; k < 4; ++k)
+    q_curr[k] = std::clamp(q_start[k], blo[k], bhi[k]);
   double prev_dir[4] = {init_dir[0], init_dir[1], init_dir[2], init_dir[3]};
   double p_start[3];
   if (!geom.jets(s1, q_curr, 0, p_start, pt_ws)) return false;
@@ -2279,9 +2393,11 @@ bool trace_parabolic_half(const CadGeometry& geom, int32_t s1, int32_t s2, const
     double dq[4];
     if (!setup_parabolic_frame(geom, s1, s2, q_curr, pt_ws, frame, dq)) return false;
     double d_align = 0.0;
-    for (int k = 0; k < 4; ++k) d_align += dq[k] * prev_dir[k];
+    for (int k = 0; k < 4; ++k)
+      d_align += dq[k] * prev_dir[k];
     if (d_align < 0.0) {
-      for (int k = 0; k < 4; ++k) dq[k] = -dq[k];
+      for (int k = 0; k < 4; ++k)
+        dq[k] = -dq[k];
     }
     int32_t axis = 0;
     for (int32_t k = 1; k < 4; ++k) {
@@ -2295,7 +2411,8 @@ bool trace_parabolic_half(const CadGeometry& geom, int32_t s1, int32_t s2, const
     double trial_h = h;
     for (int sub = 0; sub < 14; ++sub) {
       double q_pred[4];
-      for (int k = 0; k < 4; ++k) q_pred[k] = q_curr[k] + trial_h * dq[k];
+      for (int k = 0; k < 4; ++k)
+        q_pred[k] = q_curr[k] + trial_h * dq[k];
 
       double hit_alpha = 2.0, hit_bound = 0.0;
       int32_t hit_axis = -1;
@@ -2336,22 +2453,23 @@ bool trace_parabolic_half(const CadGeometry& geom, int32_t s1, int32_t s2, const
       }
       if (hit_axis >= 0 && hit_alpha <= 1.0) {
         double q_bdry[4];
-        for (int k = 0; k < 4; ++k) q_bdry[k] = q_curr[k] + hit_alpha * (q_pred[k] - q_curr[k]);
+        for (int k = 0; k < 4; ++k)
+          q_bdry[k] = q_curr[k] + hit_alpha * (q_pred[k] - q_curr[k]);
         q_bdry[hit_axis] = hit_bound;
         SsiChart ch;
         if (newton_polish_parabolic_slice(geom, s1, s2, frame, hit_axis, hit_bound, q_bdry,
                                           pt_ws) &&
             inside_box4(q_bdry, blo, bhi, 1e-8)) {
           double q_clamped[4];
-          for (int k = 0; k < 4; ++k) q_clamped[k] = std::clamp(q_bdry[k], blo[k], bhi[k]);
+          for (int k = 0; k < 4; ++k)
+            q_clamped[k] = std::clamp(q_bdry[k], blo[k], bhi[k]);
           double pb1[3], pb2[3];
           const bool bdry_on_surf =
               geom.jets(s1, q_clamped, 0, pb1, pt_ws) &&
               geom.jets(s2, q_clamped + 2, 0, pb2, pt_ws) &&
               dist3(pb1, pb2) <= 1e-10 * std::max({1.0, norm3(pb1), norm3(pb2)});
-          if (bdry_on_surf &&
-              certify_parabolic_chart_tube(geom, s1, s2, frame, hit_axis, q_curr, q_clamped, iv_ws,
-                                           ch)) {
+          if (bdry_on_surf && certify_parabolic_chart_tube(geom, s1, s2, frame, hit_axis, q_curr,
+                                                           q_clamped, iv_ws, ch)) {
             out.charts.push_back(ch);
             out.complete = true;
             return true;
@@ -2386,7 +2504,8 @@ bool trace_parabolic_half(const CadGeometry& geom, int32_t s1, int32_t s2, const
             dist3(p_next, p_start) <= 0.75 * step_size) {
           // Attempt loop closure for closed parabolic tangency circles.
           double q_close[4] = {q_start[0], q_start[1], q_start[2], q_start[3]};
-          for (int k = 0; k < 4; ++k) q_close[k] = wrap_near(q_start[k], q_curr[k], per[k]);
+          for (int k = 0; k < 4; ++k)
+            q_close[k] = wrap_near(q_start[k], q_curr[k], per[k]);
           SsiChart close_ch;
           if (certify_parabolic_chart_tube(geom, s1, s2, frame, axis, q_curr, q_close, iv_ws,
                                            close_ch)) {
@@ -2449,9 +2568,11 @@ bool certify_ssi_chart_tube_wide(const CadGeometry& geom, int32_t s1, int32_t s2
     if (k != axis) free_axes[f++] = k;
   }
   double q_mid[4];
-  for (int k = 0; k < 4; ++k) q_mid[k] = 0.5 * (q_a[k] + q_b[k]);
+  for (int k = 0; k < 4; ++k)
+    q_mid[k] = 0.5 * (q_a[k] + q_b[k]);
   if (!newton_polish_ssi_slice(geom, s1, s2, axis, 0.5 * (ax_lo + ax_hi), q_mid, pt_ws)) {
-    for (int k = 0; k < 4; ++k) q_mid[k] = 0.5 * (q_a[k] + q_b[k]);
+    for (int k = 0; k < 4; ++k)
+      q_mid[k] = 0.5 * (q_a[k] + q_b[k]);
   }
   double lo_f[3], hi_f[3], base_pad[3];
   for (int f = 0; f < 3; ++f) {
@@ -2474,14 +2595,16 @@ bool certify_ssi_chart_tube_wide(const CadGeometry& geom, int32_t s1, int32_t s2
         kbox.contraction < 1.0) {
       chart = SsiChart{};
       chart.axis = axis;
-      for (int k = 0; k < 4; ++k) chart.start[k] = q_a[k], chart.end[k] = q_b[k];
+      for (int k = 0; k < 4; ++k)
+        chart.start[k] = q_a[k], chart.end[k] = q_b[k];
       chart.lower[axis] = ax_lo;
       chart.upper[axis] = ax_hi;
       for (int f = 0; f < 3; ++f) {
         chart.lower[free_axes[f]] = trial_lo[f];
         chart.upper[free_axes[f]] = trial_hi[f];
       }
-      for (int i = 0; i < 9; ++i) chart.preconditioner[i] = kbox.preconditioner[i];
+      for (int i = 0; i < 9; ++i)
+        chart.preconditioner[i] = kbox.preconditioner[i];
       chart.contraction = kbox.contraction;
       return true;
     }
@@ -2493,10 +2616,9 @@ bool certify_ssi_chart_tube_wide(const CadGeometry& geom, int32_t s1, int32_t s2
 // cad_subdivide::march_ssi_branch's capped 4x trial pad cannot absorb Cox-de Boor overestimation).
 int32_t march_ssi_branch_wide(const CadGeometry& geom, int32_t s1, const double b1_lo[2],
                               const double b1_hi[2], int32_t s2, const double b2_lo[2],
-                              const double b2_hi[2], const double* coeff_lo,
-                              const double* coeff_hi, int64_t coeff_count, const double q_start[4],
-                              int32_t tangent_sign, double step_size, int32_t max_steps,
-                              SsiBranch& out) {
+                              const double b2_hi[2], const double* coeff_lo, const double* coeff_hi,
+                              int64_t coeff_count, const double q_start[4], int32_t tangent_sign,
+                              double step_size, int32_t max_steps, SsiBranch& out) {
   out = SsiBranch{};
   const GradualNearestScope mode;
   if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -2509,7 +2631,8 @@ int32_t march_ssi_branch_wide(const CadGeometry& geom, int32_t s1, const double 
   bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
 
   double q_curr[4];
-  for (int k = 0; k < 4; ++k) q_curr[k] = std::clamp(q_start[k], blo[k], bhi[k]);
+  for (int k = 0; k < 4; ++k)
+    q_curr[k] = std::clamp(q_start[k], blo[k], bhi[k]);
   double p_start[3], t3_start[3], dq_init[4];
   if (!compute_ssi_tangent(geom, s1, s2, q_curr, tangent_sign, pt_ws, p_start, t3_start, dq_init)) {
     return PHX_MC_UNRESOLVED;
@@ -2527,7 +2650,8 @@ int32_t march_ssi_branch_wide(const CadGeometry& geom, int32_t s1, const double 
         !inside_box4(q_curr, blo, bhi, 1e-8)) {
       return PHX_MC_UNRESOLVED;
     }
-    for (int k = 0; k < 4; ++k) q_curr[k] = std::clamp(q_curr[k], blo[k], bhi[k]);
+    for (int k = 0; k < 4; ++k)
+      q_curr[k] = std::clamp(q_curr[k], blo[k], bhi[k]);
     if (!geom.jets(s1, q_curr, 0, p1_0, pt_ws) || !geom.jets(s2, q_curr + 2, 0, p2_0, pt_ws) ||
         dist3(p1_0, p2_0) > 1e-10 * std::max({1.0, norm3(p1_0), norm3(p2_0)}) ||
         !compute_ssi_tangent(geom, s1, s2, q_curr, tangent_sign, pt_ws, p_start, t3_start,
@@ -2547,7 +2671,8 @@ int32_t march_ssi_branch_wide(const CadGeometry& geom, int32_t s1, const double 
         !inside_box4(q_close, blo, bhi, 1e-7)) {
       return false;
     }
-    for (int k = 0; k < 4; ++k) q_close[k] = std::clamp(q_close[k], blo[k], bhi[k]);
+    for (int k = 0; k < 4; ++k)
+      q_close[k] = std::clamp(q_close[k], blo[k], bhi[k]);
     bool snapped_to_start = false;
     if (!out.charts.empty()) {
       double max_start_diff = 0.0;
@@ -2556,7 +2681,8 @@ int32_t march_ssi_branch_wide(const CadGeometry& geom, int32_t s1, const double 
             std::max(max_start_diff, std::fabs(q_close[k] - out.charts.front().start[k]));
       }
       if (max_start_diff <= 1e-8) {
-        for (int k = 0; k < 4; ++k) q_close[k] = out.charts.front().start[k];
+        for (int k = 0; k < 4; ++k)
+          q_close[k] = out.charts.front().start[k];
         snapped_to_start = true;
       }
     }
@@ -2604,7 +2730,8 @@ int32_t march_ssi_branch_wide(const CadGeometry& geom, int32_t s1, const double 
       const double proj = dot3(diff, t3_start);
       if (dist3(p_curr, p_start) <= 1.5 * h && proj < 0.0 && dot3(t3, t3_start) > 0.5) {
         double hint[4];
-        for (int k = 0; k < 4; ++k) hint[k] = q_curr[k] + (-proj) * dq[k];
+        for (int k = 0; k < 4; ++k)
+          hint[k] = q_curr[k] + (-proj) * dq[k];
         if (try_close_loop(q_curr, hint, t3)) return PHX_MC_OK;
       }
     }
@@ -2613,7 +2740,8 @@ int32_t march_ssi_branch_wide(const CadGeometry& geom, int32_t s1, const double 
     double trial_h = h;
     for (int sub = 0; sub < 16; ++sub) {
       double q_pred[4];
-      for (int k = 0; k < 4; ++k) q_pred[k] = q_curr[k] + trial_h * dq[k];
+      for (int k = 0; k < 4; ++k)
+        q_pred[k] = q_curr[k] + trial_h * dq[k];
 
       double hit_alpha = 2.0, hit_bound = 0.0;
       int32_t hit_axis = -1;
@@ -2654,7 +2782,8 @@ int32_t march_ssi_branch_wide(const CadGeometry& geom, int32_t s1, const double 
       }
       if (hit_axis >= 0 && hit_alpha <= 1.0) {
         double q_bdry[4];
-        for (int k = 0; k < 4; ++k) q_bdry[k] = q_curr[k] + hit_alpha * (q_pred[k] - q_curr[k]);
+        for (int k = 0; k < 4; ++k)
+          q_bdry[k] = q_curr[k] + hit_alpha * (q_pred[k] - q_curr[k]);
         q_bdry[hit_axis] = hit_bound;
         if (newton_polish_ssi_slice(geom, s1, s2, hit_axis, hit_bound, q_bdry, pt_ws) &&
             inside_box4(q_bdry, blo, bhi, 1e-8)) {
@@ -2666,12 +2795,12 @@ int32_t march_ssi_branch_wide(const CadGeometry& geom, int32_t s1, const double 
           }
           if (clamped_other) {
             (void)newton_polish_ssi_slice(geom, s1, s2, hit_axis, hit_bound, q_bdry, pt_ws);
-            for (int k = 0; k < 4; ++k) q_bdry[k] = std::clamp(q_bdry[k], blo[k], bhi[k]);
+            for (int k = 0; k < 4; ++k)
+              q_bdry[k] = std::clamp(q_bdry[k], blo[k], bhi[k]);
           }
           double pb1[3], pb2[3];
           const bool bdry_on_surf =
-              geom.jets(s1, q_bdry, 0, pb1, pt_ws) &&
-              geom.jets(s2, q_bdry + 2, 0, pb2, pt_ws) &&
+              geom.jets(s1, q_bdry, 0, pb1, pt_ws) && geom.jets(s2, q_bdry + 2, 0, pb2, pt_ws) &&
               dist3(pb1, pb2) <= 1e-10 * std::max({1.0, norm3(pb1), norm3(pb2)});
           double p_b[3], t3_b[3], dq_b[4];
           SsiChart term_chart;
@@ -2735,7 +2864,8 @@ int32_t march_ssi_branch_wide(const CadGeometry& geom, int32_t s1, const double 
       if (certify_ssi_chart_tube_wide(geom, s1, s2, axis, q_curr, q_next, pt_ws, iv_ws, chart)) {
         out.charts.push_back(chart);
         arc_traveled += dist3(p_curr, p_next);
-        for (int k = 0; k < 4; ++k) q_curr[k] = q_next[k];
+        for (int k = 0; k < 4; ++k)
+          q_curr[k] = q_next[k];
         h = std::min(step_size, trial_h * 1.5);
         stepped = true;
         break;
@@ -2791,12 +2921,13 @@ TracedHalf trace_regular_half(const CadGeometry& geom, int32_t s1, const double 
 
   // March stopped early (likely approaching a singularity). Refine approach with smaller steps.
   double q_tail[4];
-  for (int k = 0; k < 4; ++k) q_tail[k] = res.branch.charts.back().end[k];
+  for (int k = 0; k < 4; ++k)
+    q_tail[k] = res.branch.charts.back().end[k];
   for (double sub_h = step_size * 0.25; sub_h >= 1e-4 * step_size; sub_h *= 0.25) {
     SsiBranch extra;
-    const int32_t st2 = march_ssi_branch(geom, s1, march_b1_lo, march_b1_hi, s2, march_b2_lo,
-                                         march_b2_hi, coeff_lo, coeff_hi, coeff_count, q_tail,
-                                         tangent_sign, sub_h, 64, extra);
+    const int32_t st2 =
+        march_ssi_branch(geom, s1, march_b1_lo, march_b1_hi, s2, march_b2_lo, march_b2_hi, coeff_lo,
+                         coeff_hi, coeff_count, q_tail, tangent_sign, sub_h, 64, extra);
     if (!extra.charts.empty()) {
       for (const SsiChart& ch : extra.charts) {
         double pa[3], pb[3];
@@ -2805,7 +2936,8 @@ TracedHalf trace_regular_half(const CadGeometry& geom, int32_t s1, const double 
         }
       }
       res.branch.charts.insert(res.branch.charts.end(), extra.charts.begin(), extra.charts.end());
-      for (int k = 0; k < 4; ++k) q_tail[k] = res.branch.charts.back().end[k];
+      for (int k = 0; k < 4; ++k)
+        q_tail[k] = res.branch.charts.back().end[k];
     }
     if (st2 == PHX_MC_OK && extra.complete) {
       res.branch.complete = true;
@@ -2890,7 +3022,8 @@ struct SplineNode7 {
   double tau = 0.0;
 };
 
-// Evaluates 1D cubic B-spline basis values and derivatives (0..2) on knot span `span` over interval t.
+// Evaluates 1D cubic B-spline basis values and derivatives (0..2) on knot span `span` over interval
+// t.
 bool eval_cubic_bspline_basis_interval(const std::vector<double>& knots, int32_t span,
                                        const Interval& t, Interval basis[3][4]) noexcept {
   const auto K = [&](int32_t i) -> Interval { return point(knots[static_cast<std::size_t>(i)]); };
@@ -2906,26 +3039,26 @@ bool eval_cubic_bspline_basis_interval(const std::vector<double>& knots, int32_t
         const Interval denom =
             (side == 0) ? subtract(K(i + d), K(i)) : subtract(K(i + d + 1), K(i + 1));
         if (!(denom.lower > 0.0)) return false;
-        const Interval numer =
-            (side == 0) ? subtract(t, K(i)) : subtract(K(i + d + 1), t);
+        const Interval numer = (side == 0) ? subtract(t, K(i)) : subtract(K(i + d + 1), t);
         Interval factor, slope;
         if (!interval_div(numer, denom, factor) ||
             !interval_div(point(side == 0 ? 1.0 : -1.0), denom, slope)) {
           return false;
         }
         next[0][j] = add(next[0][j], multiply(factor, prev[0][old]));
-        next[1][j] = add(next[1][j], add(multiply(factor, prev[1][old]),
-                                         multiply(slope, prev[0][old])));
-        next[2][j] = add(next[2][j],
-                         add(multiply(factor, prev[2][old]),
-                             multiply(point(2.0), multiply(slope, prev[1][old]))));
+        next[1][j] =
+            add(next[1][j], add(multiply(factor, prev[1][old]), multiply(slope, prev[0][old])));
+        next[2][j] = add(next[2][j], add(multiply(factor, prev[2][old]),
+                                         multiply(point(2.0), multiply(slope, prev[1][old]))));
       }
     }
     for (int n = 0; n < 3; ++n)
-      for (int j = 0; j < 4; ++j) prev[n][j] = next[n][j];
+      for (int j = 0; j < 4; ++j)
+        prev[n][j] = next[n][j];
   }
   for (int n = 0; n < 3; ++n)
-    for (int j = 0; j < 4; ++j) basis[n][j] = prev[n][j];
+    for (int j = 0; j < 4; ++j)
+      basis[n][j] = prev[n][j];
   return true;
 }
 
@@ -2956,9 +3089,12 @@ bool solve_c2_cubic_bspline_7d(const std::vector<SplineNode7>& nodes, SsiFittedS
   out.degree = 3;
   out.knots.clear();
   out.knots.reserve(n_ctrl + 4);
-  for (int i = 0; i < 4; ++i) out.knots.push_back(0.0);
-  for (std::size_t i = 1; i < n_pts; ++i) out.knots.push_back(nodes[i].tau);
-  for (int i = 0; i < 4; ++i) out.knots.push_back(1.0);
+  for (int i = 0; i < 4; ++i)
+    out.knots.push_back(0.0);
+  for (std::size_t i = 1; i < n_pts; ++i)
+    out.knots.push_back(nodes[i].tau);
+  for (int i = 0; i < 4; ++i)
+    out.knots.push_back(1.0);
 
   auto data_comp = [&](std::size_t idx, int comp) -> double {
     if (comp < 3) return nodes[idx].p3[comp];
@@ -2990,7 +3126,8 @@ bool solve_c2_cubic_bspline_7d(const std::vector<SplineNode7>& nodes, SsiFittedS
     const auto span = static_cast<int32_t>(i + 3);
     double b[4]{};
     eval_cubic_bspline_basis_point(out.knots, span, nodes[i].tau, b);
-    // Active controls at tau_i = U_{i+3}: C_i (b[0]), C_{i+1} (b[1]), C_{i+2} (b[2]), C_{i+3} (b[3]=0).
+    // Active controls at tau_i = U_{i+3}: C_i (b[0]), C_{i+1} (b[1]), C_{i+2} (b[2]), C_{i+3}
+    // (b[3]=0).
     const std::size_t row = i - 1;
     diag[row] = b[1];
     if (row > 0) sub[row] = b[0];
@@ -3033,25 +3170,30 @@ bool solve_c2_cubic_bspline_7d(const std::vector<SplineNode7>& nodes, SsiFittedS
   out.ctrl_uv1.resize(2 * n_ctrl);
   out.ctrl_uv2.resize(2 * n_ctrl);
   auto store_ctrl = [&](std::size_t idx, const std::array<double, 7>& c) {
-    for (int k = 0; k < 3; ++k) out.ctrl_3d[3 * idx + static_cast<std::size_t>(k)] = clean_zero(c[static_cast<std::size_t>(k)]);
+    for (int k = 0; k < 3; ++k)
+      out.ctrl_3d[3 * idx + static_cast<std::size_t>(k)] =
+          clean_zero(c[static_cast<std::size_t>(k)]);
     for (int k = 0; k < 2; ++k) {
-      out.ctrl_uv1[2 * idx + static_cast<std::size_t>(k)] = clean_zero(c[static_cast<std::size_t>(3 + k)]);
-      out.ctrl_uv2[2 * idx + static_cast<std::size_t>(k)] = clean_zero(c[static_cast<std::size_t>(5 + k)]);
+      out.ctrl_uv1[2 * idx + static_cast<std::size_t>(k)] =
+          clean_zero(c[static_cast<std::size_t>(3 + k)]);
+      out.ctrl_uv2[2 * idx + static_cast<std::size_t>(k)] =
+          clean_zero(c[static_cast<std::size_t>(5 + k)]);
     }
   };
   store_ctrl(0, c0);
   store_ctrl(1, c1);
-  for (std::size_t i = 0; i < K; ++i) store_ctrl(i + 2, sol[i]);
+  for (std::size_t i = 0; i < K; ++i)
+    store_ctrl(i + 2, sol[i]);
   store_ctrl(n_ctrl - 2, c_nm1);
   store_ctrl(n_ctrl - 1, c_n);
   return true;
 }
 
 bool verify_fitted_spline_interval(const CadGeometry& geom, int32_t s1, int32_t s2,
-                                   const SsiFittedSpline& spline, bool is_parabolic,
-                                   double pos_tol, double ang_tol,
-                                   IntervalEvaluationWorkspace& iv_ws, double& max_pos_ub,
-                                   double& max_ang_ub, std::vector<std::size_t>& bad_spans) {
+                                   const SsiFittedSpline& spline, bool is_parabolic, double pos_tol,
+                                   double ang_tol, IntervalEvaluationWorkspace& iv_ws,
+                                   double& max_pos_ub, double& max_ang_ub,
+                                   std::vector<std::size_t>& bad_spans) {
   max_pos_ub = 0.0;
   max_ang_ub = 0.0;
   bad_spans.clear();
@@ -3059,22 +3201,29 @@ bool verify_fitted_spline_interval(const CadGeometry& geom, int32_t s1, int32_t 
   if (n_ctrl < 4 || spline.knots.size() != n_ctrl + 4) return false;
   const std::size_t n_spans = n_ctrl - 3;
 
-  auto eval_spline_point_iv = [&](int32_t span, double t_val, Interval c3[3][3],
-                                  Interval uv1[3][2], Interval uv2[3][2]) -> bool {
+  auto eval_spline_point_iv = [&](int32_t span, double t_val, Interval c3[3][3], Interval uv1[3][2],
+                                  Interval uv2[3][2]) -> bool {
     Interval basis[3][4];
     if (!eval_cubic_bspline_basis_interval(spline.knots, span, point(t_val), basis)) return false;
     for (int d = 0; d < 3; ++d) {
-      for (int c = 0; c < 3; ++c) c3[d][c] = point(0.0);
-      for (int c = 0; c < 2; ++c) uv1[d][c] = uv2[d][c] = point(0.0);
+      for (int c = 0; c < 3; ++c)
+        c3[d][c] = point(0.0);
+      for (int c = 0; c < 2; ++c)
+        uv1[d][c] = uv2[d][c] = point(0.0);
       for (int j = 0; j < 4; ++j) {
         const auto ctrl = static_cast<std::size_t>(span - 3 + j);
         const Interval b = basis[d][j];
         for (int c = 0; c < 3; ++c) {
-          c3[d][c] = add(c3[d][c], multiply(b, point(spline.ctrl_3d[3 * ctrl + static_cast<std::size_t>(c)])));
+          c3[d][c] = add(
+              c3[d][c], multiply(b, point(spline.ctrl_3d[3 * ctrl + static_cast<std::size_t>(c)])));
         }
         for (int c = 0; c < 2; ++c) {
-          uv1[d][c] = add(uv1[d][c], multiply(b, point(spline.ctrl_uv1[2 * ctrl + static_cast<std::size_t>(c)])));
-          uv2[d][c] = add(uv2[d][c], multiply(b, point(spline.ctrl_uv2[2 * ctrl + static_cast<std::size_t>(c)])));
+          uv1[d][c] =
+              add(uv1[d][c],
+                  multiply(b, point(spline.ctrl_uv1[2 * ctrl + static_cast<std::size_t>(c)])));
+          uv2[d][c] =
+              add(uv2[d][c],
+                  multiply(b, point(spline.ctrl_uv2[2 * ctrl + static_cast<std::size_t>(c)])));
         }
       }
     }
@@ -3083,8 +3232,8 @@ bool verify_fitted_spline_interval(const CadGeometry& geom, int32_t s1, int32_t 
 
   auto surface_error_bound = [&](int32_t surf, const Interval c3_m[3][3], const Interval c3_b[3][3],
                                  const Interval uv_m[3][2], const Interval uv_b[3][2], double h,
-                                 IntervalVector& t_surf_b, IntervalVector& n_surf_b,
-                                 double& err_ub, double& sin_push_ub) -> bool {
+                                 IntervalVector& t_surf_b, IntervalVector& n_surf_b, double& err_ub,
+                                 double& sin_push_ub) -> bool {
     const double ml[2] = {uv_m[0][0].lower, uv_m[0][1].lower};
     const double mh[2] = {uv_m[0][0].upper, uv_m[0][1].upper};
     const double bl[2] = {uv_b[0][0].lower, uv_b[0][1].lower};
@@ -3151,8 +3300,9 @@ bool verify_fitted_spline_interval(const CadGeometry& geom, int32_t s1, int32_t 
     const double t1 = spline.knots[s + 4];
     if (!(t1 > t0)) continue;
 
-    // On a single cubic span, C'''(t) is constant: compute outward-rounded C''' = (C''(t1) - C''(t0))/(t1 - t0)
-    // so Taylor expansion around sub-interval midpoints avoids 1/dt^2 Cox-de Boor blowup.
+    // On a single cubic span, C'''(t) is constant: compute outward-rounded C''' = (C''(t1) -
+    // C''(t0))/(t1 - t0) so Taylor expansion around sub-interval midpoints avoids 1/dt^2 Cox-de
+    // Boor blowup.
     Interval e0_c3[3][3], e0_uv1[3][2], e0_uv2[3][2];
     Interval e1_c3[3][3], e1_uv1[3][2], e1_uv2[3][2];
     if (!eval_spline_point_iv(span, t0, e0_c3, e0_uv1, e0_uv2) ||
@@ -3192,7 +3342,8 @@ bool verify_fitted_spline_interval(const CadGeometry& geom, int32_t s1, int32_t 
         b0 = add(add(add(f0, multiply(f1, dh)), multiply(f2, half_h2)), multiply(f3, sixth_h3));
       };
       for (int c = 0; c < 3; ++c) {
-        expand_poly(c3_m[0][c], c3_m[1][c], c3_m[2][c], c3_d3[c], c3_b[0][c], c3_b[1][c], c3_b[2][c]);
+        expand_poly(c3_m[0][c], c3_m[1][c], c3_m[2][c], c3_d3[c], c3_b[0][c], c3_b[1][c],
+                    c3_b[2][c]);
       }
       for (int c = 0; c < 2; ++c) {
         expand_poly(uv1_m[0][c], uv1_m[1][c], uv1_m[2][c], uv1_d3[c], uv1_b[0][c], uv1_b[1][c],
@@ -3225,7 +3376,8 @@ bool verify_fitted_spline_interval(const CadGeometry& geom, int32_t s1, int32_t 
       double ub1 = 0.0, ub2 = 0.0, sin1 = 1.0, sin2 = 1.0;
       const bool ok1 = surface_error_bound(s1, c3_m, c3_b, uv1_m, uv1_b, h, t1_b, n1_b, ub1, sin1);
       const bool ok2 = surface_error_bound(s2, c3_m, c3_b, uv2_m, uv2_b, h, t2_b, n2_b, ub2, sin2);
-      const double pos_ub = (ok1 && ok2) ? std::max(ub1, ub2) : std::numeric_limits<double>::infinity();
+      const double pos_ub =
+          (ok1 && ok2) ? std::max(ub1, ub2) : std::numeric_limits<double>::infinity();
 
       double ang_ub = remesh::kPiUpper;
       if (ok1 && ok2) {
@@ -3242,8 +3394,7 @@ bool verify_fitted_spline_interval(const CadGeometry& geom, int32_t s1, int32_t 
             const double sin_sum = geometry::next_up(sin1 + sin2);
             const double sin_ssi =
                 (sin12_lo > 0.0) ? std::min(1.0, geometry::next_up(sin_sum / sin12_lo)) : 1.0;
-            const double a_ssi =
-                (sin_ssi < 1.0) ? remesh::asin_upper(sin_ssi) : remesh::kPiUpper;
+            const double a_ssi = (sin_ssi < 1.0) ? remesh::asin_upper(sin_ssi) : remesh::kPiUpper;
             ang_ub = std::max(a_push, a_ssi);
           } else {
             // 0 in N1 x N2: the transverse SSI tangent direction is uncertified; fail closed.
@@ -3283,7 +3434,8 @@ bool make_spline_node(const CadGeometry& geom, int32_t s1, int32_t s2, const dou
                       SplineNode7& out) {
   double j1[9], j2[9];
   if (!geom.jets(s1, q_in, 1, j1, ws) || !geom.jets(s2, q_in + 2, 1, j2, ws)) return false;
-  for (int c = 0; c < 3; ++c) out.p3[c] = 0.5 * (j1[c] + j2[c]);
+  for (int c = 0; c < 3; ++c)
+    out.p3[c] = 0.5 * (j1[c] + j2[c]);
   out.uv1[0] = q_in[0];
   out.uv1[1] = q_in[1];
   out.uv2[0] = q_in[2];
@@ -3297,16 +3449,20 @@ bool make_spline_node(const CadGeometry& geom, int32_t s1, int32_t s2, const dou
   } else {
     ParabolicDeflationFrame pf;
     if (setup_parabolic_frame(geom, s1, s2, q_in, ws, pf, dq)) {
-      for (int c = 0; c < 3; ++c) t3[c] = j1[3 + c] * dq[0] + j1[6 + c] * dq[1];
+      for (int c = 0; c < 3; ++c)
+        t3[c] = j1[3 + c] * dq[0] + j1[6 + c] * dq[1];
       have_tan = normalize3(t3, t3);
     }
   }
   if (!have_tan) return false;
   if (prev_t3 != nullptr && dot3(t3, prev_t3) < 0.0) {
-    for (int c = 0; c < 3; ++c) t3[c] = -t3[c];
-    for (int k = 0; k < 4; ++k) dq[k] = -dq[k];
+    for (int c = 0; c < 3; ++c)
+      t3[c] = -t3[c];
+    for (int k = 0; k < 4; ++k)
+      dq[k] = -dq[k];
   }
-  for (int c = 0; c < 3; ++c) out.dp3[c] = t3[c];
+  for (int c = 0; c < 3; ++c)
+    out.dp3[c] = t3[c];
   out.duv1[0] = dq[0];
   out.duv1[1] = dq[1];
   out.duv2[0] = dq[2];
@@ -3340,7 +3496,8 @@ void canonicalize_branch_orientation(const CadGeometry& geom, int32_t s1, const 
   };
 
   if (br.branch.closed) {
-    // Rotate cyclic charts so chart 0 starts at canonical smallest 3D point (preserving continuity).
+    // Rotate cyclic charts so chart 0 starts at canonical smallest 3D point (preserving
+    // continuity).
     const std::size_t n = br.branch.charts.size();
     std::size_t best = 0;
     std::array<double, 3> best_p{};
@@ -3364,7 +3521,8 @@ void canonicalize_branch_orientation(const CadGeometry& geom, int32_t s1, const 
       }
       std::vector<SsiChart> rotated;
       rotated.reserve(n);
-      for (std::size_t i = best; i < n; ++i) rotated.push_back(br.branch.charts[i]);
+      for (std::size_t i = best; i < n; ++i)
+        rotated.push_back(br.branch.charts[i]);
       for (std::size_t i = 0; i < best; ++i) {
         SsiChart shifted = br.branch.charts[i];
         for (int k = 0; k < 4; ++k) {
@@ -3414,10 +3572,8 @@ struct MergedCadGraph {
   bool valid = false;
 
   static void append_model_nodes(const phx_mc_cad_model& m, int32_t node_shift,
-                                 std::vector<int32_t>& kinds_out,
-                                 std::vector<int64_t>& int_off_out,
-                                 std::vector<int64_t>& ints_out,
-                                 std::vector<int64_t>& real_off_out,
+                                 std::vector<int32_t>& kinds_out, std::vector<int64_t>& int_off_out,
+                                 std::vector<int64_t>& ints_out, std::vector<int64_t>& real_off_out,
                                  std::vector<double>& reals_out) {
     for (int64_t i = 0; i < m.node_count; ++i) {
       const int32_t kind = m.node_kinds[i];
@@ -3434,15 +3590,15 @@ struct MergedCadGraph {
              kind == PHX_MC_CAD_NODE_RULED || kind == PHX_MC_CAD_NODE_EXTRUSION ||
              kind == PHX_MC_CAD_NODE_REVOLUTION || kind == PHX_MC_CAD_NODE_SURFACE_MAPPED ||
              kind == PHX_MC_CAD_NODE_ISOPARAMETRIC || kind == PHX_MC_CAD_NODE_INTERSECTION);
-        const bool is_child_1 =
-            local_idx == 1 && (kind == PHX_MC_CAD_NODE_RULED ||
-                               kind == PHX_MC_CAD_NODE_SURFACE_MAPPED ||
-                               kind == PHX_MC_CAD_NODE_INTERSECTION);
+        const bool is_child_1 = local_idx == 1 && (kind == PHX_MC_CAD_NODE_RULED ||
+                                                   kind == PHX_MC_CAD_NODE_SURFACE_MAPPED ||
+                                                   kind == PHX_MC_CAD_NODE_INTERSECTION);
         if (is_child_0 || is_child_1) val += node_shift;
         ints_out.push_back(val);
       }
       int_off_out.push_back(static_cast<int64_t>(ints_out.size()));
-      for (int64_t k = rb; k < re; ++k) reals_out.push_back(m.node_reals[k]);
+      for (int64_t k = rb; k < re; ++k)
+        reals_out.push_back(m.node_reals[k]);
       real_off_out.push_back(static_cast<int64_t>(reals_out.size()));
     }
   }
@@ -3830,8 +3986,8 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
   };
 
   if (f2.kind == ClosedForm::kPlane) {
-    // Transform plane n_world . (P - O_plane) = 0 into torus local coordinates: nx X + ny Y + nz Z = d.
-    // Since P = O_T + M_T x, n_world . M_T x = n_world . (O_plane - O_T).
+    // Transform plane n_world . (P - O_plane) = 0 into torus local coordinates: nx X + ny Y + nz Z
+    // = d. Since P = O_T + M_T x, n_world . M_T x = n_world . (O_plane - O_T).
     double n_loc[3];
     for (int k = 0; k < 3; ++k) {
       const double* col = (k == 0) ? f1.e1 : (k == 1 ? f1.e2 : f1.axis);
@@ -3842,7 +3998,8 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
     double d = dot3(f2.axis, d_rel);
     const double nlen = norm3(n_loc);
     if (!(nlen > 0.0)) return;
-    for (int c = 0; c < 3; ++c) n_loc[c] /= nlen;
+    for (int c = 0; c < 3; ++c)
+      n_loc[c] /= nlen;
     d /= nlen;
 
     const double nxy = std::hypot(n_loc[0], n_loc[1]);
@@ -3868,8 +4025,8 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
     // nxy^2 * (R(1+t^2) + r(1-t^2))^2 - (d(1+t^2) - 2*nz*r*t)^2 = 0.
     const Poly ring_p = {R + r, 0.0, R - r};
     const Poly rhs_p = {d, -2.0 * n_loc[2] * r, d};
-    const Poly P4 = poly_sub(poly_mul({nxy * nxy}, poly_mul(ring_p, ring_p)),
-                             poly_mul(rhs_p, rhs_p));
+    const Poly P4 =
+        poly_sub(poly_mul({nxy * nxy}, poly_mul(ring_p, ring_p)), poly_mul(rhs_p, rhs_p));
     std::vector<double> t_roots;
     std::vector<bool> t_mult;
     isolate_polynomial_roots_sturm(P4, 1.0, -1.0, t_roots, &t_mult);
@@ -3946,8 +4103,8 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
     // 4 * cxy^2 * (R(1+t^2) + r(1-t^2))^2 - (c0(1+t^2) + 2Rr(1-t^2) - 4*cz*r*t)^2 = 0.
     const Poly ring_p = {R + r, 0.0, R - r};
     const Poly B_p = {c0 + 2.0 * R * r, -4.0 * c_loc[2] * r, c0 - 2.0 * R * r};
-    const Poly P4 = poly_sub(poly_mul({4.0 * cxy * cxy}, poly_mul(ring_p, ring_p)),
-                             poly_mul(B_p, B_p));
+    const Poly P4 =
+        poly_sub(poly_mul({4.0 * cxy * cxy}, poly_mul(ring_p, ring_p)), poly_mul(B_p, B_p));
     std::vector<double> t_roots;
     std::vector<bool> t_mult;
     isolate_polynomial_roots_sturm(P4, 1.0, -1.0, t_roots, &t_mult);
@@ -3997,7 +4154,8 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
       if (!build_quadric_matrix(f2, q2)) return;
       intersect_circle_quadric_sturm(m_center, r, radial, f1.axis, q2, vs, mult);
     }
-    for (std::size_t i = 0; i < vs.size(); ++i) emit_torus_uv(u_slice, vs[i], mult[i]);
+    for (std::size_t i = 0; i < vs.size(); ++i)
+      emit_torus_uv(u_slice, vs[i], mult[i]);
   };
 
   auto seed_torus_latitude = [&](double v_slice) {
@@ -4005,7 +4163,8 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
     const double ring_r = R + r * cv;
     if (std::fabs(ring_r) <= 1e-12) return;
     double l_center[3];
-    for (int c = 0; c < 3; ++c) l_center[c] = f1.origin[c] + r * sv * f1.axis[c];
+    for (int c = 0; c < 3; ++c)
+      l_center[c] = f1.origin[c] + r * sv * f1.axis[c];
     std::vector<double> us;
     std::vector<bool> mult;
     if (f2.kind == ClosedForm::kTorus) {
@@ -4015,7 +4174,8 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
       if (!build_quadric_matrix(f2, q2)) return;
       intersect_circle_quadric_sturm(l_center, ring_r, f1.e1, f1.e2, q2, us, mult);
     }
-    for (std::size_t i = 0; i < us.size(); ++i) emit_torus_uv(us[i], v_slice, mult[i]);
+    for (std::size_t i = 0; i < us.size(); ++i)
+      emit_torus_uv(us[i], v_slice, mult[i]);
   };
 
   // Symmetry longitudes (plane containing origins and/or partner axis).
@@ -4040,13 +4200,15 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
     const double frac = static_cast<double>(i) / kSlices;
     u_slices.push_back(b1_lo[0] + frac * (b1_hi[0] - b1_lo[0]));
   }
-  for (double us : u_slices) seed_torus_meridian(us);
+  for (double us : u_slices)
+    seed_torus_meridian(us);
   for (int i = 0; i <= 8; ++i) {
     const double frac = static_cast<double>(i) / 8.0;
     seed_torus_latitude(b1_lo[1] + frac * (b1_hi[1] - b1_lo[1]));
   }
 
-  // For Cylinder or Cone: also intersect straight rulings of s2 with torus via exact degree-4 Sturm.
+  // For Cylinder or Cone: also intersect straight rulings of s2 with torus via exact degree-4
+  // Sturm.
   if (f2.kind == ClosedForm::kCylinder || f2.kind == ClosedForm::kCone) {
     for (int i = 0; i <= 12; ++i) {
       const double u2 = b2_lo[0] + (static_cast<double>(i) / 12.0) * (b2_hi[0] - b2_lo[0]);
@@ -4062,7 +4224,8 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
       intersect_line_torus_sturm(p0, dir, f1, b2_lo[1], b2_hi[1], v2s, mult);
       for (std::size_t r_idx = 0; r_idx < v2s.size(); ++r_idx) {
         double pt[3];
-        for (int c = 0; c < 3; ++c) pt[c] = p0[c] + v2s[r_idx] * dir[c];
+        for (int c = 0; c < 3; ++c)
+          pt[c] = p0[c] + v2s[r_idx] * dir[c];
         emit_seeds_for_3d_point(geom, s1, f1, b1_lo, b1_hi, per1, s2, f2, b2_lo, b2_hi, per2, pt,
                                 mult[r_idx], pt_ws, seeds);
       }
@@ -4150,7 +4313,8 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
       const double R = std::fabs(f1.s0);
       if (std::fabs(h) > R + 1e-8 * std::max(1.0, R)) return;
       double cc[3];
-      for (int c = 0; c < 3; ++c) cc[c] = f1.origin[c] + h * f2.axis[c];
+      for (int c = 0; c < 3; ++c)
+        cc[c] = f1.origin[c] + h * f2.axis[c];
       if (std::fabs(std::fabs(h) - R) <= 1e-7 * std::max(1.0, R)) {
         emit_seeds_for_3d_point(geom, s1, f1, b1_lo, b1_hi, per1, s2, f2, b2_lo, b2_hi, per2, cc,
                                 true, pt_ws, seeds);
@@ -4162,7 +4326,8 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
       for (int i = 0; i < 6; ++i) {
         const double ang = (static_cast<double>(i) / 6.0) * kTwoPi;
         double pt[3];
-        for (int c = 0; c < 3; ++c) pt[c] = cc[c] + rho * (std::cos(ang) * ea[c] + std::sin(ang) * eb[c]);
+        for (int c = 0; c < 3; ++c)
+          pt[c] = cc[c] + rho * (std::cos(ang) * ea[c] + std::sin(ang) * eb[c]);
         emit_seeds_for_3d_point(geom, s1, f1, b1_lo, b1_hi, per1, s2, f2, b2_lo, b2_hi, per2, pt,
                                 false, pt_ws, seeds);
       }
@@ -4173,9 +4338,10 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
       const double nx = dot3(f2.axis, f1.e1);
       const double ny = dot3(f2.axis, f1.e2);
       const double nz = dot3(f2.axis, f1.axis);
-      const double d = dot3(f2.axis, std::array<double, 3>{f2.origin[0] - f1.origin[0],
-                                                           f2.origin[1] - f1.origin[1],
-                                                           f2.origin[2] - f1.origin[2]}.data());
+      const double d = dot3(
+          f2.axis, std::array<double, 3>{f2.origin[0] - f1.origin[0], f2.origin[1] - f1.origin[1],
+                                         f2.origin[2] - f1.origin[2]}
+                       .data());
       const double R = f1.s0;
       const double nxy = std::hypot(nx, ny);
       if (std::fabs(nz) <= 1e-11 * std::max(1.0, nxy)) {
@@ -4212,11 +4378,13 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
       const double nx = dot3(f2.axis, f1.e1);
       const double ny = dot3(f2.axis, f1.e2);
       const double nz = dot3(f2.axis, f1.axis);
-      const double d = dot3(f2.axis, std::array<double, 3>{f2.origin[0] - f1.origin[0],
-                                                           f2.origin[1] - f1.origin[1],
-                                                           f2.origin[2] - f1.origin[2]}.data());
+      const double d = dot3(
+          f2.axis, std::array<double, 3>{f2.origin[0] - f1.origin[0], f2.origin[1] - f1.origin[1],
+                                         f2.origin[2] - f1.origin[2]}
+                       .data());
       const double r0 = f1.s0, slope = f1.s1;
-      // Check rulings at 12 angles + tangent/asymptote angles where nz + slope*(nx cos u + ny sin u) = 0.
+      // Check rulings at 12 angles + tangent/asymptote angles where nz + slope*(nx cos u + ny sin
+      // u) = 0.
       const double nxy = std::hypot(nx, ny);
       if (nxy > 1e-12 && std::fabs(slope) > 1e-12) {
         const double phi0 = std::atan2(ny, nx);
@@ -4260,10 +4428,12 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
     if (!(d > 1e-12)) return;
     if (d > r1 + r2 + 1e-7 * (r1 + r2) || d < std::fabs(r1 - r2) - 1e-7 * (r1 + r2)) return;
     double dir[3];
-    for (int c = 0; c < 3; ++c) dir[c] = diff[c] / d;
+    for (int c = 0; c < 3; ++c)
+      dir[c] = diff[c] / d;
     const double h = (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
     double cc[3];
-    for (int c = 0; c < 3; ++c) cc[c] = f1.origin[c] + h * dir[c];
+    for (int c = 0; c < 3; ++c)
+      cc[c] = f1.origin[c] + h * dir[c];
     const double rho2 = r1 * r1 - h * h;
     if (rho2 <= 1e-12 * std::max(1.0, r1 * r1)) {
       emit_seeds_for_3d_point(geom, s1, f1, b1_lo, b1_hi, per1, s2, f2, b2_lo, b2_hi, per2, cc,
@@ -4276,7 +4446,8 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
     for (int i = 0; i < 6; ++i) {
       const double ang = (static_cast<double>(i) / 6.0) * kTwoPi;
       double pt[3];
-      for (int c = 0; c < 3; ++c) pt[c] = cc[c] + rho * (std::cos(ang) * ea[c] + std::sin(ang) * eb[c]);
+      for (int c = 0; c < 3; ++c)
+        pt[c] = cc[c] + rho * (std::cos(ang) * ea[c] + std::sin(ang) * eb[c]);
       emit_seeds_for_3d_point(geom, s1, f1, b1_lo, b1_hi, per1, s2, f2, b2_lo, b2_hi, per2, pt,
                               false, pt_ws, seeds);
     }
@@ -4301,7 +4472,8 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
       mscale = std::max(mscale, std::fabs(m[i]));
     }
     if (!(mscale > 0.0)) continue;
-    for (int i = 0; i < 16; ++i) m[i] /= mscale;
+    for (int i = 0; i < 16; ++i)
+      m[i] /= mscale;
     double evals[4], evecs[16];
     jacobi_eigen_4x4(m, evals, evecs);
 
@@ -4348,15 +4520,16 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
   //    (b) Exact ruling discriminant Sturm reduction for ruled quadrics (Cylinder/Cone vs Any):
   //        For Cylinder: delta(u) = B(u)^2 - A * C(u) is exact degree-4 in t = tan(u/2).
   //        For Cone: delta(u) = B(u)^2 - A(u) * C(u) is exact degree-8 in t = tan(u/2).
-  auto seed_ruled_against = [&](const ClosedFrame& fr, const double br_lo[2],
-                                const double br_hi[2], const double pr[2],
-                                const ClosedFrame& fo, const double bo_lo[2], const double bo_hi[2],
-                                const double po[2], const double qo[16], bool is_swapped) {
+  auto seed_ruled_against = [&](const ClosedFrame& fr, const double br_lo[2], const double br_hi[2],
+                                const double pr[2], const ClosedFrame& fo, const double bo_lo[2],
+                                const double bo_hi[2], const double po[2], const double qo[16],
+                                bool is_swapped) {
     if (fr.kind != ClosedForm::kCylinder && fr.kind != ClosedForm::kCone) return;
     auto qform = [&](const double u[4], const double w[4]) {
       double s = 0.0;
       for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j) s += u[i] * qo[4 * i + j] * w[j];
+        for (int j = 0; j < 4; ++j)
+          s += u[i] * qo[4 * i + j] * w[j];
       return s;
     };
     const double vo[4] = {fr.origin[0], fr.origin[1], fr.origin[2], 1.0};
@@ -4397,9 +4570,9 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
     if (fr.kind == ClosedForm::kCylinder) {
       // A is constant = va^T Q va; B(t) = (1+t^2) B(u) has deg 2; C(t) = (1+t^2)^2 C(u) has deg 4.
       const double A_const = qform(va, va);
-      const Poly B_t = poly_add(poly_mul({qform(va, vo)}, p_one),
-                                poly_add(poly_mul({r0 * qform(va, ve1)}, p_cos),
-                                         poly_mul({r0 * qform(va, ve2)}, p_sin)));
+      const Poly B_t = poly_add(
+          poly_mul({qform(va, vo)}, p_one),
+          poly_add(poly_mul({r0 * qform(va, ve1)}, p_cos), poly_mul({r0 * qform(va, ve2)}, p_sin)));
       const Poly C_t = poly_quad_form(1.0, r0, r0, 0.0, 1.0, r0, r0, 0.0);
       disc_poly = poly_sub(poly_mul(B_t, B_t), poly_mul({A_const}, C_t));
     } else {
@@ -4448,7 +4621,8 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
         for (double v : vs) {
           if (v < br_lo[1] - 1e-6 || v > br_hi[1] + 1e-6) continue;
           double pt[3];
-          for (int c = 0; c < 3; ++c) pt[c] = p0[c] + v * dir[c];
+          for (int c = 0; c < 3; ++c)
+            pt[c] = p0[c] + v * dir[c];
           std::vector<std::array<double, 2>> uvs_o;
           invert_closed_point(fo, pt, bo_lo, bo_hi, po, 1e-5, uvs_o);
           for (const auto& uvo : uvs_o) {
@@ -4470,12 +4644,12 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
   seed_ruled_against(f2, b2_lo, b2_hi, per2, f1, b1_lo, b1_hi, per1, q1, true);
 }
 
-bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
-                           const double* coeff_lo, const double* coeff_hi, int64_t coeff_count,
-                           const SsiBranch& branch, bool is_parabolic,
-                           const SsiSingularity* start_sing, const SsiSingularity* end_sing,
-                           const double p1[2], const double p2[2], double position_tolerance,
-                           double angular_tolerance, SsiFittedSpline& out) {
+bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2, const double* coeff_lo,
+                           const double* coeff_hi, int64_t coeff_count, const SsiBranch& branch,
+                           bool is_parabolic, const SsiSingularity* start_sing,
+                           const SsiSingularity* end_sing, const double p1[2], const double p2[2],
+                           double position_tolerance, double angular_tolerance,
+                           SsiFittedSpline& out) {
   out = SsiFittedSpline{};
   const GradualNearestScope mode;
   if (!mode.established() || branch.charts.empty() || !(position_tolerance > 0.0) ||
@@ -4502,13 +4676,14 @@ bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
     }
     if (!samples.empty()) {
       double p_prev[3], p_cur[3];
-      if (geom.jets(s1, samples.back().q, 0, p_prev, pt_ws) &&
-          geom.jets(s1, q, 0, p_cur, pt_ws) && dist3(p_prev, p_cur) <= 1e-11) {
+      if (geom.jets(s1, samples.back().q, 0, p_prev, pt_ws) && geom.jets(s1, q, 0, p_cur, pt_ws) &&
+          dist3(p_prev, p_cur) <= 1e-11) {
         return;
       }
     }
     RawSample rs;
-    for (int k = 0; k < 4; ++k) rs.q[k] = q[k];
+    for (int k = 0; k < 4; ++k)
+      rs.q[k] = q[k];
     rs.chart_idx = cidx;
     samples.push_back(rs);
   };
@@ -4537,7 +4712,8 @@ bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
     const int32_t cidx = a.chart_idx;
     const SsiChart& ch = branch.charts[static_cast<std::size_t>(cidx)];
     double qm[4];
-    for (int k = 0; k < 4; ++k) qm[k] = 0.5 * (a.q[k] + b.q[k]);
+    for (int k = 0; k < 4; ++k)
+      qm[k] = 0.5 * (a.q[k] + b.q[k]);
     int32_t axis = ch.axis;
     double best_d = std::fabs(b.q[axis] - a.q[axis]);
     for (int32_t k = 0; k < 4; ++k) {
@@ -4553,7 +4729,8 @@ bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
         return false;
       }
     }
-    for (int k = 0; k < 4; ++k) mid_out.q[k] = qm[k];
+    for (int k = 0; k < 4; ++k)
+      mid_out.q[k] = qm[k];
     mid_out.chart_idx = cidx;
     return true;
   };
@@ -4588,7 +4765,8 @@ bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
           build_ok = false;
           break;
         }
-        for (int c = 0; c < 3; ++c) nodes[i].p3[c] = j1[c];
+        for (int c = 0; c < 3; ++c)
+          nodes[i].p3[c] = j1[c];
         nodes[i].uv1[0] = samples[i].q[0];
         nodes[i].uv1[1] = samples[i].q[1];
         nodes[i].uv2[0] = samples[i].q[2];
@@ -4605,7 +4783,8 @@ bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
           build_ok = false;
           break;
         }
-        for (int c = 0; c < 3; ++c) nodes[i].dp3[c] = sgn * (pnb[c] - nodes[i].p3[c]) / ds;
+        for (int c = 0; c < 3; ++c)
+          nodes[i].dp3[c] = sgn * (pnb[c] - nodes[i].p3[c]) / ds;
         nodes[i].duv1[0] = sgn * (samples[nb].q[0] - samples[i].q[0]) / ds;
         nodes[i].duv1[1] = sgn * (samples[nb].q[1] - samples[i].q[1]) / ds;
         nodes[i].duv2[0] = sgn * (samples[nb].q[2] - samples[i].q[2]) / ds;
@@ -4623,7 +4802,8 @@ bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
       const double ch0[3] = {nodes[1].p3[0] - nodes[0].p3[0], nodes[1].p3[1] - nodes[0].p3[1],
                              nodes[1].p3[2] - nodes[0].p3[2]};
       if (dot3(nodes[0].dp3, ch0) < 0.0) {
-        for (int c = 0; c < 3; ++c) nodes[0].dp3[c] = -nodes[0].dp3[c];
+        for (int c = 0; c < 3; ++c)
+          nodes[0].dp3[c] = -nodes[0].dp3[c];
         nodes[0].duv1[0] = -nodes[0].duv1[0];
         nodes[0].duv1[1] = -nodes[0].duv1[1];
         nodes[0].duv2[0] = -nodes[0].duv2[0];
@@ -4634,7 +4814,8 @@ bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
                              nodes[last].p3[1] - nodes[last - 1].p3[1],
                              nodes[last].p3[2] - nodes[last - 1].p3[2]};
       if (dot3(nodes[last].dp3, chn) < 0.0) {
-        for (int c = 0; c < 3; ++c) nodes[last].dp3[c] = -nodes[last].dp3[c];
+        for (int c = 0; c < 3; ++c)
+          nodes[last].dp3[c] = -nodes[last].dp3[c];
         nodes[last].duv1[0] = -nodes[last].duv1[0];
         nodes[last].duv1[1] = -nodes[last].duv1[1];
         nodes[last].duv2[0] = -nodes[last].duv2[0];
@@ -4645,7 +4826,8 @@ bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
     // Scale derivatives from unit arc-length to normalized parameter tau in [0, 1].
     for (std::size_t i = 0; i < nodes.size(); ++i) {
       nodes[i].tau = (i + 1 == nodes.size()) ? 1.0 : (cum_len[i] / total_len);
-      for (int c = 0; c < 3; ++c) nodes[i].dp3[c] *= total_len;
+      for (int c = 0; c < 3; ++c)
+        nodes[i].dp3[c] *= total_len;
       nodes[i].duv1[0] *= total_len;
       nodes[i].duv1[1] *= total_len;
       nodes[i].duv2[0] *= total_len;
@@ -4736,7 +4918,8 @@ struct ChartSpatialIndex4D {
   std::vector<BlockBox> block_boxes;
 
   explicit ChartSpatialIndex4D(const double p[4]) noexcept {
-    for (int k = 0; k < 4; ++k) per[k] = p[k];
+    for (int k = 0; k < 4; ++k)
+      per[k] = p[k];
   }
 
   void append_branch(std::size_t branch_idx, const SsiBranchResult& br, bool is_parabolic) {
@@ -4768,18 +4951,17 @@ struct ChartSpatialIndex4D {
       }
       for (int k = 0; k < 4; ++k) {
         blk.full[k] =
-            (per[k] > 0.0 && (blk.hi[k] - blk.lo[k]) >= per[k] - 1e-9 * std::max(1.0, per[k]))
-                ? 1u
-                : 0u;
+            (per[k] > 0.0 && (blk.hi[k] - blk.lo[k]) >= per[k] - 1e-9 * std::max(1.0, per[k])) ? 1u
+                                                                                               : 0u;
         bb.lo[k] = std::min(bb.lo[k], blk.lo[k]);
         bb.hi[k] = std::max(bb.hi[k], blk.hi[k]);
       }
       block_boxes.push_back(blk);
     }
     for (int k = 0; k < 4; ++k) {
-      bb.full[k] =
-          (per[k] > 0.0 && (bb.hi[k] - bb.lo[k]) >= per[k] - 1e-9 * std::max(1.0, per[k])) ? 1u
-                                                                                           : 0u;
+      bb.full[k] = (per[k] > 0.0 && (bb.hi[k] - bb.lo[k]) >= per[k] - 1e-9 * std::max(1.0, per[k]))
+                       ? 1u
+                       : 0u;
     }
     bb.blk_end = block_boxes.size();
     branch_boxes.push_back(bb);
@@ -5087,22 +5269,21 @@ int32_t run_ssi_singularity_deflation(const SsiWorkingContext& ctx,
   if (!sing_jobs.empty()) {
     const std::size_t chunk_sz =
         std::max<std::size_t>(1, sing_jobs.size() / (ctx.workers * 4u + 1u));
-    const int32_t pst = parallel_for(
-        sing_jobs.size(), ParallelRequest{chunk_sz, ctx.workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope wmode;
-          if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
-          EvaluationWorkspace w_pt;
-          IntervalEvaluationWorkspace w_iv;
-          for (std::size_t idx = begin; idx < end; ++idx) {
-            const SingJob& j = sing_jobs[idx];
-            sing_results[idx].status =
-                deflate_ssi_singularity(ctx.geom, ctx.s1, ctx.s2, j.q_init, j.lo, j.hi,
-                                        ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count, w_pt, w_iv,
-                                        sing_results[idx].sing);
-          }
-          return PHX_MC_OK;
-        });
+    const int32_t pst =
+        parallel_for(sing_jobs.size(), ParallelRequest{chunk_sz, ctx.workers},
+                     [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                       const GradualNearestScope wmode;
+                       if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
+                       EvaluationWorkspace w_pt;
+                       IntervalEvaluationWorkspace w_iv;
+                       for (std::size_t idx = begin; idx < end; ++idx) {
+                         const SingJob& j = sing_jobs[idx];
+                         sing_results[idx].status = deflate_ssi_singularity(
+                             ctx.geom, ctx.s1, ctx.s2, j.q_init, j.lo, j.hi, ctx.coeff_lo,
+                             ctx.coeff_hi, ctx.coeff_count, w_pt, w_iv, sing_results[idx].sing);
+                       }
+                       return PHX_MC_OK;
+                     });
     if (pst != PHX_MC_OK) return pst;
   }
 
@@ -5235,14 +5416,16 @@ void run_ssi_branch_tracing(const SsiWorkingContext& ctx,
     if (!has_branch) record_failed_ssi_seed(ctx, st.kept_sings[si].q, st.failed_seed_boxes);
   }
 
-  // 5B. Hyperbolic singularity branch launching: launch all 4 outgoing rays +-branch_tangents[0..1].
+  // 5B. Hyperbolic singularity branch launching: launch all 4 outgoing rays
+  // +-branch_tangents[0..1].
   for (std::size_t si = 0; si < st.kept_sings.size(); ++si) {
     if (st.kept_sings[si].kind != SingularityKind::kHyperbolic) continue;
     const SsiSingularity sing = st.kept_sings[si];
     for (int b = 0; b < 2; ++b) {
       for (int sgn : {1, -1}) {
         double ray[4];
-        for (int k = 0; k < 4; ++k) ray[k] = static_cast<double>(sgn) * sing.branch_tangents[b][k];
+        for (int k = 0; k < 4; ++k)
+          ray[k] = static_cast<double>(sgn) * sing.branch_tangents[b][k];
         int32_t dom_axis = 0;
         for (int32_t k = 1; k < 4; ++k) {
           if (std::fabs(ray[k]) > std::fabs(ray[dom_axis])) dom_axis = k;
@@ -5250,7 +5433,8 @@ void run_ssi_branch_tracing(const SsiWorkingContext& ctx,
         bool launched = false;
         for (double delta : {2e-3, 5e-3, 1e-2, 5e-4, 2e-2}) {
           double q_off[4];
-          for (int k = 0; k < 4; ++k) q_off[k] = sing.q[k] + delta * ray[k];
+          for (int k = 0; k < 4; ++k)
+            q_off[k] = sing.q[k] + delta * ray[k];
           if (!inside_box4(q_off, ctx.march_blo, ctx.march_bhi, 0.0)) continue;
           if (!newton_polish_ssi_slice(ctx.geom, ctx.s1, ctx.s2, dom_axis, q_off[dom_axis], q_off,
                                        st.pt_ws)) {
@@ -5280,17 +5464,18 @@ void run_ssi_branch_tracing(const SsiWorkingContext& ctx,
             continue;
           }
           double align = 0.0;
-          for (int k = 0; k < 4; ++k) align += dq_pos[k] * ray[k];
+          for (int k = 0; k < 4; ++k)
+            align += dq_pos[k] * ray[k];
           const int32_t tsign = (align >= 0.0) ? +1 : -1;
 
           // Warm-up march directly (without premature singularity snapping) to clear x*,
           // then hand off to trace_regular_half at full opts.step_size.
           const double h_init = std::min(ctx.opts.step_size, std::max(0.5 * delta, 1e-3));
           SsiBranch warmup;
-          const int32_t wst = march_ssi_branch(
-              ctx.geom, ctx.s1, ctx.march_b1_lo, ctx.march_b1_hi, ctx.s2, ctx.march_b2_lo,
-              ctx.march_b2_hi, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count, q_off, tsign, h_init,
-              12, warmup);
+          const int32_t wst =
+              march_ssi_branch(ctx.geom, ctx.s1, ctx.march_b1_lo, ctx.march_b1_hi, ctx.s2,
+                               ctx.march_b2_lo, ctx.march_b2_hi, ctx.coeff_lo, ctx.coeff_hi,
+                               ctx.coeff_count, q_off, tsign, h_init, 12, warmup);
           if (warmup.charts.empty()) continue;
 
           SsiBranchResult br;
@@ -5300,7 +5485,8 @@ void run_ssi_branch_tracing(const SsiWorkingContext& ctx,
             // Short arc reached boundary or closed cleanly during warm-up.
           } else {
             double q_cont[4];
-            for (int k = 0; k < 4; ++k) q_cont[k] = br.branch.charts.back().end[k];
+            for (int k = 0; k < 4; ++k)
+              q_cont[k] = br.branch.charts.back().end[k];
             TracedHalf rest = trace_regular_half(
                 ctx.geom, ctx.s1, ctx.march_b1_lo, ctx.march_b1_hi, ctx.s2, ctx.march_b2_lo,
                 ctx.march_b2_hi, ctx.per, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count, q_cont,
@@ -5327,7 +5513,8 @@ void run_ssi_branch_tracing(const SsiWorkingContext& ctx,
         }
         if (!launched) {
           double q_in[4];
-          for (int k = 0; k < 4; ++k) q_in[k] = sing.q[k] + 2e-3 * ray[k];
+          for (int k = 0; k < 4; ++k)
+            q_in[k] = sing.q[k] + 2e-3 * ray[k];
           if (inside_box4(q_in, ctx.orig_blo, ctx.orig_bhi, 0.0)) {
             record_failed_ssi_seed(ctx, q_in, st.failed_seed_boxes);
           }
@@ -5368,13 +5555,12 @@ void run_ssi_branch_tracing(const SsiWorkingContext& ctx,
   }
 
   // 5D. Trace all regular algebraic seeds (canonically sorted).
-  std::sort(algebraic_seeds.begin(), algebraic_seeds.end(),
-            [](const SsiSeed& a, const SsiSeed& b) {
-              for (int k = 0; k < 4; ++k) {
-                if (a.q[k] != b.q[k]) return a.q[k] < b.q[k];
-              }
-              return a.is_singular_hint < b.is_singular_hint;
-            });
+  std::sort(algebraic_seeds.begin(), algebraic_seeds.end(), [](const SsiSeed& a, const SsiSeed& b) {
+    for (int k = 0; k < 4; ++k) {
+      if (a.q[k] != b.q[k]) return a.q[k] < b.q[k];
+    }
+    return a.is_singular_hint < b.is_singular_hint;
+  });
   for (const SsiSeed& s : algebraic_seeds) {
     if (s.is_singular_hint) continue;
     trace_ssi_from_interior_seed(ctx, st, s.q, false, +1);
@@ -5458,13 +5644,12 @@ int32_t run_ssi_critical_point_detection(const SsiWorkingContext& ctx,
   for (auto& slot : crit_unres_slots) {
     crit_unresolved.insert(crit_unresolved.end(), slot.begin(), slot.end());
   }
-  std::sort(critical_seeds.begin(), critical_seeds.end(),
-            [](const SsiSeed& a, const SsiSeed& b) {
-              for (int k = 0; k < 4; ++k) {
-                if (a.q[k] != b.q[k]) return a.q[k] < b.q[k];
-              }
-              return false;
-            });
+  std::sort(critical_seeds.begin(), critical_seeds.end(), [](const SsiSeed& a, const SsiSeed& b) {
+    for (int k = 0; k < 4; ++k) {
+      if (a.q[k] != b.q[k]) return a.q[k] < b.q[k];
+    }
+    return false;
+  });
   for (const SsiSeed& s : critical_seeds) {
     trace_ssi_from_interior_seed(ctx, st, s.q, false, +1, false, &stage5_index);
   }
@@ -5507,7 +5692,8 @@ bool is_ssi_box_covered_or_empty(const SsiWorkingContext& ctx,
 
   std::vector<B4> stack;
   B4 r{};
-  for (int k = 0; k < 4; ++k) r.lo[k] = root_bp.lo[k], r.hi[k] = root_bp.hi[k];
+  for (int k = 0; k < 4; ++k)
+    r.lo[k] = root_bp.lo[k], r.hi[k] = root_bp.hi[k];
   stack.push_back(r);
   int32_t visited = 0;
   while (!stack.empty() && visited < 512) {
@@ -5554,7 +5740,8 @@ int32_t run_ssi_coverage_verification(const SsiWorkingContext& ctx,
                                       const std::vector<SsiBoxPair>& all_sing_boxes,
                                       const std::vector<uint8_t>& cand_resolved,
                                       const std::vector<SsiBoxPair>& crit_unresolved,
-                                      SsiWorkingState& st, std::vector<SsiBoxPair>& unresolved_out) {
+                                      SsiWorkingState& st,
+                                      std::vector<SsiBoxPair>& unresolved_out) {
   ChartSpatialIndex4D chart_idx(ctx.per);
   chart_idx.rebuild(st.traced_branches, st.branch_is_parabolic);
 
@@ -5597,12 +5784,14 @@ int32_t run_ssi_coverage_verification(const SsiWorkingContext& ctx,
 
   auto try_seed_regular_from_box = [&](const SsiBoxPair& box) -> void {
     double q_mid[4];
-    for (int k = 0; k < 4; ++k) q_mid[k] = interval_midpoint({box.lo[k], box.hi[k]});
+    for (int k = 0; k < 4; ++k)
+      q_mid[k] = interval_midpoint({box.lo[k], box.hi[k]});
     for (int32_t ax = 0; ax < 4; ++ax) {
       double qt[4] = {q_mid[0], q_mid[1], q_mid[2], q_mid[3]};
       if (!newton_polish_ssi_slice(ctx.geom, ctx.s1, ctx.s2, ax, qt[ax], qt, st.pt_ws)) continue;
       if (!inside_box4(qt, ctx.orig_blo, ctx.orig_bhi, 1e-9)) continue;
-      for (int k = 0; k < 4; ++k) qt[k] = std::clamp(qt[k], ctx.orig_blo[k], ctx.orig_bhi[k]);
+      for (int k = 0; k < 4; ++k)
+        qt[k] = std::clamp(qt[k], ctx.orig_blo[k], ctx.orig_bhi[k]);
       double p_t0[3], t3_t0[3], dq_t0[4];
       const bool have_dq0 =
           compute_ssi_tangent(ctx.geom, ctx.s1, ctx.s2, qt, +1, st.pt_ws, p_t0, t3_t0, dq_t0);
@@ -5634,7 +5823,8 @@ int32_t run_ssi_coverage_verification(const SsiWorkingContext& ctx,
         qb[snap_k] = snap_bound;
         if (newton_polish_ssi_slice(ctx.geom, ctx.s1, ctx.s2, snap_k, snap_bound, qb, st.pt_ws) &&
             inside_box4(qb, ctx.orig_blo, ctx.orig_bhi, 1e-9)) {
-          for (int j = 0; j < 4; ++j) qt[j] = std::clamp(qb[j], ctx.orig_blo[j], ctx.orig_bhi[j]);
+          for (int j = 0; j < 4; ++j)
+            qt[j] = std::clamp(qb[j], ctx.orig_blo[j], ctx.orig_bhi[j]);
         }
       }
       double p1_pt[3], p2_pt[3];
@@ -5744,21 +5934,21 @@ int32_t run_ssi_coverage_verification(const SsiWorkingContext& ctx,
       }
     } else {
       const std::size_t chunk_sz = std::max<std::size_t>(1, nc / (ctx.workers * 4u + 1u));
-      const int32_t pst = parallel_for(
-          nc, ParallelRequest{chunk_sz, ctx.workers},
-          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-            const GradualNearestScope wmode;
-            if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
-            IntervalEvaluationWorkspace w_iv;
-            bind_interval_workspace(w_iv, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count);
-            for (std::size_t i = begin; i < end; ++i) {
-              if (is_ssi_box_covered_or_empty(ctx, st.traced_branches, st.kept_sings, chart_idx,
-                                              crit_unresolved[i], w_iv)) {
-                crit_ok[i] = 1u;
-              }
-            }
-            return PHX_MC_OK;
-          });
+      const int32_t pst =
+          parallel_for(nc, ParallelRequest{chunk_sz, ctx.workers},
+                       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                         const GradualNearestScope wmode;
+                         if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
+                         IntervalEvaluationWorkspace w_iv;
+                         bind_interval_workspace(w_iv, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count);
+                         for (std::size_t i = begin; i < end; ++i) {
+                           if (is_ssi_box_covered_or_empty(ctx, st.traced_branches, st.kept_sings,
+                                                           chart_idx, crit_unresolved[i], w_iv)) {
+                             crit_ok[i] = 1u;
+                           }
+                         }
+                         return PHX_MC_OK;
+                       });
       if (pst != PHX_MC_OK) return pst;
     }
     for (std::size_t i = 0; i < nc; ++i) {
@@ -5769,7 +5959,8 @@ int32_t run_ssi_coverage_verification(const SsiWorkingContext& ctx,
   // Emit any failed regular/parabolic/hyperbolic march seeds not covered by a complete branch.
   for (const SsiBoxPair& fb : st.failed_seed_boxes) {
     double mid[4];
-    for (int k = 0; k < 4; ++k) mid[k] = interval_midpoint({fb.lo[k], fb.hi[k]});
+    for (int k = 0; k < 4; ++k)
+      mid[k] = interval_midpoint({fb.lo[k], fb.hi[k]});
     if (chart_idx.is_point_covered(st.traced_branches, mid)) continue;
     bool is_certified_elliptic = false;
     for (const SsiSingularity& s : st.kept_sings) {
@@ -5810,7 +6001,8 @@ int32_t finalize_ssi_results(const SsiWorkingContext& ctx, SsiWorkingState& st, 
   for (std::size_t new_i = 0; new_i < sing_order.size(); ++new_i) {
     old_to_new[sing_order[new_i]] = static_cast<int32_t>(new_i);
     SsiSingularity s = st.kept_sings[sing_order[new_i]];
-    for (int k = 0; k < 4; ++k) s.q[k] = clean_zero(s.q[k]);
+    for (int k = 0; k < 4; ++k)
+      s.q[k] = clean_zero(s.q[k]);
     for (int c = 0; c < 3; ++c) {
       s.point[c] = clean_zero(s.point[c]);
       s.normal[c] = clean_zero(s.normal[c]);
@@ -5866,8 +6058,9 @@ int32_t finalize_ssi_results(const SsiWorkingContext& ctx, SsiWorkingState& st, 
     final_parabolic.push_back(ib.is_parabolic ? 1u : 0u);
   }
 
-  std::sort(out.unresolved.begin(), out.unresolved.end(),
-            [](const SsiBoxPair& a, const SsiBoxPair& b) { return box_less4(a.lo, a.hi, b.lo, b.hi); });
+  std::sort(
+      out.unresolved.begin(), out.unresolved.end(),
+      [](const SsiBoxPair& a, const SsiBoxPair& b) { return box_less4(a.lo, a.hi, b.lo, b.hi); });
 
   if (ctx.opts.fit_splines && !out.branches.empty()) {
     const std::size_t nb = out.branches.size();
@@ -5961,9 +6154,9 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
   sub_opts.parallelism = workers;
 
   std::vector<SsiBoxPair> candidate_boxes, loop_free_boxes;
-  const int32_t sub_st = subdivide_ssi_boxes(geom, s1, b1_lo, b1_hi, s2, b2_lo, b2_hi, coeff_lo,
-                                             coeff_hi, coeff_count, sub_opts, candidate_boxes,
-                                             &loop_free_boxes);
+  const int32_t sub_st =
+      subdivide_ssi_boxes(geom, s1, b1_lo, b1_hi, s2, b2_lo, b2_hi, coeff_lo, coeff_hi, coeff_count,
+                          sub_opts, candidate_boxes, &loop_free_boxes);
   if (sub_st != PHX_MC_OK) return sub_st;
   if (candidate_boxes.empty() && loop_free_boxes.empty()) {
     out.status = SsiStatus::kEmpty;
@@ -6026,10 +6219,9 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
   std::vector<SsiBoxPair> all_sing_boxes = candidate_boxes;
   all_sing_boxes.insert(all_sing_boxes.end(), boundary_sing_boxes.begin(),
                         boundary_sing_boxes.end());
-  std::sort(all_sing_boxes.begin(), all_sing_boxes.end(),
-            [](const SsiBoxPair& a, const SsiBoxPair& b) {
-              return box_less4(a.lo, a.hi, b.lo, b.hi);
-            });
+  std::sort(
+      all_sing_boxes.begin(), all_sing_boxes.end(),
+      [](const SsiBoxPair& a, const SsiBoxPair& b) { return box_less4(a.lo, a.hi, b.lo, b.hi); });
 
   // Stage 4: Parallel certified singularity deflation.
   std::vector<SsiSingularity> raw_sings;
@@ -6071,9 +6263,8 @@ phx::mc::brep::CurvedSsiCallback make_cad_ssi_callback(const CadGeometry& geom_a
   call_opts.parallelism = 1u;  // Thread-safe under outer brep_boolean parallel_for.
 
   return [same_graph, &geom_a, merged, call_opts](
-             const brep::BrepSession& session_a, int32_t face_a,
-             const brep::BrepSession& session_b, int32_t face_b,
-             brep::FacePairSsiResult& out) -> bool {
+             const brep::BrepSession& session_a, int32_t face_a, const brep::BrepSession& session_b,
+             int32_t face_b, brep::FacePairSsiResult& out) -> bool {
     out = brep::FacePairSsiResult{};
     if (face_a < 0 || face_a >= session_a.face_count() || face_b < 0 ||
         face_b >= session_b.face_count()) {

@@ -87,9 +87,8 @@ constexpr std::size_t kNoCageAxis = 3;
 constexpr int kStageRegionRings = 2;
 
 bool scalar_metric(const double* tensor) {
-  return tensor[0] > 0.0 && std::isfinite(tensor[0]) &&
-         tensor[0] == tensor[4] && tensor[0] == tensor[8] &&
-         tensor[1] == 0.0 && tensor[2] == 0.0 && tensor[3] == 0.0 &&
+  return tensor[0] > 0.0 && std::isfinite(tensor[0]) && tensor[0] == tensor[4] &&
+         tensor[0] == tensor[8] && tensor[1] == 0.0 && tensor[2] == 0.0 && tensor[3] == 0.0 &&
          tensor[5] == 0.0 && tensor[6] == 0.0 && tensor[7] == 0.0;
 }
 
@@ -99,7 +98,6 @@ double cage_distance_squared(const double* a, const double* b) {
   const double z = a[2] - b[2];
   return (x * x + y * y) + z * z;
 }
-
 
 constexpr std::size_t kRelocationCacheSlots = 4096;
 constexpr std::size_t kRelocationCacheStarCells = 64;
@@ -196,11 +194,9 @@ using IdFace = std::array<std::uint64_t, 3>;
 // spoke. A tangent to the short spoke's metric ellipsoid lengthens it to
 // second order. The fixed metric only chooses goals; carrier search and the
 // edit transaction still decide admissibility with the actual metric.
-std::int64_t boundary_tangent_pulls(std::span<const double> points,
-                                   std::span<const double> lengths,
-                                   std::span<const std::int8_t> measured,
-                                   const double* tensor, int rank, const double* basis,
-                                   double* pulls) {
+std::int64_t boundary_tangent_pulls(std::span<const double> points, std::span<const double> lengths,
+                                    std::span<const std::int8_t> measured, const double* tensor,
+                                    int rank, const double* basis, double* pulls) {
   const double zero[3]{};
   std::int64_t count = 0;
   for (std::size_t spoke = 0; spoke < lengths.size(); ++spoke) {
@@ -222,8 +218,7 @@ std::int64_t boundary_tangent_pulls(std::span<const double> points,
       emit(basis);
     } else if (rank == 2) {
       const double* neighbor = points.data() + 3 * (spoke + 1);
-      const double d[3]{neighbor[0] - points[0], neighbor[1] - points[1],
-                        neighbor[2] - points[2]};
+      const double d[3]{neighbor[0] - points[0], neighbor[1] - points[1], neighbor[2] - points[2]};
       double normal[2]{};
       for (int axis = 0; axis < 3; ++axis) {
         const double* row = tensor + 3 * axis;
@@ -238,8 +233,7 @@ std::int64_t boundary_tangent_pulls(std::span<const double> points,
       } else if (std::isfinite(scale)) {
         const double u = normal[0] / scale;
         const double v = normal[1] / scale;
-        const double tangent[3]{v * basis[0] - u * basis[3],
-                                v * basis[1] - u * basis[4],
+        const double tangent[3]{v * basis[0] - u * basis[3], v * basis[1] - u * basis[4],
                                 v * basis[2] - u * basis[5]};
         emit(tangent);
       }
@@ -389,9 +383,9 @@ class Adapter {
   void record_collapse(std::int32_t removed, std::int32_t kept);
   // The vertex's exact stencil and transported tensor after relocation.
   void assign_carrier(std::int32_t vertex, Stencil stencil, const double* tensor);
-  std::optional<TetEditStatus> collapse_boundary(
-      const CollapsePlan& plan, const TetEdit& edit,
-      const LocalIncidence::Star& removed_star, const LocalIncidence::Star* kept_star);
+  std::optional<TetEditStatus> collapse_boundary(const CollapsePlan& plan, const TetEdit& edit,
+                                                 const LocalIncidence::Star& removed_star,
+                                                 const LocalIncidence::Star* kept_star);
 
   // A labeled face with no record, or a failed boundary index, is stale.
   bool facets_through(std::int32_t vertex, std::span<const std::int32_t> star,
@@ -420,14 +414,13 @@ class Adapter {
   TetEditStatus try_ring(std::int32_t s, std::int32_t t, bool& applied,
                          std::optional<double> shape_reference, bool preserve_band);
   TetEditStatus try_flip23(std::int32_t slot, int face, bool& applied,
-                            std::optional<double> shape_reference, bool preserve_band);
+                           std::optional<double> shape_reference, bool preserve_band);
   // Swaps the boundary edge (s t), on the facets (s t c) and (s t d) of one
   // group, for (c d): `shell` becomes `cells` and the facets (s c d) and
   // (t c d), through LocalIncidence::swap_boundary_edge.
   TetEditStatus swap_boundary(const std::vector<std::int32_t>& shell,
-                              const std::vector<std::array<std::int32_t, 4>>& cells,
-                              std::int32_t s, std::int32_t t, std::int32_t c, std::int32_t d,
-                              bool& applied);
+                              const std::vector<std::array<std::int32_t, 4>>& cells, std::int32_t s,
+                              std::int32_t t, std::int32_t c, std::int32_t d, bool& applied);
 
   // Relocations of interior vertices to exact source carriers (in place).
   std::int64_t relocate_sweep(bool closed_band_shape = false);
@@ -455,18 +448,18 @@ class Adapter {
     double sum_shape = 0.0;
   };
   double geometric_cell_shape(std::int32_t slot) const;
-  std::optional<CageMover> cage_mover(std::int32_t vertex,
-                                    const LocalIncidence::Star& star, bool band);
+  std::optional<CageMover> cage_mover(std::int32_t vertex, const LocalIncidence::Star& star,
+                                      bool band);
   bool prepare_shape_cage(std::int32_t seed, ShapeCage& cage, bool whole,
                           std::span<const std::int32_t> band_seeds, std::size_t fixed_axis);
-  TetEditStatus commit_shape_cage(const ShapeCage& cage, std::int32_t seed,
-                                 double seed_shape, std::span<const double> displacement,
-                                 std::span<double> transported_scales, bool improve_mean,
-                                 bool& applied);
+  TetEditStatus commit_shape_cage(const ShapeCage& cage, std::int32_t seed, double seed_shape,
+                                  std::span<const double> displacement,
+                                  std::span<double> transported_scales, bool improve_mean,
+                                  bool& applied);
   TetEditStatus relocate_shape_cage(std::int32_t seed, double seed_shape, bool& applied,
-                                   bool improve_mean = false,
-                                   std::span<const std::int32_t> band_seeds = {},
-                                   std::size_t fixed_axis = kNoCageAxis);
+                                    bool improve_mean = false,
+                                    std::span<const std::int32_t> band_seeds = {},
+                                    std::size_t fixed_axis = kNoCageAxis);
   enum class ShapeGoal { kBand, kMean, kMinimum };
   TetEditStatus relocate(std::int32_t vertex, bool& applied, ShapeGoal goal);
   bool clearance_pull(std::int32_t vertex, std::int32_t cell, double* pull) const;
@@ -478,8 +471,7 @@ class Adapter {
     std::uint64_t carrier_revision = 0;
     unsigned exhausted_modes = 0;
   };
-  RelocationAttempt& bind_relocation_attempt(std::int32_t vertex,
-                                             const LocalIncidence::Star& star,
+  RelocationAttempt& bind_relocation_attempt(std::int32_t vertex, const LocalIncidence::Star& star,
                                              CarrierChartView chart);
   // Moves both interior ends of an out-of-band edge at once, symmetrically
   // along it toward unit length (halved down to 2^-40 of that step), each to
@@ -498,19 +490,18 @@ class Adapter {
   std::optional<SourceWitness> relocation_witness(std::int32_t vertex, const Carrier& carrier,
                                                   CarrierChartView chart = {}) const;
   std::optional<SourceWitness> seam_witness(const SourceWitness& old, const Carrier& carrier,
-                                           CarrierChartView chart) const;
+                                            CarrierChartView chart) const;
 
   // Lineage.
-  void record_created_cell(std::int32_t slot, std::int32_t parent_block,
-                           const CellLineage& parent, AdaptLineage kind);
-  void record_created_cell(std::int32_t slot, std::int32_t parent_block,
-                           CellLineage&& parent, AdaptLineage kind);
+  void record_created_cell(std::int32_t slot, std::int32_t parent_block, const CellLineage& parent,
+                           AdaptLineage kind);
+  void record_created_cell(std::int32_t slot, std::int32_t parent_block, CellLineage&& parent,
+                           AdaptLineage kind);
   void retire_cell(std::int32_t slot);
   void count_refusal(TetEditStatus status);
   bool fatal(TetEditStatus status) const {
     return status == TetEditStatus::kStaleGeneration ||
-           status == TetEditStatus::kAllocationFailure ||
-           status == TetEditStatus::kIndexOverflow;
+           status == TetEditStatus::kAllocationFailure || status == TetEditStatus::kIndexOverflow;
   }
   void write_unchanged(AdaptOutput& output) const;
   void write(AdaptOutput& output) const;
@@ -520,14 +511,14 @@ class Adapter {
   LocalIncidence incidence_;
   AdaptCounters counters_;
 
-  std::vector<Stencil> stencils_;          // per vertex slot
-  std::vector<double> metrics_;            // nine per vertex slot
-  std::vector<double> log_dets_;           // log det of each vertex tensor
+  std::vector<Stencil> stencils_;  // per vertex slot
+  std::vector<double> metrics_;    // nine per vertex slot
+  std::vector<double> log_dets_;   // log det of each vertex tensor
   std::vector<std::uint64_t> vertex_targets_;
   std::vector<std::int32_t> cell_blocks_;  // per cell slot
   std::vector<std::uint64_t> cell_targets_;
   std::vector<CellLineage> cell_lineage_;
-  std::vector<double> cell_quality_;       // NaN: not yet evaluated
+  std::vector<double> cell_quality_;  // NaN: not yet evaluated
   FlatHashSet<IdEdge, EdgeIdHash> protected_edges_;
   FlatHashSet<std::uint64_t> source_targets_;
   // Collapsed source vertices: target ID -> the target it collapsed into.
@@ -640,12 +631,14 @@ void Adapter::ensure_vertex(std::int32_t slot) {
     log_dets_.resize(size, 0.0);
     carrier_revisions_.resize(size, 0);
     vertex_targets_.resize(size, std::numeric_limits<std::uint64_t>::max());
-    for (auto& flags : dirty_flags_) flags.resize(size, 0);
+    for (auto& flags : dirty_flags_)
+      flags.resize(size, 0);
   }
 }
 
 void Adapter::touch(std::int32_t vertex) {
-  for (std::size_t phase = 0; phase < dirty_.size(); ++phase) queue(static_cast<Phase>(phase), vertex);
+  for (std::size_t phase = 0; phase < dirty_.size(); ++phase)
+    queue(static_cast<Phase>(phase), vertex);
 }
 
 void Adapter::queue(Phase phase, std::int32_t vertex) {
@@ -693,7 +686,8 @@ void Adapter::queue_stage_search() {
       for (std::int32_t vertex : seeds) {
         incidence_.collect_star(vertex, star);
         for (std::int32_t slot : star) {
-          for (std::int32_t other : mesh_.tet(slot).v) mark(other);
+          for (std::int32_t other : mesh_.tet(slot).v)
+            mark(other);
         }
       }
     }
@@ -725,13 +719,12 @@ void Adapter::dirty_edges(Phase phase, const std::function<bool(double)>& wanted
     }
   }
   dirty_[index].clear();
-  std::sort(edges.begin(), edges.end(), [](const auto& x, const auto& y) { return x.second < y.second; });
+  std::sort(edges.begin(), edges.end(),
+            [](const auto& x, const auto& y) { return x.second < y.second; });
   edges.erase(std::unique(edges.begin(), edges.end(),
                           [](const auto& x, const auto& y) { return x.second == y.second; }),
               edges.end());
-  std::erase_if(edges, [&](const auto& entry) {
-    return protected_edges_.contains(entry.second);
-  });
+  std::erase_if(edges, [&](const auto& entry) { return protected_edges_.contains(entry.second); });
 }
 
 void Adapter::ensure_cell(std::int32_t slot) {
@@ -784,7 +777,8 @@ void Adapter::bind_core(TetMeshSnapshot& snapshot) {
     throw std::invalid_argument("Vertex and cell IDs must cover the live mesh in ascending order.");
   }
   const std::size_t vertices = input_.vertex_ids.size();
-  if (input_.stencil_offsets.size() != vertices + 1 || input_.vertex_target_ids.size() != vertices) {
+  if (input_.stencil_offsets.size() != vertices + 1 ||
+      input_.vertex_target_ids.size() != vertices) {
     throw std::invalid_argument("The vertex banks disagree in size.");
   }
   metrics_.assign(9 * mesh_.vertex_slot_count(), 0.0);
@@ -822,8 +816,7 @@ void Adapter::bind_core(TetMeshSnapshot& snapshot) {
   }
   const std::size_t cells = input_.cell_ids.size();
   if (input_.cell_blocks.size() != cells || input_.cell_target_ids.size() != cells ||
-      input_.ancestry_offsets.size() != cells + 1 ||
-      input_.ancestry_kinds.size() != cells) {
+      input_.ancestry_offsets.size() != cells + 1 || input_.ancestry_kinds.size() != cells) {
     throw std::invalid_argument("The cell banks disagree in size.");
   }
   for (std::size_t index = 0; index < cells; ++index) {
@@ -836,11 +829,13 @@ void Adapter::bind_core(TetMeshSnapshot& snapshot) {
     throw std::invalid_argument("Protected edges are vertex ID pairs.");
   }
   for (std::size_t index = 0; index < input_.protected_edges.size(); index += 2) {
-    protected_edges_.insert(id_edge(input_.protected_edges[index], input_.protected_edges[index + 1]));
+    protected_edges_.insert(
+        id_edge(input_.protected_edges[index], input_.protected_edges[index + 1]));
   }
   if (input_.exact_source != nullptr &&
       !input_.exact_source->matches_roundings(input_.source_points, input_.source_cells)) {
-    throw std::invalid_argument("The authored source must match the adaptation point and cell rows.");
+    throw std::invalid_argument(
+        "The authored source must match the adaptation point and cell rows.");
   }
   if (input_.relocation && input_.exact_source == nullptr && input_.source_cells.size() % 4 != 0) {
     throw std::invalid_argument("Source cells are four point rows each.");
@@ -849,13 +844,15 @@ void Adapter::bind_core(TetMeshSnapshot& snapshot) {
 
 void Adapter::bind_local_state(TetMeshSnapshot& snapshot) {
   source_targets_.reserve(input_.source_vertex_ids.size());
-  for (std::uint64_t id : input_.source_vertex_ids) source_targets_.insert(id);
+  for (std::uint64_t id : input_.source_vertex_ids)
+    source_targets_.insert(id);
   const std::size_t vertex_slots = mesh_.vertex_slot_count();
   stencils_.resize(vertex_slots);
   log_dets_.resize(vertex_slots, 0.0);
   carrier_revisions_.resize(vertex_slots, 0);
   vertex_targets_.resize(vertex_slots, std::numeric_limits<std::uint64_t>::max());
-  for (auto& flags : dirty_flags_) flags.resize(vertex_slots, 0);
+  for (auto& flags : dirty_flags_)
+    flags.resize(vertex_slots, 0);
   const std::size_t vertices = input_.vertex_ids.size();
   for (std::size_t index = 0; index < vertices; ++index) {
     const std::int32_t slot = mesh_.vertex_slot(input_.vertex_ids[index]);
@@ -924,13 +921,13 @@ void Adapter::bind_local_state(TetMeshSnapshot& snapshot) {
       // verified collapse stencil and edges outside declared facet pairs.
       group_triangles_[snapshot.source_face_groups[row]].simplices.push_back(triangle);
     }
-    for (auto& entry : group_triangles_) carriers_->prepare_chart(entry.second);
+    for (auto& entry : group_triangles_)
+      carriers_->prepare_chart(entry.second);
     bind_rounded_sources(snapshot);
-    if (source_banks_match_ &&
-        std::any_of(snapshot.vertices.begin(), snapshot.vertices.end(),
-                    [](const TetSnapshotVertex& vertex) {
-                      return vertex.witness.stratum == SourceStratum::kFacet;
-                    })) {
+    if (source_banks_match_ && std::any_of(snapshot.vertices.begin(), snapshot.vertices.end(),
+                                           [](const TetSnapshotVertex& vertex) {
+                                             return vertex.witness.stratum == SourceStratum::kFacet;
+                                           })) {
       witness_face_groups_ = std::move(snapshot.source_face_groups);
       witness_faces_ = std::move(snapshot.source_faces);
     }
@@ -950,20 +947,23 @@ void Adapter::bind_rounded_sources(const TetMeshSnapshot& snapshot) {
     std::size_t axis = no_axis;
     if (snapshot.source_face_plane_tolerances[row] == 0.0 && std::isfinite(plane[0])) {
       axis = 0;
-      while (axis < no_axis && (plane[3 + axis] != 0.0 || plane[6 + axis] != 0.0)) ++axis;
+      while (axis < no_axis && (plane[3 + axis] != 0.0 || plane[6 + axis] != 0.0))
+        ++axis;
       for (std::size_t corner = 0; axis < no_axis && corner < 3; ++corner) {
         const auto point = static_cast<std::size_t>(snapshot.source_faces[3 * row + corner]);
         if (snapshot.source_points[3 * point + axis] != plane[axis]) axis = no_axis;
       }
     }
-    const auto [entry, inserted] = exact_plane_axes_.try_emplace(snapshot.source_face_groups[row], axis);
+    const auto [entry, inserted] =
+        exact_plane_axes_.try_emplace(snapshot.source_face_groups[row], axis);
     if (!inserted && entry->second != axis) entry->second = no_axis;
   }
   std::vector<std::int32_t> drop_groups;
   for (const auto& [group, axis] : exact_plane_axes_) {
     if (axis == no_axis) drop_groups.push_back(group);
   }
-  for (std::int32_t group : drop_groups) exact_plane_axes_.erase(group);
+  for (std::int32_t group : drop_groups)
+    exact_plane_axes_.erase(group);
   if (exact_plane_axes_.empty()) return;
   FlatHashSet<std::int32_t> live_groups;
   live_groups.reserve(snapshot.constrained_segments.size());
@@ -974,12 +974,13 @@ void Adapter::bind_rounded_sources(const TetMeshSnapshot& snapshot) {
   source_only_segments_.resize(count, {-1, -1});
   for (std::size_t row = 0; row < count; ++row) {
     if (live_groups.contains(snapshot.source_segment_groups[row]) ||
-        snapshot.source_segment_tolerances[row] != 0.0) continue;
+        snapshot.source_segment_tolerances[row] != 0.0)
+      continue;
     const std::int32_t a = snapshot.source_segments[2 * row];
     const std::int32_t b = snapshot.source_segments[2 * row + 1];
     source_only_segments_[row] = {a, b};
-    const auto [record, inserted] = source_only_segment_rows_.try_emplace(
-        edge_key(a, b), static_cast<std::int32_t>(row));
+    const auto [record, inserted] =
+        source_only_segment_rows_.try_emplace(edge_key(a, b), static_cast<std::int32_t>(row));
     if (!inserted) record->second = -1;  // ambiguous primitive
   }
 }
@@ -1024,7 +1025,8 @@ void Adapter::record_created_cell(std::int32_t slot, std::int32_t parent_block,
                                   const CellLineage& parent, AdaptLineage kind) {
   ensure_cell(slot);
   cell_quality_[static_cast<std::size_t>(slot)] = std::numeric_limits<double>::quiet_NaN();
-  for (std::int32_t vertex : mesh_.tet(slot).v) touch(vertex);
+  for (std::int32_t vertex : mesh_.tet(slot).v)
+    touch(vertex);
   const auto at = static_cast<std::size_t>(slot);
   cell_blocks_[at] = parent_block;
   cell_targets_[at] = next_target_cell_++;
@@ -1038,7 +1040,8 @@ void Adapter::record_created_cell(std::int32_t slot, std::int32_t parent_block,
                                   CellLineage&& parent, AdaptLineage kind) {
   ensure_cell(slot);
   cell_quality_[static_cast<std::size_t>(slot)] = std::numeric_limits<double>::quiet_NaN();
-  for (std::int32_t vertex : mesh_.tet(slot).v) touch(vertex);
+  for (std::int32_t vertex : mesh_.tet(slot).v)
+    touch(vertex);
   const auto at = static_cast<std::size_t>(slot);
   cell_blocks_[at] = parent_block;
   cell_targets_[at] = next_target_cell_++;
@@ -1057,12 +1060,13 @@ void Adapter::retire_cell(std::int32_t slot) {
 
 // ---------------------------------------------------------------- splits ---
 
-std::optional<Adapter::EdgeSupport> Adapter::edge_support(
-    std::int32_t a, std::int32_t b, std::span<const std::int32_t> shell) {
+std::optional<Adapter::EdgeSupport> Adapter::edge_support(std::int32_t a, std::int32_t b,
+                                                          std::span<const std::int32_t> shell) {
   if (mesh_.vertex_dimension(a) <= 1 && mesh_.vertex_dimension(b) <= 1) {
     const TetSnapshotSegment* segment = nullptr;
     if (incidence_.boundary_segment({mesh_.vertex_id(a), mesh_.vertex_id(b)}, segment) !=
-        TetEditStatus::kApplied) return std::nullopt;
+        TetEditStatus::kApplied)
+      return std::nullopt;
     if (segment != nullptr) return EdgeSupport::kBatch;
   }
   int faces = 0;
@@ -1087,8 +1091,8 @@ std::optional<Adapter::EdgeSupport> Adapter::edge_support(
                                                        : EdgeSupport::kHull;
 }
 
-bool Adapter::split_parameter(std::int32_t a, std::int32_t b, SplitPointRule rule,
-                              Stencil& stencil, double* point, double& parameter) const {
+bool Adapter::split_parameter(std::int32_t a, std::int32_t b, SplitPointRule rule, Stencil& stencil,
+                              double* point, double& parameter) const {
   const bool exact_edge = rule == SplitPointRule::kExactEdge;
   const double* pa = mesh_.point(a);
   const double* pb = mesh_.point(b);
@@ -1114,7 +1118,8 @@ bool Adapter::split_parameter(std::int32_t a, std::int32_t b, SplitPointRule rul
         return Expansion(pa[axis]) + Expansion::difference(pb[axis], pa[axis]).scaled(t);
       };
       if (input_.exact_source != nullptr) {
-        point[axis] = input_.exact_source->stencil_coordinate(stencil, axis, exact_edge, admissible);
+        point[axis] =
+            input_.exact_source->stencil_coordinate(stencil, axis, exact_edge, admissible);
         if (exact_edge && admissible) {
           admissible = (edge_coordinate() - Expansion(point[axis])).is_zero();
         } else if (admissible && rule == SplitPointRule::kRoundedEdge) {
@@ -1176,9 +1181,9 @@ TetEditStatus Adapter::split(std::int32_t a, std::int32_t b, bool& applied) {
   std::array<double, 3> point{};
   double parameter = 0.0;
   bool exact_edge = *support != EdgeSupport::kFree;
-  bool have_point = split_parameter(
-      a, b, exact_edge ? SplitPointRule::kExactEdge : SplitPointRule::kStencil,
-      stencil, point.data(), parameter);
+  bool have_point =
+      split_parameter(a, b, exact_edge ? SplitPointRule::kExactEdge : SplitPointRule::kStencil,
+                      stencil, point.data(), parameter);
   if (!have_point && *support == EdgeSupport::kDeclaredHull) {
     // Preserve exact edge witnesses where possible. Otherwise the kernel
     // proves coverage against the pair using the rounded source image.
@@ -1214,7 +1219,8 @@ TetEditStatus Adapter::split(std::int32_t a, std::int32_t b, bool& applied) {
   std::vector<std::int32_t> others;
   for (std::int32_t slot : shell) {
     const Tetrahedron& cell = mesh_.tet(slot);
-    for (int corner = 0; corner < 4; ++corner) others.push_back(cell.v[corner]);
+    for (int corner = 0; corner < 4; ++corner)
+      others.push_back(cell.v[corner]);
     for (std::int32_t end : {a, b}) {
       std::array<double, 12> corners{};
       for (int corner = 0; corner < 4; ++corner) {
@@ -1318,9 +1324,9 @@ TetEditStatus Adapter::split(std::int32_t a, std::int32_t b, bool& applied) {
                        {vertex.edge_endpoints[1], {0, 0, 0}, parameter}};
   }
   std::vector<std::uint64_t> created;
-  const TetEditStatus status =
-      boundary ? incidence_.split_boundary_edge(mesh_, a, b, vertex, created)
-               : incidence_.insert_cone(mesh_, vertex, shell, {}, created);
+  const TetEditStatus status = boundary
+                                   ? incidence_.split_boundary_edge(mesh_, a, b, vertex, created)
+                                   : incidence_.insert_cone(mesh_, vertex, shell, {}, created);
   if (status != TetEditStatus::kApplied) {
     if (fatal(status)) return status;
     count_refusal(status);
@@ -1328,7 +1334,8 @@ TetEditStatus Adapter::split(std::int32_t a, std::int32_t b, bool& applied) {
   }
   // Local splits draw cell IDs from the mesh's allocator.
   ++next_vertex_id_;
-  for (std::uint64_t id : created) next_cell_id_ = std::max(next_cell_id_, id + 1);
+  for (std::uint64_t id : created)
+    next_cell_id_ = std::max(next_cell_id_, id + 1);
   std::vector<CellLineage> parent_lineage;
   std::vector<std::int32_t> parent_blocks;
   parent_lineage.reserve(shell.size());
@@ -1384,8 +1391,7 @@ bool Adapter::sync_split_facets(std::int32_t slot, std::int32_t inserted) {
   return true;
 }
 
-TetEditStatus Adapter::apply_split_batch(std::span<PendingSplit> splits,
-                                         std::int64_t& applied) {
+TetEditStatus Adapter::apply_split_batch(std::span<PendingSplit> splits, std::int64_t& applied) {
   // The constrained facets and segments of each split edge are resolved once
   // from the incidence index on the initial pass (while incidence_ is current)
   // and reused across bisection without re-scanning or rebuilding boundary
@@ -1393,7 +1399,8 @@ TetEditStatus Adapter::apply_split_batch(std::span<PendingSplit> splits,
   TetEdit op;
   op.kind = TetEditKind::kSplit;
   std::size_t total_shell_cells = 0;
-  for (const PendingSplit& split : splits) total_shell_cells += split.shell.size();
+  for (const PendingSplit& split : splits)
+    total_shell_cells += split.shell.size();
   op.split_edges.reserve(splits.size());
   op.changed_vertices.reserve(splits.size());
   op.removed_cell_ids.reserve(total_shell_cells);
@@ -1473,7 +1480,8 @@ TetEditStatus Adapter::apply_split_batch(std::span<PendingSplit> splits,
         if (!fits_ids(facet_id, 2)) return TetEditStatus::kIndexOverflow;
         const std::uint64_t z = facet.vertices[static_cast<std::size_t>((side + 2) % 3)];
         for (const std::array<std::uint64_t, 3>& half :
-             {std::array<std::uint64_t, 3>{x, middle, z}, std::array<std::uint64_t, 3>{middle, y, z}}) {
+             {std::array<std::uint64_t, 3>{x, middle, z},
+              std::array<std::uint64_t, 3>{middle, y, z}}) {
           TetEditFacet replacement;
           replacement.id = facet_id++;
           replacement.vertices = half;
@@ -1485,9 +1493,9 @@ TetEditStatus Adapter::apply_split_batch(std::span<PendingSplit> splits,
         break;
       }
     }
-    if (split.segment.has_value()) {
+    if (const std::optional<TetSnapshotSegment> segment = split.segment; segment.has_value()) {
       if (!fits_ids(segment_id, 2)) return TetEditStatus::kIndexOverflow;
-      const TetSnapshotSegment& old = *split.segment;
+      const TetSnapshotSegment& old = *segment;
       op.removed_segment_ids.push_back(old.id);
       for (const std::array<std::uint64_t, 2>& half :
            {std::array<std::uint64_t, 2>{old.vertices[0], middle},
@@ -1580,8 +1588,9 @@ TetEditStatus Adapter::commit_pending(std::int64_t& applied) {
 std::int64_t Adapter::split_sweep() {
   std::vector<MeasuredEdge> long_edges;
   dirty_edges(kSplitPhase, [](double value) { return value > kUpperLength; }, long_edges);
-  std::sort(long_edges.begin(), long_edges.end(),
-            [](const auto& x, const auto& y) { return x.first > y.first || (x.first == y.first && x.second < y.second); });
+  std::sort(long_edges.begin(), long_edges.end(), [](const auto& x, const auto& y) {
+    return x.first > y.first || (x.first == y.first && x.second < y.second);
+  });
   std::int64_t applied = 0;
   for (const auto& [value, key] : long_edges) {
     const auto a = mesh_.vertex_slot(key[0]);
@@ -1644,8 +1653,7 @@ bool Adapter::may_collapse_in_place(std::int32_t removed, std::int32_t kept,
 
 bool Adapter::plan_collapse(std::int32_t removed, std::int32_t kept, CollapsePlan& plan) {
   const int dimension = mesh_.vertex_dimension(removed);
-  if (mesh_.protected_vertex(removed) || mesh_.protection_radius(removed) > 0.0 ||
-      dimension < 1) {
+  if (mesh_.protected_vertex(removed) || mesh_.protection_radius(removed) > 0.0 || dimension < 1) {
     return false;
   }
   // A boundary vertex collapses onto a survivor on every facet group it lies
@@ -1812,7 +1820,8 @@ bool Adapter::plan_collapse(std::int32_t removed, std::int32_t kept, CollapsePla
                       PositionVerdict::kAdmitted) {
     admitted = true;
     plan.added.clear();
-    for (double value : lengths) plan.added.add(value);
+    for (double value : lengths)
+      plan.added.add(value);
     plan.added.finish();
   }
   if (!survivor_moves_ || (admitted && !objective.long_violation()) ||
@@ -1830,15 +1839,16 @@ bool Adapter::plan_collapse(std::int32_t removed, std::int32_t kept, CollapsePla
   for (std::int32_t slot : kept_star) {
     const Tetrahedron& cell = mesh_.tet(slot);
     if (vertex_slot(cell, removed) >= 0) continue;
-    for (int corner = 0; corner < 4; ++corner) cells.push_back(row_of(cell.v[corner]));
+    for (int corner = 0; corner < 4; ++corner)
+      cells.push_back(row_of(cell.v[corner]));
   }
   star.cell_count = static_cast<std::int64_t>(cells.size() / 4);
   star.cells = cells.data();
   std::vector<SurvivorMove> moves;
   std::vector<double> move_lengths;
-  const SearchEnd end = survivor_search(*carriers_, input_.source_metrics.data(),
-                                        input_.source_logarithms.data(), star, *chart, false,
-                                        moves, move_lengths);
+  const SearchEnd end =
+      survivor_search(*carriers_, input_.source_metrics.data(), input_.source_logarithms.data(),
+                      star, *chart, false, moves, move_lengths);
   std::size_t count = moves.size();
   if (count > 0 && (end == SearchEnd::kUnmeasured || end == SearchEnd::kOutsideDomain)) --count;
   for (std::size_t index = 0; index < count; ++index) {
@@ -1847,8 +1857,9 @@ bool Adapter::plan_collapse(std::int32_t removed, std::int32_t kept, CollapsePla
     for (std::size_t spoke = 0; spoke < spokes.size(); ++spoke) {
       const double value = move_lengths[index * spokes.size() + spoke];
       candidate.add(value);
-      blocked = blocked || (!interior && value > kUpperLength &&
-                            mesh_.vertex_dimension(rows[static_cast<std::size_t>(spokes[spoke])]) != 3);
+      blocked =
+          blocked || (!interior && value > kUpperLength &&
+                      mesh_.vertex_dimension(rows[static_cast<std::size_t>(spokes[spoke])]) != 3);
     }
     candidate.finish();
     const bool in_band = candidate.long_side.empty();
@@ -1893,7 +1904,8 @@ void Adapter::record_collapse(std::int32_t removed, std::int32_t kept) {
     absorbed_.erase(removed_target);
   }
   if (source_targets_.contains(removed_target)) moved.push_back(removed_target);
-  for (std::uint64_t source : moved) collapsed_into_[source] = kept_target;
+  for (std::uint64_t source : moved)
+    collapsed_into_[source] = kept_target;
   std::vector<std::uint64_t>& into = absorbed_[kept_target];
   into.insert(into.end(), moved.begin(), moved.end());
   stencils_[static_cast<std::size_t>(removed)].clear();
@@ -1907,19 +1919,20 @@ bool Adapter::facets_through(std::int32_t vertex, std::span<const std::int32_t> 
   for (std::int32_t slot : star) {
     const Tetrahedron& cell = mesh_.tet(slot);
     for (int face = 0; face < 4; ++face) {
-      if (cell.v[face] == vertex || mesh_.complex().constraint(slot, face) == kNoConstraint) continue;
+      if (cell.v[face] == vertex || mesh_.complex().constraint(slot, face) == kNoConstraint)
+        continue;
       std::array<std::uint64_t, 3> ids{};
       int count = 0;
       for (int corner = 0; corner < 4; ++corner) {
-        if (corner != face) ids[static_cast<std::size_t>(count++)] = mesh_.vertex_id(cell.v[corner]);
+        if (corner != face)
+          ids[static_cast<std::size_t>(count++)] = mesh_.vertex_id(cell.v[corner]);
       }
       const TetSnapshotFacet* found = nullptr;
       if (incidence_.boundary_facet(ids, found) != TetEditStatus::kApplied || found == nullptr) {
         return false;
       }
-      if (std::none_of(facets.begin(), facets.end(), [&](const TetSnapshotFacet& facet) {
-            return facet.id == found->id;
-          })) {
+      if (std::none_of(facets.begin(), facets.end(),
+                       [&](const TetSnapshotFacet& facet) { return facet.id == found->id; })) {
         facets.push_back(*found);
       }
     }
@@ -1943,15 +1956,15 @@ bool Adapter::facets_through_edge(std::int32_t a, std::int32_t b,
       std::array<std::uint64_t, 3> ids{};
       int count = 0;
       for (int corner = 0; corner < 4; ++corner) {
-        if (corner != face) ids[static_cast<std::size_t>(count++)] = mesh_.vertex_id(cell.v[corner]);
+        if (corner != face)
+          ids[static_cast<std::size_t>(count++)] = mesh_.vertex_id(cell.v[corner]);
       }
       const TetSnapshotFacet* found = nullptr;
       if (incidence_.boundary_facet(ids, found) != TetEditStatus::kApplied || found == nullptr) {
         return false;
       }
-      if (std::none_of(facets.begin(), facets.end(), [&](const TetSnapshotFacet& facet) {
-            return facet.id == found->id;
-          })) {
+      if (std::none_of(facets.begin(), facets.end(),
+                       [&](const TetSnapshotFacet& facet) { return facet.id == found->id; })) {
         facets.push_back(*found);
       }
     }
@@ -1971,7 +1984,8 @@ bool Adapter::segments_through(std::int32_t vertex, std::span<const std::int32_t
       if (other == vertex || mesh_.vertex_dimension(other) > 1) continue;
       const TetSnapshotSegment* found = nullptr;
       if (incidence_.boundary_segment({id, mesh_.vertex_id(other)}, found) !=
-          TetEditStatus::kApplied) return false;
+          TetEditStatus::kApplied)
+        return false;
       if (found == nullptr) continue;
       if (std::none_of(segments.begin(), segments.end(), [&](const TetSnapshotSegment& segment) {
             return segment.id == found->id;
@@ -1985,9 +1999,10 @@ bool Adapter::segments_through(std::int32_t vertex, std::span<const std::int32_t
   return true;
 }
 
-std::optional<TetEditStatus> Adapter::collapse_boundary(
-    const CollapsePlan& plan, const TetEdit& edit,
-    const LocalIncidence::Star& removed_star, const LocalIncidence::Star* kept_star) {
+std::optional<TetEditStatus> Adapter::collapse_boundary(const CollapsePlan& plan,
+                                                        const TetEdit& edit,
+                                                        const LocalIncidence::Star& removed_star,
+                                                        const LocalIncidence::Star* kept_star) {
   if (mesh_.implicit_source()) return std::nullopt;
   const LocalIncidence::Star* moved_star = plan.moved ? kept_star : nullptr;
   if (mesh_.witness(plan.kept).stratum != SourceStratum::kNone) {
@@ -2030,8 +2045,8 @@ std::optional<TetEditStatus> Adapter::collapse_boundary(
     weights.push_back(term.weight);
   }
   const detail::SourceStencil stencil{
-      rows, weights, exact ? detail::SourceStencilImage::kExact
-                           : detail::SourceStencilImage::kRoundedPlane};
+      rows, weights,
+      exact ? detail::SourceStencilImage::kExact : detail::SourceStencilImage::kRoundedPlane};
   return incidence_.collapse_boundary(mesh_, edit, removed_star, moved_star, &stencil);
 }
 
@@ -2131,7 +2146,8 @@ TetEditStatus Adapter::collapse(const CollapsePlan& plan, bool& applied) {
     const auto image = [&](std::uint64_t id) { return id == removed_id ? kept_id : id; };
     for (const TetSnapshotFacet& facet : scratch.facets) {
       edit.removed_facet_ids.push_back(facet.id);
-      if (std::find(facet.vertices.begin(), facet.vertices.end(), kept_id) != facet.vertices.end()) {
+      if (std::find(facet.vertices.begin(), facet.vertices.end(), kept_id) !=
+          facet.vertices.end()) {
         continue;
       }
       if (!fits_ids(facet_id, 1)) return TetEditStatus::kIndexOverflow;
@@ -2165,11 +2181,10 @@ TetEditStatus Adapter::collapse(const CollapsePlan& plan, bool& applied) {
                        mesh_.witness(kept).stratum == SourceStratum::kNone));
   TetEditStatus status;
   TetEditBatch batch;
-  bool used_batch = false;
+  const TetEdit* committed_ptr = &edit;
   if (local) {
     status = *local;
   } else if (!local_cavity) {
-    used_batch = true;
     batch.expected_generation = mesh_.generation();
     batch.identity_bound = mesh_.identity_bound();
     batch.source_id = mesh_.source_id();
@@ -2183,6 +2198,7 @@ TetEditStatus Adapter::collapse(const CollapsePlan& plan, bool& applied) {
     if (status == TetEditStatus::kApplied && !incidence_.initialize(mesh_)) {
       return TetEditStatus::kStaleGeneration;
     }
+    committed_ptr = &batch.operations.front();
   } else {
     status = incidence_.replace_cavity(mesh_, edit, &removed_star, moved_star);
   }
@@ -2191,7 +2207,7 @@ TetEditStatus Adapter::collapse(const CollapsePlan& plan, bool& applied) {
     count_refusal(status);
     return TetEditStatus::kApplied;
   }
-  const TetEdit& committed = used_batch ? batch.operations.front() : edit;
+  const TetEdit& committed = *committed_ptr;
   // Lineage of the parents (held in Adapter storage, untouched by the mesh
   // commit) is moved out only after the collapse succeeds, right before
   // retiring the cavity slots.
@@ -2208,7 +2224,8 @@ TetEditStatus Adapter::collapse(const CollapsePlan& plan, bool& applied) {
   next_cell_id_ += committed.replacement_cells.size();
   next_facet_id_ = facet_id;
   next_segment_id_ = segment_id;
-  for (std::int32_t slot : cavity) retire_cell(slot);
+  for (std::int32_t slot : cavity)
+    retire_cell(slot);
   for (std::size_t index = 0; index < committed.replacement_cells.size(); ++index) {
     const std::int32_t slot = mesh_.cell_slot(committed.replacement_cells[index].id);
     record_created_cell(slot, parent_blocks[index], std::move(parent_lineage[index]),
@@ -2336,7 +2353,9 @@ TetEditStatus Adapter::replace(TetEditKind kind, const std::vector<std::int32_t>
   TetEdit edit;
   edit.kind = kind;
   std::vector<std::uint64_t> ancestors;
-  for (std::int32_t slot : cavity) ancestors.push_back(mesh_.cell_id(slot));
+  ancestors.reserve(cavity.size());
+  for (std::int32_t slot : cavity)
+    ancestors.push_back(mesh_.cell_id(slot));
   std::sort(ancestors.begin(), ancestors.end());
   edit.removed_cell_ids = ancestors;
   const std::int32_t region = mesh_.complex().region(cavity.front());
@@ -2377,7 +2396,8 @@ TetEditStatus Adapter::replace(TetEditKind kind, const std::vector<std::int32_t>
                          lineage.ancestry.end());
   const std::int32_t block = cell_blocks_[static_cast<std::size_t>(cavity.front())];
   next_cell_id_ += edit.replacement_cells.size();
-  for (std::int32_t slot : cavity) retire_cell(slot);
+  for (std::int32_t slot : cavity)
+    retire_cell(slot);
   for (const TetEditCell& cell : edit.replacement_cells) {
     record_created_cell(mesh_.cell_slot(cell.id), block, lineage, AdaptLineage::kSwappedFrom);
   }
@@ -2425,7 +2445,8 @@ std::vector<std::int32_t> order_ring_link(
       if (used[index]) continue;
       const auto [first, second] = links[index];
       if ((first == ring.back() && second == ring.front()) ||
-          (second == ring.back() && first == ring.front())) return ring;
+          (second == ring.back() && first == ring.front()))
+        return ring;
       break;
     }
     return {};
@@ -2435,7 +2456,7 @@ std::vector<std::int32_t> order_ring_link(
 }
 
 TetEditStatus Adapter::try_ring(std::int32_t s, std::int32_t t, bool& applied,
-                                 std::optional<double> shape_reference, bool preserve_band) {
+                                std::optional<double> shape_reference, bool preserve_band) {
   applied = false;
   if (protected_edge(s, t)) return TetEditStatus::kApplied;
   const std::span<const std::int32_t> view = incidence_.edge_star(s, t);
@@ -2554,13 +2575,15 @@ TetEditStatus Adapter::try_ring(std::int32_t s, std::int32_t t, bool& applied,
       double second = 0.0;
       for (int choice : {1, -1}) {
         if (winding != 0 && choice != winding) continue;
-        const std::array<std::int32_t, 4> up =
-            choice > 0 ? std::array<std::int32_t, 4>{a, b, c, t} : std::array<std::int32_t, 4>{b, a, c, t};
-        const std::array<std::int32_t, 4> down =
-            choice > 0 ? std::array<std::int32_t, 4>{b, a, c, s} : std::array<std::int32_t, 4>{a, b, c, s};
+        const std::array<std::int32_t, 4> up = choice > 0 ? std::array<std::int32_t, 4>{a, b, c, t}
+                                                          : std::array<std::int32_t, 4>{b, a, c, t};
+        const std::array<std::int32_t, 4> down = choice > 0
+                                                     ? std::array<std::int32_t, 4>{b, a, c, s}
+                                                     : std::array<std::int32_t, 4>{a, b, c, s};
         Evaluated& entry = memo[key][choice > 0 ? 0 : 1];
         if (entry.state == 0) {
-          entry.state = oriented_quality(up, entry.first) && oriented_quality(down, entry.second) ? 1 : 2;
+          entry.state =
+              oriented_quality(up, entry.first) && oriented_quality(down, entry.second) ? 1 : 2;
         }
         if (entry.state != 1) continue;
         first = entry.first;
@@ -2581,7 +2604,8 @@ TetEditStatus Adapter::try_ring(std::int32_t s, std::int32_t t, bool& applied,
         // hence each introduced diagonal is measured exactly once as a base.
         const auto i = triangle[0], j = triangle[2];
         if (!is_side(i, j)) {
-          option.added.add(diagonal_length[static_cast<std::size_t>(i) * m + static_cast<std::size_t>(j)]);
+          option.added.add(
+              diagonal_length[static_cast<std::size_t>(i) * m + static_cast<std::size_t>(j)]);
         }
       }
     }
@@ -2623,7 +2647,7 @@ TetEditStatus Adapter::try_ring(std::int32_t s, std::int32_t t, bool& applied,
 }
 
 TetEditStatus Adapter::try_flip23(std::int32_t slot, int face, bool& applied,
-                                   std::optional<double> shape_reference, bool preserve_band) {
+                                  std::optional<double> shape_reference, bool preserve_band) {
   applied = false;
   if (!mesh_.complex().live(slot) || mesh_.complex().constraint(slot, face) != kNoConstraint) {
     return TetEditStatus::kApplied;
@@ -2633,7 +2657,8 @@ TetEditStatus Adapter::try_flip23(std::int32_t slot, int face, bool& applied,
   if (!mesh_.complex().live(other) || is_ghost(mesh_.tet(other))) return TetEditStatus::kApplied;
   const Tetrahedron& second = mesh_.tet(other);
   if (mesh_.complex().region(slot) != mesh_.complex().region(other) ||
-      cell_blocks_[static_cast<std::size_t>(slot)] != cell_blocks_[static_cast<std::size_t>(other)]) {
+      cell_blocks_[static_cast<std::size_t>(slot)] !=
+          cell_blocks_[static_cast<std::size_t>(other)]) {
     return TetEditStatus::kApplied;
   }
   const std::int32_t s = first.v[face];
@@ -2758,8 +2783,10 @@ std::int64_t Adapter::shape_sweeps(std::int64_t maximum_sweeps) {
         if (mesh_.complex().live(other) && !is_ghost(mesh_.tet(other)) &&
             mesh_.complex().constraint(slot, first) == kNoConstraint) {
           const auto neighbor_id = mesh_.cell_id(other);
-          if (id < neighbor_id) faces.emplace_back(id, first);
-          else if (tail) faces.emplace_back(neighbor_id, neighbor_slot(mesh_.tet(other), slot));
+          if (id < neighbor_id)
+            faces.emplace_back(id, first);
+          else if (tail)
+            faces.emplace_back(neighbor_id, neighbor_slot(mesh_.tet(other), slot));
         }
         for (int second = first + 1; second < 4; ++second) {
           edges.push_back(edge_ids(cell.v[first], cell.v[second]));
@@ -2808,15 +2835,16 @@ std::int64_t Adapter::commit_swaps(std::vector<std::pair<std::uint64_t, int>>& f
 
 TetEditStatus Adapter::swap_boundary(const std::vector<std::int32_t>& shell,
                                      const std::vector<std::array<std::int32_t, 4>>& cells,
-                                     std::int32_t s, std::int32_t t, std::int32_t c,
-                                     std::int32_t d, bool& applied) {
+                                     std::int32_t s, std::int32_t t, std::int32_t c, std::int32_t d,
+                                     bool& applied) {
   applied = false;
   const std::uint64_t sid = mesh_.vertex_id(s);
   const std::uint64_t tid = mesh_.vertex_id(t);
   const TetSnapshotFacet* first = nullptr;
   const TetSnapshotFacet* second = nullptr;
   if (incidence_.boundary_facet({sid, tid, mesh_.vertex_id(c)}, first) != TetEditStatus::kApplied ||
-      incidence_.boundary_facet({sid, tid, mesh_.vertex_id(d)}, second) != TetEditStatus::kApplied ||
+      incidence_.boundary_facet({sid, tid, mesh_.vertex_id(d)}, second) !=
+          TetEditStatus::kApplied ||
       first == nullptr || second == nullptr) {
     return TetEditStatus::kStaleGeneration;
   }
@@ -2866,7 +2894,8 @@ TetEditStatus Adapter::swap_boundary(const std::vector<std::int32_t>& shell,
     images[apex] = image;
     TetEditFacet facet;
     facet.id = next_facet_id_ + apex;
-    for (std::size_t corner = 0; corner < 3; ++corner) facet.vertices[corner] = mesh_.vertex_id(image[corner]);
+    for (std::size_t corner = 0; corner < 3; ++corner)
+      facet.vertices[corner] = mesh_.vertex_id(image[corner]);
     facet.source = reference.source;
     facet.orientation = reference.orientation;
     edit.replacement_facets.push_back(facet);
@@ -2931,7 +2960,8 @@ TetEditStatus Adapter::swap_boundary(const std::vector<std::int32_t>& shell,
   const std::int32_t block = cell_blocks_[static_cast<std::size_t>(shell.front())];
   next_cell_id_ += edit.replacement_cells.size();
   next_facet_id_ += edit.replacement_facets.size();
-  for (std::int32_t slot : shell) retire_cell(slot);
+  for (std::int32_t slot : shell)
+    retire_cell(slot);
   for (const TetEditCell& cell : edit.replacement_cells) {
     record_created_cell(mesh_.cell_slot(cell.id), block, lineage, AdaptLineage::kSwappedFrom);
   }
@@ -2981,7 +3011,8 @@ CarrierChart prepare_seam(const CarrierSource& source, const CarrierChart& first
 
 bool Adapter::source_seam_chart(const SourceWitness& witness, CarrierChartView chart) const {
   if (witness.stratum != SourceStratum::kSegment || witness.entity < 0 ||
-      static_cast<std::size_t>(witness.entity) >= source_only_segments_.size()) return false;
+      static_cast<std::size_t>(witness.entity) >= source_only_segments_.size())
+    return false;
   const auto& ends = source_only_segments_[static_cast<std::size_t>(witness.entity)];
   if (ends[0] < 0) return false;
   const auto found = source_only_segment_rows_.find(edge_key(ends[0], ends[1]));
@@ -2993,12 +3024,13 @@ bool Adapter::source_seam_chart(const SourceWitness& witness, CarrierChartView c
 
 // An interior vertex has an empty view. A boundary vertex uses its one
 // source group or the shared source edges of its two groups, not live facets.
-std::optional<CarrierChartView> Adapter::carrier_chart(
-    std::int32_t vertex, const LocalIncidence::Star& star, CarrierUse use) {
+std::optional<CarrierChartView> Adapter::carrier_chart(std::int32_t vertex,
+                                                       const LocalIncidence::Star& star,
+                                                       CarrierUse use) {
   const int dimension = mesh_.vertex_dimension(vertex);
   if (dimension == 3) return CarrierChartView{};
-  const bool ridge = (use == CarrierUse::kShapeCage || use == CarrierUse::kBandCage) &&
-                     dimension == 1;
+  const bool ridge =
+      (use == CarrierUse::kShapeCage || use == CarrierUse::kBandCage) && dimension == 1;
   if ((!ridge && dimension != 2) || !source_banks_match_) return std::nullopt;
   bool exterior_rounding = use != CarrierUse::kCollapse && rounded_sources_;
   std::int32_t first_group = kNoConstraint;
@@ -3037,7 +3069,8 @@ std::optional<CarrierChartView> Adapter::carrier_chart(
   const std::uint64_t pair = edge_key(first_group, second_group);
   auto cached = group_seams_.find(pair);
   if (cached == group_seams_.end()) {
-    cached = group_seams_.emplace(pair, prepare_seam(*carriers_, first->second, second->second)).first;
+    cached =
+        group_seams_.emplace(pair, prepare_seam(*carriers_, first->second, second->second)).first;
   }
   const CarrierChart& seam = cached->second;
   if (seam.simplices.empty()) return std::nullopt;
@@ -3046,15 +3079,15 @@ std::optional<CarrierChartView> Adapter::carrier_chart(
   if (exterior_rounding) {
     const auto a = exact_plane_axes_.find(first_group);
     const auto b = exact_plane_axes_.find(second_group);
-    cartesian = a != exact_plane_axes_.end() && b != exact_plane_axes_.end() &&
-                a->second != b->second;
+    cartesian =
+        a != exact_plane_axes_.end() && b != exact_plane_axes_.end() && a->second != b->second;
   }
   const bool witnessed = (ridge || cartesian) && source_seam_chart(witness, chart);
   // The shared chart of two exact exterior planes fixes both transverse
   // coordinates. On this derived seam, rounding the varying coordinate
   // retains exact source support even without an authored segment witness.
-  const bool derived = use == CarrierUse::kBandCage && cartesian &&
-                       witness.stratum == SourceStratum::kNone;
+  const bool derived =
+      use == CarrierUse::kBandCage && cartesian && witness.stratum == SourceStratum::kNone;
   if (ridge && !witnessed && !derived) return std::nullopt;
   chart.allow_rounded_images = cartesian && (witnessed || derived);
   return chart;
@@ -3068,7 +3101,8 @@ std::optional<SourceWitness> Adapter::seam_witness(const SourceWitness& old, con
     for (int term = 0; term < carrier.size; ++term) {
       const auto slot = static_cast<std::size_t>(term);
       if (carrier.rows[slot] == ends[1]) {
-        witness.parameters[0] = std::ldexp(static_cast<double>(carrier.weights[slot]), -carrier.bits);
+        witness.parameters[0] =
+            std::ldexp(static_cast<double>(carrier.weights[slot]), -carrier.bits);
       }
     }
     return witness;
@@ -3094,8 +3128,8 @@ std::optional<SourceWitness> Adapter::seam_witness(const SourceWitness& old, con
 }
 
 std::optional<SourceWitness> Adapter::relocation_witness(std::int32_t vertex,
-                                                          const Carrier& carrier,
-                                                          CarrierChartView chart) const {
+                                                         const Carrier& carrier,
+                                                         CarrierChartView chart) const {
   const SourceWitness& old = mesh_.witness(vertex);
   if (old.stratum == SourceStratum::kNone) return SourceWitness{};
   if (old.stratum == SourceStratum::kSegment && chart.allow_rounded_images) {
@@ -3116,10 +3150,12 @@ std::optional<SourceWitness> Adapter::relocation_witness(std::int32_t vertex,
     const double zero[3]{};
     const double* const axes[3]{zero, plane + 3, plane + 6};
     double offset[3];
-    for (std::size_t axis = 0; axis < 3; ++axis) offset[axis] = carrier.point[axis] - plane[axis];
+    for (std::size_t axis = 0; axis < 3; ++axis)
+      offset[axis] = carrier.point[axis] - plane[axis];
     source_locator(axes, SourceStratum::kFacet, offset, next.parameters, false);
     if (std::isfinite(next.parameters[0]) && std::isfinite(next.parameters[1]) &&
-        mesh_.plane_point(old.entity, next.parameters, image) && matches(image)) return next;
+        mesh_.plane_point(old.entity, next.parameters, image) && matches(image))
+      return next;
     return std::nullopt;
   }
   if (old.stratum == SourceStratum::kSegment) {
@@ -3158,8 +3194,9 @@ std::optional<SourceWitness> Adapter::relocation_witness(std::int32_t vertex,
   return std::nullopt;
 }
 
-Adapter::RelocationAttempt& Adapter::bind_relocation_attempt(
-    std::int32_t vertex, const LocalIncidence::Star& star, CarrierChartView chart) {
+Adapter::RelocationAttempt& Adapter::bind_relocation_attempt(std::int32_t vertex,
+                                                             const LocalIncidence::Star& star,
+                                                             CarrierChartView chart) {
   if (relocation_attempts_.empty()) {
     relocation_attempts_.resize(std::min(mesh_.vertex_slot_count(), kRelocationCacheSlots));
   }
@@ -3200,12 +3237,14 @@ bool Adapter::wall_ring_pull(std::int32_t vertex, const LocalIncidence::Star& st
     const Tetrahedron& cell = mesh_.tet(slot);
     for (int face = 0; face < 4; ++face) {
       if (cell.v[face] == vertex || mesh_.complex().constraint(slot, face) == kNoConstraint ||
-          !is_ghost(mesh_.tet(cell.n[face]))) continue;
+          !is_ghost(mesh_.tet(cell.n[face])))
+        continue;
       ++faces;
       for (int corner = 0; corner < 4; ++corner) {
         if (corner == face || cell.v[corner] == vertex) continue;
         const double* p = mesh_.point(cell.v[corner]);
-        for (int axis = 0; axis < 3; ++axis) pull[axis] += p[axis] - origin[axis];
+        for (int axis = 0; axis < 3; ++axis)
+          pull[axis] += p[axis] - origin[axis];
       }
     }
   }
@@ -3243,7 +3282,8 @@ bool Adapter::clearance_pull(std::int32_t vertex, std::int32_t cell, double* pul
   }
   if (!(normal2 > 0.0) || !std::isfinite(normal2) || separation == 0.0) return false;
   const double scale = std::copysign(0.25 * std::sqrt(base2 / normal2), separation);
-  for (int axis = 0; axis < 3; ++axis) pull[axis] = scale * n[axis];
+  for (int axis = 0; axis < 3; ++axis)
+    pull[axis] = scale * n[axis];
   return std::isfinite(scale);
 }
 
@@ -3318,9 +3358,9 @@ TetEditStatus Adapter::relocate(std::int32_t vertex, bool& applied, ShapeGoal go
   }
   // Stages 3 and 4 can improve quality before the terminal band-only search,
   // in-band only near the out-of-band edges of their step.
-  if (closed_band_shape ? outside
-                        : !outside && (relocation_stage_ < 3 || tangents ||
-                                       !in_stage_region(vertex))) {
+  if (closed_band_shape
+          ? outside
+          : !outside && (relocation_stage_ < 3 || tangents || !in_stage_region(vertex))) {
     return TetEditStatus::kApplied;
   }
   const bool deep = outside && deep_stage;
@@ -3390,10 +3430,10 @@ TetEditStatus Adapter::relocate(std::int32_t vertex, bool& applied, ShapeGoal go
   relocation_star.cells = cells.data();
   relocation_star.determinant_floor = kDeterminantFloor;
   relocation_star.improvement = kImprovement;
-  RelocationSearch search(*carriers_, input_.source_metrics.data(),
-                          input_.source_logarithms.data(), relocation_star, pull_count,
-                          pulls.data(), interior ? nullptr : origin.data(),
-                          interior ? nullptr : projector.data(), *chart, mode);
+  RelocationSearch search(*carriers_, input_.source_metrics.data(), input_.source_logarithms.data(),
+                          relocation_star, pull_count, pulls.data(),
+                          interior ? nullptr : origin.data(), interior ? nullptr : projector.data(),
+                          *chart, mode);
   std::vector<RelocationCandidate> group;
   std::vector<double> candidate_lengths;
   bool saw_candidate = false;
@@ -3420,9 +3460,8 @@ TetEditStatus Adapter::relocate(std::int32_t vertex, bool& applied, ShapeGoal go
       // Boundary stencil verification uses the mesh's binary64 source bank.
       // When the carrier uses an authored rational bank, the source facets
       // and segments are instead checked by the ordinary relocation route.
-      if (interior || (!mesh_.implicit_source() &&
-                      (moved.witness.stratum != SourceStratum::kNone ||
-                       input_.exact_source != nullptr))) {
+      if (interior || (!mesh_.implicit_source() && (moved.witness.stratum != SourceStratum::kNone ||
+                                                    input_.exact_source != nullptr))) {
         status = incidence_.relocate(mesh_, records, star);
       } else if (!mesh_.implicit_source()) {
         const Carrier& carrier = candidate.carrier;
@@ -3442,7 +3481,8 @@ TetEditStatus Adapter::relocate(std::int32_t vertex, bool& applied, ShapeGoal go
         // The star-local route does not admit an implicit-boundary mesh.
         TetEdit edit;
         edit.kind = TetEditKind::kRelocate;
-        for (std::int32_t slot : star) edit.removed_cell_ids.push_back(mesh_.cell_id(slot));
+        for (std::int32_t slot : star)
+          edit.removed_cell_ids.push_back(mesh_.cell_id(slot));
         edit.changed_vertices.push_back(moved);
         if (!mesh_.apply_relocation_edit(edit, status)) status = TetEditStatus::kRejectedTopology;
       }
@@ -3452,7 +3492,8 @@ TetEditStatus Adapter::relocate(std::int32_t vertex, bool& applied, ShapeGoal go
         continue;
       }
       assign_carrier(vertex, carrier_stencil(candidate.carrier), candidate.metric.data());
-      for (std::int32_t row : rows) touch(row);
+      for (std::int32_t row : rows)
+        touch(row);
       for (std::int32_t slot : star) {
         cell_lineage_[static_cast<std::size_t>(slot)].relocated = true;
         cell_quality_[static_cast<std::size_t>(slot)] = std::numeric_limits<double>::quiet_NaN();
@@ -3472,7 +3513,8 @@ void Adapter::assign_carrier(std::int32_t vertex, Stencil stencil, const double*
   // vertex and starts its own.
   const std::uint64_t target = vertex_targets_[static_cast<std::size_t>(vertex)];
   if (const auto found = absorbed_.find(target); found != absorbed_.end()) {
-    for (std::uint64_t source : found->second) relocated_sources_.erase(source);
+    for (std::uint64_t source : found->second)
+      relocated_sources_.erase(source);
   }
   if (source_targets_.contains(target)) relocated_sources_.insert(target);
 }
@@ -3482,13 +3524,15 @@ std::int64_t Adapter::smooth_shape(std::int64_t maximum_sweeps) {
   // star; its mean shape must increase with all spokes still in band.
   // Protected and boundary vertices are never moved here.
   if (maximum_sweeps != kUntilShapeStall) {
-    for (auto vertex : dirty_[kRelocatePhase]) dirty_flags_[kRelocatePhase][vertex] = 0;
+    for (auto vertex : dirty_[kRelocatePhase])
+      dirty_flags_[kRelocatePhase][vertex] = 0;
     dirty_[kRelocatePhase].clear();
     const auto& cells = mesh_.complex().tets;
     for (std::size_t row = 0; row < cells.size(); ++row) {
       const auto slot = static_cast<std::int32_t>(row);
       if (!mesh_.complex().live(slot) || is_ghost(cells[row]) ||
-          cell_quality(slot) >= kShapeCageFloor) continue;
+          cell_quality(slot) >= kShapeCageFloor)
+        continue;
       for (const auto vertex : cells[row].v) {
         if (mesh_.vertex_dimension(vertex) == 3) queue(kRelocatePhase, vertex);
       }
@@ -3545,7 +3589,8 @@ std::int64_t Adapter::lift_shape_tail() {
       if (!input_.topology_operations || !(cell_quality(slot) < kSliverShape)) continue;
       for (int a = 0; a < 4; ++a) {
         faces.emplace_back(id, a);
-        for (int b = a + 1; b < 4; ++b) edges.push_back(edge_ids(cell.v[a], cell.v[b]));
+        for (int b = a + 1; b < 4; ++b)
+          edges.push_back(edge_ids(cell.v[a], cell.v[b]));
       }
     }
     improved = commit_swaps(faces, edges, std::nullopt, true) > 0 || improved;
@@ -3568,8 +3613,8 @@ double Adapter::geometric_cell_shape(std::int32_t slot) const {
              : 0.0;
 }
 
-std::optional<Adapter::CageMover> Adapter::cage_mover(
-    std::int32_t vertex, const LocalIncidence::Star& star, bool band) {
+std::optional<Adapter::CageMover> Adapter::cage_mover(std::int32_t vertex,
+                                                      const LocalIncidence::Star& star, bool band) {
   if (star.empty() || star.size() > kShapeCageCells || mesh_.protected_vertex(vertex) ||
       mesh_.protection_radius(vertex) > 0.0) {
     return std::nullopt;
@@ -3582,7 +3627,8 @@ std::optional<Adapter::CageMover> Adapter::cage_mover(
       }
     }
   }
-  const auto chart = carrier_chart(vertex, star, band ? CarrierUse::kBandCage : CarrierUse::kShapeCage);
+  const auto chart =
+      carrier_chart(vertex, star, band ? CarrierUse::kBandCage : CarrierUse::kShapeCage);
   if (!chart) return std::nullopt;
   unsigned axes = 7;
   if (!chart->simplices.empty()) {
@@ -3599,8 +3645,7 @@ std::optional<Adapter::CageMover> Adapter::cage_mover(
 }
 
 bool Adapter::prepare_shape_cage(std::int32_t seed, ShapeCage& cage, bool whole,
-                                std::span<const std::int32_t> band_seeds,
-                                std::size_t fixed_axis) {
+                                 std::span<const std::int32_t> band_seeds, std::size_t fixed_axis) {
   const bool band = !band_seeds.empty();
   const auto vertex_id = [&](std::int32_t vertex) { return mesh_.vertex_id(vertex); };
   const auto cell_id = [&](std::int32_t slot) { return mesh_.cell_id(slot); };
@@ -3629,7 +3674,8 @@ bool Adapter::prepare_shape_cage(std::int32_t seed, ShapeCage& cage, bool whole,
         const auto mover = cage_mover(vertex, incidence_.vertex_star(vertex), true);
         // Expand from face movers, not from a ridge into another sheet.
         if (!mover || mover->axes != (7U ^ fixed_bit) ||
-            mesh_.point(vertex)[fixed_axis] != fixed_coordinate) continue;
+            mesh_.point(vertex)[fixed_axis] != fixed_coordinate)
+          continue;
       }
       incidence_.collect_star(vertex, star);
       if (star.size() > kShapeCageCells) return false;
@@ -3649,7 +3695,8 @@ bool Adapter::prepare_shape_cage(std::int32_t seed, ShapeCage& cage, bool whole,
     const auto local = incidence_.vertex_star(vertex);
     auto mover = cage_mover(vertex, local, band);
     if (!mover || (sheet && ((mover->axes & fixed_bit) != 0 ||
-                             mesh_.point(vertex)[fixed_axis] != fixed_coordinate))) continue;
+                             mesh_.point(vertex)[fixed_axis] != fixed_coordinate)))
+      continue;
     united.clear();
     std::set_union(cage.slots.begin(), cage.slots.end(), local.begin(), local.end(),
                    std::back_inserter(united),
@@ -3663,7 +3710,8 @@ bool Adapter::prepare_shape_cage(std::int32_t seed, ShapeCage& cage, bool whole,
   if (band) {
     if (!std::ranges::any_of(cage.movers, [&](const CageMover& mover) {
           return mover.vertex == seeds[0] || mover.vertex == seeds[1];
-        })) return false;
+        }))
+      return false;
   } else if (std::ranges::find(cage.slots, seed) == cage.slots.end()) {
     return false;
   }
@@ -3706,8 +3754,8 @@ bool Adapter::prepare_shape_cage(std::int32_t seed, ShapeCage& cage, bool whole,
   cage.cells.reserve(cage.slots.size());
   for (std::int32_t slot : cage.slots) {
     const auto& cell = mesh_.tet(slot);
-    const std::array corners{row_of(cell.v[0]), row_of(cell.v[1]),
-                             row_of(cell.v[2]), row_of(cell.v[3])};
+    const std::array corners{row_of(cell.v[0]), row_of(cell.v[1]), row_of(cell.v[2]),
+                             row_of(cell.v[3])};
     cage.cells.push_back(corners);
     for (std::size_t a = 0; a < 4; ++a) {
       for (std::size_t b = a + 1; b < 4; ++b) {
@@ -3721,8 +3769,8 @@ bool Adapter::prepare_shape_cage(std::int32_t seed, ShapeCage& cage, bool whole,
   cage.edges.reserve(edges.size());
   for (const auto& edge : edges) {
     const auto [a, b] = edge;
-    const double physical = std::sqrt(
-        cage_distance_squared(cage.points[a].point.data(), cage.points[b].point.data()));
+    const double physical =
+        std::sqrt(cage_distance_squared(cage.points[a].point.data(), cage.points[b].point.data()));
     // Both measurements use persistent endpoint order. In band mode the
     // original transported tensors are also the frozen model, hence scale 1.
     const double measured =
@@ -3742,10 +3790,10 @@ bool Adapter::prepare_shape_cage(std::int32_t seed, ShapeCage& cage, bool whole,
   return !cage.edges.empty();
 }
 
-TetEditStatus Adapter::commit_shape_cage(
-    const ShapeCage& cage, std::int32_t seed, double seed_shape,
-    std::span<const double> displacement, std::span<double> transported_scales,
-    bool improve_mean, bool& applied) {
+TetEditStatus Adapter::commit_shape_cage(const ShapeCage& cage, std::int32_t seed,
+                                         double seed_shape, std::span<const double> displacement,
+                                         std::span<double> transported_scales, bool improve_mean,
+                                         bool& applied) {
   const bool band = !cage.frozen_tensors.empty();
   struct Move {
     std::array<double, 3> point;
@@ -3808,9 +3856,9 @@ TetEditStatus Adapter::commit_shape_cage(
     const auto [a, b] = cage.edges[index].rows;
     // Relinearize transport against the same frozen model on the actual
     // snapped edge, not on the continuous step or a Euclidean norm.
-    const double baseline = band
-        ? length(point(a), point(b), cage.frozen_tensors[a].data(), cage.frozen_tensors[b].data())
-        : std::sqrt(cage_distance_squared(point(a), point(b)));
+    const double baseline = band ? length(point(a), point(b), cage.frozen_tensors[a].data(),
+                                          cage.frozen_tensors[b].data())
+                                 : std::sqrt(cage_distance_squared(point(a), point(b)));
     const double value = length(point(a), point(b), tensor(a), tensor(b));
     if (!(baseline > 0.0) || !std::isfinite(baseline) || !std::isfinite(value) ||
         (band && !(value > 0.0))) {
@@ -3869,7 +3917,8 @@ TetEditStatus Adapter::commit_shape_cage(
     }
   }
   for (auto slot : changed_cells) {
-    for (std::int32_t vertex : mesh_.tet(slot).v) touch(vertex);
+    for (std::int32_t vertex : mesh_.tet(slot).v)
+      touch(vertex);
     cell_lineage_[static_cast<std::size_t>(slot)].relocated = true;
     cell_quality_[static_cast<std::size_t>(slot)] = std::numeric_limits<double>::quiet_NaN();
   }
@@ -3879,22 +3928,22 @@ TetEditStatus Adapter::commit_shape_cage(
 }
 
 TetEditStatus Adapter::relocate_shape_cage(std::int32_t seed, double seed_shape, bool& applied,
-                                          bool improve_mean,
-                                          std::span<const std::int32_t> band_seeds,
-                                          std::size_t fixed_axis) {
+                                           bool improve_mean,
+                                           std::span<const std::int32_t> band_seeds,
+                                           std::size_t fixed_axis) {
   applied = false;
   ShapeCage cage;
   if (!prepare_shape_cage(seed, cage, improve_mean, band_seeds, fixed_axis)) {
     return TetEditStatus::kApplied;
   }
   const bool band = !cage.frozen_tensors.empty();
-  const auto budget = band && bounded_tensor_search_ ? ShapeCageBudget::kCoarseTensor
-                                                      : ShapeCageBudget::kFull;
+  const auto budget =
+      band && bounded_tensor_search_ ? ShapeCageBudget::kCoarseTensor : ShapeCageBudget::kFull;
   std::vector<double> displacement(cage.variables);
   std::vector<double> scales(cage.edges.size());
-  const double target = band ? 0.0
-                            : improve_mean ? std::min(cage.minimum_shape, kShapeCageFloor) + 0.002
-                                           : kShapeCageTarget;
+  const double target = band           ? 0.0
+                        : improve_mean ? std::min(cage.minimum_shape, kShapeCageFloor) + 0.002
+                                       : kShapeCageTarget;
   const int attempts = band || (!improve_mean && seed_shape < kShapeCageFloor - 0.05) ? 2 : 1;
   bool proposed = false;
   for (int attempt = 0; attempt < attempts; ++attempt) {
@@ -3903,9 +3952,8 @@ TetEditStatus Adapter::relocate_shape_cage(std::int32_t seed, double seed_shape,
     const double radius = (attempt == 0 ? 0.5 : 0.75) * cage.minimum_distance;
     const double goal = attempt == 0 || band ? target : 0.5 * (seed_shape + target);
     for (int correction = 0; correction < 5; ++correction) {
-      if (!propose_shape_cage(cage.points, cage.cells, cage.edges, radius,
-                              shape_lower(), goal, displacement, improve_mean,
-                              cage.frozen_tensors, budget)) {
+      if (!propose_shape_cage(cage.points, cage.cells, cage.edges, radius, shape_lower(), goal,
+                              displacement, improve_mean, cage.frozen_tensors, budget)) {
         break;
       }
       proposed = true;
@@ -3913,9 +3961,9 @@ TetEditStatus Adapter::relocate_shape_cage(std::int32_t seed, double seed_shape,
       const auto status =
           commit_shape_cage(cage, seed, seed_shape, displacement, scales, improve_mean, applied);
       if (status != TetEditStatus::kApplied || applied) return status;
-      if (!std::ranges::all_of(scales, [](double scale) {
-            return scale > 0.0 && std::isfinite(scale);
-          })) break;
+      if (!std::ranges::all_of(scales,
+                               [](double scale) { return scale > 0.0 && std::isfinite(scale); }))
+        break;
       // Correct the frozen source sizes with the measured transported
       // sizes. The next candidate must still meet the same exact band.
       for (std::size_t i = 0; i < scales.size(); ++i) {
@@ -3927,7 +3975,8 @@ TetEditStatus Adapter::relocate_shape_cage(std::int32_t seed, double seed_shape,
     // Rounding and transport can put the full step just below the retained
     // shape floor. A shorter joint move is subjected to the same exact gate.
     for (int backtrack = 0; backtrack < 3; ++backtrack) {
-      for (double& coordinate : displacement) coordinate *= 0.75;
+      for (double& coordinate : displacement)
+        coordinate *= 0.75;
       const auto status =
           commit_shape_cage(cage, seed, seed_shape, displacement, scales, true, applied);
       if (status != TetEditStatus::kApplied || applied) return status;
@@ -3977,8 +4026,7 @@ std::int64_t Adapter::repair_band_cages() {
       const auto mover = cage_mover(vertex, incidence_.vertex_star(vertex), true);
       if (!mover) continue;
       for (std::size_t axis = 0; axis < 3; ++axis) {
-        if (mover->axes == (7U ^ (1U << axis)) &&
-            mesh_.point(a)[axis] == mesh_.point(b)[axis]) {
+        if (mover->axes == (7U ^ (1U << axis)) && mesh_.point(a)[axis] == mesh_.point(b)[axis]) {
           fixed_axis = axis;
           break;
         }
@@ -3999,7 +4047,8 @@ std::int64_t Adapter::repair_band_cages() {
         const auto known = std::span(component).first(count);
         if (std::ranges::find(known, other) != known.end()) continue;
         if (fixed_axis != kNoCageAxis &&
-            mesh_.point(other)[fixed_axis] != mesh_.point(a)[fixed_axis]) continue;
+            mesh_.point(other)[fixed_axis] != mesh_.point(a)[fixed_axis])
+          continue;
         if (short_length(edge_length(component[next], other))) component[count++] = other;
       }
     }
@@ -4032,9 +4081,9 @@ std::int64_t Adapter::lift_shape_cages() {
       const auto& cell = complex.tets[row];
       if (!complex.live(slot) || is_ghost(cell)) continue;
       if (sweeps == 0) ++cell_count;
-      if (!std::ranges::all_of(cell.v, [&](std::int32_t vertex) {
-            return scalar_metric(metric(vertex));
-          })) continue;
+      if (!std::ranges::all_of(cell.v,
+                               [&](std::int32_t vertex) { return scalar_metric(metric(vertex)); }))
+        continue;
       const double quality = geometric_cell_shape(slot);
       if (quality > 0.0 && quality < threshold) {
         ordered.emplace_back(quality, mesh_.cell_id(slot));
@@ -4076,7 +4125,8 @@ std::int64_t Adapter::lift_shape_cages() {
 
 std::int64_t Adapter::relocate_sweep(bool closed_band_shape) {
   std::vector<std::int32_t> vertices(dirty_[kRelocatePhase].begin(), dirty_[kRelocatePhase].end());
-  for (std::int32_t vertex : vertices) dirty_flags_[kRelocatePhase][static_cast<std::size_t>(vertex)] = 0;
+  for (std::int32_t vertex : vertices)
+    dirty_flags_[kRelocatePhase][static_cast<std::size_t>(vertex)] = 0;
   dirty_[kRelocatePhase].clear();
   std::ranges::sort(vertices, {}, [&](std::int32_t vertex) { return mesh_.vertex_id(vertex); });
   std::int64_t applied = 0;
@@ -4121,17 +4171,20 @@ TetEditStatus Adapter::relocate_pair(std::int32_t u, std::int32_t v, bool& appli
         std::int32_t a = cell.v[first];
         std::int32_t b = cell.v[second];
         if (mesh_.vertex_id(b) < mesh_.vertex_id(a)) std::swap(a, b);
-        if ((a == u || a == v || b == u || b == v) && !protected_edge(a, b)) edges.push_back({a, b});
+        if ((a == u || a == v || b == u || b == v) && !protected_edge(a, b))
+          edges.push_back({a, b});
       }
     }
   }
   std::sort(edges.begin(), edges.end());
   edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
   Violations before;
-  for (const auto& [a, b] : edges) before.add(edge_length(a, b));
+  for (const auto& [a, b] : edges)
+    before.add(edge_length(a, b));
   before.finish();
   const double current = edge_length(u, v);
-  if (!before.measured || !(current > 0.0 && std::isfinite(current))) return TetEditStatus::kApplied;
+  if (!before.measured || !(current > 0.0 && std::isfinite(current)))
+    return TetEditStatus::kApplied;
   const double* pu = mesh_.point(u);
   const double* pv = mesh_.point(v);
   // Each end moves a fraction of uv outward (inward when negative): the
@@ -4168,7 +4221,8 @@ TetEditStatus Adapter::relocate_pair(std::int32_t u, std::int32_t v, bool& appli
           return w == u ? tensor_u.data() : w == v ? tensor_v.data() : metric(w);
         };
         Violations after;
-        for (const auto& [a, b] : edges) after.add(length(point(a), point(b), tensor(a), tensor(b)));
+        for (const auto& [a, b] : edges)
+          after.add(length(point(a), point(b), tensor(a), tensor(b)));
         if (!after.measured) continue;
         after.finish();
         double after_quality = std::numeric_limits<double>::infinity();
@@ -4198,7 +4252,8 @@ TetEditStatus Adapter::relocate_pair(std::int32_t u, std::int32_t v, bool& appli
         }
         TetEdit edit;
         edit.kind = TetEditKind::kRelocate;
-        for (std::int32_t slot : cavity) edit.removed_cell_ids.push_back(mesh_.cell_id(slot));
+        for (std::int32_t slot : cavity)
+          edit.removed_cell_ids.push_back(mesh_.cell_id(slot));
         std::sort(edit.removed_cell_ids.begin(), edit.removed_cell_ids.end());
         for (const auto& [w, move] : {std::pair{u, &move_u}, std::pair{v, &move_v}}) {
           TetEditVertex moved;
@@ -4218,7 +4273,8 @@ TetEditStatus Adapter::relocate_pair(std::int32_t u, std::int32_t v, bool& appli
         assign_carrier(u, carrier_stencil(move_u), tensor_u.data());
         assign_carrier(v, carrier_stencil(move_v), tensor_v.data());
         for (std::int32_t slot : cavity) {
-          for (std::int32_t w : mesh_.tet(slot).v) touch(w);
+          for (std::int32_t w : mesh_.tet(slot).v)
+            touch(w);
           cell_lineage_[static_cast<std::size_t>(slot)].relocated = true;
           cell_quality_[static_cast<std::size_t>(slot)] = std::numeric_limits<double>::quiet_NaN();
         }
@@ -4294,7 +4350,8 @@ void Adapter::write(AdaptOutput& output) const {
   const auto& tets = mesh_.complex().tets;
   for (std::size_t slot = 0; slot < tets.size(); ++slot) {
     const auto at = static_cast<std::int32_t>(slot);
-    if (mesh_.complex().live(at) && !is_ghost(tets[slot])) cells.emplace_back(mesh_.cell_id(at), at);
+    if (mesh_.complex().live(at) && !is_ghost(tets[slot]))
+      cells.emplace_back(mesh_.cell_id(at), at);
   }
   std::sort(cells.begin(), cells.end());
   output.ancestry_offsets.assign(1, 0);
@@ -4312,7 +4369,8 @@ void Adapter::write(AdaptOutput& output) const {
   }
   std::vector<std::pair<std::uint64_t, std::uint64_t>> collapsed;
   collapsed.reserve(collapsed_into_.size());
-  for (const auto& entry : collapsed_into_) collapsed.push_back(entry);
+  for (const auto& entry : collapsed_into_)
+    collapsed.push_back(entry);
   std::sort(collapsed.begin(), collapsed.end());
   for (const auto& [source, target] : collapsed) {
     output.vertex_relation_sources.push_back(source);
@@ -4321,12 +4379,14 @@ void Adapter::write(AdaptOutput& output) const {
   }
   std::vector<std::uint64_t> relocated;
   relocated.reserve(relocated_sources_.size());
-  for (std::uint64_t source : relocated_sources_) relocated.push_back(source);
+  for (std::uint64_t source : relocated_sources_)
+    relocated.push_back(source);
   std::sort(relocated.begin(), relocated.end());
   for (std::uint64_t source : relocated) {
     const auto found = collapsed_into_.find(source);
     output.vertex_relation_sources.push_back(source);
-    output.vertex_relation_targets.push_back(found == collapsed_into_.end() ? source : found->second);
+    output.vertex_relation_targets.push_back(found == collapsed_into_.end() ? source
+                                                                            : found->second);
     output.vertex_relation_kinds.push_back(static_cast<std::int32_t>(AdaptLineage::kRelocated));
   }
   std::vector<std::pair<std::uint64_t, std::uint64_t>> unrepresentable;
@@ -4418,7 +4478,8 @@ TetEditStatus Adapter::run(AdaptOutput& output) {
         numerators.emplace_back(value);
         if (!numerators.back().is_zero()) shift = std::max(shift, -numerators.back().exponent());
       }
-      for (Dyadic& numerator : numerators) numerator = numerator.scaled_power(shift);
+      for (Dyadic& numerator : numerators)
+        numerator = numerator.scaled_power(shift);
       binary64_carriers_.emplace(input_.source_points, std::move(numerators),
                                  Dyadic(1.0).scaled_power(shift), input_.source_cells);
       carriers_ = &*binary64_carriers_;
@@ -4473,14 +4534,14 @@ TetEditStatus Adapter::run(AdaptOutput& output) {
     if (done) {
       // Bound global polishing after net scalar refinement when the local
       // worst-cell repair will follow. Never cap an incomplete-band search.
-      const bool scalar_refinement = input_.relocation && carriers_ && !tensor_field &&
-                                    counters_.splits > counters_.collapses;
+      const bool scalar_refinement =
+          input_.relocation && carriers_ && !tensor_field && counters_.splits > counters_.collapses;
       // An edited mesh can reach the band before the shape search. This
       // pass leaves every retained edge unchanged and checks each new edge
       // against both the unit band and the caller's completion bound.
       if (input_.topology_operations && !shape_searched) {
-        const auto shaped = shape_sweeps(scalar_refinement ? kScalarTopologySweeps
-                                                           : kUntilShapeStall);
+        const auto shaped =
+            shape_sweeps(scalar_refinement ? kScalarTopologySweeps : kUntilShapeStall);
         if (fatal_ != TetEditStatus::kApplied) return fatal_;
         passes += shaped;
       }
@@ -4573,7 +4634,8 @@ TetEditStatus Adapter::run(AdaptOutput& output) {
       queue_stage_search();
     } else {
       for (std::size_t slot = 0; slot < mesh_.vertex_slot_count(); ++slot) {
-        if (mesh_.live_vertex(static_cast<std::int32_t>(slot))) touch(static_cast<std::int32_t>(slot));
+        if (mesh_.live_vertex(static_cast<std::int32_t>(slot)))
+          touch(static_cast<std::int32_t>(slot));
       }
     }
   }

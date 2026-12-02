@@ -57,7 +57,8 @@ bool pos_interval_div(const Interval& num, const Interval& den, Interval& out) n
   return finite(out);
 }
 
-// Exact outward-rounded convex combination of intervals x and y over alpha in [a_lo, a_hi] c [0, 1].
+// Exact outward-rounded convex combination of intervals x and y over alpha in [a_lo, a_hi] c [0,
+// 1].
 Interval interval_convex_blend(const Interval& x, const Interval& y, double a_lo,
                                double a_hi) noexcept {
   double lo = x.lower;
@@ -81,15 +82,16 @@ Interval interval_convex_blend(const Interval& x, const Interval& y, double a_lo
 // active span `span` with parameter interval [t_lo, t_hi] c [knots[span], knots[span + 1]], using
 // exact de Boor recursion on the `deg + 1` local derivative control points `ctrl[0..deg]`.
 bool de_boor_eval_interval(const double* knots, int span, int orig_deg, int deriv_order,
-                           const Interval* ctrl, double t_lo, double t_hi,
-                           Interval& out, bool allow_ext = false) noexcept {
+                           const Interval* ctrl, double t_lo, double t_hi, Interval& out,
+                           bool allow_ext = false) noexcept {
   const int deg = orig_deg - deriv_order;
   if (deg < 0) {
     out = point(0.0);
     return true;
   }
   Interval d[kMaxSplineDegree + 1];
-  for (int j = 0; j <= deg; ++j) d[j] = ctrl[j];
+  for (int j = 0; j <= deg; ++j)
+    d[j] = ctrl[j];
   for (int r = 1; r <= deg; ++r) {
     for (int j = deg; j >= r; --j) {
       const double k_left = knots[span - orig_deg + deriv_order + j];
@@ -256,16 +258,17 @@ bool eval_nurbs_raw_point0(int p, int q, int nu, int nv, const double* u_knots,
   double denom = 0.0;
   for (int a = 0; a <= p; ++a) {
     for (int b = 0; b <= q; ++b) {
-      const std::size_t row =
-          static_cast<std::size_t>(us - p + a) * static_cast<std::size_t>(nv) +
-          static_cast<std::size_t>(vs - q + b);
+      const std::size_t row = static_cast<std::size_t>(us - p + a) * static_cast<std::size_t>(nv) +
+                              static_cast<std::size_t>(vs - q + b);
       const double wt = ub[0][a] * vb[0][b] * weights[row];
       denom += wt;
-      for (int c = 0; c < 3; ++c) numer[c] += wt * control_points[3 * row + c];
+      for (int c = 0; c < 3; ++c)
+        numer[c] += wt * control_points[3 * row + c];
     }
   }
   if (!(denom > 0.0) || !std::isfinite(denom)) return false;
-  for (int c = 0; c < 3; ++c) out[c] = numer[c] / denom;
+  for (int c = 0; c < 3; ++c)
+    out[c] = numer[c] / denom;
   return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
 }
 
@@ -337,28 +340,34 @@ bool eval_nurbs_raw_interval(int p, int q, int nu, int nv, const double* u_knots
       }
 
       // Differentiate the exact point control net along u and v BEFORE any interval de Boor
-      // evaluation, so cross-row and cross-column cancellations are exact (zero O(dv) amplification).
+      // evaluation, so cross-row and cross-column cancellations are exact (zero O(dv)
+      // amplification).
       Interval numer[6][3]{};
       Interval denom[6]{};
       for (int comp = 0; comp < 4; ++comp) {
         Interval hu[3][kMaxSplineDegree + 1][kMaxSplineDegree + 1];
         for (int a = 0; a <= p; ++a) {
-          for (int b = 0; b <= q; ++b) hu[0][a][b] = h_net[comp][a][b];
+          for (int b = 0; b <= q; ++b)
+            hu[0][a][b] = h_net[comp][a][b];
         }
         if (order >= 1 && p >= 1) {
           for (int b = 0; b <= q; ++b) {
             Interval col_in[kMaxSplineDegree + 1], col_out[kMaxSplineDegree + 1];
-            for (int a = 0; a <= p; ++a) col_in[a] = hu[0][a][b];
+            for (int a = 0; a <= p; ++a)
+              col_in[a] = hu[0][a][b];
             if (!bspline_diff_local_interval(u_knots, us, p, 0, col_in, col_out)) return false;
-            for (int a = 0; a < p; ++a) hu[1][a][b] = col_out[a];
+            for (int a = 0; a < p; ++a)
+              hu[1][a][b] = col_out[a];
           }
         }
         if (order >= 2 && p >= 2) {
           for (int b = 0; b <= q; ++b) {
             Interval col_in[kMaxSplineDegree + 1], col_out[kMaxSplineDegree + 1];
-            for (int a = 0; a < p; ++a) col_in[a] = hu[1][a][b];
+            for (int a = 0; a < p; ++a)
+              col_in[a] = hu[1][a][b];
             if (!bspline_diff_local_interval(u_knots, us, p, 1, col_in, col_out)) return false;
-            for (int a = 0; a < p - 1; ++a) hu[2][a][b] = col_out[a];
+            for (int a = 0; a < p - 1; ++a)
+              hu[2][a][b] = col_out[a];
           }
         }
 
@@ -371,7 +380,8 @@ bool eval_nurbs_raw_interval(int p, int q, int nu, int nv, const double* u_knots
             for (int a = 0; a <= p - du; ++a) {
               Interval row0[kMaxSplineDegree + 1], row1[kMaxSplineDegree + 1],
                   row2[kMaxSplineDegree + 1];
-              for (int b = 0; b <= q; ++b) row0[b] = hu[du][a][b];
+              for (int b = 0; b <= q; ++b)
+                row0[b] = hu[du][a][b];
               if (dv == 0) {
                 if (!de_boor_eval_interval(v_knots, vs, q, 0, row0, v_sub_lo, v_sub_hi, col_v[a])) {
                   return false;
@@ -561,8 +571,10 @@ bool eval_nurbs_boundary_span_ext(int p, int q, int nu, int nv, const double* u_
   const double vk_min = v_knots[q], vk_max = v_knots[nv];
   const double u_clamp = std::clamp(interval_midpoint({u_lo, u_hi}), uk_min, uk_max);
   const double v_clamp = std::clamp(interval_midpoint({v_lo, v_hi}), vk_min, vk_max);
-  const int us = (u_lo < uk_min) ? p : ((u_hi > uk_max) ? (nu - 1) : find_knot_span(u_knots, p, nu, u_clamp));
-  const int vs = (v_lo < vk_min) ? q : ((v_hi > vk_max) ? (nv - 1) : find_knot_span(v_knots, q, nv, v_clamp));
+  const int us =
+      (u_lo < uk_min) ? p : ((u_hi > uk_max) ? (nu - 1) : find_knot_span(u_knots, p, nu, u_clamp));
+  const int vs =
+      (v_lo < vk_min) ? q : ((v_hi > vk_max) ? (nv - 1) : find_knot_span(v_knots, q, nv, v_clamp));
   const double uk0 = u_knots[us], uk1 = u_knots[us + 1];
   const double vk0 = v_knots[vs], vk1 = v_knots[vs + 1];
   if (!(uk0 < uk1) || !(vk0 < vk1)) return false;
@@ -590,9 +602,8 @@ bool eval_nurbs_boundary_span_ext(int p, int q, int nu, int nv, const double* u_
   Interval h_net[4][kMaxSplineDegree + 1][kMaxSplineDegree + 1];
   for (int a = 0; a <= p; ++a) {
     for (int b = 0; b <= q; ++b) {
-      const std::size_t row =
-          static_cast<std::size_t>(us - p + a) * static_cast<std::size_t>(nv) +
-          static_cast<std::size_t>(vs - q + b);
+      const std::size_t row = static_cast<std::size_t>(us - p + a) * static_cast<std::size_t>(nv) +
+                              static_cast<std::size_t>(vs - q + b);
       const Interval w_iv{w_lo[row], w_hi[row]};
       if (!finite(w_iv) || !(w_iv.lower > 0.0)) return false;
       h_net[3][a][b] = w_iv;
@@ -609,22 +620,27 @@ bool eval_nurbs_boundary_span_ext(int p, int q, int nu, int nv, const double* u_
   for (int comp = 0; comp < 4; ++comp) {
     Interval hu[3][kMaxSplineDegree + 1][kMaxSplineDegree + 1];
     for (int a = 0; a <= p; ++a) {
-      for (int b = 0; b <= q; ++b) hu[0][a][b] = h_net[comp][a][b];
+      for (int b = 0; b <= q; ++b)
+        hu[0][a][b] = h_net[comp][a][b];
     }
     if (order >= 1 && p >= 1) {
       for (int b = 0; b <= q; ++b) {
         Interval col_in[kMaxSplineDegree + 1], col_out[kMaxSplineDegree + 1];
-        for (int a = 0; a <= p; ++a) col_in[a] = hu[0][a][b];
+        for (int a = 0; a <= p; ++a)
+          col_in[a] = hu[0][a][b];
         if (!bspline_diff_local_interval(u_knots, us, p, 0, col_in, col_out)) return false;
-        for (int a = 0; a < p; ++a) hu[1][a][b] = col_out[a];
+        for (int a = 0; a < p; ++a)
+          hu[1][a][b] = col_out[a];
       }
     }
     if (order >= 2 && p >= 2) {
       for (int b = 0; b <= q; ++b) {
         Interval col_in[kMaxSplineDegree + 1], col_out[kMaxSplineDegree + 1];
-        for (int a = 0; a < p; ++a) col_in[a] = hu[1][a][b];
+        for (int a = 0; a < p; ++a)
+          col_in[a] = hu[1][a][b];
         if (!bspline_diff_local_interval(u_knots, us, p, 1, col_in, col_out)) return false;
-        for (int a = 0; a < p - 1; ++a) hu[2][a][b] = col_out[a];
+        for (int a = 0; a < p - 1; ++a)
+          hu[2][a][b] = col_out[a];
       }
     }
     for (int t = 0; t < terms; ++t) {
@@ -636,7 +652,8 @@ bool eval_nurbs_boundary_span_ext(int p, int q, int nu, int nv, const double* u_
         for (int a = 0; a <= p - du; ++a) {
           Interval row0[kMaxSplineDegree + 1], row1[kMaxSplineDegree + 1],
               row2[kMaxSplineDegree + 1];
-          for (int b = 0; b <= q; ++b) row0[b] = hu[du][a][b];
+          for (int b = 0; b <= q; ++b)
+            row0[b] = hu[du][a][b];
           if (dv == 0) {
             if (!de_boor_eval_interval(v_knots, vs, q, 0, row0, v_lo, v_hi, col_v[a], true)) {
               return false;
@@ -685,7 +702,8 @@ bool eval_nurbs_boundary_span_ext(int p, int q, int nu, int nv, const double* u_
       if (!pos_interval_div(rhs, denom[0], result[t][c])) return false;
     }
   }
-  for (int c = 0; c < 3; ++c) result[0][c] = add(result[0][c], point(p_ref[c]));
+  for (int c = 0; c < 3; ++c)
+    result[0][c] = add(result[0][c], point(p_ref[c]));
   for (int t = 0; t < terms; ++t) {
     for (int c = 0; c < 3; ++c) {
       if (!finite(result[t][c])) return false;
@@ -757,9 +775,8 @@ bool eval_surface_interval_jets_krawczyk_ext(const CadGeometry& geom, int32_t su
         }
       }
       if (knots_exact) {
-        const bool outside_wall =
-            (uv_lo[0] < uk_lo[p] || uv_hi[0] > uk_lo[nu] || uv_lo[1] < vk_lo[q] ||
-             uv_hi[1] > vk_lo[nv]);
+        const bool outside_wall = (uv_lo[0] < uk_lo[p] || uv_hi[0] > uk_lo[nu] ||
+                                   uv_lo[1] < vk_lo[q] || uv_hi[1] > vk_lo[nv]);
         if (outside_wall) {
           const double* pts_lo = vk_lo + nv_k;
           const double* pts_hi = vk_hi + nv_k;
@@ -809,17 +826,19 @@ bool eval_radius_law_interval(const RadiusLaw& law, double s_lo, double s_hi, In
       const Interval m1 = point(law.dr1);
       const Interval a0 = p0;
       const Interval a1 = m0;
-      const Interval a2 = subtract(subtract(multiply(point(3.0), subtract(p1, p0)),
-                                            multiply(point(2.0), m0)),
-                                   m1);
+      const Interval a2 =
+          subtract(subtract(multiply(point(3.0), subtract(p1, p0)), multiply(point(2.0), m0)), m1);
       const Interval a3 = add(multiply(point(2.0), subtract(p0, p1)), add(m0, m1));
-      const Interval r_horner = add(a0, multiply(s_iv, add(a1, multiply(s_iv, add(a2, multiply(s_iv, a3))))));
-      dr = add(a1, multiply(s_iv, add(multiply(point(2.0), a2), multiply(point(3.0), multiply(a3, s_iv)))));
+      const Interval r_horner =
+          add(a0, multiply(s_iv, add(a1, multiply(s_iv, add(a2, multiply(s_iv, a3))))));
+      dr = add(a1, multiply(s_iv, add(multiply(point(2.0), a2),
+                                      multiply(point(3.0), multiply(a3, s_iv)))));
       d2r = add(multiply(point(2.0), a2), multiply(point(6.0), multiply(a3, s_iv)));
       // Tighten r via centered form around midpoint.
       const double mid = interval_midpoint(s_iv);
       const Interval m_iv = point(mid);
-      const Interval rm = add(a0, multiply(m_iv, add(a1, multiply(m_iv, add(a2, multiply(m_iv, a3))))));
+      const Interval rm =
+          add(a0, multiply(m_iv, add(a1, multiply(m_iv, add(a2, multiply(m_iv, a3))))));
       const Interval delta = subtract(s_iv, m_iv);
       const Interval r_centered = add(rm, multiply(dr, delta));
       if (!interval_intersect(r_horner, r_centered, r)) r = r_horner;
@@ -904,7 +923,8 @@ bool unit_normal_and_partials_point(const double* jet, double n[3], double dn_du
   cross3(su, sv, m);
   const double len = norm3(m);
   if (!(len > 0.0) || !std::isfinite(len)) return false;
-  for (int c = 0; c < 3; ++c) n[c] = m[c] / len;
+  for (int c = 0; c < 3; ++c)
+    n[c] = m[c] / len;
   double a1[3], a2[3], b1[3], b2[3], mu[3], mv[3];
   cross3(suu, sv, a1);
   cross3(su, suv, a2);
@@ -1191,8 +1211,7 @@ bool validate_inputs(const CadGeometry& geom, int32_t s1, int32_t s2, const Blen
     reason = "invalid surface node index";
     return false;
   }
-  if ((options.sign1 != 1 && options.sign1 != -1) ||
-      (options.sign2 != 1 && options.sign2 != -1)) {
+  if ((options.sign1 != 1 && options.sign1 != -1) || (options.sign2 != 1 && options.sign2 != -1)) {
     reason = "sign1 and sign2 must be +1 or -1";
     return false;
   }
@@ -1216,10 +1235,8 @@ bool validate_inputs(const CadGeometry& geom, int32_t s1, int32_t s2, const Blen
       return false;
     }
   }
-  const SurfaceDomain eff1 =
-      effective_surface_domain(geom, s1, guide.domain1_lo, guide.domain1_hi);
-  const SurfaceDomain eff2 =
-      effective_surface_domain(geom, s2, guide.domain2_lo, guide.domain2_hi);
+  const SurfaceDomain eff1 = effective_surface_domain(geom, s1, guide.domain1_lo, guide.domain1_hi);
+  const SurfaceDomain eff2 = effective_surface_domain(geom, s2, guide.domain2_lo, guide.domain2_hi);
   for (int k = 0; k < 2; ++k) {
     if (!std::isfinite(eff1.lo[k]) || !std::isfinite(eff1.hi[k]) || !(eff1.lo[k] < eff1.hi[k]) ||
         !std::isfinite(eff2.lo[k]) || !std::isfinite(eff2.hi[k]) || !(eff2.lo[k] < eff2.hi[k])) {
@@ -1499,7 +1516,8 @@ bool polish_rb_4d_newton(const CadGeometry& geom, int32_t s1, int32_t s2, const 
     bool ok = false;
     eval_rb_4d_point(j1, j2, r1, r2, p_ref, t_ref, f, jac, ok);
     if (!ok) return false;
-    const double err = std::max({std::fabs(f[0]), std::fabs(f[1]), std::fabs(f[2]), std::fabs(f[3])});
+    const double err =
+        std::max({std::fabs(f[0]), std::fabs(f[1]), std::fabs(f[2]), std::fabs(f[3])});
     if (err <= tol) return true;
     double dq[4];
     if (!solve_dense_linear(4, jac, f, dq)) return false;
@@ -1520,7 +1538,8 @@ bool polish_rb_4d_newton(const CadGeometry& geom, int32_t s1, int32_t s2, const 
         if (okt) {
           const double err2_try = ft[0] * ft[0] + ft[1] * ft[1] + ft[2] * ft[2] + ft[3] * ft[3];
           if (err2_try < err2 || err2_try <= tol * tol) {
-            for (int k = 0; k < 4; ++k) q[k] = q_try[k];
+            for (int k = 0; k < 4; ++k)
+              q[k] = q_try[k];
             accepted = true;
             break;
           }
@@ -1585,7 +1604,8 @@ bool certify_rb_5d_krawczyk(const CadGeometry& geom, int32_t s1, int32_t s2,
 
       KrawczykBox kbox;
       const KrawczykStatus ks = krawczyk_rolling_ball_5d(geom, cfg, blo, bhi, iv_ws, kbox);
-      // Brouwer existence+uniqueness requires strict interior inclusion K(X) subset int(X) (kUnique).
+      // Brouwer existence+uniqueness requires strict interior inclusion K(X) subset int(X)
+      // (kUnique).
       if (ks == KrawczykStatus::kUnique && kbox.contraction < 1.0) {
         KrawczykBox polished = kbox;
         for (int it = 0; it < 4; ++it) {
@@ -1788,7 +1808,8 @@ bool solve_chamfer_contact_2d(const CadGeometry& geom, int32_t surf_node, const 
     const IntervalVector sp = jet_iv(slo, shi, 0);
     const IntervalVector diff = iv_sub(sp, e_iv);
     if (f_out != nullptr) {
-      const Interval n2 = add(add(interval_sq(diff[0]), interval_sq(diff[1])), interval_sq(diff[2]));
+      const Interval n2 =
+          add(add(interval_sq(diff[0]), interval_sq(diff[1])), interval_sq(diff[2]));
       f_out[0] = subtract(n2, d2_iv);
       f_out[1] = dot(diff, t_iv);
     }
@@ -1957,7 +1978,8 @@ BlendStatus solve_station_internal(const CadGeometry& geom, int32_t s1, int32_t 
         d_uv[0] = 0.0;
         d_uv[1] = 0.0;
       }
-      for (int c = 0; c < 3; ++c) dp[c] = su[c] * d_uv[0] + sv[c] * d_uv[1];
+      for (int c = 0; c < 3; ++c)
+        dp[c] = su[c] * d_uv[0] + sv[c] * d_uv[1];
     };
     compute_chamfer_tangent(j1, out.d_uv1, out.dp1);
     compute_chamfer_tangent(j2, out.d_uv2, out.dp2);
@@ -2053,7 +2075,8 @@ BlendStatus solve_station_internal(const CadGeometry& geom, int32_t s1, int32_t 
         reason = "rolling-ball radius exceeds surface curvature limit";
         return BlendStatus::kCurvatureViolation;
       }
-      for (int k = 0; k < 4; ++k) q[k] = q_geo[k];
+      for (int k = 0; k < 4; ++k)
+        q[k] = q_geo[k];
       solved = polish_rb_4d_newton(geom, s1, s2, dom1, dom2, r1, r2, gs.p, gs.t_hat, q, ws);
     } else if (R * std::max(k1_edge, k2_edge) >= options.curvature_safety_factor) {
       out.sample.kappa1_max = k1_edge;
@@ -2159,7 +2182,8 @@ BlendStatus solve_station_internal(const CadGeometry& geom, int32_t s1, int32_t 
     return BlendStatus::kSelfIntersecting;
   }
   double t_c[3];
-  for (int c = 0; c < 3; ++c) t_c[c] = out.dspine[c] / speed_c;
+  for (int c = 0; c < 3; ++c)
+    t_c[c] = out.dspine[c] / speed_c;
   const double d_shift = -(R * dR) / speed_c;
   const double rho_sq = R * R - d_shift * d_shift;
   if (!(rho_sq > 0.0)) {
@@ -2237,7 +2261,8 @@ BlendStatus solve_station_internal(const CadGeometry& geom, int32_t s1, int32_t 
       out.cross_pts[4][c] = out.sample.p2[c] - a_step * t2_hat[c];
       out.cross_pts[5][c] = out.sample.p2[c];
     }
-    for (int i = 0; i < 6; ++i) out.cross_w[i] = 1.0;
+    for (int i = 0; i < 6; ++i)
+      out.cross_w[i] = 1.0;
   }
 
   return BlendStatus::kCertified;
@@ -2247,7 +2272,8 @@ BlendStatus solve_station_internal(const CadGeometry& geom, int32_t s1, int32_t 
 
 bool factor_lu_partial_pivot(int32_t n, std::vector<double>& a, std::vector<int32_t>& perm) {
   perm.resize(static_cast<std::size_t>(n));
-  for (int32_t i = 0; i < n; ++i) perm[static_cast<std::size_t>(i)] = i;
+  for (int32_t i = 0; i < n; ++i)
+    perm[static_cast<std::size_t>(i)] = i;
   const std::size_t un = static_cast<std::size_t>(n);
   for (int32_t col = 0; col < n; ++col) {
     int32_t pivot = col;
@@ -2270,8 +2296,7 @@ bool factor_lu_partial_pivot(int32_t n, std::vector<double>& a, std::vector<int3
     }
     const double diag = a[static_cast<std::size_t>(col) * un + static_cast<std::size_t>(col)];
     for (int32_t row = col + 1; row < n; ++row) {
-      const double f =
-          a[static_cast<std::size_t>(row) * un + static_cast<std::size_t>(col)] / diag;
+      const double f = a[static_cast<std::size_t>(row) * un + static_cast<std::size_t>(col)] / diag;
       a[static_cast<std::size_t>(row) * un + static_cast<std::size_t>(col)] = f;
       for (int32_t j = col + 1; j < n; ++j) {
         a[static_cast<std::size_t>(row) * un + static_cast<std::size_t>(j)] -=
@@ -2325,13 +2350,16 @@ bool fit_bspline_ribbon_and_rails(const std::vector<SolvedStation>& stations,
 
   // Build clamped averaged cubic knot vector V (The NURBS Book, eq. 9.8).
   std::vector<double> v_knots(static_cast<std::size_t>(m + v_deg + 1), 0.0);
-  for (int32_t i = 0; i <= v_deg; ++i) v_knots[static_cast<std::size_t>(i)] = 0.0;
+  for (int32_t i = 0; i <= v_deg; ++i)
+    v_knots[static_cast<std::size_t>(i)] = 0.0;
   for (int32_t j = 1; j <= m - v_deg - 1; ++j) {
     double avg = 0.0;
-    for (int32_t i = j; i < j + v_deg; ++i) avg += stations[static_cast<std::size_t>(i)].sample.s;
+    for (int32_t i = j; i < j + v_deg; ++i)
+      avg += stations[static_cast<std::size_t>(i)].sample.s;
     v_knots[static_cast<std::size_t>(j + v_deg)] = avg / static_cast<double>(v_deg);
   }
-  for (int32_t i = m; i <= m + v_deg; ++i) v_knots[static_cast<std::size_t>(i)] = 1.0;
+  for (int32_t i = m; i <= m + v_deg; ++i)
+    v_knots[static_cast<std::size_t>(i)] = 1.0;
 
   // Build collocation matrix A[k][j] = N_{j,3}(s_k) and factor once.
   const std::size_t um = static_cast<std::size_t>(m);
@@ -2525,8 +2553,7 @@ bool eval_rail_span_bounds_once(const CadGeometry& geom, int32_t surf_node,
   const double suv_hi[2] = {uv_hi[0], uv_hi[1]};
   const double suvm_lo[2] = {uvm_lo[0], uvm_lo[1]};
   const double suvm_hi[2] = {uvm_hi[0], uvm_hi[1]};
-  if (!uv_box_within_domain(dom, suv_lo, suv_hi) ||
-      !uv_box_within_domain(dom, suvm_lo, suvm_hi)) {
+  if (!uv_box_within_domain(dom, suv_lo, suv_hi) || !uv_box_within_domain(dom, suvm_lo, suvm_hi)) {
     return false;
   }
   const int smooth = surface_smoothness_order(geom, surf_node, suv_lo, suv_hi);
@@ -2566,7 +2593,8 @@ bool eval_rail_span_bounds_once(const CadGeometry& geom, int32_t surf_node,
       out.curvature_fail_s = mid;
       double r_m = 0.0, dr_m = 0.0, d2r_m = 0.0;
       double sm_mid[18];
-      for (int k = 0; k < 18; ++k) sm_mid[k] = 0.5 * (sm_lo[k] + sm_hi[k]);
+      for (int k = 0; k < 18; ++k)
+        sm_mid[k] = 0.5 * (sm_lo[k] + sm_hi[k]);
       double k_mid = 0.0;
       if (options.radius_law.evaluate(mid, r_m, dr_m, d2r_m) && r_m > 0.0 &&
           concave_curvature_point(sm_mid, surf_sign, k_mid) &&
@@ -2724,12 +2752,12 @@ RailCertMetrics certify_rail_span_recursive(const CadGeometry& geom, int32_t sur
     return cur;
   }
   const double mid = interval_midpoint({va, vb});
-  const RailCertMetrics left = certify_rail_span_recursive(
-      geom, surf_node, dom, surf_sign, u_rail, ribbon_orient, options, ribbon, rail, va, mid,
-      depth + 1, iv_ws);
-  const RailCertMetrics right = certify_rail_span_recursive(
-      geom, surf_node, dom, surf_sign, u_rail, ribbon_orient, options, ribbon, rail, mid, vb,
-      depth + 1, iv_ws);
+  const RailCertMetrics left =
+      certify_rail_span_recursive(geom, surf_node, dom, surf_sign, u_rail, ribbon_orient, options,
+                                  ribbon, rail, va, mid, depth + 1, iv_ws);
+  const RailCertMetrics right =
+      certify_rail_span_recursive(geom, surf_node, dom, surf_sign, u_rail, ribbon_orient, options,
+                                  ribbon, rail, mid, vb, depth + 1, iv_ws);
   RailCertMetrics merged{};
   merged.ok = left.ok && right.ok;
   merged.pos_bound = std::max(left.pos_bound, right.pos_bound);
@@ -2943,8 +2971,7 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
       cross3(rjet + 3, rjet + 6, rn);
       SurfaceDifferential sd{};
       if (surface_differential(s1jet, sd)) {
-        const double align =
-            static_cast<double>(options.sign1) * dot3(rn, sd.normal);
+        const double align = static_cast<double>(options.sign1) * dot3(rn, sd.normal);
         ribbon_orient = (align >= 0.0) ? 1.0 : -1.0;
       }
     }
@@ -2972,7 +2999,8 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
           while (i < nctrl) {
             const double val = kn[i];
             int64_t mult = 1;
-            while (i + mult < nctrl && kn[i + mult] == val) ++mult;
+            while (i + mult < nctrl && kn[i + mult] == val)
+              ++mult;
             if (deg - mult < 2) dst.push_back(val);
             i += mult;
           }
@@ -2980,10 +3008,11 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
         scan(uk, p, nu, bad_u);
         scan(vk, q, nv, bad_v);
       } else if (nd.kind == PHX_MC_CAD_NODE_TSPLINE_SURFACE) {
-        for (std::size_t i = 1; i + 1 < nd.u_breaks.size(); ++i) bad_u.push_back(nd.u_breaks[i]);
-        for (std::size_t i = 1; i + 1 < nd.v_breaks.size(); ++i) bad_v.push_back(nd.v_breaks[i]);
-      } else if ((nd.kind == PHX_MC_CAD_NODE_OFFSET_SURFACE ||
-                  nd.kind == PHX_MC_CAD_NODE_AFFINE) &&
+        for (std::size_t i = 1; i + 1 < nd.u_breaks.size(); ++i)
+          bad_u.push_back(nd.u_breaks[i]);
+        for (std::size_t i = 1; i + 1 < nd.v_breaks.size(); ++i)
+          bad_v.push_back(nd.v_breaks[i]);
+      } else if ((nd.kind == PHX_MC_CAD_NODE_OFFSET_SURFACE || nd.kind == PHX_MC_CAD_NODE_AFFINE) &&
                  nd.integer_count >= 1) {
         self(self, static_cast<int32_t>(nd.integers[0]), depth + 1);
       }
@@ -2996,7 +3025,8 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
         for (std::size_t i = 0; i + 1 < n_base; ++i) {
           double a = v_breaks[i], b = v_breaks[i + 1];
           double uva[2], uvb[2];
-          if (!evaluate_blend_rail_uv(rail, a, 0, uva) || !evaluate_blend_rail_uv(rail, b, 0, uvb)) {
+          if (!evaluate_blend_rail_uv(rail, a, 0, uva) ||
+              !evaluate_blend_rail_uv(rail, b, 0, uvb)) {
             continue;
           }
           double fa = uva[axis] - target, fb = uvb[axis] - target;
@@ -3053,8 +3083,7 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
     RailCertMetrics r2;
   };
   std::vector<RailPairResult> rail_results(v_spans.size());
-  const std::size_t rail_chunk =
-      std::max<std::size_t>(1, v_spans.size() / (workers * 4u + 1u));
+  const std::size_t rail_chunk = std::max<std::size_t>(1, v_spans.size() / (workers * 4u + 1u));
   const int32_t rail_status = parallel_for(
       v_spans.size(), ParallelRequest{rail_chunk, workers},
       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
@@ -3065,12 +3094,12 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
         for (std::size_t idx = begin; idx < end; ++idx) {
           const double va = v_spans[idx].a;
           const double vb = v_spans[idx].b;
-          rail_results[idx].r1 = certify_rail_span_recursive(
-              geom, s1, dom1, options.sign1, 0.0, ribbon_orient, options, ribbon, rail1, va, vb, 0,
-              iv_ws);
-          rail_results[idx].r2 = certify_rail_span_recursive(
-              geom, s2, dom2, options.sign2, 1.0, ribbon_orient, options, ribbon, rail2, va, vb, 0,
-              iv_ws);
+          rail_results[idx].r1 =
+              certify_rail_span_recursive(geom, s1, dom1, options.sign1, 0.0, ribbon_orient,
+                                          options, ribbon, rail1, va, vb, 0, iv_ws);
+          rail_results[idx].r2 =
+              certify_rail_span_recursive(geom, s2, dom2, options.sign2, 1.0, ribbon_orient,
+                                          options, ribbon, rail2, va, vb, 0, iv_ws);
         }
         return PHX_MC_OK;
       });
@@ -3107,8 +3136,7 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
       }
     }
     const bool bad_pos = span_pos > options.position_tolerance;
-    const bool bad_g1 =
-        !is_chamfer_profile(options.profile) && span_g1 > options.angular_tolerance;
+    const bool bad_g1 = !is_chamfer_profile(options.profile) && span_g1 > options.angular_tolerance;
     if (bad_pos || bad_g1) {
       summary.bad_span_midpoints.push_back(interval_midpoint({v_spans[idx].a, v_spans[idx].b}));
     }
@@ -3147,26 +3175,25 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
     }
   }
 
-  const std::size_t tile_chunk =
-      std::max<std::size_t>(1, total_tiles / (workers * 4u + 1u));
-  const int32_t tile_status = parallel_for(
-      total_tiles, ParallelRequest{tile_chunk, workers},
-      [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-        const GradualNearestScope mode;
-        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-        for (std::size_t idx = begin; idx < end; ++idx) {
-          auto& t = tiles[idx];
-          if (!eval_nurbs_surface_interval(ribbon, t.u0, t.u1, t.v0, t.v1, 0, t.aabb_lo,
-                                           t.aabb_hi)) {
-            t.regular_injective = false;
-            t.min_jac_lo = 0.0;
-            continue;
-          }
-          t.regular_injective =
-              certify_tile_regular_and_injective(ribbon, t.u0, t.u1, t.v0, t.v1, 0, t.min_jac_lo);
-        }
-        return PHX_MC_OK;
-      });
+  const std::size_t tile_chunk = std::max<std::size_t>(1, total_tiles / (workers * 4u + 1u));
+  const int32_t tile_status =
+      parallel_for(total_tiles, ParallelRequest{tile_chunk, workers},
+                   [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                     const GradualNearestScope mode;
+                     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                     for (std::size_t idx = begin; idx < end; ++idx) {
+                       auto& t = tiles[idx];
+                       if (!eval_nurbs_surface_interval(ribbon, t.u0, t.u1, t.v0, t.v1, 0,
+                                                        t.aabb_lo, t.aabb_hi)) {
+                         t.regular_injective = false;
+                         t.min_jac_lo = 0.0;
+                         continue;
+                       }
+                       t.regular_injective = certify_tile_regular_and_injective(
+                           ribbon, t.u0, t.u1, t.v0, t.v1, 0, t.min_jac_lo);
+                     }
+                     return PHX_MC_OK;
+                   });
   if (tile_status != PHX_MC_OK) return summary;
 
   bool all_regular = true;
@@ -3212,8 +3239,7 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
     summary.non_self_intersecting = true;
     return summary;
   }
-  const std::size_t pair_chunk =
-      std::max<std::size_t>(1, cand_pairs.size() / (workers * 4u + 1u));
+  const std::size_t pair_chunk = std::max<std::size_t>(1, cand_pairs.size() / (workers * 4u + 1u));
   const std::size_t num_chunks = (cand_pairs.size() + pair_chunk - 1) / pair_chunk;
   std::vector<uint8_t> chunk_ok(num_chunks, 1u);
   const int32_t pair_status = parallel_for(
@@ -3367,15 +3393,15 @@ bool evaluate_blend_surface(const BlendSurfacePatchData& patch, double u, double
   double denom[6]{};
   for (int a = 0; a <= p; ++a) {
     for (int b = 0; b <= q; ++b) {
-      const std::size_t row =
-          static_cast<std::size_t>(us - p + a) * static_cast<std::size_t>(nv) +
-          static_cast<std::size_t>(vs - q + b);
+      const std::size_t row = static_cast<std::size_t>(us - p + a) * static_cast<std::size_t>(nv) +
+                              static_cast<std::size_t>(vs - q + b);
       const double w = patch.weights[row];
       if (!(w > 0.0)) return false;
       for (int t = 0; t < terms; ++t) {
         const double wt = ub[du[t]][a] * vb[dv[t]][b] * w;
         denom[t] += wt;
-        for (int c = 0; c < 3; ++c) numer[t][c] += wt * patch.control_points[3 * row + c];
+        for (int c = 0; c < 3; ++c)
+          numer[t][c] += wt * patch.control_points[3 * row + c];
       }
     }
   }
@@ -3428,10 +3454,8 @@ BlendStatus solve_rolling_ball_station(const CadGeometry& geom, int32_t s1, int3
   }
   const CoeffSpan coeffs = resolve_coeffs(geom, coeff_lo, coeff_hi, coeff_count);
   if (coeffs.lo == nullptr || coeffs.hi == nullptr) return BlendStatus::kInvalidInput;
-  const SurfaceDomain dom1 =
-      effective_surface_domain(geom, s1, guide.domain1_lo, guide.domain1_hi);
-  const SurfaceDomain dom2 =
-      effective_surface_domain(geom, s2, guide.domain2_lo, guide.domain2_hi);
+  const SurfaceDomain dom1 = effective_surface_domain(geom, s1, guide.domain1_lo, guide.domain1_hi);
+  const SurfaceDomain dom2 = effective_surface_domain(geom, s2, guide.domain2_lo, guide.domain2_hi);
   EvaluationWorkspace ws;
   IntervalEvaluationWorkspace iv_ws;
   bind_interval_workspace(iv_ws, coeffs.lo, coeffs.hi, coeffs.count);
@@ -3463,10 +3487,8 @@ BlendRibbonResult trace_rolling_ball_ribbon(const CadGeometry& geom, int32_t s1,
     result.reason = "missing model real coefficients for interval certification";
     return result;
   }
-  const SurfaceDomain dom1 =
-      effective_surface_domain(geom, s1, guide.domain1_lo, guide.domain1_hi);
-  const SurfaceDomain dom2 =
-      effective_surface_domain(geom, s2, guide.domain2_lo, guide.domain2_hi);
+  const SurfaceDomain dom1 = effective_surface_domain(geom, s1, guide.domain1_lo, guide.domain1_hi);
+  const SurfaceDomain dom2 = effective_surface_domain(geom, s2, guide.domain2_lo, guide.domain2_hi);
   const uint32_t workers = std::max<uint32_t>(1u, options.parallelism);
 
   // Step 1: Sequential continuation trace on initial min_samples grid to obtain accurate seeds.
@@ -3495,16 +3517,15 @@ BlendRibbonResult trace_rolling_ball_ribbon(const CadGeometry& geom, int32_t s1,
         seed2 = pred_uv2;
       }
       std::string st_reason;
-      const BlendStatus st = solve_station_internal(
-          geom, s1, s2, guide, options, dom1, dom2, s_k, seed1, seed2, ws, iv_ws,
-          stations[static_cast<std::size_t>(k)], st_reason);
+      const BlendStatus st =
+          solve_station_internal(geom, s1, s2, guide, options, dom1, dom2, s_k, seed1, seed2, ws,
+                                 iv_ws, stations[static_cast<std::size_t>(k)], st_reason);
       if (st != BlendStatus::kCertified) {
         result.status = st;
         result.failure_s = s_k;
         result.reason = st_reason;
         const auto& smp = stations[static_cast<std::size_t>(k)].sample;
-        result.max_radius_curvature_product =
-            smp.radius * std::max(smp.kappa1_max, smp.kappa2_max);
+        result.max_radius_curvature_product = smp.radius * std::max(smp.kappa1_max, smp.kappa2_max);
         return result;
       }
     }
@@ -3517,22 +3538,22 @@ BlendRibbonResult trace_rolling_ball_ribbon(const CadGeometry& geom, int32_t s1,
     std::vector<BlendStatus> statuses(nst, BlendStatus::kUnresolved);
     std::vector<std::string> reasons(nst);
     const std::size_t st_chunk = std::max<std::size_t>(1, nst / (workers * 4u + 1u));
-    const int32_t pf_status = parallel_for(
-        nst, ParallelRequest{st_chunk, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope local_mode;
-          if (!local_mode.established()) return PHX_MC_INTERNAL_ERROR;
-          EvaluationWorkspace ws;
-          IntervalEvaluationWorkspace iv_ws;
-          bind_interval_workspace(iv_ws, coeffs.lo, coeffs.hi, coeffs.count);
-          for (std::size_t idx = begin; idx < end; ++idx) {
-            const auto& cur = stations[idx];
-            statuses[idx] = solve_station_internal(
-                geom, s1, s2, guide, options, dom1, dom2, cur.sample.s, cur.sample.uv1,
-                cur.sample.uv2, ws, iv_ws, verified[idx], reasons[idx]);
-          }
-          return PHX_MC_OK;
-        });
+    const int32_t pf_status =
+        parallel_for(nst, ParallelRequest{st_chunk, workers},
+                     [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                       const GradualNearestScope local_mode;
+                       if (!local_mode.established()) return PHX_MC_INTERNAL_ERROR;
+                       EvaluationWorkspace ws;
+                       IntervalEvaluationWorkspace iv_ws;
+                       bind_interval_workspace(iv_ws, coeffs.lo, coeffs.hi, coeffs.count);
+                       for (std::size_t idx = begin; idx < end; ++idx) {
+                         const auto& cur = stations[idx];
+                         statuses[idx] = solve_station_internal(
+                             geom, s1, s2, guide, options, dom1, dom2, cur.sample.s, cur.sample.uv1,
+                             cur.sample.uv2, ws, iv_ws, verified[idx], reasons[idx]);
+                       }
+                       return PHX_MC_OK;
+                     });
     if (pf_status != PHX_MC_OK) {
       result.status = BlendStatus::kUnresolved;
       result.reason = "parallel station verification failed";
@@ -3544,8 +3565,7 @@ BlendRibbonResult trace_rolling_ball_ribbon(const CadGeometry& geom, int32_t s1,
         result.failure_s = stations[idx].sample.s;
         result.reason = reasons[idx];
         const auto& smp = verified[idx].sample;
-        result.max_radius_curvature_product =
-            smp.radius * std::max(smp.kappa1_max, smp.kappa2_max);
+        result.max_radius_curvature_product = smp.radius * std::max(smp.kappa1_max, smp.kappa2_max);
         return result;
       }
       if (!verified[idx].sample.krawczyk_certified) {
@@ -3576,14 +3596,14 @@ BlendRibbonResult trace_rolling_ball_ribbon(const CadGeometry& geom, int32_t s1,
       result.max_radius_curvature_product = cert.max_rk;
       result.reason = "whole-domain interval curvature limit R(s) * kappa_max >= safety_factor";
       result.samples.reserve(stations.size());
-      for (const auto& st : stations) result.samples.push_back(st.sample);
+      for (const auto& st : stations)
+        result.samples.push_back(st.sample);
       return result;
     }
 
     const bool pos_ok = cert.rail_eval_ok && cert.pos_bound <= options.position_tolerance;
-    const bool g1_ok =
-        is_chamfer_profile(options.profile) ||
-        (cert.rail_eval_ok && cert.g1_bound <= options.angular_tolerance);
+    const bool g1_ok = is_chamfer_profile(options.profile) ||
+                       (cert.rail_eval_ok && cert.g1_bound <= options.angular_tolerance);
     if (pos_ok && g1_ok && cert.regularity_ok && cert.non_self_intersecting) {
       break;
     }
@@ -3594,12 +3614,11 @@ BlendRibbonResult trace_rolling_ball_ribbon(const CadGeometry& geom, int32_t s1,
     std::vector<double> new_s;
     if (!cert.bad_span_midpoints.empty()) {
       for (double ms : cert.bad_span_midpoints) {
-        const auto it = std::lower_bound(
-            stations.begin(), stations.end(), ms,
-            [](const SolvedStation& st, double val) { return st.sample.s < val; });
+        const auto it =
+            std::lower_bound(stations.begin(), stations.end(), ms,
+                             [](const SolvedStation& st, double val) { return st.sample.s < val; });
         const bool dup_right = (it != stations.end() && std::fabs(it->sample.s - ms) < 1e-9);
-        const bool dup_left =
-            (it != stations.begin() && std::fabs((it - 1)->sample.s - ms) < 1e-9);
+        const bool dup_left = (it != stations.begin() && std::fabs((it - 1)->sample.s - ms) < 1e-9);
         if (!dup_right && !dup_left) new_s.push_back(ms);
       }
     }
@@ -3619,8 +3638,8 @@ BlendRibbonResult trace_rolling_ball_ribbon(const CadGeometry& geom, int32_t s1,
       selected.reserve(static_cast<std::size_t>(room));
       const std::size_t total_cand = new_s.size();
       for (int32_t i = 0; i < room; ++i) {
-        const std::size_t pick = (static_cast<std::size_t>(i) * total_cand) /
-                                 static_cast<std::size_t>(room);
+        const std::size_t pick =
+            (static_cast<std::size_t>(i) * total_cand) / static_cast<std::size_t>(room);
         selected.push_back(new_s[pick]);
       }
       new_s = std::move(selected);
@@ -3631,25 +3650,25 @@ BlendRibbonResult trace_rolling_ball_ribbon(const CadGeometry& geom, int32_t s1,
     std::vector<BlendStatus> add_st(new_s.size(), BlendStatus::kUnresolved);
     std::vector<std::string> add_rsn(new_s.size());
     const std::size_t add_chunk = std::max<std::size_t>(1, new_s.size() / (workers * 4u + 1u));
-    const int32_t add_pf = parallel_for(
-        new_s.size(), ParallelRequest{add_chunk, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope local_mode;
-          if (!local_mode.established()) return PHX_MC_INTERNAL_ERROR;
-          EvaluationWorkspace ws;
-          IntervalEvaluationWorkspace iv_ws;
-          bind_interval_workspace(iv_ws, coeffs.lo, coeffs.hi, coeffs.count);
-          for (std::size_t idx = begin; idx < end; ++idx) {
-            const double sv = new_s[idx];
-            double uv1_s[2], uv2_s[2];
-            const bool has1 = evaluate_blend_rail_uv(result.rail1, sv, 0, uv1_s);
-            const bool has2 = evaluate_blend_rail_uv(result.rail2, sv, 0, uv2_s);
-            add_st[idx] = solve_station_internal(
-                geom, s1, s2, guide, options, dom1, dom2, sv, has1 ? uv1_s : nullptr,
-                has2 ? uv2_s : nullptr, ws, iv_ws, added[idx], add_rsn[idx]);
-          }
-          return PHX_MC_OK;
-        });
+    const int32_t add_pf =
+        parallel_for(new_s.size(), ParallelRequest{add_chunk, workers},
+                     [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                       const GradualNearestScope local_mode;
+                       if (!local_mode.established()) return PHX_MC_INTERNAL_ERROR;
+                       EvaluationWorkspace ws;
+                       IntervalEvaluationWorkspace iv_ws;
+                       bind_interval_workspace(iv_ws, coeffs.lo, coeffs.hi, coeffs.count);
+                       for (std::size_t idx = begin; idx < end; ++idx) {
+                         const double sv = new_s[idx];
+                         double uv1_s[2], uv2_s[2];
+                         const bool has1 = evaluate_blend_rail_uv(result.rail1, sv, 0, uv1_s);
+                         const bool has2 = evaluate_blend_rail_uv(result.rail2, sv, 0, uv2_s);
+                         add_st[idx] = solve_station_internal(
+                             geom, s1, s2, guide, options, dom1, dom2, sv, has1 ? uv1_s : nullptr,
+                             has2 ? uv2_s : nullptr, ws, iv_ws, added[idx], add_rsn[idx]);
+                       }
+                       return PHX_MC_OK;
+                     });
     if (add_pf != PHX_MC_OK) break;
     for (std::size_t idx = 0; idx < new_s.size(); ++idx) {
       if (add_st[idx] != BlendStatus::kCertified) {
@@ -3657,8 +3676,7 @@ BlendRibbonResult trace_rolling_ball_ribbon(const CadGeometry& geom, int32_t s1,
         result.failure_s = new_s[idx];
         result.reason = add_rsn[idx];
         const auto& smp = added[idx].sample;
-        result.max_radius_curvature_product =
-            smp.radius * std::max(smp.kappa1_max, smp.kappa2_max);
+        result.max_radius_curvature_product = smp.radius * std::max(smp.kappa1_max, smp.kappa2_max);
         return result;
       }
       if (!added[idx].sample.krawczyk_certified) {
@@ -3669,13 +3687,15 @@ BlendRibbonResult trace_rolling_ball_ribbon(const CadGeometry& geom, int32_t s1,
       }
       stations.push_back(added[idx]);
     }
-    std::sort(stations.begin(), stations.end(),
-              [](const SolvedStation& a, const SolvedStation& b) { return a.sample.s < b.sample.s; });
+    std::sort(stations.begin(), stations.end(), [](const SolvedStation& a, const SolvedStation& b) {
+      return a.sample.s < b.sample.s;
+    });
   }
 
   result.samples.clear();
   result.samples.reserve(stations.size());
-  for (const auto& st : stations) result.samples.push_back(st.sample);
+  for (const auto& st : stations)
+    result.samples.push_back(st.sample);
 
   result.certified_position_bound = cert.pos_bound;
   result.certified_g1_angle_bound = cert.g1_bound;

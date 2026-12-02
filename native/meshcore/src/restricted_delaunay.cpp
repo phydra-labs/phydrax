@@ -85,8 +85,7 @@ using namespace restricted_layout;
 using ExactVector = std::array<Expansion, kDimensions>;
 
 ExactVector exact_cross(const ExactVector& a, const ExactVector& b) {
-  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
-          a[0] * b[1] - a[1] * b[0]};
+  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
 }
 
 Expansion exact_dot(const ExactVector& a, const ExactVector& b) {
@@ -120,8 +119,8 @@ bool exact_center_bounds(const double* const* p, std::array<double, kCenterBound
   const Expansion vv = exact_dot(v, v);
   const Expansion ww = exact_dot(w, w);
   for (int axis = 0; axis < kDimensions; ++axis) {
-    const Expansion numerator = uu * vw[axis] + vv * wu[axis] + ww * uv[axis] +
-                                denominator.scaled(p[0][axis]);
+    const Expansion numerator =
+        uu * vw[axis] + vv * wu[axis] + ww * uv[axis] + denominator.scaled(p[0][axis]);
     const auto n = expansion_bounds(numerator);
     const double quotients[4] = {n[0] / d[0], n[0] / d[1], n[1] / d[0], n[1] / d[1]};
     bounds[axis] = geometry::next_down(*std::min_element(quotients, quotients + 4));
@@ -133,8 +132,7 @@ bool exact_center_bounds(const double* const* p, std::array<double, kCenterBound
 
 int32_t validate_tets(int64_t point_count, const double* points, int64_t tet_count,
                       const int32_t* tets) {
-  if (point_count > kMaxMeshPoints ||
-      tet_count > std::numeric_limits<int32_t>::max()) {
+  if (point_count > kMaxMeshPoints || tet_count > std::numeric_limits<int32_t>::max()) {
     return PHX_MC_INDEX_RANGE_ERROR;
   }
   if (point_count < kTetVertices || tet_count < 1 || points == nullptr || tets == nullptr ||
@@ -163,16 +161,16 @@ int32_t validate_tets(int64_t point_count, const double* points, int64_t tet_cou
 int32_t construct_centers(int64_t point_count, const double* points, int64_t tet_count,
                           const int32_t* tets, double* bounds, int32_t* item_status) {
   if (item_status == nullptr || bounds == nullptr ||
-      !addressable(tet_count, kCenterBounds, sizeof(double))) return PHX_MC_INVALID_ARGUMENT;
+      !addressable(tet_count, kCenterBounds, sizeof(double)))
+    return PHX_MC_INVALID_ARGUMENT;
   const int32_t valid = validate_tets(point_count, points, tet_count, tets);
   if (valid != PHX_MC_OK) return valid;
   std::vector<double> staged(static_cast<std::size_t>(tet_count) * kCenterBounds);
   std::vector<int32_t> statuses(static_cast<std::size_t>(tet_count), PHX_MC_OK);
   for (int64_t cell = 0; cell < tet_count; ++cell) {
     const int32_t* ids = tets + kTetVertices * cell;
-    const double* p[kTetVertices] = {
-        points + kDimensions * ids[0], points + kDimensions * ids[1],
-        points + kDimensions * ids[2], points + kDimensions * ids[3]};
+    const double* p[kTetVertices] = {points + kDimensions * ids[0], points + kDimensions * ids[1],
+                                     points + kDimensions * ids[2], points + kDimensions * ids[3]};
     std::array<double, kCenterBounds> value{};
     if (!exact_center_bounds(p, value)) {
       statuses[static_cast<std::size_t>(cell)] = PHX_MC_DEGENERATE_INPUT;
@@ -281,7 +279,8 @@ class Field {
       }
       execute_val_block(base, n);
       const double* __restrict out = base + out_off;
-      for (std::size_t j = 0; j < n; ++j) result[start + j] = out[j];
+      for (std::size_t j = 0; j < n; ++j)
+        result[start + j] = out[j];
     }
   }
 
@@ -295,13 +294,15 @@ class Field {
       for (int step = 0; step < steps; ++step) {
         coordinates.clear();
         coordinates.reserve(3 * points.size());
-        for (const Point& p : points) coordinates.insert(coordinates.end(), p.begin(), p.end());
+        for (const Point& p : points)
+          coordinates.insert(coordinates.end(), p.begin(), p.end());
         jets(coordinates, jets_out);
         for (std::size_t k = 0; k < points.size(); ++k) {
           const double* jet = jets_out.data() + width * k;
           const double g2 = jet[1] * jet[1] + jet[2] * jet[2] + jet[3] * jet[3];
           if (!(g2 > 0.0) || !std::isfinite(jet[0])) continue;
-          for (std::size_t d = 0; d < 3; ++d) points[k][d] -= jet[0] * jet[1 + d] / g2;
+          for (std::size_t d = 0; d < 3; ++d)
+            points[k][d] -= jet[0] * jet[1 + d] / g2;
         }
       }
       return;
@@ -343,7 +344,8 @@ class Field {
         }
         if (!changed) break;
       }
-      for (std::size_t j = 0; j < n; ++j) points[start + j] = {x[j], y[j], z[j]};
+      for (std::size_t j = 0; j < n; ++j)
+        points[start + j] = {x[j], y[j], z[j]};
     }
   }
 
@@ -403,123 +405,153 @@ class Field {
       switch (op.opcode) {
         case kOpGather:
         case kOpDecide:
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j];
           break;
         case kOpAddConst: {
           const double cv = op.cval;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] + cv;
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] + cv;
           break;
         }
         case kOpSubConst: {
           const double cv = op.cval;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] - cv;
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] - cv;
           break;
         }
         case kOpMulConst: {
           const double cv = op.cval;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] * cv;
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] * cv;
           break;
         }
         case kOpAdd: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kBlock;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] + b[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] + b[j];
           break;
         }
         case kOpSubtract: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kBlock;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] - b[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] - b[j];
           break;
         }
         case kOpMultiply: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kBlock;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] * b[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] * b[j];
           break;
         }
         case kOpDivide: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kBlock;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] / b[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] / b[j];
           break;
         }
         case kOpNegate:
-          for (std::size_t j = 0; j < n; ++j) out[j] = -a[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = -a[j];
           break;
         case kOpReduceSum:
           if (op.aux == 2) {
             const double* __restrict a1 = a + kBlock;
-            for (std::size_t j = 0; j < n; ++j) out[j] = a[j] + a1[j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[j] = a[j] + a1[j];
           } else if (op.aux == 3) {
             const double* __restrict a1 = a + kBlock;
             const double* __restrict a2 = a + 2 * kBlock;
-            for (std::size_t j = 0; j < n; ++j) out[j] = (a[j] + a1[j]) + a2[j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[j] = (a[j] + a1[j]) + a2[j];
           } else if (op.aux == 0) {
-            for (std::size_t j = 0; j < n; ++j) out[j] = 0.0;
+            for (std::size_t j = 0; j < n; ++j)
+              out[j] = 0.0;
           } else {
-            for (std::size_t j = 0; j < n; ++j) out[j] = a[j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[j] = a[j];
             for (std::uint16_t t = 1; t < op.aux; ++t) {
               const double* __restrict at = a + static_cast<std::size_t>(t) * kBlock;
-              for (std::size_t j = 0; j < n; ++j) out[j] += at[j];
+              for (std::size_t j = 0; j < n; ++j)
+                out[j] += at[j];
             }
           }
           break;
         case kOpSquare:
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] * a[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] * a[j];
           break;
         case kOpSqrt:
-          for (std::size_t j = 0; j < n; ++j) out[j] = std::sqrt(a[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = std::sqrt(a[j]);
           break;
         case kOpReciprocal:
-          for (std::size_t j = 0; j < n; ++j) out[j] = 1.0 / a[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = 1.0 / a[j];
           break;
         case kOpSine:
-          for (std::size_t j = 0; j < n; ++j) out[j] = std::sin(a[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = std::sin(a[j]);
           break;
         case kOpCosine:
-          for (std::size_t j = 0; j < n; ++j) out[j] = std::cos(a[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = std::cos(a[j]);
           break;
         case kOpExp:
-          for (std::size_t j = 0; j < n; ++j) out[j] = std::exp(a[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = std::exp(a[j]);
           break;
         case kOpLog:
-          for (std::size_t j = 0; j < n; ++j) out[j] = std::log(a[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = std::log(a[j]);
           break;
         case kOpAtan:
-          for (std::size_t j = 0; j < n; ++j) out[j] = std::atan(a[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = std::atan(a[j]);
           break;
         case kOpTan:
-          for (std::size_t j = 0; j < n; ++j) out[j] = std::tan(a[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = std::tan(a[j]);
           break;
         case kOpAbsolute:
-          for (std::size_t j = 0; j < n; ++j) out[j] = std::fabs(a[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = std::fabs(a[j]);
           break;
         case kOpCompare: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kBlock;
           if (op.aux == 0) {
-            for (std::size_t j = 0; j < n; ++j) out[j] = a[j] > b[j] ? 1.0 : 0.0;
+            for (std::size_t j = 0; j < n; ++j)
+              out[j] = a[j] > b[j] ? 1.0 : 0.0;
           } else {
-            for (std::size_t j = 0; j < n; ++j) out[j] = a[j] >= b[j] ? 1.0 : 0.0;
+            for (std::size_t j = 0; j < n; ++j)
+              out[j] = a[j] >= b[j] ? 1.0 : 0.0;
           }
           break;
         }
         case kOpEqual: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kBlock;
           const bool want = op.aux == 0;
-          for (std::size_t j = 0; j < n; ++j) out[j] = ((a[j] == b[j]) == want) ? 1.0 : 0.0;
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = ((a[j] == b[j]) == want) ? 1.0 : 0.0;
           break;
         }
         case kOpSelect: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kBlock;
           const double* __restrict c = base + static_cast<std::size_t>(op.c) * kBlock;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] > 0.0 ? c[j] : b[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] > 0.0 ? c[j] : b[j];
           break;
         }
         case kOpMaximum: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kBlock;
-          for (std::size_t j = 0; j < n; ++j) out[j] = ieee_max(a[j], b[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = ieee_max(a[j], b[j]);
           break;
         }
         case kOpMinimum: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kBlock;
-          for (std::size_t j = 0; j < n; ++j) out[j] = ieee_min(a[j], b[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = ieee_min(a[j], b[j]);
           break;
         }
         default:
@@ -537,27 +569,34 @@ class Field {
         case kOpGather:
         case kOpDecide:
           for (std::size_t c = 0; c < 4; ++c)
-            for (std::size_t j = 0; j < n; ++j) out[c * kBlock + j] = a[c * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[c * kBlock + j] = a[c * kBlock + j];
           break;
         case kOpAddConst: {
           const double cv = op.cval;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] + cv;
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] + cv;
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = a[i * kBlock + j];
           break;
         }
         case kOpSubConst: {
           const double cv = op.cval;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] + (-1.0) * cv;
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] + (-1.0) * cv;
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = a[i * kBlock + j];
           break;
         }
         case kOpMulConst: {
           const double cv = op.cval;
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = cv * a[i * kBlock + j];
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] * cv;
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = cv * a[i * kBlock + j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] * cv;
           break;
         }
         case kOpAdd: {
@@ -579,12 +618,14 @@ class Field {
           for (std::size_t i = 1; i < 4; ++i)
             for (std::size_t j = 0; j < n; ++j)
               out[i * kBlock + j] = a[j] * b[i * kBlock + j] + b[j] * a[i * kBlock + j];
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] * b[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] * b[j];
           break;
         }
         case kOpDivide: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kStride;
-          for (std::size_t j = 0; j < n; ++j) out[j] = a[j] / b[j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = a[j] / b[j];
           for (std::size_t i = 1; i < 4; ++i)
             for (std::size_t j = 0; j < n; ++j)
               out[i * kBlock + j] = (a[i * kBlock + j] - out[j] * b[i * kBlock + j]) / b[j];
@@ -592,8 +633,10 @@ class Field {
         }
         case kOpNegate:
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = -1.0 * a[i * kBlock + j];
-          for (std::size_t j = 0; j < n; ++j) out[j] = -a[j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = -1.0 * a[i * kBlock + j];
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = -a[j];
           break;
         case kOpReduceSum:
           for (std::size_t c = 0; c < 4; ++c) {
@@ -601,20 +644,26 @@ class Field {
             if (op.aux == 2) {
               const double* __restrict a0 = a + c * kBlock;
               const double* __restrict a1 = a + kStride + c * kBlock;
-              for (std::size_t j = 0; j < n; ++j) oc[j] = a0[j] + a1[j];
+              for (std::size_t j = 0; j < n; ++j)
+                oc[j] = a0[j] + a1[j];
             } else if (op.aux == 3) {
               const double* __restrict a0 = a + c * kBlock;
               const double* __restrict a1 = a + kStride + c * kBlock;
               const double* __restrict a2 = a + 2 * kStride + c * kBlock;
-              for (std::size_t j = 0; j < n; ++j) oc[j] = (a0[j] + a1[j]) + a2[j];
+              for (std::size_t j = 0; j < n; ++j)
+                oc[j] = (a0[j] + a1[j]) + a2[j];
             } else if (op.aux == 0) {
-              for (std::size_t j = 0; j < n; ++j) oc[j] = 0.0;
+              for (std::size_t j = 0; j < n; ++j)
+                oc[j] = 0.0;
             } else {
               const double* __restrict a0 = a + c * kBlock;
-              for (std::size_t j = 0; j < n; ++j) oc[j] = a0[j];
+              for (std::size_t j = 0; j < n; ++j)
+                oc[j] = a0[j];
               for (std::uint16_t t = 1; t < op.aux; ++t) {
-                const double* __restrict at = a + static_cast<std::size_t>(t) * kStride + c * kBlock;
-                for (std::size_t j = 0; j < n; ++j) oc[j] += at[j];
+                const double* __restrict at =
+                    a + static_cast<std::size_t>(t) * kStride + c * kBlock;
+                for (std::size_t j = 0; j < n; ++j)
+                  oc[j] += at[j];
               }
             }
           }
@@ -627,7 +676,8 @@ class Field {
             out[j] = x * x;
           }
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
           break;
         }
         case kOpSqrt: {
@@ -638,7 +688,8 @@ class Field {
             d1[j] = 0.5 / v;
           }
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
           break;
         }
         case kOpReciprocal: {
@@ -649,7 +700,8 @@ class Field {
             d1[j] = -v * v;
           }
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
           break;
         }
         case kOpSine: {
@@ -659,7 +711,8 @@ class Field {
             d1[j] = std::cos(a[j]);
           }
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
           break;
         }
         case kOpCosine: {
@@ -669,13 +722,16 @@ class Field {
             d1[j] = -std::sin(a[j]);
           }
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
           break;
         }
         case kOpExp: {
-          for (std::size_t j = 0; j < n; ++j) out[j] = std::exp(a[j]);
+          for (std::size_t j = 0; j < n; ++j)
+            out[j] = std::exp(a[j]);
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = out[j] * a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = out[j] * a[i * kBlock + j];
           break;
         }
         case kOpLog: {
@@ -685,7 +741,8 @@ class Field {
             d1[j] = 1.0 / a[j];
           }
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
           break;
         }
         case kOpAtan: {
@@ -696,7 +753,8 @@ class Field {
             d1[j] = 1.0 / (1.0 + x * x);
           }
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
           break;
         }
         case kOpTan: {
@@ -707,7 +765,8 @@ class Field {
             d1[j] = 1.0 + v * v;
           }
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
           break;
         }
         case kOpAbsolute: {
@@ -718,7 +777,8 @@ class Field {
             d1[j] = std::signbit(x) ? -1.0 : 1.0;
           }
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = d1[j] * a[i * kBlock + j];
           break;
         }
         case kOpSelect: {
@@ -726,7 +786,8 @@ class Field {
           const double* __restrict c = base + static_cast<std::size_t>(op.c) * kStride;
           for (std::size_t j = 0; j < n; ++j) {
             const double* src = a[j] > 0.0 ? c : b;
-            for (std::size_t comp = 0; comp < 4; ++comp) out[comp * kBlock + j] = src[comp * kBlock + j];
+            for (std::size_t comp = 0; comp < 4; ++comp)
+              out[comp * kBlock + j] = src[comp * kBlock + j];
           }
           break;
         }
@@ -734,7 +795,8 @@ class Field {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kStride;
           for (std::size_t j = 0; j < n; ++j) {
             const double* src = b[j] > a[j] ? b : a;
-            for (std::size_t comp = 0; comp < 4; ++comp) out[comp * kBlock + j] = src[comp * kBlock + j];
+            for (std::size_t comp = 0; comp < 4; ++comp)
+              out[comp * kBlock + j] = src[comp * kBlock + j];
           }
           break;
         }
@@ -742,7 +804,8 @@ class Field {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kStride;
           for (std::size_t j = 0; j < n; ++j) {
             const double* src = b[j] < a[j] ? b : a;
-            for (std::size_t comp = 0; comp < 4; ++comp) out[comp * kBlock + j] = src[comp * kBlock + j];
+            for (std::size_t comp = 0; comp < 4; ++comp)
+              out[comp * kBlock + j] = src[comp * kBlock + j];
           }
           break;
         }
@@ -750,13 +813,13 @@ class Field {
         case kOpEqual: {
           const double* __restrict b = base + static_cast<std::size_t>(op.b) * kStride;
           for (std::size_t j = 0; j < n; ++j) {
-            const bool truth = op.opcode == kOpCompare
-                                   ? (op.aux == 0 ? a[j] > b[j] : a[j] >= b[j])
-                                   : ((a[j] == b[j]) == (op.aux == 0));
+            const bool truth = op.opcode == kOpCompare ? (op.aux == 0 ? a[j] > b[j] : a[j] >= b[j])
+                                                       : ((a[j] == b[j]) == (op.aux == 0));
             out[j] = truth ? 1.0 : 0.0;
           }
           for (std::size_t i = 1; i < 4; ++i)
-            for (std::size_t j = 0; j < n; ++j) out[i * kBlock + j] = 0.0;
+            for (std::size_t j = 0; j < n; ++j)
+              out[i * kBlock + j] = 0.0;
           break;
         }
         default:
@@ -800,8 +863,8 @@ class Field {
           if (aux < 0 || aux > 255) return;
           for (int64_t k = 0; k < size; ++k) {
             const auto dst = static_cast<std::uint16_t>(out + k);
-            ops_.push_back({static_cast<std::uint8_t>(opcode), static_cast<std::uint16_t>(aux),
-                            dst, static_cast<std::uint16_t>(a + k * aux), 0, 0, 0.0});
+            ops_.push_back({static_cast<std::uint8_t>(opcode), static_cast<std::uint16_t>(aux), dst,
+                            static_cast<std::uint16_t>(a + k * aux), 0, 0, 0.0});
             written[dst] = 1;
           }
           break;
@@ -829,8 +892,8 @@ class Field {
         case kOpTan:
           for (int64_t k = 0; k < size; ++k) {
             const auto dst = static_cast<std::uint16_t>(out + k);
-            ops_.push_back({static_cast<std::uint8_t>(opcode), 0, dst, addr(a, a_idx, k), 0, 0,
-                            0.0});
+            ops_.push_back(
+                {static_cast<std::uint8_t>(opcode), 0, dst, addr(a, a_idx, k), 0, 0, 0.0});
             written[dst] = 1;
           }
           break;
@@ -954,7 +1017,8 @@ class RootSolver {
       }
       active_.resize(kept);
     }
-    for (std::size_t c = 0; c < n; ++c) finalize_bracket(brackets[c], t_[c]);
+    for (std::size_t c = 0; c < n; ++c)
+      finalize_bracket(brackets[c], t_[c]);
   }
 
  private:
@@ -1034,7 +1098,8 @@ class RootSolver {
       }
       count = kept;
     }
-    for (std::size_t c = 0; c < n; ++c) finalize_bracket(brackets[c], st[c].t);
+    for (std::size_t c = 0; c < n; ++c)
+      finalize_bracket(brackets[c], st[c].t);
   }
 
   std::vector<double> low_, high_, t_, previous_, f_low_, f_high_, delta_, trial_, values_;
@@ -1094,6 +1159,7 @@ class PointGrid {
       }
       return;
     }
+    if (!heads_.has_value()) return;
     int64_t& head = heads_->slot(key_of(c));
     next_.push_back(static_cast<int32_t>(head));
     head = id;
@@ -1157,8 +1223,10 @@ class PointGrid {
       }
       return false;
     }
+    if (!heads_.has_value()) return false;
     // Sparse path: check center cell first, then sphere-pruned neighbors.
-    if (const int64_t e = heads_->find(key_of({cx, cy, cz})); e >= 0 && check_list(static_cast<int32_t>(e)))
+    if (const int64_t e = heads_->find(key_of({cx, cy, cz}));
+        e >= 0 && check_list(static_cast<int32_t>(e)))
       return true;
     for (int64_t i = -1; i <= 1; ++i) {
       const double dx = axis_gap(fx, i);
@@ -1184,14 +1252,16 @@ class PointGrid {
  private:
   static constexpr std::size_t kMaxDenseCells = 32768;
   std::array<int64_t, 3> cell_of(const Point& p) const {
-    return {static_cast<int64_t>(std::floor(p[0] / cell_)), static_cast<int64_t>(std::floor(p[1] / cell_)),
+    return {static_cast<int64_t>(std::floor(p[0] / cell_)),
+            static_cast<int64_t>(std::floor(p[1] / cell_)),
             static_cast<int64_t>(std::floor(p[2] / cell_))};
   }
   // 21 bits per axis: the grid spans far fewer cells than 2^20 per axis.
   static std::uint64_t key_of(const std::array<int64_t, 3>& c) {
     constexpr int64_t kMask = (int64_t{1} << 21) - 1;
     return (static_cast<std::uint64_t>(c[0] & kMask) << 42) |
-           (static_cast<std::uint64_t>(c[1] & kMask) << 21) | static_cast<std::uint64_t>(c[2] & kMask);
+           (static_cast<std::uint64_t>(c[1] & kMask) << 21) |
+           static_cast<std::uint64_t>(c[2] & kMask);
   }
   double cell_;
   bool dense_ = false;
@@ -1256,7 +1326,8 @@ struct SurfaceTopology {
 
 int32_t find_root(std::vector<int32_t>& parent, int32_t x) {
   while (parent[static_cast<std::size_t>(x)] != x) {
-    parent[static_cast<std::size_t>(x)] = parent[static_cast<std::size_t>(parent[static_cast<std::size_t>(x)])];
+    parent[static_cast<std::size_t>(x)] =
+        parent[static_cast<std::size_t>(parent[static_cast<std::size_t>(x)])];
     x = parent[static_cast<std::size_t>(x)];
   }
   return x;
@@ -1292,11 +1363,13 @@ SurfaceTopology surface_topology_general(std::span<const int32_t> faces, Topolog
   SurfaceTopology result;
   const std::size_t face_count = faces.size() / 3;
   std::size_t vertex_count = 0;
-  for (int32_t v : faces) vertex_count = std::max(vertex_count, static_cast<std::size_t>(v) + 1);
+  for (int32_t v : faces)
+    vertex_count = std::max(vertex_count, static_cast<std::size_t>(v) + 1);
   scratch.offsets.assign(vertex_count + 1, 0);
   scratch.cursor.resize(vertex_count);
   scratch.tails.resize(faces.size());
-  for (int32_t v : faces) ++scratch.offsets[static_cast<std::size_t>(v) + 1];
+  for (int32_t v : faces)
+    ++scratch.offsets[static_cast<std::size_t>(v) + 1];
   for (std::size_t v = 0; v < vertex_count; ++v) {
     scratch.offsets[v + 1] += scratch.offsets[v];
     scratch.cursor[v] = scratch.offsets[v];
@@ -1305,9 +1378,12 @@ SurfaceTopology surface_topology_general(std::span<const int32_t> faces, Topolog
     const auto fi = static_cast<int32_t>(f);
     const auto base = static_cast<int32_t>(3 * f);
     const int32_t v0 = faces[3 * f], v1 = faces[3 * f + 1], v2 = faces[3 * f + 2];
-    scratch.tails[static_cast<std::size_t>(scratch.cursor[static_cast<std::size_t>(v0)]++)] = {v1, fi, base + 1};
-    scratch.tails[static_cast<std::size_t>(scratch.cursor[static_cast<std::size_t>(v1)]++)] = {v2, fi, base + 2};
-    scratch.tails[static_cast<std::size_t>(scratch.cursor[static_cast<std::size_t>(v2)]++)] = {v0, fi, base};
+    scratch.tails[static_cast<std::size_t>(scratch.cursor[static_cast<std::size_t>(v0)]++)] = {
+        v1, fi, base + 1};
+    scratch.tails[static_cast<std::size_t>(scratch.cursor[static_cast<std::size_t>(v1)]++)] = {
+        v2, fi, base + 2};
+    scratch.tails[static_cast<std::size_t>(scratch.cursor[static_cast<std::size_t>(v2)]++)] = {
+        v0, fi, base};
   }
   scratch.face_parent.resize(face_count);
   scratch.corner_parent.resize(faces.size());
@@ -1357,7 +1433,8 @@ SurfaceTopology surface_topology_general(std::span<const int32_t> faces, Topolog
   scratch.fans.assign(vertex_count, 0);
   int64_t vertices = 0;
   for (std::size_t c = 0; c < faces.size(); ++c) {
-    if (find_root(scratch.corner_parent, static_cast<int32_t>(c)) != static_cast<int32_t>(c)) continue;
+    if (find_root(scratch.corner_parent, static_cast<int32_t>(c)) != static_cast<int32_t>(c))
+      continue;
     if (scratch.fans[static_cast<std::size_t>(faces[c])]++ == 0) {
       ++vertices;
     } else {
@@ -1365,7 +1442,8 @@ SurfaceTopology surface_topology_general(std::span<const int32_t> faces, Topolog
       result.singular.push_back(faces[c]);
     }
   }
-  result.euler = vertices - static_cast<int64_t>(faces.size() / 2) + static_cast<int64_t>(face_count);
+  result.euler =
+      vertices - static_cast<int64_t>(faces.size() / 2) + static_cast<int64_t>(face_count);
   std::sort(result.singular.begin(), result.singular.end());
   result.singular.erase(std::unique(result.singular.begin(), result.singular.end()),
                         result.singular.end());
@@ -1381,7 +1459,8 @@ SurfaceTopology surface_topology(std::span<const int32_t> faces, TopologyScratch
   if (face_count == 0) return {};
   if ((faces.size() & 1U) != 0) return surface_topology_general(faces, scratch);
   std::size_t vertex_count = 0;
-  for (int32_t v : faces) vertex_count = std::max(vertex_count, static_cast<std::size_t>(v) + 1);
+  for (int32_t v : faces)
+    vertex_count = std::max(vertex_count, static_cast<std::size_t>(v) + 1);
   const std::size_t table_size = std::bit_ceil(std::max<std::size_t>(16, faces.size() * 2));
   if (scratch.slots.size() < table_size) {
     scratch.slots.resize(table_size);
@@ -1421,7 +1500,8 @@ SurfaceTopology surface_topology(std::span<const int32_t> faces, TopologyScratch
           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(forward ? tail : head)) << 32) |
           static_cast<std::uint32_t>(forward ? head : tail);
       std::size_t pos = static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
-      while (stamps[pos] == epoch && slots[pos].key != key) pos = (pos + 1) & mask;
+      while (stamps[pos] == epoch && slots[pos].key != key)
+        pos = (pos + 1) & mask;
       const int32_t packed = (fi << 2) | r;
       if (stamps[pos] != epoch) {
         stamps[pos] = epoch;
@@ -1464,7 +1544,8 @@ SurfaceTopology surface_topology(std::span<const int32_t> faces, TopologyScratch
   for (std::size_t f = 0; f < face_count; ++f)
     result.components +=
         find_root(scratch.face_parent, static_cast<int32_t>(f)) == static_cast<int32_t>(f);
-  result.euler = active_vertices - static_cast<int64_t>(faces.size() / 2) + static_cast<int64_t>(face_count);
+  result.euler =
+      active_vertices - static_cast<int64_t>(faces.size() / 2) + static_cast<int64_t>(face_count);
   return result;
 }
 
@@ -1498,10 +1579,13 @@ class RestrictedMesher {
  public:
   RestrictedMesher(Field& field, const double* lower, const double* upper, const Criteria& criteria,
                    double separation)
-      : field_(field), criteria_(criteria), separation2_(separation * separation),
+      : field_(field),
+        criteria_(criteria),
+        separation2_(separation * separation),
         triangulation_(nullptr, nullptr, 0) {
     double largest = 0.0;
-    for (int d = 0; d < 3; ++d) largest = std::max(largest, upper[d] - lower[d]);
+    for (int d = 0; d < 3; ++d)
+      largest = std::max(largest, upper[d] - lower[d]);
     for (int c = 0; c < kCorners; ++c)
       for (int d = 0; d < 3; ++d)
         points_.push_back((c >> d) & 1 ? upper[d] + largest : lower[d] - largest);
@@ -1622,8 +1706,8 @@ class RestrictedMesher {
       // circumball is the sphere and each surface insertion would rebuild
       // all of them; the center insertions the large cells ask for first
       // keep the cavities local.
-      const bool facet_first = !facets_.empty() &&
-                               (cells_.empty() || facets_.top().key >= cells_.top().key);
+      const bool facet_first =
+          !facets_.empty() && (cells_.empty() || facets_.top().key >= cells_.top().key);
       if (facet_first) {
         const FacetEntry entry = facets_.top();
         facets_.pop();
@@ -1638,7 +1722,8 @@ class RestrictedMesher {
       } else if (!cells_.empty()) {
         const CellEntry entry = cells_.top();
         cells_.pop();
-        if (!complex().live(entry.cell) || data(entry.cell).generation != entry.generation) continue;
+        if (!complex().live(entry.cell) || data(entry.cell).generation != entry.generation)
+          continue;
         hint = entry.cell;
         chosen = cell_target(entry.cell, surface, radius2, hint);
         if (radius2 < separation2_ || !in_far_box(chosen)) continue;
@@ -1710,7 +1795,8 @@ class RestrictedMesher {
     if (missing.empty()) return;
     solve_rays();
     solver_.solve(field_, brackets_);
-    for (std::size_t m = 0; m < missing.size(); ++m) centers[missing[m]] = brackets_[m].root;
+    for (std::size_t m = 0; m < missing.size(); ++m)
+      centers[missing[m]] = brackets_[m].root;
   }
 
  private:
@@ -1836,7 +1922,8 @@ class RestrictedMesher {
     std::uint32_t* __restrict mark = mark_.data();
     const std::uint8_t* __restrict flags = flags_.data();
     const Tetrahedron* __restrict tet_data = tets().data();
-    for (int32_t t : cells) mark[static_cast<std::size_t>(t)] = batch_;
+    for (int32_t t : cells)
+      mark[static_cast<std::size_t>(t)] = batch_;
     pending_.clear();
     for (int32_t t : cells) {
       const Tetrahedron& tet = tet_data[static_cast<std::size_t>(t)];
@@ -1854,12 +1941,14 @@ class RestrictedMesher {
     }
     if (pending_.empty()) return;
     brackets_.clear();
-    for (const auto& facet : pending_) brackets_.push_back(dual_bracket(facet[0], facet[1]));
+    for (const auto& facet : pending_)
+      brackets_.push_back(dual_bracket(facet[0], facet[1]));
     solve_rays();
     solver_.solve(field_, brackets_);
     for (std::size_t k = 0; k < pending_.size(); ++k) {
       if (!(brackets_[k].f_positive >= 0.0)) {
-        data_[static_cast<std::size_t>(pending_[k][0])].ball[static_cast<std::size_t>(pending_[k][1])] = -1;
+        data_[static_cast<std::size_t>(pending_[k][0])]
+            .ball[static_cast<std::size_t>(pending_[k][1])] = -1;
         continue;
       }
       check_facet(pending_[k][0], pending_[k][1], brackets_[k].root);
@@ -1898,12 +1987,14 @@ class RestrictedMesher {
     for (std::size_t k = 0; k < brackets_.size(); ++k) {
       if (!std::isnan(brackets_[k].f_positive)) continue;
       rays_.push_back(k);
-      ray_points_.insert(ray_points_.end(), brackets_[k].positive.begin(), brackets_[k].positive.end());
+      ray_points_.insert(ray_points_.end(), brackets_[k].positive.begin(),
+                         brackets_[k].positive.end());
     }
     if (rays_.empty()) return;
     values_.resize(rays_.size());
     field_.values(ray_points_, values_.data());
-    for (std::size_t r = 0; r < rays_.size(); ++r) brackets_[rays_[r]].f_positive = values_[r];
+    for (std::size_t r = 0; r < rays_.size(); ++r)
+      brackets_[rays_[r]].f_positive = values_[r];
     // A ray that does not leave the solid has no crossing: its bracket is
     // degenerate at the inside circumcenter and its facet is left alone.
     for (std::size_t r = 0; r < rays_.size(); ++r) {
@@ -2150,7 +2241,8 @@ void polish_boundary(Field& field, std::vector<double>& points, std::span<const 
                      PolishCache& cache) {
   const std::size_t vertex_count = points.size() / 3;
   cache.on_boundary.assign(vertex_count, 0);
-  for (int32_t v : faces) cache.on_boundary[static_cast<std::size_t>(v)] = 1;
+  for (int32_t v : faces)
+    cache.on_boundary[static_cast<std::size_t>(v)] = 1;
   cache.boundary.clear();
   cache.uncached_rows.clear();
   cache.uncached_points.clear();
@@ -2167,8 +2259,8 @@ void polish_boundary(Field& field, std::vector<double>& points, std::span<const 
   if (!cache.uncached_points.empty()) {
     project(field, cache.uncached_points, kPolishSteps);
     for (std::size_t k = 0; k < cache.uncached_rows.size(); ++k) {
-      const auto mv = static_cast<std::size_t>(
-          mesher_ids[static_cast<std::size_t>(cache.uncached_rows[k])]);
+      const auto mv =
+          static_cast<std::size_t>(mesher_ids[static_cast<std::size_t>(cache.uncached_rows[k])]);
       if (mv >= cache.valid.size()) {
         cache.valid.resize(mv + 1, 0);
         cache.position.resize(mv + 1);
@@ -2234,9 +2326,14 @@ class SliverRemover {
  public:
   SliverRemover(std::vector<double>& points, std::vector<int32_t>& cells,
                 std::span<const int32_t> faces, double dihedral, double ratio, double determinant)
-      : points_(points), target_(std::cos(dihedral * (std::numbers::pi / 180.0))), ratio_(ratio),
-        determinant_(determinant), fixed_(points.size() / 3, 0), stars_(points.size() / 3) {
-    for (int32_t v : faces) fixed_[static_cast<std::size_t>(v)] = 1;
+      : points_(points),
+        target_(std::cos(dihedral * (std::numbers::pi / 180.0))),
+        ratio_(ratio),
+        determinant_(determinant),
+        fixed_(points.size() / 3, 0),
+        stars_(points.size() / 3) {
+    for (int32_t v : faces)
+      fixed_[static_cast<std::size_t>(v)] = 1;
     // Flat open-addressed set of boundary edges so remove_edge skips boundary
     // edges in O(1) without scanning vertex stars or walking open rings.
     const std::size_t face_count = faces.size() / 3;
@@ -2252,7 +2349,8 @@ class SliverRemover {
     // One contiguous arena for all vertex stars, with 8 spare slots per vertex.
     const std::size_t vertex_count = stars_.size();
     std::vector<int32_t> degree(vertex_count, 0);
-    for (int32_t v : cells) ++degree[static_cast<std::size_t>(v)];
+    for (int32_t v : cells)
+      ++degree[static_cast<std::size_t>(v)];
     int32_t total = 0;
     for (std::size_t v = 0; v < vertex_count; ++v) {
       const int32_t cap = degree[v] + 8;
@@ -2284,11 +2382,11 @@ class SliverRemover {
         if (!alive_[c] || cosine_[c] <= target_) continue;
         bad = true;
         const Cell& cell = cells_[c];
-        const std::uint32_t cur_epoch = std::max({
-            vertex_epoch_[static_cast<std::size_t>(cell[0])],
-            vertex_epoch_[static_cast<std::size_t>(cell[1])],
-            vertex_epoch_[static_cast<std::size_t>(cell[2])],
-            vertex_epoch_[static_cast<std::size_t>(cell[3])]});
+        const std::uint32_t cur_epoch =
+            std::max({vertex_epoch_[static_cast<std::size_t>(cell[0])],
+                      vertex_epoch_[static_cast<std::size_t>(cell[1])],
+                      vertex_epoch_[static_cast<std::size_t>(cell[2])],
+                      vertex_epoch_[static_cast<std::size_t>(cell[3])]});
         if (failed_epoch_[c] == cur_epoch) continue;
         if (remove_edge(c) || remove_face(c) || relocate(c)) {
           changed = true;
@@ -2311,12 +2409,14 @@ class SliverRemover {
       if (!safe_[c]) all_safe = false;
       if (cosine_[c] <= target_) continue;
       const double* p0 = at(cell[0]);
-      const Point a = minus(at(cell[1]), p0), b = minus(at(cell[2]), p0), d = minus(at(cell[3]), p0);
+      const Point a = minus(at(cell[1]), p0), b = minus(at(cell[2]), p0),
+                  d = minus(at(cell[3]), p0);
       const Point bd = cross(b, d), da = cross(d, a), ab = cross(a, b);
       const double scale = 0.5 / dot(a, bd);
       const double aa = dot(a, a), bb = dot(b, b), dd = dot(d, d);
       Point center{};
-      for (std::size_t k = 0; k < 3; ++k) center[k] = p0[k] + scale * (aa * bd[k] + bb * da[k] + dd * ab[k]);
+      for (std::size_t k = 0; k < 3; ++k)
+        center[k] = p0[k] + scale * (aa * bd[k] + bb * da[k] + dd * ab[k]);
       if (std::isfinite(center[0]) && std::isfinite(center[1]) && std::isfinite(center[2]))
         leftover.push_back(center);
     }
@@ -2360,7 +2460,8 @@ class SliverRemover {
       const int32_t n = s.size;
       for (int32_t i = 0; i < n; ++i) {
         if (data[i] != id) continue;
-        for (int32_t j = i + 1; j < n; ++j) data[j - 1] = data[j];
+        for (int32_t j = i + 1; j < n; ++j)
+          data[j - 1] = data[j];
         --s.size;
         return;
       }
@@ -2389,8 +2490,8 @@ class SliverRemover {
     const Point normals[4] = {cross(e12, e13), cross(c, b), cross(a, c), cross(b, a)};
     const double n2[4] = {dot(normals[0], normals[0]), dot(normals[1], normals[1]),
                           dot(normals[2], normals[2]), dot(normals[3], normals[3])};
-    const double scale[4] = {1.0 / std::sqrt(n2[0]), 1.0 / std::sqrt(n2[1]),
-                             1.0 / std::sqrt(n2[2]), 1.0 / std::sqrt(n2[3])};
+    const double scale[4] = {1.0 / std::sqrt(n2[0]), 1.0 / std::sqrt(n2[1]), 1.0 / std::sqrt(n2[2]),
+                             1.0 / std::sqrt(n2[3])};
     double cosine = -1.0;
     for (int i = 0; i < 4; ++i)
       for (int j = i + 1; j < 4; ++j)
@@ -2419,10 +2520,9 @@ class SliverRemover {
     if (determinant_ > 0.0 || safe != nullptr) {
       // Products of the three squared edge lengths at each corner (kEdges
       // order: 01 02 03 12 13 23).
-      const double products[4] = {lengths[0] * lengths[1] * lengths[2],
-                                  lengths[0] * lengths[3] * lengths[4],
-                                  lengths[1] * lengths[3] * lengths[5],
-                                  lengths[2] * lengths[4] * lengths[5]};
+      const double products[4] = {
+          lengths[0] * lengths[1] * lengths[2], lengths[0] * lengths[3] * lengths[4],
+          lengths[1] * lengths[3] * lengths[5], lengths[2] * lengths[4] * lengths[5]};
       largest = std::max({products[0], products[1], products[2], products[3]});
       if (determinant_ > 0.0 && volume * volume < determinant_ * determinant_ * largest)
         return std::numeric_limits<double>::infinity();
@@ -2454,9 +2554,11 @@ class SliverRemover {
     failed_epoch_.push_back(0);
     if (bump) {
       ++epoch_;
-      for (int32_t v : cell) vertex_epoch_[static_cast<std::size_t>(v)] = epoch_;
+      for (int32_t v : cell)
+        vertex_epoch_[static_cast<std::size_t>(v)] = epoch_;
     }
-    for (int32_t v : cell) star_push(v, id);
+    for (int32_t v : cell)
+      star_push(v, id);
   }
   void add(const Cell& cell) {
     bool is_safe = false;
@@ -2525,7 +2627,8 @@ class SliverRemover {
 
   double worst(std::span<const int32_t> cells) const {
     double value = -1.0;
-    for (int32_t c : cells) value = std::max(value, cosine_[static_cast<std::size_t>(c)]);
+    for (int32_t c : cells)
+      value = std::max(value, cosine_[static_cast<std::size_t>(c)]);
     return value;
   }
 
@@ -2534,7 +2637,8 @@ class SliverRemover {
     const Cell cell = cells_[c];
     Ring around;
     for (const auto& e : kEdges) {
-      const int32_t a = cell[static_cast<std::size_t>(e[0])], b = cell[static_cast<std::size_t>(e[1])];
+      const int32_t a = cell[static_cast<std::size_t>(e[0])],
+                    b = cell[static_cast<std::size_t>(e[1])];
       if (fixed_[static_cast<std::size_t>(a)] && fixed_[static_cast<std::size_t>(b)] &&
           is_boundary_edge(a, b))
         continue;
@@ -2549,7 +2653,8 @@ class SliverRemover {
       double cos_a[7][7], cos_b[7][7];
       bool safe_a[7][7], safe_b[7][7];
       int split[7][7];
-      for (int i = 0; i + 1 < n; ++i) best[i][i + 1] = -1.0;
+      for (int i = 0; i + 1 < n; ++i)
+        best[i][i + 1] = -1.0;
       for (int length = 2; length < n; ++length)
         for (int i = 0; i + length < n; ++i) {
           const int j = i + length;
@@ -2558,7 +2663,8 @@ class SliverRemover {
           for (int k = i + 1; k < j; ++k) {
             const double sides = std::max(best[i][k], best[k][j]);
             if (sides >= limit) continue;
-            const int32_t ri = vertices[static_cast<std::size_t>(i)], rk = vertices[static_cast<std::size_t>(k)],
+            const int32_t ri = vertices[static_cast<std::size_t>(i)],
+                          rk = vertices[static_cast<std::size_t>(k)],
                           rj = vertices[static_cast<std::size_t>(j)];
             bool sa_safe = false;
             const double sa = shape({a, ri, rk, rj}, &sa_safe);
@@ -2578,7 +2684,8 @@ class SliverRemover {
           }
         }
       if (!(best[0][n - 1] < before)) continue;
-      for (std::size_t k = 0; k < around.size; ++k) kill(static_cast<std::size_t>(around.cells[k]));
+      for (std::size_t k = 0; k < around.size; ++k)
+        kill(static_cast<std::size_t>(around.cells[k]));
       // Depth-first over the split tree, at most n intervals pending.
       std::array<std::array<int, 2>, 8> stack{};
       std::size_t pending = 0;
@@ -2587,7 +2694,8 @@ class SliverRemover {
         const auto [i, j] = stack[--pending];
         if (j - i < 2) continue;
         const int k = split[i][j];
-        const int32_t ri = vertices[static_cast<std::size_t>(i)], rk = vertices[static_cast<std::size_t>(k)],
+        const int32_t ri = vertices[static_cast<std::size_t>(i)],
+                      rk = vertices[static_cast<std::size_t>(k)],
                       rj = vertices[static_cast<std::size_t>(j)];
         add_known({a, ri, rk, rj}, cos_a[i][j], safe_a[i][j]);
         add_known({b, rj, rk, ri}, cos_b[i][j], safe_b[i][j]);
@@ -2629,7 +2737,8 @@ class SliverRemover {
       if (!(after < before)) continue;
       kill(c);
       kill(static_cast<std::size_t>(other));
-      for (int r = 0; r < 3; ++r) add_known(created[r], cos_new[r], safe_new[r]);
+      for (int r = 0; r < 3; ++r)
+        add_known(created[r], cos_new[r], safe_new[r]);
       return true;
     }
     return false;
@@ -2709,11 +2818,13 @@ class SliverRemover {
         const Cell& w = cells_[worst_cell];
         const auto slot = static_cast<int>(std::find(w.begin(), w.end(), v) - w.begin());
         const double* q0 = at(w[static_cast<std::size_t>(kOutwardFace[slot][0])]);
-        const Point normal = cross(minus(at(w[static_cast<std::size_t>(kOutwardFace[slot][2])]), q0),
-                                  minus(at(w[static_cast<std::size_t>(kOutwardFace[slot][1])]), q0));
+        const Point normal =
+            cross(minus(at(w[static_cast<std::size_t>(kOutwardFace[slot][2])]), q0),
+                  minus(at(w[static_cast<std::size_t>(kOutwardFace[slot][1])]), q0));
         double edge = 0.0;
         for (const auto& e : kEdges) {
-          const Point d = minus(at(w[static_cast<std::size_t>(e[0])]), at(w[static_cast<std::size_t>(e[1])]));
+          const Point d =
+              minus(at(w[static_cast<std::size_t>(e[0])]), at(w[static_cast<std::size_t>(e[1])]));
           edge += std::sqrt(dot(d, d)) / 6.0;
         }
         const double scale = edge / std::sqrt(dot(normal, normal));
@@ -2757,7 +2868,8 @@ class SliverRemover {
           const auto s = static_cast<std::size_t>(star[i]);
           cosine_[s] = trial_cos_[i];
           safe_[s] = trial_safe_[i];
-          for (int32_t u : cells_[s]) vertex_epoch_[static_cast<std::size_t>(u)] = epoch_;
+          for (int32_t u : cells_[s])
+            vertex_epoch_[static_cast<std::size_t>(u)] = epoch_;
         }
         if (cosine_[c] <= target_) return true;
       }
@@ -2773,14 +2885,16 @@ class SliverRemover {
   }
   void insert_boundary_edge(int32_t a, int32_t b) noexcept {
     const std::uint64_t key = edge_key(a, b);
-    std::size_t pos = static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ULL) >> 32) & boundary_mask_;
+    std::size_t pos =
+        static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ULL) >> 32) & boundary_mask_;
     while (boundary_edges_[pos] != kEmptyEdge && boundary_edges_[pos] != key)
       pos = (pos + 1) & boundary_mask_;
     boundary_edges_[pos] = key;
   }
   bool is_boundary_edge(int32_t a, int32_t b) const noexcept {
     const std::uint64_t key = edge_key(a, b);
-    std::size_t pos = static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ULL) >> 32) & boundary_mask_;
+    std::size_t pos =
+        static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ULL) >> 32) & boundary_mask_;
     while (boundary_edges_[pos] != kEmptyEdge) {
       if (boundary_edges_[pos] == key) return true;
       pos = (pos + 1) & boundary_mask_;
@@ -2813,7 +2927,8 @@ bool meets_quality(std::span<const double> points, std::span<const int32_t> cell
                    double radius_edge, double dihedral, double determinant) {
   for (std::size_t c = 0; c < cells.size() / 4; ++c) {
     const double* p[4];
-    for (std::size_t k = 0; k < 4; ++k) p[k] = points.data() + 3 * static_cast<std::size_t>(cells[4 * c + k]);
+    for (std::size_t k = 0; k < 4; ++k)
+      p[k] = points.data() + 3 * static_cast<std::size_t>(cells[4 * c + k]);
     geometry::TetrahedronShape shape;
     if (!geometry::tetrahedron_shape(p, shape)) return false;
     if ((radius_edge > 0.0 && shape.radius_edge_ratio > radius_edge) ||
@@ -2834,16 +2949,19 @@ void outward_boundary(std::span<const int32_t> cells, std::vector<int32_t>& face
   for (std::size_t c = 0; c < cells.size() / 4; ++c)
     for (const auto& face : kOutwardFace) {
       Face entry;
-      for (std::size_t r = 0; r < 3; ++r) entry.oriented[r] = cells[4 * c + static_cast<std::size_t>(face[r])];
+      for (std::size_t r = 0; r < 3; ++r)
+        entry.oriented[r] = cells[4 * c + static_cast<std::size_t>(face[r])];
       entry.sorted = entry.oriented;
       std::sort(entry.sorted.begin(), entry.sorted.end());
       all.push_back(entry);
     }
-  std::sort(all.begin(), all.end(), [](const Face& a, const Face& b) { return a.sorted < b.sorted; });
+  std::sort(all.begin(), all.end(),
+            [](const Face& a, const Face& b) { return a.sorted < b.sorted; });
   faces.clear();
   for (std::size_t k = 0; k < all.size();) {
     std::size_t end = k + 1;
-    while (end < all.size() && all[end].sorted == all[k].sorted) ++end;
+    while (end < all.size() && all[end].sorted == all[k].sorted)
+      ++end;
     if (end == k + 1) faces.insert(faces.end(), all[k].oriented.begin(), all[k].oriented.end());
     k = end;
   }
@@ -2860,7 +2978,8 @@ int32_t improve_quality(std::vector<double>& points, std::vector<int32_t>& cells
   std::vector<int32_t> regions(cells.size() / 4, 0), sources(face_count);
   std::iota(sources.begin(), sources.end(), 0);
   const std::vector<int8_t> orientations(face_count, 1);
-  int32_t status = mesh.build(points, cells, regions, faces, sources, orientations, {}, {}, {}, nullptr);
+  int32_t status =
+      mesh.build(points, cells, regions, faces, sources, orientations, {}, {}, {}, nullptr);
   if (status != PHX_MC_OK) return status;
   status = mesh.assign_initial_ids({}, {}, {}, {});
   if (status != PHX_MC_OK) return status;
@@ -2883,11 +3002,13 @@ int32_t improve_quality(std::vector<double>& points, std::vector<int32_t>& cells
   }
   std::sort(rows.begin(), rows.end());
   const auto row_of = [&](std::uint64_t id) {
-    return std::lower_bound(rows.begin(), rows.end(), std::pair<std::uint64_t, int32_t>{id, -1})->second;
+    return std::lower_bound(rows.begin(), rows.end(), std::pair<std::uint64_t, int32_t>{id, -1})
+        ->second;
   };
   cells.clear();
   for (const TetSnapshotCell& cell : snapshot.cells)
-    for (std::uint64_t id : cell.vertices) cells.push_back(row_of(id));
+    for (std::uint64_t id : cell.vertices)
+      cells.push_back(row_of(id));
   outward_boundary(cells, faces);
   return PHX_MC_OK;
 }
@@ -2903,14 +3024,18 @@ struct MeshRequest {
 // The seeds: the extra points moved onto the zero set, then the box roots
 // farther than `spacing` from every earlier seed, polished on their edges;
 // of these, the points farther than `separation` from every earlier one.
-std::vector<Point> initial_seeds(Field& field, const PossibleZeroBoxes& roots, std::span<const double> extra,
-                                 const double* box_lower, const double* box_upper, double spacing,
-                                 double cell, double separation) {
+std::vector<Point> initial_seeds(Field& field, const PossibleZeroBoxes& roots,
+                                 std::span<const double> extra, const double* box_lower,
+                                 const double* box_upper, double spacing, double cell,
+                                 double separation) {
   std::vector<Point> candidates;
-  for (std::size_t k = 0; k + 2 < extra.size(); k += 3) candidates.push_back({extra[k], extra[k + 1], extra[k + 2]});
+  for (std::size_t k = 0; k + 2 < extra.size(); k += 3)
+    candidates.push_back({extra[k], extra[k + 1], extra[k + 2]});
   project(field, candidates, kNewtonSteps);
-  PointGrid seeded(std::max(spacing, cell), roots.roots.size() + candidates.size(), box_lower, box_upper);
-  for (const Point& p : candidates) seeded.add(p);
+  PointGrid seeded(std::max(spacing, cell), roots.roots.size() + candidates.size(), box_lower,
+                   box_upper);
+  for (const Point& p : candidates)
+    seeded.add(p);
   std::vector<Bracket> chosen;
   chosen.reserve(roots.roots.size());
   for (const Bracket& root : roots.roots) {
@@ -2921,7 +3046,8 @@ std::vector<Point> initial_seeds(Field& field, const PossibleZeroBoxes& roots, s
   RootSolver solver;
   solver.solve(field, chosen);
   candidates.reserve(candidates.size() + chosen.size());
-  for (const Bracket& root : chosen) candidates.push_back(root.root);
+  for (const Bracket& root : chosen)
+    candidates.push_back(root.root);
   PointGrid separated(separation, candidates.size(), box_lower, box_upper);
   std::vector<Point> seeds;
   seeds.reserve(candidates.size());
@@ -2976,22 +3102,27 @@ int32_t refine_surface(RestrictedMesher& mesher, Field& field, const PossibleZer
       ++state.uncovered;
       box_missed[static_cast<std::size_t>(roots.root_leaf[r])] = 1;
     }
-    state.matches = surface.manifold && surface.components == topology[0] && surface.euler == topology[1];
+    state.matches =
+        surface.manifold && surface.components == topology[0] && surface.euler == topology[1];
     if ((state.matches && state.uncovered == 0) || round == kRepairRounds) return PHX_MC_OK;
     ++state.rounds;
     std::vector<Bracket> repair;
     for (std::size_t b = 0; b + 1 < roots.leaf_offsets.size(); ++b) {
       if (!box_missed[b]) continue;
       for (int32_t k = roots.leaf_offsets[b]; k < roots.leaf_offsets[b + 1]; ++k)
-        repair.push_back(roots.roots[static_cast<std::size_t>(roots.leaf_roots[static_cast<std::size_t>(k)])]);
+        repair.push_back(
+            roots.roots[static_cast<std::size_t>(roots.leaf_roots[static_cast<std::size_t>(k)])]);
     }
     solver.solve(field, repair);
     std::vector<Point> points;
-    for (const Bracket& root : repair) points.push_back(root.root);
+    points.reserve(repair.size());
+    for (const Bracket& root : repair)
+      points.push_back(root.root);
     std::vector<std::array<int32_t, 2>> singular_facets;
     for (std::size_t f = 0; f < state.facets.size(); ++f)
       for (std::size_t r = 0; r < 3; ++r)
-        if (std::binary_search(surface.singular.begin(), surface.singular.end(), state.faces[3 * f + r])) {
+        if (std::binary_search(surface.singular.begin(), surface.singular.end(),
+                               state.faces[3 * f + r])) {
           singular_facets.push_back(state.facets[f]);
           break;
         }
@@ -3015,7 +3146,8 @@ int32_t refine_surface(RestrictedMesher& mesher, Field& field, const PossibleZer
 bool compact(const RestrictedMesher& mesher, const SurfaceState& state,
              phx_mc_restricted_volume& result, std::vector<int32_t>& mesher_ids) {
   std::vector<int32_t> rows(static_cast<std::size_t>(mesher.vertex_count()), -1);
-  for (int32_t v : state.cells) rows[static_cast<std::size_t>(v)] = 0;
+  for (int32_t v : state.cells)
+    rows[static_cast<std::size_t>(v)] = 0;
   result.points.clear();
   mesher_ids.clear();
   int32_t next = 0;
@@ -3030,8 +3162,10 @@ bool compact(const RestrictedMesher& mesher, const SurfaceState& state,
   }
   result.cells = state.cells;
   result.faces = state.faces;
-  for (int32_t& v : result.cells) v = rows[static_cast<std::size_t>(v)];
-  for (int32_t& v : result.faces) v = rows[static_cast<std::size_t>(v)];
+  for (int32_t& v : result.cells)
+    v = rows[static_cast<std::size_t>(v)];
+  for (int32_t& v : result.faces)
+    v = rows[static_cast<std::size_t>(v)];
   return std::none_of(rows.begin(), rows.begin() + kCorners, [](int32_t row) { return row >= 0; });
 }
 
@@ -3050,9 +3184,9 @@ struct FastIntervalOp {
 bool compile_fast_interval_ops(const IntervalProgramView& interval,
                                std::vector<FastIntervalOp>& ops) {
   constexpr std::int64_t kRowFields = 8;
-  constexpr std::uint8_t kOpGather = 1, kOpAdd = 2, kOpSubtract = 3, kOpMultiply = 5,
-                         kOpNegate = 6, kOpReduceSum = 7, kOpSqrt = 10, kOpSquare = 12,
-                         kOpMaximum = 15, kOpMinimum = 16, kOpAbsolute = 20;
+  constexpr std::uint8_t kOpGather = 1, kOpAdd = 2, kOpSubtract = 3, kOpMultiply = 5, kOpNegate = 6,
+                         kOpReduceSum = 7, kOpSqrt = 10, kOpSquare = 12, kOpMaximum = 15,
+                         kOpMinimum = 16, kOpAbsolute = 20;
   const auto addr = [&](int64_t base, int64_t index, int64_t k) -> std::uint16_t {
     return static_cast<std::uint16_t>(base + (index < 0 ? k : interval.indices[index + k]));
   };
@@ -3103,9 +3237,9 @@ bool compile_fast_interval_ops(const IntervalProgramView& interval,
 // interval arithmetic identical to phx_mc_interval_program_batch.
 void execute_fast_interval_block(std::span<const FastIntervalOp> ops, double* __restrict lo,
                                  double* __restrict hi, std::size_t n) noexcept {
-  constexpr std::uint8_t kOpGather = 1, kOpAdd = 2, kOpSubtract = 3, kOpMultiply = 5,
-                         kOpNegate = 6, kOpReduceSum = 7, kOpSqrt = 10, kOpSquare = 12,
-                         kOpMaximum = 15, kOpMinimum = 16, kOpAbsolute = 20;
+  constexpr std::uint8_t kOpGather = 1, kOpAdd = 2, kOpSubtract = 3, kOpMultiply = 5, kOpNegate = 6,
+                         kOpReduceSum = 7, kOpSqrt = 10, kOpSquare = 12, kOpMaximum = 15,
+                         kOpMinimum = 16, kOpAbsolute = 20;
   for (const FastIntervalOp& op : ops) {
     double* __restrict olo = lo + static_cast<std::size_t>(op.out) * kBoxBlock;
     double* __restrict ohi = hi + static_cast<std::size_t>(op.out) * kBoxBlock;
@@ -3262,7 +3396,8 @@ int32_t fast_possible_zero_boxes(const IntervalProgramView& interval, Field& fie
   const Dyadic scale(static_cast<double>(denom));
   std::array<std::array<std::array<double, 3>, 33>, 3> coords{};
   std::array<std::array<std::uint8_t, 33>, 3> ready{};
-  const auto coord_at = [&](std::size_t d, int32_t level, int64_t idx) -> const std::array<double, 3>& {
+  const auto coord_at = [&](std::size_t d, int32_t level,
+                            int64_t idx) -> const std::array<double, 3>& {
     const std::size_t s = axis_src[d];
     const int64_t fi = idx << (target_level - level);
     const auto u = static_cast<std::size_t>(fi);
@@ -3454,8 +3589,10 @@ int32_t fast_possible_zero_boxes(const IntervalProgramView& interval, Field& fie
                                       static_cast<std::uint64_t>(out.leaves[b].level)) = root_id;
             }
             const bool forward = fa < 0.0;
-            const double* pa = vertex_points.data() + 3 * static_cast<std::size_t>(forward ? ra : rb);
-            const double* pb = vertex_points.data() + 3 * static_cast<std::size_t>(forward ? rb : ra);
+            const double* pa =
+                vertex_points.data() + 3 * static_cast<std::size_t>(forward ? ra : rb);
+            const double* pb =
+                vertex_points.data() + 3 * static_cast<std::size_t>(forward ? rb : ra);
             Bracket bracket;
             bracket.negative = {pa[0], pa[1], pa[2]};
             bracket.positive = {pb[0], pb[1], pb[2]};
@@ -3463,7 +3600,8 @@ int32_t fast_possible_zero_boxes(const IntervalProgramView& interval, Field& fie
             bracket.f_positive = forward ? fb : fa;
             const double t = bracket.f_negative / (bracket.f_negative - bracket.f_positive);
             for (std::size_t d = 0; d < 3; ++d)
-              bracket.root[d] = bracket.negative[d] + t * (bracket.positive[d] - bracket.negative[d]);
+              bracket.root[d] =
+                  bracket.negative[d] + t * (bracket.positive[d] - bracket.negative[d]);
             out.roots.push_back(bracket);
             out.root_leaf.push_back(static_cast<int32_t>(b));
           }
@@ -3479,8 +3617,8 @@ int32_t fast_possible_zero_boxes(const IntervalProgramView& interval, Field& fie
 // PHX_MC_OK, or PHX_MC_UNRESOLVED with the proposal reached: an insertion
 // broke the separation bound, an inside cell reached a far corner, or a
 // facet the bound refused still violates the criteria.
-int32_t mesh_restricted(const IntervalProgramView& interval, Field& field, const MeshRequest& request,
-                        phx_mc_restricted_volume& result) {
+int32_t mesh_restricted(const IntervalProgramView& interval, Field& field,
+                        const MeshRequest& request, phx_mc_restricted_volume& result) {
   constexpr int kQualityRounds = 3;
   constexpr int kSliverPasses = 6;
   const double* criteria = request.criteria;
@@ -3494,7 +3632,8 @@ int32_t mesh_restricted(const IntervalProgramView& interval, Field& field, const
   // edge crosses it; its target-level cells are no wider than the edge bound
   // (diagonal at most sqrt(3) times it).
   double largest = 0.0;
-  for (int d = 0; d < 3; ++d) largest = std::max(largest, request.upper[d] - request.lower[d]);
+  for (int d = 0; d < 3; ++d)
+    largest = std::max(largest, request.upper[d] - request.lower[d]);
   double domain_lower[3], domain_upper[3];
   for (int d = 0; d < 3; ++d) {
     domain_lower[d] = request.lower[d] - 0.0625 * largest;
@@ -3509,10 +3648,10 @@ int32_t mesh_restricted(const IntervalProgramView& interval, Field& field, const
       initial_seeds(field, roots, request.extra_seeds, domain_lower, domain_upper,
                     criteria[7] * width, width, separation);
   const double angle = criteria[2] * (std::numbers::pi / 180.0);
-  const Criteria refinement{width * width, criteria[1] * criteria[1],
-                            std::sin(angle) * std::sin(angle), criteria[3] * criteria[3],
-                            criteria[4] > 0.0 ? criteria[4] * criteria[4]
-                                              : std::numeric_limits<double>::infinity()};
+  const Criteria refinement{
+      width * width, criteria[1] * criteria[1], std::sin(angle) * std::sin(angle),
+      criteria[3] * criteria[3],
+      criteria[4] > 0.0 ? criteria[4] * criteria[4] : std::numeric_limits<double>::infinity()};
   RestrictedMesher mesher(field, request.lower, request.upper, refinement, separation);
   status = mesher.start(seeds);
   if (status != PHX_MC_OK) return status;
@@ -3523,16 +3662,20 @@ int32_t mesh_restricted(const IntervalProgramView& interval, Field& field, const
   bool verified_safe = false;
   for (int round = 0;; ++round) {
     verified_safe = false;
-    status = refine_surface(mesher, field, roots, domain_lower, domain_upper, request.topology, width, state);
+    status = refine_surface(mesher, field, roots, domain_lower, domain_upper, request.topology,
+                            width, state);
     if (status != PHX_MC_OK && status != PHX_MC_UNRESOLVED) return status;
     if (!compact(mesher, state, result, mesher_ids)) status = PHX_MC_UNRESOLVED;
     if (status == PHX_MC_UNRESOLVED) {
-      result.report = {state.insertions, state.rounds, state.matches, state.uncovered, mesher.refused_facets(), 0};
+      result.report = {state.insertions,        state.rounds,
+                       state.matches,           state.uncovered,
+                       mesher.refused_facets(), 0};
       return status;
     }
     polish_boundary(field, result.points, result.cells, result.faces, mesher_ids, polish_cache);
     if (!(criteria[5] > 0.0)) break;
-    SliverRemover remover(result.points, result.cells, result.faces, criteria[5], criteria[4], criteria[6]);
+    SliverRemover remover(result.points, result.cells, result.faces, criteria[5], criteria[4],
+                          criteria[6]);
     // Cells the flips and relocations leave below the targets are refined
     // at their circumcenters in the Delaunay triangulation, and the surface
     // and its interior constructed again.
@@ -3543,7 +3686,9 @@ int32_t mesh_restricted(const IntervalProgramView& interval, Field& field, const
     status = mesher.refine_at(leftover);
     if (status == PHX_MC_UNRESOLVED) {
       // The arrays are the previous round's construction.
-      result.report = {state.insertions, state.rounds, state.matches, state.uncovered, mesher.refused_facets(), 0};
+      result.report = {state.insertions,        state.rounds,
+                       state.matches,           state.uncovered,
+                       mesher.refused_facets(), 0};
       return status;
     }
     if (status != PHX_MC_OK) return status;
@@ -3561,14 +3706,16 @@ int32_t mesh_restricted(const IntervalProgramView& interval, Field& field, const
 }
 }  // namespace
 }  // namespace phx::mc
-extern "C" PHX_MC_API int32_t phx_mc_restricted_centers_3d(
-    int64_t point_count, const double* points, int64_t tet_count,
-    const int32_t* tets, double* center_bounds, int32_t* item_status) {
+extern "C" PHX_MC_API int32_t phx_mc_restricted_centers_3d(int64_t point_count,
+                                                           const double* points, int64_t tet_count,
+                                                           const int32_t* tets,
+                                                           double* center_bounds,
+                                                           int32_t* item_status) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-    return phx::mc::construct_centers(point_count, points, tet_count, tets,
-                                      center_bounds, item_status);
+    return phx::mc::construct_centers(point_count, points, tet_count, tets, center_bounds,
+                                      item_status);
   });
 }
 
@@ -3577,14 +3724,13 @@ extern "C" PHX_MC_API int32_t phx_mc_implicit_restricted_delaunay(
     int64_t index_count, const double* parameters, int64_t parameter_count,
     const double* seed_lower, const double* seed_upper, int64_t workspace_size,
     int64_t output_entry, const int64_t* guards, int64_t guard_count, const double* lower,
-    const double* upper, const double* criteria,
-    const int64_t* topology, int64_t extra_seed_count, const double* extra_seeds,
-    phx_mc_restricted_volume** volume) {
+    const double* upper, const double* criteria, const int64_t* topology, int64_t extra_seed_count,
+    const double* extra_seeds, phx_mc_restricted_volume** volume) {
   return phx::mc::guarded([&]() -> int32_t {
     if (volume == nullptr) return PHX_MC_INVALID_ARGUMENT;
     *volume = nullptr;
-    if (seed_lower == nullptr || seed_upper == nullptr || lower == nullptr ||
-        upper == nullptr || criteria == nullptr || topology == nullptr || extra_seed_count < 0 ||
+    if (seed_lower == nullptr || seed_upper == nullptr || lower == nullptr || upper == nullptr ||
+        criteria == nullptr || topology == nullptr || extra_seed_count < 0 ||
         (extra_seed_count > 0 && extra_seeds == nullptr) ||
         !phx::mc::addressable(extra_seed_count, 3, sizeof(double)))
       return PHX_MC_INVALID_ARGUMENT;
@@ -3610,21 +3756,22 @@ extern "C" PHX_MC_API int32_t phx_mc_implicit_restricted_delaunay(
       if (guards[g] < 0 || guards[g] >= workspace_size) return PHX_MC_INVALID_ARGUMENT;
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-    int32_t status = phx::mc::validate_point_program(
-        instructions, instruction_count, indices, index_count, parameters, parameter_count,
-        workspace_size, 3, &output_entry, 1);
+    int32_t status = phx::mc::validate_point_program(instructions, instruction_count, indices,
+                                                     index_count, parameters, parameter_count,
+                                                     workspace_size, 3, &output_entry, 1);
     if (status != PHX_MC_OK) return status;
     // The point executor reads each seed's midpoint, as phx_mc_program_evaluate's callers pass.
     std::vector<double> point_seeds(static_cast<std::size_t>(workspace_size));
     for (std::size_t k = 0; k < point_seeds.size(); ++k)
       point_seeds[k] = 0.5 * (seed_lower[k] + seed_upper[k]);
-    const phx::mc::ProgramView view{instructions,      instruction_count, indices, point_seeds.data(),
-                                    workspace_size,    3,                 &output_entry, 1};
+    const phx::mc::ProgramView view{instructions,   instruction_count,
+                                    indices,        point_seeds.data(),
+                                    workspace_size, 3,
+                                    &output_entry,  1};
     phx::mc::Field field(view);
-    const phx::mc::IntervalProgramView interval{instructions, instruction_count, indices,
-                                                index_count,  parameters,        parameter_count,
-                                                seed_lower,   seed_upper,        workspace_size,
-                                                output_entry, guards,            guard_count};
+    const phx::mc::IntervalProgramView interval{
+        instructions, instruction_count, indices,        index_count,  parameters, parameter_count,
+        seed_lower,   seed_upper,        workspace_size, output_entry, guards,     guard_count};
     auto result = std::make_unique<phx_mc_restricted_volume>();
     status = phx::mc::mesh_restricted(
         interval, field,
@@ -3637,8 +3784,8 @@ extern "C" PHX_MC_API int32_t phx_mc_implicit_restricted_delaunay(
   });
 }
 
-extern "C" PHX_MC_API int32_t phx_mc_restricted_volume_sizes(
-    const phx_mc_restricted_volume* volume, int64_t* sizes, int64_t* report) {
+extern "C" PHX_MC_API int32_t phx_mc_restricted_volume_sizes(const phx_mc_restricted_volume* volume,
+                                                             int64_t* sizes, int64_t* report) {
   if (volume == nullptr || sizes == nullptr || report == nullptr) return PHX_MC_INVALID_ARGUMENT;
   sizes[0] = static_cast<int64_t>(volume->points.size() / 3);
   sizes[1] = static_cast<int64_t>(volume->cells.size() / 4);
@@ -3647,8 +3794,9 @@ extern "C" PHX_MC_API int32_t phx_mc_restricted_volume_sizes(
   return PHX_MC_OK;
 }
 
-extern "C" PHX_MC_API int32_t phx_mc_restricted_volume_copy(
-    const phx_mc_restricted_volume* volume, double* points, int32_t* cells, int32_t* faces) {
+extern "C" PHX_MC_API int32_t phx_mc_restricted_volume_copy(const phx_mc_restricted_volume* volume,
+                                                            double* points, int32_t* cells,
+                                                            int32_t* faces) {
   if (volume == nullptr || (!volume->points.empty() && points == nullptr) ||
       (!volume->cells.empty() && cells == nullptr) || (!volume->faces.empty() && faces == nullptr))
     return PHX_MC_INVALID_ARGUMENT;

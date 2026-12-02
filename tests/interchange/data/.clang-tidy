@@ -1,0 +1,5 @@
+---
+InheritParentConfig: true
+# FMI 2.0 C ABI callbacks fix output pointer signatures even for unsupported stubs.
+Checks: '-readability-non-const-parameter'
+...

@@ -77,8 +77,8 @@ int32_t phx_mc_quality_dihedral_angles(int64_t cell_count, int64_t corner_count,
         first[axis] = corners[row[2] * 3 + axis] - origin[axis];
         second[axis] = corners[row[3] * 3 + axis] - origin[axis];
       }
-      const double scale = at_least_tiny(
-          std::sqrt(edge[0] * edge[0] + edge[1] * edge[1] + edge[2] * edge[2]));
+      const double scale =
+          at_least_tiny(std::sqrt(edge[0] * edge[0] + edge[1] * edge[1] + edge[2] * edge[2]));
       const double unit[3] = {edge[0] / scale, edge[1] / scale, edge[2] / scale};
       // Each sum starts from zero, so a lone -0 term sums to +0.
       const double sine = ((0.0 + (first[1] * second[2] - first[2] * second[1]) * unit[0]) +
@@ -97,11 +97,11 @@ int32_t phx_mc_quality_dihedral_angles(int64_t cell_count, int64_t corner_count,
   return PHX_MC_OK;
 }
 
-int32_t phx_mc_quality_solid_corners(int64_t cell_count, int64_t corner_count,
-                                     const double* points, int64_t row_count,
-                                     const int64_t* frames, const double* ideal_inverse,
-                                     const double* ideal_scaled, double* determinants,
-                                     double* scaled, double* ratios, double* conditions) {
+int32_t phx_mc_quality_solid_corners(int64_t cell_count, int64_t corner_count, const double* points,
+                                     int64_t row_count, const int64_t* frames,
+                                     const double* ideal_inverse, const double* ideal_scaled,
+                                     double* determinants, double* scaled, double* ratios,
+                                     double* conditions) {
   if (!cell_arguments(cell_count, corner_count, points, row_count, 4, frames) ||
       (row_count > 0 && (ideal_inverse == nullptr || ideal_scaled == nullptr)) ||
       (cell_count > 0 && row_count > 0 &&
@@ -128,9 +128,9 @@ int32_t phx_mc_quality_solid_corners(int64_t cell_count, int64_t corner_count,
       const double signed_volume = determinant(frame);
       double lengths[3];
       for (int side = 0; side < 3; ++side) {
-        lengths[side] = std::sqrt(frame[0][side] * frame[0][side] +
-                                  frame[1][side] * frame[1][side] +
-                                  frame[2][side] * frame[2][side]);
+        lengths[side] =
+            std::sqrt(frame[0][side] * frame[0][side] + frame[1][side] * frame[1][side] +
+                      frame[2][side] * frame[2][side]);
       }
       double target[3][3];
       for (int axis = 0; axis < 3; ++axis) {
@@ -156,9 +156,8 @@ int32_t phx_mc_quality_solid_corners(int64_t cell_count, int64_t corner_count,
       const bool positive = signed_volume > 0.0;
       const int64_t out = cell * row_count + row;
       determinants[out] = signed_volume;
-      scaled[out] =
-          signed_volume / at_least_tiny(1.0 * lengths[0] * lengths[1] * lengths[2]) /
-          ideal_scaled[row];
+      scaled[out] = signed_volume / at_least_tiny(1.0 * lengths[0] * lengths[1] * lengths[2]) /
+                    ideal_scaled[row];
       ratios[out] = positive ? 3.0 * phx::mc::deterministic::cube_root(gram_determinant) /
                                    at_least_tiny(trace)
                              : 0.0;

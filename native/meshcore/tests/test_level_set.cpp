@@ -74,10 +74,10 @@ void exact_edge_roots_and_refusal() {
     const int32_t* v = out_cells.data() + 4 * row;
     PHX_CHECK(phx::mc::orient3d(out_points.data() + 3 * v[0], out_points.data() + 3 * v[1],
                                 out_points.data() + 3 * v[2], out_points.data() + 3 * v[3]) > 0);
-    determinant_sum += phx::mc::orient3d_exact(
-                           out_points.data() + 3 * v[0], out_points.data() + 3 * v[1],
-                           out_points.data() + 3 * v[2], out_points.data() + 3 * v[3])
-                           .estimate();
+    determinant_sum +=
+        phx::mc::orient3d_exact(out_points.data() + 3 * v[0], out_points.data() + 3 * v[1],
+                                out_points.data() + 3 * v[2], out_points.data() + 3 * v[3])
+            .estimate();
     PHX_CHECK(out_parents[row] == 0);
   }
   PHX_CHECK_NEAR(determinant_sum, 1.0, 1.0e-14);

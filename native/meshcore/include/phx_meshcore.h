@@ -26,11 +26,12 @@ extern "C" {
  * unhandled rows and unused triangle slots are unspecified. Invalid inputs
  * leave all outputs unchanged. Callers must supply disjoint output buffers.
  */
-PHX_MC_API int32_t phx_mc_implicit_contours(
-    int64_t count, int64_t root_count, const int8_t* signs, const double* values,
-    const double* boxes, const int64_t* roots, const int64_t* vertices,
-    const double* points, const int64_t* root_issues, double minimum_area,
-    uint8_t* handled, int8_t* counts, int64_t* triangles, int64_t* issues);
+PHX_MC_API int32_t phx_mc_implicit_contours(int64_t count, int64_t root_count, const int8_t* signs,
+                                            const double* values, const double* boxes,
+                                            const int64_t* roots, const int64_t* vertices,
+                                            const double* points, const int64_t* root_issues,
+                                            double minimum_area, uint8_t* handled, int8_t* counts,
+                                            int64_t* triangles, int64_t* issues);
 
 /* Gauss-Newton proposals for implicit faces. coefficients is (face_count,3,10),
  * face_rows is (count), points is (count,3), and first and second are (count).
@@ -40,10 +41,10 @@ PHX_MC_API int32_t phx_mc_implicit_contours(
  * are unspecified and the caller must recompute the entire batch. This optional
  * entry requires round-to-nearest and gradual underflow without changing them.
  */
-PHX_MC_API int32_t phx_mc_implicit_face_proposals(
-    const double* coefficients, int64_t face_count, const int64_t* face_rows,
-    const double* points, int64_t count, double* first, double* second,
-    int32_t* handled);
+PHX_MC_API int32_t phx_mc_implicit_face_proposals(const double* coefficients, int64_t face_count,
+                                                  const int64_t* face_rows, const double* points,
+                                                  int64_t count, double* first, double* second,
+                                                  int32_t* handled);
 
 /* ------------------------------------------------------------------ clipping
  * Item status: PHX_MC_OK (including empty and zero-measure contact, reported
@@ -70,9 +71,10 @@ PHX_MC_API int32_t phx_mc_polygon_intersection_moments(
  * from the symbolic intersection vertices, not their rounded carriers.
  * A positive overlap whose measured volume cannot be represented as a positive
  * finite binary64 value reports PHX_MC_UNRESOLVED, not an empty intersection. */
-PHX_MC_API int32_t phx_mc_tetrahedron_intersection_moments(
-    int64_t count, const double* first, const double* second, double* volumes,
-    double* first_moments, int32_t* item_status);
+PHX_MC_API int32_t phx_mc_tetrahedron_intersection_moments(int64_t count, const double* first,
+                                                           const double* second, double* volumes,
+                                                           double* first_moments,
+                                                           int32_t* item_status);
 
 /* The same symbolic intersection, including second_moments (count, 3, 3),
  * the row-major integral of x x^T. No simplex carriers are constructed. */
@@ -111,10 +113,11 @@ PHX_MC_API int32_t phx_mc_tetrahedron_intersection_simplices(
 /* Convex polyhedra given as halfspaces {x : n . x <= h}: normals
  * (count, plane_capacity, 3), offsets (count, plane_capacity), plane_counts
  * (count,), intersected with tetrahedra (count, 4, 3). */
-PHX_MC_API int32_t phx_mc_polyhedron_clip_moments(
-    int64_t count, int32_t plane_capacity, const double* normals, const double* offsets,
-    const int32_t* plane_counts, const double* tetrahedra, double* volumes,
-    double* first_moments, int32_t* item_status);
+PHX_MC_API int32_t phx_mc_polyhedron_clip_moments(int64_t count, int32_t plane_capacity,
+                                                  const double* normals, const double* offsets,
+                                                  const int32_t* plane_counts,
+                                                  const double* tetrahedra, double* volumes,
+                                                  double* first_moments, int32_t* item_status);
 
 /* Axis-aligned box [box_lower, box_upper] (2,) clipped by halfplanes
  * {x : n . x <= h} per item.  Outputs the CCW cell polygon: vertices
@@ -122,11 +125,13 @@ PHX_MC_API int32_t phx_mc_polyhedron_clip_moments(
  * edge_labels[k] labels the edge from vertex k to vertex k + 1 (cyclic) with the
  * item-local plane index (>= 0) or -(1 + 2 axis + side) for box sides
  * (side 0 lower, 1 upper), vertex_counts (count,), areas, first_moments (count, 2). */
-PHX_MC_API int32_t phx_mc_clip_box_halfplanes(
-    int64_t count, const double* box_lower, const double* box_upper, int32_t plane_capacity,
-    const double* normals, const double* offsets, const int32_t* plane_counts,
-    int32_t vertex_capacity, double* vertices, int32_t* edge_labels, int32_t* vertex_counts,
-    double* areas, double* first_moments, int32_t* item_status);
+PHX_MC_API int32_t phx_mc_clip_box_halfplanes(int64_t count, const double* box_lower,
+                                              const double* box_upper, int32_t plane_capacity,
+                                              const double* normals, const double* offsets,
+                                              const int32_t* plane_counts, int32_t vertex_capacity,
+                                              double* vertices, int32_t* edge_labels,
+                                              int32_t* vertex_counts, double* areas,
+                                              double* first_moments, int32_t* item_status);
 
 /* Axis-aligned box (3,) clipped by halfspaces per item.  Outputs a closed
  * polyhedron: vertices (count, vertex_capacity, 3), vertex_counts (count,),
@@ -138,10 +143,9 @@ PHX_MC_API int32_t phx_mc_clip_box_halfplanes(
 PHX_MC_API int32_t phx_mc_clip_box_halfspaces(
     int64_t count, const double* box_lower, const double* box_upper, int32_t plane_capacity,
     const double* normals, const double* offsets, const int32_t* plane_counts,
-    int32_t vertex_capacity, int32_t face_capacity, int32_t face_vertex_capacity,
-    double* vertices, int32_t* vertex_counts, int32_t* face_offsets, int32_t* face_labels,
-    int32_t* face_vertices, int32_t* face_counts, double* volumes, double* first_moments,
-    int32_t* item_status);
+    int32_t vertex_capacity, int32_t face_capacity, int32_t face_vertex_capacity, double* vertices,
+    int32_t* vertex_counts, int32_t* face_offsets, int32_t* face_labels, int32_t* face_vertices,
+    int32_t* face_counts, double* volumes, double* first_moments, int32_t* item_status);
 
 /* ------------------------------------------------------------ triangulations
  * Results are returned as an owned mesh handle (NULL on failure).  Cells are
@@ -162,16 +166,16 @@ PHX_MC_API int32_t phx_mc_delaunay_2d(int64_t point_count, const double* points,
  * buffers, without returning a mesh handle. cell_capacity is in triangles
  * (3 indices each); vertex_map has point_count entries. Writes neither
  * buffer nor cell_count on failure. */
-PHX_MC_API int32_t phx_mc_delaunay_2d_into(
-    int64_t point_count, const double* points, int64_t cell_capacity,
-    int32_t* cells, int32_t* vertex_map, int64_t* cell_count);
+PHX_MC_API int32_t phx_mc_delaunay_2d_into(int64_t point_count, const double* points,
+                                           int64_t cell_capacity, int32_t* cells,
+                                           int32_t* vertex_map, int64_t* cell_count);
 PHX_MC_API int32_t phx_mc_regular_2d(int64_t point_count, const double* points,
                                      const double* weights, phx_mc_mesh** mesh);
 /* The 3D triangulations insert in rounds of conflict-free cavities on
  * parallelism >= 1 workers; their cells are canonical, so the result is the
  * same for every parallelism. */
-PHX_MC_API int32_t phx_mc_delaunay_3d(int64_t point_count, const double* points,
-                                      phx_mc_mesh** mesh, int32_t parallelism);
+PHX_MC_API int32_t phx_mc_delaunay_3d(int64_t point_count, const double* points, phx_mc_mesh** mesh,
+                                      int32_t parallelism);
 PHX_MC_API int32_t phx_mc_regular_3d(int64_t point_count, const double* points,
                                      const double* weights, phx_mc_mesh** mesh,
                                      int32_t parallelism);
@@ -187,9 +191,8 @@ PHX_MC_API int32_t phx_mc_regular_3d_bounded(int64_t point_count, const double* 
  * cell set is the same, but cell rotation and order are unspecified
  * (deterministic for the input); the canonical ordering above costs a sort. */
 #define PHX_MC_TRIANGULATION_CANONICAL 1u
-PHX_MC_API int32_t phx_mc_triangulate(int32_t dimension, int64_t point_count,
-                                      const double* points, const double* weights,
-                                      uint32_t options, phx_mc_mesh** mesh);
+PHX_MC_API int32_t phx_mc_triangulate(int32_t dimension, int64_t point_count, const double* points,
+                                      const double* weights, uint32_t options, phx_mc_mesh** mesh);
 
 /* Constrained Delaunay triangulation of points (n, 2) and segments (m, 2)
  * (input point indices), refined to the requested angle and area criteria.
@@ -198,10 +201,12 @@ PHX_MC_API int32_t phx_mc_triangulate(int32_t dimension, int64_t point_count,
  * endpoint rows, and split ratio as per-point ancestry. Returns UNRESOLVED
  * with a valid conforming mesh when finite numerical resolution prevents
  * satisfying a requested criterion. */
-PHX_MC_API int32_t phx_mc_constrained_delaunay_2d(
-    int64_t point_count, const double* points, int64_t segment_count, const int32_t* segments,
-    int64_t hole_count, const double* holes, int32_t keep_convex_hull, double min_angle_degrees,
-    double max_area, phx_mc_mesh** mesh);
+PHX_MC_API int32_t phx_mc_constrained_delaunay_2d(int64_t point_count, const double* points,
+                                                  int64_t segment_count, const int32_t* segments,
+                                                  int64_t hole_count, const double* holes,
+                                                  int32_t keep_convex_hull,
+                                                  double min_angle_degrees, double max_area,
+                                                  phx_mc_mesh** mesh);
 
 /* Scalar shape queries return -1 for a null handle. Copy capacities are row
  * extents and are validated before writes; zero-sized banks accept null outputs. */
@@ -209,31 +214,32 @@ PHX_MC_API int32_t phx_mc_mesh_dimension(const phx_mc_mesh* mesh);
 PHX_MC_API int64_t phx_mc_mesh_point_count(const phx_mc_mesh* mesh);
 PHX_MC_API int64_t phx_mc_mesh_cell_count(const phx_mc_mesh* mesh);
 PHX_MC_API int64_t phx_mc_mesh_input_point_count(const phx_mc_mesh* mesh);
-PHX_MC_API int32_t phx_mc_mesh_copy_points(
-    const phx_mc_mesh* mesh, int64_t point_capacity, double* points);
-PHX_MC_API int32_t phx_mc_mesh_copy_cells(
-    const phx_mc_mesh* mesh, int64_t cell_capacity, int32_t* cells);
-PHX_MC_API int32_t phx_mc_mesh_copy_vertex_map(
-    const phx_mc_mesh* mesh, int64_t point_capacity, int32_t* vertex_map);
+PHX_MC_API int32_t phx_mc_mesh_copy_points(const phx_mc_mesh* mesh, int64_t point_capacity,
+                                           double* points);
+PHX_MC_API int32_t phx_mc_mesh_copy_cells(const phx_mc_mesh* mesh, int64_t cell_capacity,
+                                          int32_t* cells);
+PHX_MC_API int32_t phx_mc_mesh_copy_vertex_map(const phx_mc_mesh* mesh, int64_t point_capacity,
+                                               int32_t* vertex_map);
 /* (cell_count, 3); filled with -1 for meshes without constraints. */
-PHX_MC_API int32_t phx_mc_mesh_copy_cell_segments(
-    const phx_mc_mesh* mesh, int64_t cell_capacity, int32_t* cell_segments);
+PHX_MC_API int32_t phx_mc_mesh_copy_cell_segments(const phx_mc_mesh* mesh, int64_t cell_capacity,
+                                                  int32_t* cell_segments);
 /* One source segment, parent-edge pair and split ratio per mesh point. */
-PHX_MC_API int32_t phx_mc_mesh_copy_constraint_sources(
-    const phx_mc_mesh* mesh, int64_t point_capacity, int32_t* sources);
-PHX_MC_API int32_t phx_mc_mesh_copy_constraint_parents(
-    const phx_mc_mesh* mesh, int64_t point_capacity, int32_t* parents);
-PHX_MC_API int32_t phx_mc_mesh_copy_constraint_ratios(
-    const phx_mc_mesh* mesh, int64_t point_capacity, double* ratios);
+PHX_MC_API int32_t phx_mc_mesh_copy_constraint_sources(const phx_mc_mesh* mesh,
+                                                       int64_t point_capacity, int32_t* sources);
+PHX_MC_API int32_t phx_mc_mesh_copy_constraint_parents(const phx_mc_mesh* mesh,
+                                                       int64_t point_capacity, int32_t* parents);
+PHX_MC_API int32_t phx_mc_mesh_copy_constraint_ratios(const phx_mc_mesh* mesh,
+                                                      int64_t point_capacity, double* ratios);
 /* shape[4] = {dimension, point count, cell count, input point count}. */
 PHX_MC_API int32_t phx_mc_mesh_shape(const phx_mc_mesh* mesh, int64_t* shape);
 /* The seven copies above in one call (points, cells, vertex map, cell
  * segments, constraint sources, parents, ratios), in that order; returns the
  * first failing copy's status. */
-PHX_MC_API int32_t phx_mc_mesh_copy_all(
-    const phx_mc_mesh* mesh, int64_t point_capacity, int64_t cell_capacity,
-    int64_t input_capacity, double* points, int32_t* cells, int32_t* vertex_map,
-    int32_t* cell_segments, int32_t* sources, int32_t* parents, double* ratios);
+PHX_MC_API int32_t phx_mc_mesh_copy_all(const phx_mc_mesh* mesh, int64_t point_capacity,
+                                        int64_t cell_capacity, int64_t input_capacity,
+                                        double* points, int32_t* cells, int32_t* vertex_map,
+                                        int32_t* cell_segments, int32_t* sources, int32_t* parents,
+                                        double* ratios);
 PHX_MC_API void phx_mc_mesh_free(phx_mc_mesh* mesh);
 
 /* ------------------------------------- retained native numerical kernels */
@@ -315,31 +321,29 @@ enum phx_mc_tet_unmet_reason {
  * returns PHX_MC_STALE_GENERATION. The caller must synchronize against edits.
  */
 PHX_MC_API int32_t phx_mc_tet_mesh_evaluate_quality(
-    const phx_mc_tet_mesh* mesh, uint64_t expected_generation,
-    double radius_edge_bound, double minimum_dihedral_degrees,
-    double minimum_relative_determinant, int64_t capacity, int64_t* count,
-    uint64_t* cell_ids, int32_t* criteria, int32_t* reasons, double* values);
+    const phx_mc_tet_mesh* mesh, uint64_t expected_generation, double radius_edge_bound,
+    double minimum_dihedral_degrees, double minimum_relative_determinant, int64_t capacity,
+    int64_t* count, uint64_t* cell_ids, int32_t* criteria, int32_t* reasons, double* values);
 /* Evaluate a separate finite candidate in snapshot vertex order without changing
  * the mesh, its source witnesses, history, or retained per-vertex size field.
  * This does not certify the candidate's source or constraint fidelity. */
 PHX_MC_API int32_t phx_mc_tet_mesh_evaluate_candidate_quality(
-    const phx_mc_tet_mesh* mesh, uint64_t expected_generation,
-    int64_t vertex_count, const double* points,
-    double radius_edge_bound, double minimum_dihedral_degrees,
-    double minimum_relative_determinant, int64_t capacity, int64_t* count,
-    uint64_t* cell_ids, int32_t* criteria, int32_t* reasons, double* values);
-PHX_MC_API int32_t phx_mc_tet_mesh_unmet_count(const phx_mc_tet_mesh* mesh,
-                                                int64_t* count);
+    const phx_mc_tet_mesh* mesh, uint64_t expected_generation, int64_t vertex_count,
+    const double* points, double radius_edge_bound, double minimum_dihedral_degrees,
+    double minimum_relative_determinant, int64_t capacity, int64_t* count, uint64_t* cell_ids,
+    int32_t* criteria, int32_t* reasons, double* values);
+PHX_MC_API int32_t phx_mc_tet_mesh_unmet_count(const phx_mc_tet_mesh* mesh, int64_t* count);
 /* One row per unmet (cell, criterion). INPUT_ANGLE rows carry the acute
  * feature's apex vertex ID (a ridge's first endpoint) and its angle in
  * degrees; other rows PHX_MC_TET_UNMET_NO_APEX and NaN. Improvement
  * FIXED_BOUNDARY radius-edge rows carry the forcing constrained facet's ID and
  * its triangle radius-edge ratio; other rows PHX_MC_TET_UNMET_NO_FACET and
  * NaN. */
-PHX_MC_API int32_t phx_mc_tet_mesh_unmet(
-    const phx_mc_tet_mesh* mesh, int64_t capacity, uint64_t* cell_ids,
-    int32_t* criteria, int32_t* reasons, double* values, uint64_t* apex_vertex_ids,
-    double* apex_angles, uint64_t* facet_ids, double* facet_ratios);
+PHX_MC_API int32_t phx_mc_tet_mesh_unmet(const phx_mc_tet_mesh* mesh, int64_t capacity,
+                                         uint64_t* cell_ids, int32_t* criteria, int32_t* reasons,
+                                         double* values, uint64_t* apex_vertex_ids,
+                                         double* apex_angles, uint64_t* facet_ids,
+                                         double* facet_ratios);
 #define PHX_MC_TET_MESH_SNAPSHOT_SIZES 19
 typedef struct phx_mc_tet_periodic_vertex_member {
   uint64_t vertex_id;
@@ -509,32 +513,32 @@ typedef struct phx_mc_tet_mesh_create_request {
 PHX_MC_API int32_t phx_mc_tet_mesh_create(const phx_mc_tet_mesh_create_request* request);
 /* Protect source facet groups and their incident edges/vertices in an existing
  * mesh. Unknown groups are rejected without mutation. */
-PHX_MC_API int32_t phx_mc_tet_mesh_protect_facet_sources(
-    phx_mc_tet_mesh* mesh, int64_t count, const int32_t* sources);
+PHX_MC_API int32_t phx_mc_tet_mesh_protect_facet_sources(phx_mc_tet_mesh* mesh, int64_t count,
+                                                         const int32_t* sources);
 /* As create, but install the row-major index-to-world linear map before
  * validating and constructing source witnesses and protection data.
  * A null linear pointer selects the identity metric. */
 PHX_MC_API int32_t phx_mc_tet_mesh_create_with_affine_metric(
     const phx_mc_tet_mesh_create_request* request, const double* linear);
-PHX_MC_API int32_t phx_mc_tet_mesh_snapshot_sizes(const phx_mc_tet_mesh* mesh,
-                                                  int64_t* sizes);
-PHX_MC_API int32_t phx_mc_tet_mesh_identity_sizes(
-    const phx_mc_tet_mesh* mesh, uint64_t* generation, int32_t* identity_bound,
-    int64_t* source_id_length, int64_t* source_revision_length,
-    int64_t* source_map_id_length, int64_t* frame_id_length);
-PHX_MC_API int32_t phx_mc_tet_mesh_identity(
-    const phx_mc_tet_mesh* mesh, int64_t source_id_capacity, char* source_id,
-    int64_t source_revision_capacity, char* source_revision,
-    int64_t source_map_id_capacity, char* source_map_id,
-    int64_t frame_id_capacity, char* frame_id);
+PHX_MC_API int32_t phx_mc_tet_mesh_snapshot_sizes(const phx_mc_tet_mesh* mesh, int64_t* sizes);
+PHX_MC_API int32_t phx_mc_tet_mesh_identity_sizes(const phx_mc_tet_mesh* mesh, uint64_t* generation,
+                                                  int32_t* identity_bound,
+                                                  int64_t* source_id_length,
+                                                  int64_t* source_revision_length,
+                                                  int64_t* source_map_id_length,
+                                                  int64_t* frame_id_length);
+PHX_MC_API int32_t phx_mc_tet_mesh_identity(const phx_mc_tet_mesh* mesh, int64_t source_id_capacity,
+                                            char* source_id, int64_t source_revision_capacity,
+                                            char* source_revision, int64_t source_map_id_capacity,
+                                            char* source_map_id, int64_t frame_id_capacity,
+                                            char* frame_id);
 PHX_MC_API int32_t phx_mc_tet_mesh_periodic_identity_sizes(
-    const phx_mc_tet_mesh* mesh, int32_t* identity_bound,
-    int64_t* source_mesh_id_length, int64_t* source_topology_id_length,
-    int64_t* lifted_topology_id_length, int64_t* periodic_topology_id_length,
-    int64_t* cell_entity_set_id_length, int64_t* edge_entity_set_id_length);
+    const phx_mc_tet_mesh* mesh, int32_t* identity_bound, int64_t* source_mesh_id_length,
+    int64_t* source_topology_id_length, int64_t* lifted_topology_id_length,
+    int64_t* periodic_topology_id_length, int64_t* cell_entity_set_id_length,
+    int64_t* edge_entity_set_id_length);
 PHX_MC_API int32_t phx_mc_tet_mesh_periodic_identity(
-    const phx_mc_tet_mesh* mesh,
-    int64_t source_mesh_id_capacity, char* source_mesh_id,
+    const phx_mc_tet_mesh* mesh, int64_t source_mesh_id_capacity, char* source_mesh_id,
     int64_t source_topology_id_capacity, char* source_topology_id,
     int64_t lifted_topology_id_capacity, char* lifted_topology_id,
     int64_t periodic_topology_id_capacity, char* periodic_topology_id,
@@ -623,19 +627,18 @@ typedef struct phx_mc_tet_mesh_snapshot_request {
   double* source_face_plane_tolerances;
   uint64_t* generation;
 } phx_mc_tet_mesh_snapshot_request;
-PHX_MC_API int32_t phx_mc_tet_mesh_snapshot(
-    const phx_mc_tet_mesh* mesh, const phx_mc_tet_mesh_snapshot_request* request);
+PHX_MC_API int32_t phx_mc_tet_mesh_snapshot(const phx_mc_tet_mesh* mesh,
+                                            const phx_mc_tet_mesh_snapshot_request* request);
 /* Plane records: one row per (live vertex, declared face group) incidence of
  * the constrained facets, ordered by vertex ID then face row: the vertex ID,
  * the group's first source face row, the correctly rounded parameters of the
  * carrier's orthogonal projection onto the declared plane, and an outward
  * bound of the carrier's distance to it. Every recorded carrier is admitted
  * (rounding box or declared tolerance). */
-PHX_MC_API int32_t phx_mc_tet_mesh_plane_record_count(const phx_mc_tet_mesh* mesh,
-                                                      int64_t* count);
-PHX_MC_API int32_t phx_mc_tet_mesh_plane_records(
-    const phx_mc_tet_mesh* mesh, int64_t capacity, uint64_t* vertex_ids, int32_t* face_rows,
-    double* parameters, double* deviations);
+PHX_MC_API int32_t phx_mc_tet_mesh_plane_record_count(const phx_mc_tet_mesh* mesh, int64_t* count);
+PHX_MC_API int32_t phx_mc_tet_mesh_plane_records(const phx_mc_tet_mesh* mesh, int64_t capacity,
+                                                 uint64_t* vertex_ids, int32_t* face_rows,
+                                                 double* parameters, double* deviations);
 typedef struct phx_mc_tet_mesh_edit_request {
   uint64_t expected_generation;
   int32_t identity_bound;
@@ -699,9 +702,9 @@ typedef struct phx_mc_tet_mesh_edit_request {
   const int32_t* replacement_segment_sources;
   const int8_t* replacement_protected_segments;
 } phx_mc_tet_mesh_edit_request;
-PHX_MC_API int32_t phx_mc_tet_mesh_apply_edit(
-    phx_mc_tet_mesh* mesh, const phx_mc_tet_mesh_edit_request* request,
-    int32_t* edit_status);
+PHX_MC_API int32_t phx_mc_tet_mesh_apply_edit(phx_mc_tet_mesh* mesh,
+                                              const phx_mc_tet_mesh_edit_request* request,
+                                              int32_t* edit_status);
 /* Exact refusal probe of an edit request, mutating no mesh state. `decided`
  * is 1 when phx_mc_tet_mesh_apply_edit would refuse the request with
  * `edit_status`, and 0 when it may apply or the probe does not decide it
@@ -709,9 +712,9 @@ PHX_MC_API int32_t phx_mc_tet_mesh_apply_edit(
  * nonperiodic state are
  * decided). A decided refusal advances the implicit-source refusal counters
  * exactly as that refused apply_edit would. */
-PHX_MC_API int32_t phx_mc_tet_mesh_probe_edit(
-    phx_mc_tet_mesh* mesh, const phx_mc_tet_mesh_edit_request* request,
-    int32_t* decided, int32_t* edit_status);
+PHX_MC_API int32_t phx_mc_tet_mesh_probe_edit(phx_mc_tet_mesh* mesh,
+                                              const phx_mc_tet_mesh_edit_request* request,
+                                              int32_t* decided, int32_t* edit_status);
 /* Exact refusal probes of independent relocations, mutating no mesh state.
  * Group g moves vertices vertex_ids[vertex_offsets[g]..vertex_offsets[g+1])
  * to the matching rows of `points` and declares the star cells
@@ -750,9 +753,9 @@ PHX_MC_API int32_t phx_mc_tet_mesh_apply_relocation(
     phx_mc_tet_mesh* mesh, uint64_t expected_generation, int32_t identity_bound,
     const char* source_id, int64_t source_id_length, const char* source_revision,
     int64_t source_revision_length, const char* source_map_id, int64_t source_map_id_length,
-    const char* frame_id, int64_t frame_id_length, int64_t vertex_count,
-    const uint64_t* vertex_ids, const double* points, int64_t cell_count,
-    const uint64_t* cell_ids, int32_t* decided, int32_t* edit_status);
+    const char* frame_id, int64_t frame_id_length, int64_t vertex_count, const uint64_t* vertex_ids,
+    const double* points, int64_t cell_count, const uint64_t* cell_ids, int32_t* decided,
+    int32_t* edit_status);
 /* Ephemeral evidence from the latest actual implicit-facet admission refusal.
  * The record belongs to the current mesh identity and generation only. */
 typedef struct phx_mc_tet_implicit_facet_refusal {
@@ -788,13 +791,11 @@ PHX_MC_API int32_t phx_mc_tet_mesh_clear_implicit_facet_refusal(phx_mc_tet_mesh*
  * order or results of refinement edits. */
 PHX_MC_API int32_t phx_mc_tet_mesh_refine_circumcenters(
     phx_mc_tet_mesh* mesh, uint64_t expected_generation, int32_t identity_bound,
-    const char* source_id, int64_t source_id_length,
-    const char* source_revision, int64_t source_revision_length,
-    const char* source_map_id, int64_t source_map_id_length,
-    const char* frame_id, int64_t frame_id_length, double radius_edge_bound,
-    int64_t size_count, const double* sizes, int32_t* edit_status,
-    int32_t* run_status, int64_t* inserted_count, int64_t* unmet_count,
-    int32_t parallelism);
+    const char* source_id, int64_t source_id_length, const char* source_revision,
+    int64_t source_revision_length, const char* source_map_id, int64_t source_map_id_length,
+    const char* frame_id, int64_t frame_id_length, double radius_edge_bound, int64_t size_count,
+    const double* sizes, int32_t* edit_status, int32_t* run_status, int64_t* inserted_count,
+    int64_t* unmet_count, int32_t parallelism);
 /* Improve preserves every constrained face/segment and region. Flips,
  * collapses, relocations, and interior vertex insertions are accepted by one
  * sorted-score order; each cell's score is floored to multiples of
@@ -818,14 +819,12 @@ PHX_MC_API int32_t phx_mc_tet_mesh_refine_circumcenters(
  * conforming boundary policy. */
 PHX_MC_API int32_t phx_mc_tet_mesh_improve_bounded(
     phx_mc_tet_mesh* mesh, uint64_t expected_generation, int32_t identity_bound,
-    const char* source_id, int64_t source_id_length,
-    const char* source_revision, int64_t source_revision_length,
-    const char* source_map_id, int64_t source_map_id_length,
-    const char* frame_id, int64_t frame_id_length,
-    double radius_edge_bound, double minimum_dihedral_degrees,
-    double minimum_relative_determinant, int32_t boundary_collapse_quality,
-    int64_t original_vertex_count, const uint64_t* original_vertex_ids,
-    int64_t size_count, const double* sizes,
+    const char* source_id, int64_t source_id_length, const char* source_revision,
+    int64_t source_revision_length, const char* source_map_id, int64_t source_map_id_length,
+    const char* frame_id, int64_t frame_id_length, double radius_edge_bound,
+    double minimum_dihedral_degrees, double minimum_relative_determinant,
+    int32_t boundary_collapse_quality, int64_t original_vertex_count,
+    const uint64_t* original_vertex_ids, int64_t size_count, const double* sizes,
     uint64_t max_ring_workspace_bytes, uint64_t* required_ring_workspace_bytes,
     int32_t* edit_status, int32_t* run_status, int64_t* inserted_vertices,
     int64_t* collapsed_vertices, int64_t* relocated_vertices, int64_t* unmet_cells,
@@ -883,18 +882,16 @@ typedef struct phx_mc_metric_adapt3d_request {
 typedef struct phx_mc_metric_adaptation phx_mc_metric_adaptation;
 PHX_MC_API int32_t phx_mc_tet_mesh_metric_adapt(
     phx_mc_tet_mesh* mesh, uint64_t expected_generation, int32_t identity_bound,
-    const char* source_id, int64_t source_id_length,
-    const char* source_revision, int64_t source_revision_length,
-    const char* source_map_id, int64_t source_map_id_length,
-    const char* frame_id, int64_t frame_id_length,
-    const phx_mc_metric_adapt3d_request* request, int32_t* edit_status,
-    phx_mc_metric_adaptation** result);
+    const char* source_id, int64_t source_id_length, const char* source_revision,
+    int64_t source_revision_length, const char* source_map_id, int64_t source_map_id_length,
+    const char* frame_id, int64_t frame_id_length, const phx_mc_metric_adapt3d_request* request,
+    int32_t* edit_status, phx_mc_metric_adaptation** result);
 /* Bank sizes of a result: live vertices, stencil terms, live cells, ancestry
  * IDs, vertex relations, unrepresentable edges. */
 #define PHX_MC_METRIC_ADAPTATION_SIZES 6
 #define PHX_MC_METRIC_ADAPTATION_COUNTERS 11
-PHX_MC_API int32_t phx_mc_metric_adaptation_sizes(
-    const phx_mc_metric_adaptation* result, int64_t* sizes);
+PHX_MC_API int32_t phx_mc_metric_adaptation_sizes(const phx_mc_metric_adaptation* result,
+                                                  int64_t* sizes);
 /* The result's banks, sized by phx_mc_metric_adaptation_sizes: status (0
  * complete, 1 stalled, 2 numerical stop), passes and the operation counters
  * (splits, collapses, flips 2-3, flips 3-2, ring reconnections, relocations,
@@ -928,9 +925,9 @@ typedef struct phx_mc_metric_adaptation_output {
   int32_t* vertex_relation_kinds;
   uint64_t* unrepresentable_edges;
 } phx_mc_metric_adaptation_output;
-PHX_MC_API int32_t phx_mc_metric_adaptation_export(
-    const phx_mc_metric_adaptation* result, const phx_mc_metric_adaptation_output* banks,
-    int64_t counter_capacity);
+PHX_MC_API int32_t phx_mc_metric_adaptation_export(const phx_mc_metric_adaptation* result,
+                                                   const phx_mc_metric_adaptation_output* banks,
+                                                   int64_t counter_capacity);
 /* Optional complete measurements of a committed whole-box result. The four
  * values, in order, are minimum length, maximum length, minimum metric
  * quality, and total volume of the single reported region. When unavailable,
@@ -979,13 +976,12 @@ typedef struct phx_mc_metric_adapt2d_output {
   int32_t* edge_relation_kinds;
   double* measurements;
 } phx_mc_metric_adapt2d_output;
-PHX_MC_API int32_t phx_mc_metric_adapt_2d_box(
-    const phx_mc_metric_adapt2d_box_request* request, int32_t* outcome,
-    phx_mc_metric_adapt2d_box** result);
-PHX_MC_API int32_t phx_mc_metric_adapt_2d_sizes(
-    const phx_mc_metric_adapt2d_box* result, int64_t* sizes);
-PHX_MC_API int32_t phx_mc_metric_adapt_2d_export(
-    const phx_mc_metric_adapt2d_box* result, const phx_mc_metric_adapt2d_output* banks);
+PHX_MC_API int32_t phx_mc_metric_adapt_2d_box(const phx_mc_metric_adapt2d_box_request* request,
+                                              int32_t* outcome, phx_mc_metric_adapt2d_box** result);
+PHX_MC_API int32_t phx_mc_metric_adapt_2d_sizes(const phx_mc_metric_adapt2d_box* result,
+                                                int64_t* sizes);
+PHX_MC_API int32_t phx_mc_metric_adapt_2d_export(const phx_mc_metric_adapt2d_box* result,
+                                                 const phx_mc_metric_adapt2d_output* banks);
 PHX_MC_API void phx_mc_metric_adapt_2d_free(phx_mc_metric_adapt2d_box* result);
 PHX_MC_API void phx_mc_tet_mesh_free(phx_mc_tet_mesh* mesh);
 
@@ -1014,10 +1010,11 @@ PHX_MC_API int32_t phx_mc_metric_logarithms(int64_t count, const double* metrics
  * logarithms are taken as those of the bank and its tensors are then not
  * examined again. valid[r] is 0, with a zero row, when a logarithm fails or
  * the mean is not finite. */
-PHX_MC_API int32_t phx_mc_metric_interpolate(
-    int64_t row_count, const int64_t* offsets, const int64_t* support, const double* weights,
-    int64_t source_count, const double* source_metrics, const double* source_logarithms,
-    double* metrics, int8_t* valid);
+PHX_MC_API int32_t phx_mc_metric_interpolate(int64_t row_count, const int64_t* offsets,
+                                             const int64_t* support, const double* weights,
+                                             int64_t source_count, const double* source_metrics,
+                                             const double* source_logarithms, double* metrics,
+                                             int8_t* valid);
 /* Length of each edge (first, second) of point rows: the logarithmic mean
  * (a - b) / log(a / b) of a = sqrt(d^T M_first d) and b = sqrt(d^T M_second d),
  * d = p_second - p_first, and (a + b) / 2 when |b / a - 1| <= 1e-6. NaN when
@@ -1038,27 +1035,26 @@ PHX_MC_API int32_t phx_mc_metric_lengths(int64_t edge_count, const int64_t* edge
  * certification are caller-owned). For diagonal banks maximum_violation is the
  * maximum positive grown-to-target eigenvalue quotient minus one on all
  * directed edges. A 32-epsilon spectral slack is used for bounds admission. */
-PHX_MC_API int32_t phx_mc_metric_grade_physical(
-    int64_t row_count, int32_t axes, const double* initial, int64_t edge_count,
-    const int64_t* edges, const double* steps, const double* bounds, double* graded,
-    int64_t* stats, double* maximum_violation);
+PHX_MC_API int32_t phx_mc_metric_grade_physical(int64_t row_count, int32_t axes,
+                                                const double* initial, int64_t edge_count,
+                                                const int64_t* edges, const double* steps,
+                                                const double* bounds, double* graded,
+                                                int64_t* stats, double* maximum_violation);
 /* Violation of the length band [1 / fl(sqrt 2), fl(sqrt 2)] in quanta of
  * 2^-10: above[r] is max(ceil(log(length / fl(sqrt 2)) * 2^10), 1) for a
  * length above the band and 0 otherwise; below[r] likewise for
  * log((1 / fl(sqrt 2)) / length). An infinite or zero length gives an
  * infinite count. A NaN length was not measured and has no count: both
  * outputs are NaN. */
-PHX_MC_API int32_t phx_mc_metric_band_quanta(int64_t count, const double* lengths,
-                                             double* above, double* below);
+PHX_MC_API int32_t phx_mc_metric_band_quanta(int64_t count, const double* lengths, double* above,
+                                             double* below);
 /* For each cell of four corners (twelve values): determinants[c] is
  * det(p1 - p0, p2 - p0, p3 - p0) and relative[c] its magnitude over the
  * largest product of the three edge lengths at a corner, 0 when either is not
  * finite or that product is 0. The evaluated determinant differs from the
  * exact one by at most 50 * 2^-53 times that product. */
-PHX_MC_API int32_t phx_mc_metric_relative_determinants(int64_t cell_count,
-                                                       const double* corners,
-                                                       double* determinants,
-                                                       double* relative);
+PHX_MC_API int32_t phx_mc_metric_relative_determinants(int64_t cell_count, const double* corners,
+                                                       double* determinants, double* relative);
 /* Mean-ratio quality 12 (3 V)^(2/3) / sum l^2 of each cell of four point
  * rows: V is the Euclidean volume times exp(mean_k log det M_k / 2) and l the
  * six metric edge lengths in the order (0,1), (0,2), (0,3), (1,2), (1,3),
@@ -1069,9 +1065,10 @@ PHX_MC_API int32_t phx_mc_metric_tetra_quality(int64_t cell_count, const int64_t
                                                const double* metrics, double* quality);
 /* Minimum of the same nonempty ordered quality bank. A nonfinite quality
  * anywhere yields NaN; the output is written only after a successful call. */
-PHX_MC_API int32_t phx_mc_metric_tetra_quality_min(
-    int64_t cell_count, const int64_t* cells, int64_t point_count,
-    const double* points, const double* metrics, int32_t parallelism, double* minimum);
+PHX_MC_API int32_t phx_mc_metric_tetra_quality_min(int64_t cell_count, const int64_t* cells,
+                                                   int64_t point_count, const double* points,
+                                                   const double* metrics, int32_t parallelism,
+                                                   double* minimum);
 /* Goals of metric edits on the deterministic kernels: points an edit would
  * like to reach, the same bits for the same input on every platform. They
  * propose only; the caller rounds a goal to an exact source point and decides
@@ -1083,10 +1080,10 @@ PHX_MC_API int32_t phx_mc_metric_tetra_quality_min(
  * point at half the metric length when the size varies geometrically), and
  * 1/2 when q is 1, zero or not finite or a form is not positive and finite;
  * points[3r..] is first + t d. */
-PHX_MC_API int32_t phx_mc_metric_midpoints(
-    int64_t count, const double* first_points, const double* second_points,
-    const double* first_metrics, const double* second_metrics, double* parameters,
-    double* points);
+PHX_MC_API int32_t phx_mc_metric_midpoints(int64_t count, const double* first_points,
+                                           const double* second_points, const double* first_metrics,
+                                           const double* second_metrics, double* parameters,
+                                           double* points);
 /* The three goals of the survivor of a collapse, in the order they are tried.
  * points holds the survivor, the removed vertex and then the merged link
  * (point_count >= 2 rows of three values), metrics the tensors of the first
@@ -1099,9 +1096,10 @@ PHX_MC_API int32_t phx_mc_metric_midpoints(
  * valid[g] is 0, with a zero goal, when a step of goal g fails: no link
  * vertex, a tensor that is not positive definite, or a value that is not
  * finite. */
-PHX_MC_API int32_t phx_mc_metric_survivor_goals(
-    int64_t point_count, const double* points, const double* metrics, int32_t corner_count,
-    const double* corners, double* goals, int8_t* valid);
+PHX_MC_API int32_t phx_mc_metric_survivor_goals(int64_t point_count, const double* points,
+                                                const double* metrics, int32_t corner_count,
+                                                const double* corners, double* goals,
+                                                int8_t* valid);
 /* Frame of the affine hull of two or three corners (three values each):
  * basis holds *rank orthonormal vectors (two rows of three values; unused
  * rows are zero) spanning the edges from corner 0, by Gram-Schmidt in corner
@@ -1136,11 +1134,13 @@ PHX_MC_API int32_t phx_mc_metric_project_goals(int64_t count, const double* goal
  * A pull with a component that is not finite is left out. *count is the
  * number written; PHX_MC_CAPACITY_EXCEEDED when capacity pulls do not hold
  * them (pulls is then unspecified). */
-PHX_MC_API int32_t phx_mc_metric_relocation_pulls(
-    int64_t neighbor_count, const double* points, const double* metric, const double* lengths,
-    const int8_t* measured, int32_t deep, int32_t interior, int32_t basis_count,
-    const double* basis, const double* projector, const double* jacobian, int64_t capacity,
-    double* pulls, int64_t* count);
+PHX_MC_API int32_t phx_mc_metric_relocation_pulls(int64_t neighbor_count, const double* points,
+                                                  const double* metric, const double* lengths,
+                                                  const int8_t* measured, int32_t deep,
+                                                  int32_t interior, int32_t basis_count,
+                                                  const double* basis, const double* projector,
+                                                  const double* jacobian, int64_t capacity,
+                                                  double* pulls, int64_t* count);
 /* The exact tetrahedral source of a metric adaptation: exact points, cells
  * and the metric tensors of the points.
  *
@@ -1160,10 +1160,12 @@ PHX_MC_API int32_t phx_mc_metric_relocation_pulls(
  * point and its logarithm (nine values each). The source owns copies of
  * everything. */
 typedef struct phx_mc_metric_source phx_mc_metric_source;
-PHX_MC_API int32_t phx_mc_metric_source_create(
-    int64_t point_count, const double* points, const uint32_t* words,
-    const int64_t* word_offsets, const int8_t* signs, int64_t cell_count, const int64_t* cells,
-    const double* metrics, const double* logarithms, phx_mc_metric_source** source);
+PHX_MC_API int32_t phx_mc_metric_source_create(int64_t point_count, const double* points,
+                                               const uint32_t* words, const int64_t* word_offsets,
+                                               const int8_t* signs, int64_t cell_count,
+                                               const int64_t* cells, const double* metrics,
+                                               const double* logarithms,
+                                               phx_mc_metric_source** source);
 PHX_MC_API void phx_mc_metric_source_free(phx_mc_metric_source* source);
 /* Carriers of target that are closer to it than current, at most limit.
  *
@@ -1191,10 +1193,10 @@ PHX_MC_API void phx_mc_metric_source_free(phx_mc_metric_source* source);
  * point values and whether the image is exact. *count is the number
  * written. */
 PHX_MC_API int32_t phx_mc_metric_source_carriers(
-    const phx_mc_metric_source* source, const double* target, const double* current,
-    int64_t cell, int64_t simplex_count, const int64_t* simplex_rows, const int8_t* declared,
-    int32_t order, int64_t limit, int64_t* rows, int64_t* weights, int32_t* bits,
-    double* points, int8_t* exact, int64_t* count);
+    const phx_mc_metric_source* source, const double* target, const double* current, int64_t cell,
+    int64_t simplex_count, const int64_t* simplex_rows, const int8_t* declared, int32_t order,
+    int64_t limit, int64_t* rows, int64_t* weights, int32_t* bits, double* points, int8_t* exact,
+    int64_t* count);
 /* Positions of the survivor of an edge collapse.
  *
  * The star: points (three values each) and metrics (nine each) with the
@@ -1216,10 +1218,9 @@ PHX_MC_API int32_t phx_mc_metric_source_carriers(
  * zero for verdict 1. The same verdicts and values on every platform. */
 PHX_MC_API int32_t phx_mc_metric_collapse_positions(
     int64_t point_count, const double* points, const double* metrics, int64_t spoke_count,
-    const int64_t* spokes, int64_t before_count, const double* before_lengths,
-    int64_t cell_count, const int64_t* cells, double determinant_floor, int64_t position_count,
-    const double* positions, const double* position_metrics, int32_t* verdicts,
-    double* qualities, double* lengths);
+    const int64_t* spokes, int64_t before_count, const double* before_lengths, int64_t cell_count,
+    const int64_t* cells, double determinant_floor, int64_t position_count, const double* positions,
+    const double* position_metrics, int32_t* verdicts, double* qualities, double* lengths);
 /* Moves of the survivor of an edge collapse to carriers of the source, in the
  * order they are found. The star is that of
  * phx_mc_metric_collapse_positions with the removed vertex in row 1 and the
@@ -1248,8 +1249,8 @@ PHX_MC_API int32_t phx_mc_metric_source_survivor_moves(
     const double* before_lengths, int64_t cell_count, const int64_t* cells,
     double determinant_floor, int64_t simplex_count, const int64_t* simplex_rows,
     const int8_t* declared, int32_t every_resolution, int64_t capacity, int32_t* goals,
-    int64_t* rows, int64_t* weights, int32_t* bits, double* carrier_points,
-    double* carrier_metrics, double* qualities, double* lengths, int64_t* count, int32_t* end);
+    int64_t* rows, int64_t* weights, int32_t* bits, double* carrier_points, double* carrier_metrics,
+    double* qualities, double* lengths, int64_t* count, int32_t* end);
 
 /* Host cell-quality kernels: the rounded binary64 operations of phydrax's
  * host quality formulas, in their order, so every value is the same double.
@@ -1274,10 +1275,11 @@ PHX_MC_API int32_t phx_mc_metric_source_survivor_moves(
 PHX_MC_API int32_t phx_mc_quality_dihedral_angles(int64_t cell_count, int64_t corner_count,
                                                   const double* points, int64_t sample_count,
                                                   const int64_t* samples, double* angles);
-PHX_MC_API int32_t phx_mc_quality_solid_corners(
-    int64_t cell_count, int64_t corner_count, const double* points, int64_t row_count,
-    const int64_t* frames, const double* ideal_inverse, const double* ideal_scaled,
-    double* determinants, double* scaled, double* ratios, double* conditions);
+PHX_MC_API int32_t phx_mc_quality_solid_corners(int64_t cell_count, int64_t corner_count,
+                                                const double* points, int64_t row_count,
+                                                const int64_t* frames, const double* ideal_inverse,
+                                                const double* ideal_scaled, double* determinants,
+                                                double* scaled, double* ratios, double* conditions);
 /* Candidate positions of one relocated vertex, as a sequence.
  *
  * The star: row 0 of points and metrics is the vertex, rows 1.. its
@@ -1332,10 +1334,11 @@ PHX_MC_API int32_t phx_mc_metric_relocation_create(
     const double* projector, int64_t simplex_count, const int64_t* simplex_rows,
     const int8_t* declared, int32_t flags, phx_mc_metric_relocation** search);
 PHX_MC_API void phx_mc_metric_relocation_free(phx_mc_metric_relocation* search);
-PHX_MC_API int32_t phx_mc_metric_relocation_next(
-    phx_mc_metric_relocation* search, int64_t capacity, int64_t* rows, int64_t* weights,
-    int32_t* bits, double* carrier_points, double* carrier_metrics, double* qualities,
-    double* lengths, int64_t* count, int32_t* end);
+PHX_MC_API int32_t phx_mc_metric_relocation_next(phx_mc_metric_relocation* search, int64_t capacity,
+                                                 int64_t* rows, int64_t* weights, int32_t* bits,
+                                                 double* carrier_points, double* carrier_metrics,
+                                                 double* qualities, double* lengths, int64_t* count,
+                                                 int32_t* end);
 /* Gates of a metric field on the deterministic kernels: the same verdict for
  * the same input on every platform.
  *
@@ -1346,48 +1349,52 @@ PHX_MC_API int32_t phx_mc_metric_relocation_next(
  * Both are 0 for a non-finite entry or an eigenvalue beyond the binary64
  * range. */
 PHX_MC_API int32_t phx_mc_metric_tensor_properties(int64_t count, const double* tensors,
-                                                   int8_t* symmetric,
-                                                   int8_t* positive_definite);
+                                                   int8_t* symmetric, int8_t* positive_definite);
 /* Defect of the congruence A^T M A = R, the form in which a metric M at the
  * image of a linear map A agrees with the metric R at its source (row-major
  * 3x3 arrays): errors[r] is the infinity norm of A^T M A - R and scales[r]
  * the larger of the infinity norms of A^T M A and R. Both are NaN when a
  * value is not a number. */
-PHX_MC_API int32_t phx_mc_metric_congruence_defects(
-    int64_t count, const double* linear, const double* metrics, const double* references,
-    double* errors, double* scales);
+PHX_MC_API int32_t phx_mc_metric_congruence_defects(int64_t count, const double* linear,
+                                                    const double* metrics, const double* references,
+                                                    double* errors, double* scales);
 
-PHX_MC_API int32_t phx_mc_simplex_quadratic_bounds(
-    int64_t count, int32_t dimension, int32_t components, const double* q_lower,
-    const double* q_upper, const double* barycentric_lower, const double* barycentric_upper,
-    double* lower, double* upper);
+PHX_MC_API int32_t phx_mc_simplex_quadratic_bounds(int64_t count, int32_t dimension,
+                                                   int32_t components, const double* q_lower,
+                                                   const double* q_upper,
+                                                   const double* barycentric_lower,
+                                                   const double* barycentric_upper, double* lower,
+                                                   double* upper);
 /* lower/upper may be null (both or neither); then only verdicts are produced,
  * and cells may be decided by a rigorous binary64 screen; verdicts are
  * identical either way. With bounds requested every cell takes the exact path. */
-PHX_MC_API int32_t phx_mc_quadratic_tetrahedron_validity(
-    int64_t count, const double* nodes, const int32_t* derivative_weights, double relative_floor,
-    int32_t* decisions, double* lower, double* upper);
+PHX_MC_API int32_t phx_mc_quadratic_tetrahedron_validity(int64_t count, const double* nodes,
+                                                         const int32_t* derivative_weights,
+                                                         double relative_floor, int32_t* decisions,
+                                                         double* lower, double* upper);
 
-PHX_MC_API int32_t phx_mc_graph_partition(
-    int64_t vertex_count, int64_t edge_count, const int64_t* offsets,
-    const int32_t* neighbors, const int64_t* edge_weights, const int64_t* vertex_weights,
-    int32_t part_count, const int64_t* part_targets, const int64_t* part_capacities,
-    int32_t require_nonempty, int32_t refinement_passes, int32_t* parts);
+PHX_MC_API int32_t phx_mc_graph_partition(int64_t vertex_count, int64_t edge_count,
+                                          const int64_t* offsets, const int32_t* neighbors,
+                                          const int64_t* edge_weights,
+                                          const int64_t* vertex_weights, int32_t part_count,
+                                          const int64_t* part_targets,
+                                          const int64_t* part_capacities, int32_t require_nonempty,
+                                          int32_t refinement_passes, int32_t* parts);
 
 /* Barycentric dual of each positively oriented tetrahedron. nodes is (T,15):
  * four cell vertices, six edge-centroid IDs in (01,02,03,12,13,23) order,
  * four face-centroid IDs in (012,013,023,123) order, and one cell-centroid ID.
  * The output contains four orientation-preserving hexahedra per tetrahedron;
  * hex_capacity is a row capacity for (H,8) IDs. */
-PHX_MC_API int32_t phx_mc_tetrahedron_dual_hexes(
-    int64_t tetrahedron_count, int64_t vertex_count, const int64_t* nodes,
-    int64_t hex_capacity, int64_t* hexes);
+PHX_MC_API int32_t phx_mc_tetrahedron_dual_hexes(int64_t tetrahedron_count, int64_t vertex_count,
+                                                 const int64_t* nodes, int64_t hex_capacity,
+                                                 int64_t* hexes);
 /* Barycentric dual quadrilaterals of positively oriented triangles. nodes is
  * (T,7): three vertices, shared edge-centroid IDs (01,12,20), and a
  * triangle-centroid ID. The output contains three cyclic quads per triangle. */
-PHX_MC_API int32_t phx_mc_triangle_dual_quads(
-    int64_t triangle_count, int64_t vertex_count, const int64_t* nodes,
-    int64_t quad_capacity, int64_t* quads);
+PHX_MC_API int32_t phx_mc_triangle_dual_quads(int64_t triangle_count, int64_t vertex_count,
+                                              const int64_t* nodes, int64_t quad_capacity,
+                                              int64_t* quads);
 
 /* ------------------------------------------------------ overset assembly */
 /* Overset assembly of P three-dimensional parts in one call. Vertices are
@@ -1628,7 +1635,7 @@ typedef struct phx_mc_hex_dominant_arrays {
 } phx_mc_hex_dominant_arrays;
 /* Independent geometry rows may use positive worker count parallelism. */
 PHX_MC_API int32_t phx_mc_hex_dominant_build(const phx_mc_hex_dominant_request* request,
-                                            int32_t parallelism);
+                                             int32_t parallelism);
 /* points, faces, face vertex entries, cells, cell vertex entries. */
 PHX_MC_API int32_t phx_mc_hex_dominant_sizes(const phx_mc_hex_dominant_mesh* result,
                                              int64_t* sizes);
@@ -1636,7 +1643,7 @@ PHX_MC_API int32_t phx_mc_hex_dominant_export(const phx_mc_hex_dominant_mesh* re
                                               const phx_mc_hex_dominant_arrays* arrays);
 /* Verify the original face bank in place, with no construction or mutation. */
 PHX_MC_API int32_t phx_mc_hex_dominant_certify(const phx_mc_hex_dominant_mesh* result,
-                                            int64_t* failed_cells);
+                                               int64_t* failed_cells);
 PHX_MC_API void phx_mc_hex_dominant_free(phx_mc_hex_dominant_mesh* result);
 
 /* ------------------------------------------------ conforming Voronoi cells
@@ -1719,8 +1726,8 @@ PHX_MC_API int32_t phx_mc_conforming_voronoi(const phx_mc_conforming_voronoi_req
 /* vertices, faces, face vertex entries, cells, seeds, exact components. */
 PHX_MC_API int32_t phx_mc_conforming_voronoi_sizes(const phx_mc_voronoi_cells* result,
                                                    int64_t* sizes);
-PHX_MC_API int32_t phx_mc_conforming_voronoi_export(
-    const phx_mc_voronoi_cells* result, const phx_mc_conforming_voronoi_arrays* arrays);
+PHX_MC_API int32_t phx_mc_conforming_voronoi_export(const phx_mc_voronoi_cells* result,
+                                                    const phx_mc_conforming_voronoi_arrays* arrays);
 PHX_MC_API void phx_mc_conforming_voronoi_free(phx_mc_voronoi_cells* result);
 
 /* ------------------------------------------------ restricted power cells */
@@ -1782,70 +1789,71 @@ typedef struct phx_mc_restricted_power_cells_exact_request {
   int64_t selected_site_count;
   const int32_t* selected_sites;
 } phx_mc_restricted_power_cells_exact_request;
-PHX_MC_API int32_t phx_mc_restricted_power_cells(
-    const phx_mc_restricted_power_cells_request* request);
-PHX_MC_API int32_t phx_mc_restricted_power_cells_exact(
-    const phx_mc_restricted_power_cells_exact_request* request);
+PHX_MC_API int32_t
+phx_mc_restricted_power_cells(const phx_mc_restricted_power_cells_request* request);
+PHX_MC_API int32_t
+phx_mc_restricted_power_cells_exact(const phx_mc_restricted_power_cells_exact_request* request);
 PHX_MC_API int32_t phx_mc_power_cells_sizes(const phx_mc_power_cells* result, int64_t* sizes);
 PHX_MC_API int32_t phx_mc_power_cells_export(
     const phx_mc_power_cells* result, int64_t vertex_capacity, int64_t face_offset_capacity,
     int64_t face_capacity, int64_t face_entry_capacity, int64_t cell_capacity,
     int64_t piece_capacity, double* vertices, int64_t* face_offsets, int32_t* face_vertices,
     int32_t* face_cells, int32_t* face_facets, int32_t* cell_sites, int32_t* cell_regions,
-    double* cell_volumes, double* cell_moments, double* cell_second_moments,
-    int32_t* piece_sites, int32_t* piece_tets, int32_t* piece_cells, double* piece_volumes,
-    double* piece_moments);
+    double* cell_volumes, double* cell_moments, double* cell_second_moments, int32_t* piece_sites,
+    int32_t* piece_tets, int32_t* piece_cells, double* piece_volumes, double* piece_moments);
 /* Per face, an unselected counterpart image and an incident tet of its
  * component, or -1 in both arrays when there is no remote counterpart. A
  * remote face has second cell -1; its facet remains the input facet if it
  * lies on a constrained tet face. The witness identifies a real piece, not
  * a fabricated remote component. */
-PHX_MC_API int32_t phx_mc_power_cells_export_face_remotes(
-    const phx_mc_power_cells* result, int64_t face_capacity,
-    int32_t* remote_sites, int32_t* remote_tets);
+PHX_MC_API int32_t phx_mc_power_cells_export_face_remotes(const phx_mc_power_cells* result,
+                                                          int64_t face_capacity,
+                                                          int32_t* remote_sites,
+                                                          int32_t* remote_tets);
 PHX_MC_API int64_t phx_mc_power_cells_site_witness_size(const phx_mc_power_cells* result);
-PHX_MC_API int32_t phx_mc_power_cells_export_vertex_sites(
-    const phx_mc_power_cells* result, int64_t vertex_offset_capacity, int64_t vertex_capacity,
-    int64_t witness_capacity, int64_t* offsets, int32_t* sites);
-PHX_MC_API int32_t phx_mc_power_cells_export_vertex_carriers(
-    const phx_mc_power_cells* result, int64_t vertex_capacity, int32_t* carriers);
-PHX_MC_API int32_t phx_mc_power_cells_failure(
-    const phx_mc_power_cells* result, int64_t* reason, int64_t* site, int64_t* tet,
-    int32_t* clip_status);
+PHX_MC_API int32_t phx_mc_power_cells_export_vertex_sites(const phx_mc_power_cells* result,
+                                                          int64_t vertex_offset_capacity,
+                                                          int64_t vertex_capacity,
+                                                          int64_t witness_capacity,
+                                                          int64_t* offsets, int32_t* sites);
+PHX_MC_API int32_t phx_mc_power_cells_export_vertex_carriers(const phx_mc_power_cells* result,
+                                                             int64_t vertex_capacity,
+                                                             int32_t* carriers);
+PHX_MC_API int32_t phx_mc_power_cells_failure(const phx_mc_power_cells* result, int64_t* reason,
+                                              int64_t* site, int64_t* tet, int32_t* clip_status);
 PHX_MC_API void phx_mc_power_cells_free(phx_mc_power_cells* result);
 
 /* ---------------------------------------------------------- periodic topology */
 typedef struct phx_mc_periodic_triangulation phx_mc_periodic_triangulation;
-PHX_MC_API int32_t phx_mc_periodic_delaunay(
-    int32_t dimension, int64_t point_count, const double* points, const double* fractional,
-    const double* lattice, const double* inverse, double initial_margin,
-    phx_mc_periodic_triangulation** triangulation);
-PHX_MC_API int64_t phx_mc_periodic_cell_count(
-    const phx_mc_periodic_triangulation* triangulation);
-PHX_MC_API int32_t phx_mc_periodic_copy_cells(
-    const phx_mc_periodic_triangulation* triangulation, int64_t cell_capacity,
-    int32_t* vertices, int32_t* shifts);
+PHX_MC_API int32_t phx_mc_periodic_delaunay(int32_t dimension, int64_t point_count,
+                                            const double* points, const double* fractional,
+                                            const double* lattice, const double* inverse,
+                                            double initial_margin,
+                                            phx_mc_periodic_triangulation** triangulation);
+PHX_MC_API int64_t phx_mc_periodic_cell_count(const phx_mc_periodic_triangulation* triangulation);
+PHX_MC_API int32_t phx_mc_periodic_copy_cells(const phx_mc_periodic_triangulation* triangulation,
+                                              int64_t cell_capacity, int32_t* vertices,
+                                              int32_t* shifts);
 PHX_MC_API void phx_mc_periodic_free(phx_mc_periodic_triangulation* triangulation);
 /* -------------------------------------------------- owner-local periodic topology */
 typedef struct phx_mc_periodic_local_delaunay phx_mc_periodic_local_delaunay;
 typedef struct phx_mc_periodic_local_delaunay_request {
   int32_t dimension;
   int64_t point_count;
-  const double* points;                 /* (n, d) owned and geometric-ghost source sites */
-  const double* fractional;             /* (n, d) lattice coordinates */
-  const int64_t* point_global_ids;      /* (n,) stable source IDs */
-  const int32_t* point_owner_ranks;     /* (n,) source owner rank */
+  const double* points;             /* (n, d) owned and geometric-ghost source sites */
+  const double* fractional;         /* (n, d) lattice coordinates */
+  const int64_t* point_global_ids;  /* (n,) stable source IDs */
+  const int32_t* point_owner_ranks; /* (n,) source owner rank */
   int32_t local_owner_rank;
-  const double* lattice;                /* (d, d) rows are lattice vectors */
-  const double* inverse;                /* (d, d) with fractional = x @ inverse */
+  const double* lattice; /* (d, d) rows are lattice vectors */
+  const double* inverse; /* (d, d) with fractional = x @ inverse */
   double initial_margin;
   phx_mc_periodic_local_delaunay** result;
 } phx_mc_periodic_local_delaunay_request;
-PHX_MC_API int32_t phx_mc_periodic_delaunay_local(
-    const phx_mc_periodic_local_delaunay_request* request);
+PHX_MC_API int32_t
+phx_mc_periodic_delaunay_local(const phx_mc_periodic_local_delaunay_request* request);
 PHX_MC_API int32_t phx_mc_periodic_local_delaunay_sizes(
-    const phx_mc_periodic_local_delaunay* result, int64_t* cell_count,
-    double* certified_margin);
+    const phx_mc_periodic_local_delaunay* result, int64_t* cell_count, double* certified_margin);
 /* Arrays are cell-major: vertices (C,d+1) indexes the supplied local point bank;
  * shifts (C,d+1,d) are absolute periodic image windings; cell_key_ids and
  * cell_key_relative_shifts form canonical sorted (source ID, winding-anchor)
@@ -1853,45 +1861,41 @@ PHX_MC_API int32_t phx_mc_periodic_local_delaunay_sizes(
  * any locally-owned site. support_fractional_lower/upper (C,d) are outward
  * AABBs of each exact circumball projection, routing only relevant owner witnesses. */
 PHX_MC_API int32_t phx_mc_periodic_local_delaunay_copy(
-    const phx_mc_periodic_local_delaunay* result, int64_t cell_capacity,
-    int32_t* vertices, int32_t* shifts, int64_t* cell_ids, int64_t* cell_key_ids,
-    int32_t* cell_key_relative_shifts, int32_t* cell_owner_ranks,
-    int8_t* support_cell_mask, double* support_fractional_lower,
+    const phx_mc_periodic_local_delaunay* result, int64_t cell_capacity, int32_t* vertices,
+    int32_t* shifts, int64_t* cell_ids, int64_t* cell_key_ids, int32_t* cell_key_relative_shifts,
+    int32_t* cell_owner_ranks, int8_t* support_cell_mask, double* support_fractional_lower,
     double* support_fractional_upper);
 /* Exact outward fractional bounds of this rank's owned source rows (dimension
  * entries per bound); has_owned_sites is false for an empty owner. */
 PHX_MC_API int32_t phx_mc_periodic_local_delaunay_owner_bounds(
-    const phx_mc_periodic_local_delaunay* result, int8_t* has_owned_sites,
-    double* fractional_lower, double* fractional_upper);
-PHX_MC_API void phx_mc_periodic_local_delaunay_free(
-    phx_mc_periodic_local_delaunay* result);
+    const phx_mc_periodic_local_delaunay* result, int8_t* has_owned_sites, double* fractional_lower,
+    double* fractional_upper);
+PHX_MC_API void phx_mc_periodic_local_delaunay_free(phx_mc_periodic_local_delaunay* result);
 
 typedef struct phx_mc_periodic_support_query_result phx_mc_periodic_support_query_result;
 typedef struct phx_mc_periodic_support_query_request {
   int32_t dimension;
   int64_t cell_count;
-  const double* cell_vertex_points;       /* (C,d+1,d), exact source base coordinates */
-  const int64_t* cell_vertex_global_ids;  /* (C,d+1,) source identities */
-  const int32_t* cell_vertex_shifts;      /* (C,d+1,d), exact image windings */
+  const double* cell_vertex_points;      /* (C,d+1,d), exact source base coordinates */
+  const int64_t* cell_vertex_global_ids; /* (C,d+1,) source identities */
+  const int32_t* cell_vertex_shifts;     /* (C,d+1,d), exact image windings */
   int64_t point_count;
-  const double* points;                   /* remote owner's owned source rows */
+  const double* points; /* remote owner's owned source rows */
   const int64_t* point_global_ids;
   const double* lattice;
   uint64_t candidate_revision;
   phx_mc_periodic_support_query_result** result;
 } phx_mc_periodic_support_query_request;
-PHX_MC_API int32_t phx_mc_periodic_owner_support_query(
-    const phx_mc_periodic_support_query_request* request);
-PHX_MC_API int32_t phx_mc_periodic_support_query_sizes(
-    const phx_mc_periodic_support_query_result* result, int64_t* hit_count,
-    uint64_t* candidate_revision);
+PHX_MC_API int32_t
+phx_mc_periodic_owner_support_query(const phx_mc_periodic_support_query_request* request);
+PHX_MC_API int32_t
+phx_mc_periodic_support_query_sizes(const phx_mc_periodic_support_query_result* result,
+                                    int64_t* hit_count, uint64_t* candidate_revision);
 /* Every hit is an image with exact in-sphere sign >= 0, including all ties. */
 PHX_MC_API int32_t phx_mc_periodic_support_query_copy_hits(
-    const phx_mc_periodic_support_query_result* result, int64_t hit_capacity,
-    int64_t* cell_rows, int64_t* point_global_ids, int32_t* image_shifts,
-    int8_t* predicate_signs);
-PHX_MC_API void phx_mc_periodic_support_query_free(
-    phx_mc_periodic_support_query_result* result);
+    const phx_mc_periodic_support_query_result* result, int64_t hit_capacity, int64_t* cell_rows,
+    int64_t* point_global_ids, int32_t* image_shifts, int8_t* predicate_signs);
+PHX_MC_API void phx_mc_periodic_support_query_free(phx_mc_periodic_support_query_result* result);
 
 typedef struct phx_mc_periodic_refinement_input {
   int64_t point_count;
@@ -1912,23 +1916,21 @@ typedef struct phx_mc_periodic_refinement_input {
 } phx_mc_periodic_refinement_input;
 typedef struct phx_mc_periodic_refinement phx_mc_periodic_refinement;
 #define PHX_MC_PERIODIC_REFINEMENT_SIZES 2
-PHX_MC_API int32_t phx_mc_periodic_refine_2d(
-    const phx_mc_periodic_refinement_input* input,
-    phx_mc_periodic_refinement** refinement);
-PHX_MC_API int32_t phx_mc_periodic_refinement_sizes(
-    const phx_mc_periodic_refinement* refinement, int64_t* sizes);
+PHX_MC_API int32_t phx_mc_periodic_refine_2d(const phx_mc_periodic_refinement_input* input,
+                                             phx_mc_periodic_refinement** refinement);
+PHX_MC_API int32_t phx_mc_periodic_refinement_sizes(const phx_mc_periodic_refinement* refinement,
+                                                    int64_t* sizes);
 PHX_MC_API int32_t phx_mc_periodic_refinement_copy_points(
     const phx_mc_periodic_refinement* refinement, int64_t point_capacity, double* points);
-PHX_MC_API int32_t phx_mc_periodic_refinement_copy_cells(
-    const phx_mc_periodic_refinement* refinement, int64_t cell_capacity,
-    int32_t* vertices, int32_t* shifts);
-PHX_MC_API void phx_mc_periodic_refinement_free(
-    phx_mc_periodic_refinement* refinement);
+PHX_MC_API int32_t
+phx_mc_periodic_refinement_copy_cells(const phx_mc_periodic_refinement* refinement,
+                                      int64_t cell_capacity, int32_t* vertices, int32_t* shifts);
+PHX_MC_API void phx_mc_periodic_refinement_free(phx_mc_periodic_refinement* refinement);
 
 /* ---------------------------------------------------------- surface kernels */
-PHX_MC_API int32_t phx_mc_restricted_centers_3d(
-    int64_t point_count, const double* points, int64_t tet_count, const int32_t* tets,
-    double* center_bounds, int32_t* item_status);
+PHX_MC_API int32_t phx_mc_restricted_centers_3d(int64_t point_count, const double* points,
+                                                int64_t tet_count, const int32_t* tets,
+                                                double* center_bounds, int32_t* item_status);
 
 typedef struct phx_mc_surface_reconnect_request {
   int64_t vertex_count;
@@ -1957,8 +1959,7 @@ typedef struct phx_mc_surface_reconnect_request {
   int32_t* vertex_ids;
   int32_t* item_status;
 } phx_mc_surface_reconnect_request;
-PHX_MC_API int32_t phx_mc_surface_reconnect(
-    const phx_mc_surface_reconnect_request* request);
+PHX_MC_API int32_t phx_mc_surface_reconnect(const phx_mc_surface_reconnect_request* request);
 
 typedef struct phx_mc_surface_envelope_create_request {
   const double* vertices;
@@ -1971,8 +1972,8 @@ typedef struct phx_mc_surface_envelope_create_request {
   void** result;
   double* bounds;
 } phx_mc_surface_envelope_create_request;
-PHX_MC_API int32_t phx_mc_surface_envelope_create(
-    const phx_mc_surface_envelope_create_request* request);
+PHX_MC_API int32_t
+phx_mc_surface_envelope_create(const phx_mc_surface_envelope_create_request* request);
 PHX_MC_API int32_t phx_mc_surface_envelope_sizes(const void* result, int64_t* sizes);
 PHX_MC_API int32_t phx_mc_surface_envelope_arrays(
     void* result, int64_t surface_vertex_capacity, int64_t surface_triangle_capacity,
@@ -1988,8 +1989,7 @@ PHX_MC_API void phx_mc_surface_envelope_free(void* result);
  * Writes the updated four bounds and counters (splits, collapses, flips,
  * relocations, triangles below the angle). The tetrahedral carrier is dropped: the
  * volume vertices become the surface vertices, no cells. */
-PHX_MC_API int32_t phx_mc_surface_envelope_remesh(void* result, double* bounds,
-                                                  int64_t* counters);
+PHX_MC_API int32_t phx_mc_surface_envelope_remesh(void* result, double* bounds, int64_t* counters);
 
 /* ------------------------------------------------------ zero-set surface remesh */
 /* One straight-line interval program (phx_mc_interval_program_execute) over a
@@ -2042,15 +2042,14 @@ typedef struct phx_mc_tet_implicit_source {
   int64_t transversality_refusals;
   int64_t distance_refusals;
 } phx_mc_tet_implicit_source;
-PHX_MC_API int32_t phx_mc_tet_mesh_bind_implicit(
-    phx_mc_tet_mesh* mesh, const phx_mc_tet_implicit_source* source);
+PHX_MC_API int32_t phx_mc_tet_mesh_bind_implicit(phx_mc_tet_mesh* mesh,
+                                                 const phx_mc_tet_implicit_source* source);
 /* Constructs/restores with implicit admission installed before source-face
  * validation, so already edited faces are never reinterpreted as PWL faces. */
 PHX_MC_API int32_t phx_mc_tet_mesh_create_with_implicit(
-    const phx_mc_tet_mesh_create_request* request,
-    const phx_mc_tet_implicit_source* source);
-PHX_MC_API int32_t phx_mc_tet_mesh_implicit_source(
-    const phx_mc_tet_mesh* mesh, phx_mc_tet_implicit_source* source);
+    const phx_mc_tet_mesh_create_request* request, const phx_mc_tet_implicit_source* source);
+PHX_MC_API int32_t phx_mc_tet_mesh_implicit_source(const phx_mc_tet_mesh* mesh,
+                                                   phx_mc_tet_implicit_source* source);
 /* Remeshes a closed, consistently oriented carrier of the zero set of f toward
  * `edge_length` (lowered where the zero set curves, so that a well-shaped
  * triangle stays within `tolerance`) and `minimum_angle_degrees`. Closed is
@@ -2317,8 +2316,7 @@ typedef struct phx_mc_level_set_split_3d_request {
   int64_t* out_cell_count;
   int64_t* failed_edge;
 } phx_mc_level_set_split_3d_request;
-PHX_MC_API int32_t phx_mc_level_set_split_3d(
-    const phx_mc_level_set_split_3d_request* request);
+PHX_MC_API int32_t phx_mc_level_set_split_3d(const phx_mc_level_set_split_3d_request* request);
 
 /* ---------------------------------------- mixed reference topology templates */
 #define PHX_MC_MIXED_TEMPLATE_COUNTS 3
@@ -2334,26 +2332,23 @@ enum phx_mc_mixed_template_kind {
   PHX_MC_MIXED_PYRAMID = 3,
   PHX_MC_MIXED_QUADRILATERAL = 4
 };
-PHX_MC_API int32_t phx_mc_mixed_template_counts(
-    int32_t kind, int32_t axial, int32_t index, int32_t* counts);
-PHX_MC_API int32_t phx_mc_mixed_template(
-    int32_t kind, int32_t axial, int32_t index, int64_t element_capacity,
-    double* references);
+PHX_MC_API int32_t phx_mc_mixed_template_counts(int32_t kind, int32_t axial, int32_t index,
+                                                int32_t* counts);
+PHX_MC_API int32_t phx_mc_mixed_template(int32_t kind, int32_t axial, int32_t index,
+                                         int64_t element_capacity, double* references);
 /* ------------------------------------------------ exact contacts and arrangements */
 typedef struct phx_mc_arrangement phx_mc_arrangement;
 PHX_MC_API int32_t phx_mc_triangle_intersections(
     int64_t count, int32_t point_capacity, const double* first, const double* second,
-    const int64_t* first_ids, const int64_t* second_ids, int8_t* classes,
-    int32_t* point_counts, double* points, double* point_bounds, int8_t* point_features,
-    int32_t* item_status);
+    const int64_t* first_ids, const int64_t* second_ids, int8_t* classes, int32_t* point_counts,
+    double* points, double* point_bounds, int8_t* point_features, int32_t* item_status);
 PHX_MC_API int32_t phx_mc_segment_triangle_intersections(
     int64_t count, int32_t point_capacity, const double* segments, const double* triangles,
-    const int64_t* segment_ids, const int64_t* triangle_ids, int8_t* classes,
-    int32_t* point_counts, double* points, double* point_bounds, int8_t* point_features,
-    int32_t* item_status);
-PHX_MC_API int32_t phx_mc_point_triangle_locations(
-    int64_t count, const double* points, const double* triangles, int8_t* sides,
-    int8_t* features, int32_t* item_status);
+    const int64_t* segment_ids, const int64_t* triangle_ids, int8_t* classes, int32_t* point_counts,
+    double* points, double* point_bounds, int8_t* point_features, int32_t* item_status);
+PHX_MC_API int32_t phx_mc_point_triangle_locations(int64_t count, const double* points,
+                                                   const double* triangles, int8_t* sides,
+                                                   int8_t* features, int32_t* item_status);
 /* Paired rows: points[count][3], triangles[count][3][3], distances[count].
  * Their nonempty byte ranges must be pairwise disjoint; overlap returns
  * PHX_MC_INVALID_ARGUMENT before writing. For zero rows, distances must still
@@ -2366,31 +2361,32 @@ PHX_MC_API int32_t phx_mc_point_triangle_locations(
  * nonzero value. On 75,066 in-domain rows, the observed error in ulps of the
  * largest input-coordinate magnitude had maximum 41.4, median 0, and p99 2;
  * these observations are not a bound. */
-PHX_MC_API int32_t phx_mc_point_triangle_distances(
-    int64_t count, const double* points, const double* triangles, double* distances);
+PHX_MC_API int32_t phx_mc_point_triangle_distances(int64_t count, const double* points,
+                                                   const double* triangles, double* distances);
 /* distances[k] = the least phx_mc_point_triangle_distances value of point k
  * over every triangle (triangle_count >= 1 rows of nine coordinates), found
  * by a box tree that skips only subtrees whose ordered box distance exceeds
  * the best value, so the result equals the exhaustive minimum. Nonfinite
  * input returns PHX_MC_NONFINITE_INPUT, a nonfinite value PHX_MC_RANGE_ERROR. */
-PHX_MC_API int32_t phx_mc_point_triangle_nearest_distances(
-    int64_t count, const double* points, int64_t triangle_count, const double* triangles,
-    double* distances);
-PHX_MC_API int32_t phx_mc_arrange_triangles(
-    int64_t vertex_count, const double* vertices, int64_t triangle_count,
-    const int64_t* triangles, const int32_t* surfaces, int64_t pair_count,
-    const int64_t* pairs, int64_t* failed_face, phx_mc_arrangement** result);
+PHX_MC_API int32_t phx_mc_point_triangle_nearest_distances(int64_t count, const double* points,
+                                                           int64_t triangle_count,
+                                                           const double* triangles,
+                                                           double* distances);
+PHX_MC_API int32_t phx_mc_arrange_triangles(int64_t vertex_count, const double* vertices,
+                                            int64_t triangle_count, const int64_t* triangles,
+                                            const int32_t* surfaces, int64_t pair_count,
+                                            const int64_t* pairs, int64_t* failed_face,
+                                            phx_mc_arrangement** result);
 PHX_MC_API int32_t phx_mc_arrangement_sizes(const phx_mc_arrangement* result, int64_t* sizes);
 PHX_MC_API int32_t phx_mc_arrangement_export(
     const phx_mc_arrangement* result, int64_t vertex_capacity, int64_t fragment_capacity,
     int64_t contact_edge_capacity, int64_t coplanar_capacity, int64_t location_capacity,
-    double* vertices, double* bounds, int8_t* constructions, int64_t* origins,
-    int64_t* fragments, int64_t* fragment_faces, int64_t* contact_edges,
-    int64_t* coplanar, int64_t* locations);
-PHX_MC_API int32_t phx_mc_arrangement_classify(
-    phx_mc_arrangement* result, int64_t operand_count, int64_t* failed_face);
-PHX_MC_API int32_t phx_mc_arrangement_classification_sizes(
-    const phx_mc_arrangement* result, int64_t* sizes);
+    double* vertices, double* bounds, int8_t* constructions, int64_t* origins, int64_t* fragments,
+    int64_t* fragment_faces, int64_t* contact_edges, int64_t* coplanar, int64_t* locations);
+PHX_MC_API int32_t phx_mc_arrangement_classify(phx_mc_arrangement* result, int64_t operand_count,
+                                               int64_t* failed_face);
+PHX_MC_API int32_t phx_mc_arrangement_classification_sizes(const phx_mc_arrangement* result,
+                                                           int64_t* sizes);
 PHX_MC_API int32_t phx_mc_arrangement_export_classification(
     const phx_mc_arrangement* result, int64_t fragment_capacity, int64_t component_capacity,
     int64_t operand_capacity, int64_t* fragment_components, int32_t* component_windings);
@@ -2403,10 +2399,10 @@ PHX_MC_API void phx_mc_arrangement_free(phx_mc_arrangement* result);
  * non-coplanar shared-vertex and shared-edge contacts). Returns a standard
  * phx_mc_arrangement handle exported with phx_mc_arrangement_* and freed with
  * phx_mc_arrangement_free. */
-PHX_MC_API int32_t phx_mc_arrange_soup(
-    int64_t vertex_count, const double* vertices, int64_t triangle_count,
-    const int64_t* triangles, int64_t pair_count, const int64_t* pairs,
-    int64_t* failed_face, phx_mc_arrangement** result);
+PHX_MC_API int32_t phx_mc_arrange_soup(int64_t vertex_count, const double* vertices,
+                                       int64_t triangle_count, const int64_t* triangles,
+                                       int64_t pair_count, const int64_t* pairs,
+                                       int64_t* failed_face, phx_mc_arrangement** result);
 
 enum phx_mc_solid_winding_rule {
   PHX_MC_WINDING_NONZERO = 0,
@@ -2433,16 +2429,17 @@ typedef struct phx_mc_solid_extraction_report {
  * winding + Kirchhoff propagation; open or non-cycle complexes automatically
  * fall back to Van Oosterom-Strackee generalized winding (used_generalized_winding = 1).
  * The returned surface handle is owned and exported via phx_mc_surface_result_*. */
-PHX_MC_API int32_t phx_mc_arrangement_extract_solid(
-    const phx_mc_arrangement* arrangement, int32_t winding_rule,
-    int32_t split_nonmanifold_pinches, phx_mc_solid_extraction_report* report,
-    void** out_surface);
+PHX_MC_API int32_t phx_mc_arrangement_extract_solid(const phx_mc_arrangement* arrangement,
+                                                    int32_t winding_rule,
+                                                    int32_t split_nonmanifold_pinches,
+                                                    phx_mc_solid_extraction_report* report,
+                                                    void** out_surface);
 
 /* Count open boundary edges (undirected edges of degree 1) in a published
  * arrangement's fragment bank. Zero guarantees that hole filling has no
  * boundary loops to close, so solid extraction can run directly on the handle. */
-PHX_MC_API int32_t phx_mc_arrangement_boundary_edge_count(
-    const phx_mc_arrangement* arrangement, int64_t* boundary_edge_count);
+PHX_MC_API int32_t phx_mc_arrangement_boundary_edge_count(const phx_mc_arrangement* arrangement,
+                                                          int64_t* boundary_edge_count);
 
 typedef struct phx_mc_surface_clean_request {
   const double* vertices;
@@ -2468,9 +2465,9 @@ typedef struct phx_mc_surface_clean_report {
   double max_vertex_displacement;
 } phx_mc_surface_clean_report;
 
-PHX_MC_API int32_t phx_mc_surface_weld_and_clean(
-    const phx_mc_surface_clean_request* request,
-    phx_mc_surface_clean_report* report, void** out_surface);
+PHX_MC_API int32_t phx_mc_surface_weld_and_clean(const phx_mc_surface_clean_request* request,
+                                                 phx_mc_surface_clean_report* report,
+                                                 void** out_surface);
 
 typedef struct phx_mc_surface_hole_fill_request {
   const double* vertices;
@@ -2493,9 +2490,9 @@ typedef struct phx_mc_surface_hole_fill_report {
   double filled_hole_area;
 } phx_mc_surface_hole_fill_report;
 
-PHX_MC_API int32_t phx_mc_surface_fill_holes(
-    const phx_mc_surface_hole_fill_request* request,
-    phx_mc_surface_hole_fill_report* report, void** out_surface);
+PHX_MC_API int32_t phx_mc_surface_fill_holes(const phx_mc_surface_hole_fill_request* request,
+                                             phx_mc_surface_hole_fill_report* report,
+                                             void** out_surface);
 
 typedef struct phx_mc_surface_orient_request {
   const double* vertices;
@@ -2517,9 +2514,9 @@ typedef struct phx_mc_surface_orient_report {
   int64_t pruned_face_count;
 } phx_mc_surface_orient_report;
 
-PHX_MC_API int32_t phx_mc_surface_orient_and_prune(
-    const phx_mc_surface_orient_request* request,
-    phx_mc_surface_orient_report* report, void** out_surface);
+PHX_MC_API int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* request,
+                                                   phx_mc_surface_orient_report* report,
+                                                   void** out_surface);
 
 typedef struct phx_mc_surface_closure_report {
   int64_t triangle_count;
@@ -2532,15 +2529,17 @@ typedef struct phx_mc_surface_closure_report {
 
 /* Exact topological closure, connected-component, manifoldness, and signed-volume
  * audit of a triangle surface mesh on flat sorted edge keys. */
-PHX_MC_API int32_t phx_mc_surface_closure_audit(
-    int64_t vertex_count, const double* vertices, int64_t triangle_count,
-    const int64_t* triangles, phx_mc_surface_closure_report* report);
+PHX_MC_API int32_t phx_mc_surface_closure_audit(int64_t vertex_count, const double* vertices,
+                                                int64_t triangle_count, const int64_t* triangles,
+                                                phx_mc_surface_closure_report* report);
 
 /* Exact reference-triangle clipping retains the caller's output-row extent. */
-PHX_MC_API int32_t phx_mc_clip_reference_triangle_exact(
-    const uint32_t* words, int64_t word_count, const int64_t* offsets, const int8_t* signs,
-    int32_t vertex_capacity, int32_t* supporting_planes, int32_t* edge_labels,
-    int32_t* vertex_count);
+PHX_MC_API int32_t phx_mc_clip_reference_triangle_exact(const uint32_t* words, int64_t word_count,
+                                                        const int64_t* offsets, const int8_t* signs,
+                                                        int32_t vertex_capacity,
+                                                        int32_t* supporting_planes,
+                                                        int32_t* edge_labels,
+                                                        int32_t* vertex_count);
 
 typedef struct phx_mc_reference_tetrahedron_clip phx_mc_reference_tetrahedron_clip;
 typedef struct phx_mc_clip_reference_tetrahedron_exact_request {
@@ -2564,13 +2563,11 @@ PHX_MC_API int32_t phx_mc_reference_tetrahedron_clip_sizes(
  * are published by this topology-only result. */
 PHX_MC_API int32_t phx_mc_reference_tetrahedron_clip_export(
     const phx_mc_reference_tetrahedron_clip* result, int64_t vertex_capacity,
-    int32_t* supporting_planes, int64_t incident_offset_capacity,
-    int32_t* vertex_incident_offsets, int64_t incident_plane_capacity,
-    int32_t* vertex_incident_planes, int64_t face_offset_capacity, int32_t* face_offsets,
-    int64_t face_plane_capacity, int32_t* face_planes, int64_t face_vertex_capacity,
-    int32_t* face_vertices);
-PHX_MC_API void phx_mc_reference_tetrahedron_clip_free(
-    phx_mc_reference_tetrahedron_clip* result);
+    int32_t* supporting_planes, int64_t incident_offset_capacity, int32_t* vertex_incident_offsets,
+    int64_t incident_plane_capacity, int32_t* vertex_incident_planes, int64_t face_offset_capacity,
+    int32_t* face_offsets, int64_t face_plane_capacity, int32_t* face_planes,
+    int64_t face_vertex_capacity, int32_t* face_vertices);
+PHX_MC_API void phx_mc_reference_tetrahedron_clip_free(phx_mc_reference_tetrahedron_clip* result);
 
 typedef struct phx_mc_tetrahedra_arrangement phx_mc_tetrahedra_arrangement;
 typedef struct phx_mc_arrange_tetrahedra_exact_request {
@@ -2594,11 +2591,11 @@ typedef struct phx_mc_arrange_tetrahedra_exact_request {
   const int32_t* cut_planes;
   phx_mc_tetrahedra_arrangement** result;
 } phx_mc_arrange_tetrahedra_exact_request;
-PHX_MC_API int32_t phx_mc_arrange_tetrahedra_exact(
-    const phx_mc_arrange_tetrahedra_exact_request* request);
+PHX_MC_API int32_t
+phx_mc_arrange_tetrahedra_exact(const phx_mc_arrange_tetrahedra_exact_request* request);
 #define PHX_MC_TETRAHEDRA_ARRANGEMENT_SIZES 5
-PHX_MC_API int32_t phx_mc_tetrahedra_arrangement_sizes(
-    const phx_mc_tetrahedra_arrangement* result, int64_t* sizes);
+PHX_MC_API int32_t phx_mc_tetrahedra_arrangement_sizes(const phx_mc_tetrahedra_arrangement* result,
+                                                       int64_t* sizes);
 PHX_MC_API int32_t phx_mc_tetrahedra_arrangement_export(
     const phx_mc_tetrahedra_arrangement* result, int64_t vertex_capacity,
     int64_t vertex_word_capacity, int64_t job_offset_capacity, int64_t face_offset_capacity,
@@ -2692,27 +2689,25 @@ typedef struct phx_mc_plc3d_prepare_source_request {
   int64_t search_byte_budget;
   phx_mc_plc3d_result** result;
 } phx_mc_plc3d_prepare_source_request;
-PHX_MC_API int32_t phx_mc_plc3d_prepare_source(
-    const phx_mc_plc3d_prepare_source_request* request);
+PHX_MC_API int32_t phx_mc_plc3d_prepare_source(const phx_mc_plc3d_prepare_source_request* request);
 /* Protected PLC recovery from the same authored source banks. */
-PHX_MC_API int32_t phx_mc_plc3d_recover(
-    const phx_mc_plc3d_prepare_source_request* request);
+PHX_MC_API int32_t phx_mc_plc3d_recover(const phx_mc_plc3d_prepare_source_request* request);
 /* Uniform circumradius target in the input coordinate space; both the radius
  * and worker cap must be positive, and the radius must be finite. Recovery
  * may pre-seed eligible geometry; authored source banks are unchanged.
  * The required preseeded_radius output is zero unless successful recovery
  * adopted interior lattice sites, in which case it holds their radius. */
 PHX_MC_API int32_t phx_mc_plc3d_recover_uniform_sized(
-    const phx_mc_plc3d_prepare_source_request* request, double uniform_radius,
-    int32_t parallelism, double* preseeded_radius);
+    const phx_mc_plc3d_prepare_source_request* request, double uniform_radius, int32_t parallelism,
+    double* preseeded_radius);
 /* Row-major index-to-physical linear map; topology and witnesses remain in index space. */
 PHX_MC_API int32_t phx_mc_plc3d_recover_with_affine_metric(
     const phx_mc_plc3d_prepare_source_request* request, const double* affine_metric);
 /* Facet-count 0/1 protection flags; incident edges are protected as well.
  * The optional affine metric has the same semantics as recover_with_affine_metric. */
-PHX_MC_API int32_t phx_mc_plc3d_recover_protected(
-    const phx_mc_plc3d_prepare_source_request* request,
-    const uint8_t* protected_facets, const double* affine_metric);
+PHX_MC_API int32_t
+phx_mc_plc3d_recover_protected(const phx_mc_plc3d_prepare_source_request* request,
+                               const uint8_t* protected_facets, const double* affine_metric);
 PHX_MC_API int32_t phx_mc_plc3d_sizes(const phx_mc_plc3d_result* result, int64_t* sizes);
 /* sizes rows are points, tetrahedra, faces, segments, PLC edges, and source
  * triangles. Export capacities are row extents: points (P,3), tetrahedra
@@ -2732,17 +2727,17 @@ PHX_MC_API int32_t phx_mc_plc3d_export(
     const phx_mc_plc3d_result* result, int64_t point_capacity, int64_t tetrahedron_capacity,
     int64_t face_capacity, int64_t segment_capacity, int64_t edge_capacity,
     int64_t input_triangle_capacity, double* points, int32_t* tetrahedra,
-    int32_t* tetrahedron_regions, int32_t* faces, int32_t* face_sources,
-    int8_t* face_orientations, int32_t* segments, int32_t* segment_sources,
-    double* protection, int8_t* vertex_dimensions, int32_t* plc_edges,
-    int32_t* input_triangles, int32_t* input_polygons);
-PHX_MC_API int32_t phx_mc_plc3d_source_witnesses(
-    const phx_mc_plc3d_result* result, int64_t point_capacity, int8_t* strata,
-    int32_t* entities, double* parameters, double* deviations);
-PHX_MC_API int32_t phx_mc_plc3d_failure(
-    const phx_mc_plc3d_result* result, int32_t* reason, int32_t* first_kind,
-    int64_t* first, int32_t* second_kind, int64_t* second, double* certified_deviation,
-    double* declared_bound);
+    int32_t* tetrahedron_regions, int32_t* faces, int32_t* face_sources, int8_t* face_orientations,
+    int32_t* segments, int32_t* segment_sources, double* protection, int8_t* vertex_dimensions,
+    int32_t* plc_edges, int32_t* input_triangles, int32_t* input_polygons);
+PHX_MC_API int32_t phx_mc_plc3d_source_witnesses(const phx_mc_plc3d_result* result,
+                                                 int64_t point_capacity, int8_t* strata,
+                                                 int32_t* entities, double* parameters,
+                                                 double* deviations);
+PHX_MC_API int32_t phx_mc_plc3d_failure(const phx_mc_plc3d_result* result, int32_t* reason,
+                                        int32_t* first_kind, int64_t* first, int32_t* second_kind,
+                                        int64_t* second, double* certified_deviation,
+                                        double* declared_bound);
 // Steiner-suppression search evidence: values[0..22] = wedges searched,
 // wedges filled, states expanded, most states in one wedge, largest searched
 // wedge (cells), wedges filled after merging with neighboring cells, most
@@ -2755,8 +2750,8 @@ PHX_MC_API int32_t phx_mc_plc3d_failure(
 // when it stopped; the inconclusive searches, the points removed by
 // relocation by peeling, and those of them that had an inconclusive search.
 // Available after a refusal too.
-PHX_MC_API int32_t phx_mc_plc3d_suppression_search(
-    const phx_mc_plc3d_result* result, int64_t* values);
+PHX_MC_API int32_t phx_mc_plc3d_suppression_search(const phx_mc_plc3d_result* result,
+                                                   int64_t* values);
 // The route of every suppressed point removed by the exhaustive search or
 // by relocation by peeling, one row of PHX_MC_PLC3D_ROUTE_VALUES per wedge
 // so filled, in removal order: the point (work id, as refusals name it),
@@ -2765,8 +2760,8 @@ PHX_MC_API int32_t phx_mc_plc3d_suppression_search(
 // (the filling search; the point's first inconclusive search before
 // peeling; zeros for peeling without one). `count` receives the rows;
 // `rows` (null to query the count) needs capacity for all of them.
-PHX_MC_API int32_t phx_mc_plc3d_suppression_routes(
-    const phx_mc_plc3d_result* result, int64_t capacity, int64_t* count, int64_t* rows);
+PHX_MC_API int32_t phx_mc_plc3d_suppression_routes(const phx_mc_plc3d_result* result,
+                                                   int64_t capacity, int64_t* count, int64_t* rows);
 PHX_MC_API void phx_mc_plc3d_free(phx_mc_plc3d_result* result);
 /* The mesh of a successful PLC recovery (phx_mc_plc3d_recover*), adopted
  * from the recovery's native banks: its points, tetrahedra, regions, faces,
@@ -2783,9 +2778,9 @@ PHX_MC_API void phx_mc_plc3d_free(phx_mc_plc3d_result* result);
  * repeats every check of the array route. The resulting state is the one
  * phx_mc_tet_mesh_create_with_affine_metric builds from the recovery's
  * exported banks. */
-PHX_MC_API int32_t phx_mc_tet_mesh_create_from_plc(
-    const phx_mc_plc3d_result* recovery, const phx_mc_tet_mesh_create_request* request,
-    const double* linear, int32_t validate);
+PHX_MC_API int32_t phx_mc_tet_mesh_create_from_plc(const phx_mc_plc3d_result* recovery,
+                                                   const phx_mc_tet_mesh_create_request* request,
+                                                   const double* linear, int32_t validate);
 
 enum phx_mc_intersection_class {
   PHX_MC_DISJOINT = 0,
@@ -2802,11 +2797,11 @@ enum phx_mc_intersection_class {
 // Closed boxes must enclose every exact triangle corner; invalid bounds are
 // refused. Verdict 0 succeeds, 1 reports area mismatch, 2 incomplete coverage,
 // 3 overlapping targets, and 4 singular clipping.
-PHX_MC_API int32_t phx_mc_planar_partition(
-    int64_t target_count, int64_t declared_count, int64_t word_count,
-    const uint32_t* words, const int64_t* offsets, const int8_t* signs,
-    const double* lower, const double* upper, int32_t* verdict,
-    int64_t* first, int64_t* second);
+PHX_MC_API int32_t phx_mc_planar_partition(int64_t target_count, int64_t declared_count,
+                                           int64_t word_count, const uint32_t* words,
+                                           const int64_t* offsets, const int8_t* signs,
+                                           const double* lower, const double* upper,
+                                           int32_t* verdict, int64_t* first, int64_t* second);
 
 /* Exact certificates of affine tetrahedral meshes (cells (m, 4) over points
  * (n, 3)), checked on the stored binary64 coordinates; theorems in
@@ -2912,8 +2907,7 @@ PHX_MC_API int32_t phx_mc_tet_mesh_entities(int64_t vertex_count, int64_t cell_c
                                             int64_t* edge_count, int32_t* faces,
                                             int64_t* face_count, int32_t* cell_edges,
                                             int32_t* cell_faces, int32_t* face_edges,
-                                            int32_t* vertex_edge_order,
-                                            int32_t* edge_face_order,
+                                            int32_t* vertex_edge_order, int32_t* edge_face_order,
                                             int32_t* face_cell_order);
 
 /* Oriented entities of m standard polyhedral cells, numbered exactly as the
@@ -2948,10 +2942,11 @@ PHX_MC_API int32_t phx_mc_polyhedral_mesh_entities(
  * the next cell_face_counts[c] loops in loop_lengths, and loop l owns the next
  * loop_lengths[l] vertices in loop_values. Returns PHX_MC_INVALID_INPUT if any
  * loop length is negative or any vertex lies outside [0, vertex_count). */
-PHX_MC_API int32_t phx_mc_packed_cell_vertex_counts(
-    int64_t vertex_count, int64_t cell_count, const int64_t* cell_face_counts,
-    int64_t loop_count, const int64_t* loop_lengths, int64_t entry_count,
-    const int32_t* loop_values, int64_t* vertex_counts);
+PHX_MC_API int32_t phx_mc_packed_cell_vertex_counts(int64_t vertex_count, int64_t cell_count,
+                                                    const int64_t* cell_face_counts,
+                                                    int64_t loop_count, const int64_t* loop_lengths,
+                                                    int64_t entry_count, const int32_t* loop_values,
+                                                    int64_t* vertex_counts);
 
 /* Oriented entities of arbitrary packed polyhedral cells, numbered exactly as
  * _polyhedral_loop_connectivity numbers them. Cell c owns cell_face_counts[c]
@@ -2963,23 +2958,20 @@ PHX_MC_API int32_t phx_mc_packed_cell_vertex_counts(
  * non-manifold or misoriented shared face, or two distinct faces sharing the
  * same vertex set. */
 PHX_MC_API int32_t phx_mc_packed_polyhedral_mesh_entities(
-    int64_t vertex_count, int64_t cell_count, const int64_t* cell_face_counts,
-    int64_t loop_count, const int64_t* loop_lengths, int64_t entry_count,
-    const int32_t* loop_values, int32_t* loop_faces, int32_t* loop_signs,
-    int64_t* face_count, int32_t* face_owner_loops, int32_t* face_neighbor_loops,
-    int32_t* face_vertex_offsets, int32_t* face_vertex_values,
-    int32_t* cell_vertex_offsets, int32_t* cell_vertex_values,
-    int64_t* edge_count, int32_t* edges, int32_t* edge_first_sides,
-    int32_t* face_edge_values, int32_t* face_order, int32_t* edge_order);
+    int64_t vertex_count, int64_t cell_count, const int64_t* cell_face_counts, int64_t loop_count,
+    const int64_t* loop_lengths, int64_t entry_count, const int32_t* loop_values,
+    int32_t* loop_faces, int32_t* loop_signs, int64_t* face_count, int32_t* face_owner_loops,
+    int32_t* face_neighbor_loops, int32_t* face_vertex_offsets, int32_t* face_vertex_values,
+    int32_t* cell_vertex_offsets, int32_t* cell_vertex_values, int64_t* edge_count, int32_t* edges,
+    int32_t* edge_first_sides, int32_t* face_edge_values, int32_t* face_order, int32_t* edge_order);
 
 /* The stable order of n incidence routes sorting their (lower, upper, sign)
  * rows: lower[k] in [0, lower_count), upper[k] in [0, upper_count) are
  * dense entity ranks and signs[k] is -1 or +1 (otherwise
  * PHX_MC_INVALID_INPUT). order receives n route indices, in linear time. */
-PHX_MC_API int32_t phx_mc_incidence_order(int64_t lower_count, int64_t upper_count,
-                                          int64_t count, const int32_t* lower,
-                                          const int32_t* upper, const int8_t* signs,
-                                          int32_t* order);
+PHX_MC_API int32_t phx_mc_incidence_order(int64_t lower_count, int64_t upper_count, int64_t count,
+                                          const int32_t* lower, const int32_t* upper,
+                                          const int8_t* signs, int32_t* order);
 
 /* Exact validity of affine tetrahedra: valid[k] = 1 when the Jacobian
  * determinant d = det[v1 - v0, v2 - v0, v3 - v0] and the scale-invariant
@@ -3025,14 +3017,13 @@ PHX_MC_API int32_t phx_mc_tetrahedra_validity(int64_t point_count, const double*
  * Cells are decided in fixed chunks on parallelism >= 1 workers; results are
  * bit-identical for every parallelism. */
 PHX_MC_API int32_t phx_mc_certify_cell_maps(
-    int32_t domain, int64_t dof_count, const int64_t* term_starts,
-    const int32_t* term_exponents, const int64_t* term_numerators,
-    int32_t basis_denominator_log2, const char* kind, int64_t kind_length, int64_t row_count,
-    const int64_t* significands, const int16_t* exponents, int16_t sparse_exponent,
-    int64_t wide_count, const int16_t* wide_exponents, const int64_t* wide_offsets,
-    int64_t limb_count, const uint64_t* wide_limbs,
-    int64_t cell_count, const int64_t* routes, double floor, int8_t* decided,
-    int32_t* status, double* lower, double* upper, uint8_t* digests, int32_t parallelism);
+    int32_t domain, int64_t dof_count, const int64_t* term_starts, const int32_t* term_exponents,
+    const int64_t* term_numerators, int32_t basis_denominator_log2, const char* kind,
+    int64_t kind_length, int64_t row_count, const int64_t* significands, const int16_t* exponents,
+    int16_t sparse_exponent, int64_t wide_count, const int16_t* wide_exponents,
+    const int64_t* wide_offsets, int64_t limb_count, const uint64_t* wide_limbs, int64_t cell_count,
+    const int64_t* routes, double floor, int8_t* decided, int32_t* status, double* lower,
+    double* upper, uint8_t* digests, int32_t parallelism);
 
 /* Combinatorial counts of phydrax's welded-topology audit, identical to its
  * host route. Rows hold vertex keys in [0, key_count) padded with negative
@@ -3061,9 +3052,9 @@ PHX_MC_API int32_t phx_mc_welded_topology(
     int64_t key_count, int64_t cell_count, int64_t audited_cell_count, int64_t cell_width,
     const int64_t* cells, int64_t facet_count, int64_t audited_facet_count, int64_t facet_width,
     int64_t audited_facet_width, const int64_t* facets, const int64_t* facet_cells,
-    const int8_t* facet_signs, int64_t edge_count, const int64_t* edges,
-    const int64_t* edge_cells, int64_t scope_count, const int64_t* scope, int64_t* counts,
-    int8_t* boundary, int32_t parallelism);
+    const int8_t* facet_signs, int64_t edge_count, const int64_t* edges, const int64_t* edge_cells,
+    int64_t scope_count, const int64_t* scope, int64_t* counts, int8_t* boundary,
+    int32_t parallelism);
 
 /* Polyhedral cells for the two exact star proofs below. Cell k has local
  * points [point_offsets[k], ...+1) given as integer rows X = L x over one
@@ -3133,8 +3124,7 @@ PHX_MC_API int32_t phx_mc_polyhedral_star_decomposition(
  * 0 or the face polygon refusal (8-14 of the decomposition codes); rows
  * [sum over earlier faces of max(size - 2, 0), ... + max(size - 2, 0)) of
  * triangles hold face f's local loop index triples (-1 on refusal). */
-PHX_MC_API int32_t phx_mc_face_triangulation(int64_t face_count,
-                                             const int64_t* face_vertex_offsets,
+PHX_MC_API int32_t phx_mc_face_triangulation(int64_t face_count, const int64_t* face_vertex_offsets,
                                              const int64_t* word_offsets, const uint32_t* words,
                                              const int8_t* signs, int32_t* codes,
                                              int32_t* triangles);
@@ -3166,8 +3156,8 @@ PHX_MC_API int32_t phx_mc_polyhedral_declared_contacts(
     const int64_t* cell_corner_offsets, const int64_t* corner_points,
     const int64_t* corner_vertices, const int64_t* row_word_offsets, const uint32_t* row_words,
     const int8_t* row_signs, const int64_t* cell_face_offsets, const int64_t* face_offsets,
-    const int64_t* face_corners, int64_t pair_count,
-    const int64_t* pairs, int8_t* declared, int32_t parallelism);
+    const int64_t* face_corners, int64_t pair_count, const int64_t* pairs, int8_t* declared,
+    int32_t parallelism);
 
 /* Tetrahedral mesh of {f <= 0} by restricted Delaunay refinement, surface
  * first (Boissonnat and Oudot; Rineau and Yvinec). f is entry output_entry of
@@ -3213,9 +3203,8 @@ PHX_MC_API int32_t phx_mc_implicit_restricted_delaunay(
     int64_t index_count, const double* parameters, int64_t parameter_count,
     const double* seed_lower, const double* seed_upper, int64_t workspace_size,
     int64_t output_entry, const int64_t* guards, int64_t guard_count, const double* lower,
-    const double* upper, const double* criteria,
-    const int64_t* topology, int64_t extra_seed_count, const double* extra_seeds,
-    phx_mc_restricted_volume** volume);
+    const double* upper, const double* criteria, const int64_t* topology, int64_t extra_seed_count,
+    const double* extra_seeds, phx_mc_restricted_volume** volume);
 /* sizes receives the point, cell and boundary face counts; report receives
  * PHX_MC_RESTRICTED_REPORT_SIZE entries: refinement insertions, surface
  * repair rounds, whether the restricted surface matched the topology, the box
@@ -3259,9 +3248,8 @@ typedef struct phx_mc_cad_curve_statistics {
 PHX_MC_API int32_t phx_mc_cad_curves_test(
     const phx_mc_cad_model* model, const phx_mc_cad_curve_controls* controls,
     int64_t offset_capacity, int64_t* offsets, int64_t parameter_capacity, double* parameters,
-    int64_t failure_capacity, phx_mc_cad_curve_failure* failures,
-    int64_t split_capacity, int64_t* sag_splits,
-    phx_mc_cad_curve_statistics* statistics);
+    int64_t failure_capacity, phx_mc_cad_curve_failure* failures, int64_t split_capacity,
+    int64_t* sag_splits, phx_mc_cad_curve_statistics* statistics);
 
 /* Surface embedding verifier. Findings are deterministic; edge findings carry
  * vertex indices, contact findings triangle indices and their exact intersection
@@ -3286,10 +3274,11 @@ typedef struct phx_mc_surface_embedding_verdict {
   int32_t status;
   int64_t finding_count;
 } phx_mc_surface_embedding_verdict;
-PHX_MC_API int32_t phx_mc_verify_surface_embedding(
-    int64_t point_count, const double* points, int64_t triangle_count,
-    const int64_t* triangles, int64_t finding_capacity,
-    phx_mc_surface_finding* findings, phx_mc_surface_embedding_verdict* verdict);
+PHX_MC_API int32_t phx_mc_verify_surface_embedding(int64_t point_count, const double* points,
+                                                   int64_t triangle_count, const int64_t* triangles,
+                                                   int64_t finding_capacity,
+                                                   phx_mc_surface_finding* findings,
+                                                   phx_mc_surface_embedding_verdict* verdict);
 
 /* Chart partition verifier. UV triangles and trim chords are already in one
  * lifted chart per patch; the producer refuses non-closing lifts. No periodic
@@ -3319,10 +3308,9 @@ typedef struct phx_mc_chart_failure {
 } phx_mc_chart_failure;
 PHX_MC_API int32_t phx_mc_verify_chart_partition(
     int64_t patch_count, int64_t triangle_count, const int32_t* triangle_patch,
-    const double* triangle_uv, int64_t use_count, const int64_t* use_patch,
-    const double* use_range, int64_t loop_count, int64_t chord_count,
-    const int64_t* chord_use, const int64_t* chord_loop, const double* chord_uv,
-    const double* chord_range, int64_t evidence_capacity,
+    const double* triangle_uv, int64_t use_count, const int64_t* use_patch, const double* use_range,
+    int64_t loop_count, int64_t chord_count, const int64_t* chord_use, const int64_t* chord_loop,
+    const double* chord_uv, const double* chord_range, int64_t evidence_capacity,
     phx_mc_chart_failure* evidence, int64_t* evidence_count);
 /* One-call curve and surface construction; controls have physical units.
    face_sizes are requested edge lengths h. Curves and faces use the internal
@@ -3352,9 +3340,7 @@ enum {
   PHX_MC_CAD_FACE_SHIFT_UNREPRESENTABLE = 2,
   PHX_MC_CAD_FACE_PERIODIC_WRAP = 3
 };
-enum {
-  PHX_MC_CAD_FACE_REFINEMENT = 4
-};
+enum { PHX_MC_CAD_FACE_REFINEMENT = 4 };
 /* Refinement refusal kinds match the chart kernel's deterministic records. */
 enum {
   PHX_MC_CAD_REFUSAL_NONE = 0,
@@ -3386,13 +3372,24 @@ typedef struct phx_mc_cad_surface_result phx_mc_cad_surface_result;
 typedef struct phx_mc_cad_surface_arrays {
   int64_t vertex_capacity, triangle_capacity, sliver_capacity, curve_edge_capacity, face_capacity;
   int64_t curve_capacity, parameter_capacity, failure_capacity, face_failure_capacity;
-  double* points; int8_t* vertex_dimensions; int32_t* vertex_entities; double* vertex_parameters;
-  int32_t* triangles; int32_t* triangle_patches; double* triangle_uv;
-  int32_t* triangle_edge_uses; int32_t* facet_regions;
-  double* sliver_uv; int32_t* sliver_patches;
-  int32_t* curve_edges; int32_t* curve_edge_curves; double* curve_edge_parameters;
+  double* points;
+  int8_t* vertex_dimensions;
+  int32_t* vertex_entities;
+  double* vertex_parameters;
+  int32_t* triangles;
+  int32_t* triangle_patches;
+  double* triangle_uv;
+  int32_t* triangle_edge_uses;
+  int32_t* facet_regions;
+  double* sliver_uv;
+  int32_t* sliver_patches;
+  int32_t* curve_edges;
+  int32_t* curve_edge_curves;
+  double* curve_edge_parameters;
   phx_mc_cad_face_stats* face_stats;
-  int64_t* curve_offsets; double* curve_parameters; int64_t* curve_sag_splits;
+  int64_t* curve_offsets;
+  double* curve_parameters;
+  int64_t* curve_sag_splits;
   phx_mc_cad_curve_failure* curve_failures;
   phx_mc_cad_curve_statistics* curve_statistics;
   phx_mc_cad_face_failure* face_failures;
@@ -3407,20 +3404,18 @@ typedef struct phx_mc_cad_surface_arrays {
  * prepared independently with up to parallelism workers, then assembled
  * in source order. */
 PHX_MC_API int32_t phx_mc_cad_mesh_surface(const phx_mc_cad_model* model,
-                                         const phx_mc_cad_surface_controls* controls,
-                                         phx_mc_cad_surface_result** result,
-                                         int32_t parallelism);
+                                           const phx_mc_cad_surface_controls* controls,
+                                           phx_mc_cad_surface_result** result, int32_t parallelism);
 PHX_MC_API int32_t phx_mc_cad_surface_result_sizes(const phx_mc_cad_surface_result* result,
-                                                    int64_t sizes[9]);
+                                                   int64_t sizes[9]);
 PHX_MC_API int32_t phx_mc_cad_surface_result_export(const phx_mc_cad_surface_result* result,
-                                                     const phx_mc_cad_surface_arrays* arrays);
+                                                    const phx_mc_cad_surface_arrays* arrays);
 PHX_MC_API void phx_mc_cad_surface_result_free(phx_mc_cad_surface_result* result);
 
 /* Per-pole rows: face, pole use, protected sectors, free sectors. With
  * capacity zero and rows null, only the required row count is returned. */
-PHX_MC_API int32_t phx_mc_cad_surface_pole_sectors(
-    const phx_mc_cad_surface_result* result, int64_t capacity,
-    int64_t* rows, int64_t* count);
+PHX_MC_API int32_t phx_mc_cad_surface_pole_sectors(const phx_mc_cad_surface_result* result,
+                                                   int64_t capacity, int64_t* rows, int64_t* count);
 
 /* First-pass face findings, in their original order, and the number of
  * actual shared-curve face rebuilds (0 to 2). The ordinary surface export
@@ -3429,24 +3424,32 @@ PHX_MC_API int32_t phx_mc_cad_surface_pole_sectors(
  * solid, the first pass here is the first one under its proximity field.
  * With capacity zero and initial_face_failures null, only initial_count and
  * retries are returned. */
-PHX_MC_API int32_t phx_mc_cad_surface_refinement(
-    const phx_mc_cad_surface_result* result, int64_t capacity,
-    phx_mc_cad_face_failure* initial_face_failures, int64_t* initial_count, int32_t* retries);
+PHX_MC_API int32_t phx_mc_cad_surface_refinement(const phx_mc_cad_surface_result* result,
+                                                 int64_t capacity,
+                                                 phx_mc_cad_face_failure* initial_face_failures,
+                                                 int64_t* initial_count, int32_t* retries);
 
 /* Chart rows include collapsed pole slivers; chart_to_mesh is -1 for those
  * rows, otherwise the index in the exported physical triangle array.
  * edge_chord is -1 for interior edges. Chord rows include pole uses. */
 typedef struct phx_mc_cad_chart_arrays {
   int64_t triangle_capacity, use_capacity, chord_capacity;
-  int64_t* triangles; int32_t* patches; double* uv;
-  int64_t* chart_to_mesh; int64_t* edge_chord;
-  int64_t* use_patch; double* use_range;
-  int64_t* chord_use; int64_t* chord_loop; double* chord_uv; double* chord_range;
+  int64_t* triangles;
+  int32_t* patches;
+  double* uv;
+  int64_t* chart_to_mesh;
+  int64_t* edge_chord;
+  int64_t* use_patch;
+  double* use_range;
+  int64_t* chord_use;
+  int64_t* chord_loop;
+  double* chord_uv;
+  double* chord_range;
 } phx_mc_cad_chart_arrays;
-PHX_MC_API int32_t phx_mc_cad_chart_sizes(
-    const phx_mc_cad_surface_result* result, int64_t sizes[3]);
-PHX_MC_API int32_t phx_mc_cad_chart_export(
-    const phx_mc_cad_surface_result* result, const phx_mc_cad_chart_arrays* arrays);
+PHX_MC_API int32_t phx_mc_cad_chart_sizes(const phx_mc_cad_surface_result* result,
+                                          int64_t sizes[3]);
+PHX_MC_API int32_t phx_mc_cad_chart_export(const phx_mc_cad_surface_result* result,
+                                           const phx_mc_cad_chart_arrays* arrays);
 
 enum {
   PHX_MC_FIDELITY_CERTIFIED = 0,
@@ -3522,19 +3525,17 @@ typedef struct phx_mc_fidelity_finding {
  * directed side, then the centroid. The caller binds these traces to the
  * actual embedded coordinate map and checks the full chart partition. */
 PHX_MC_API int32_t phx_mc_verify_cad_trace_fidelity(
-    const phx_mc_cad_model* model, int64_t coefficient_count,
-    const double* coefficient_lower, const double* coefficient_upper,
-    int64_t point_count, const double* points, int64_t triangle_count,
-    const int64_t* triangles, const int32_t* face_rows, const double* uv,
+    const phx_mc_cad_model* model, int64_t coefficient_count, const double* coefficient_lower,
+    const double* coefficient_upper, int64_t point_count, const double* points,
+    int64_t triangle_count, const int64_t* triangles, const int32_t* face_rows, const double* uv,
     int64_t mesh_triangle_count, const int64_t* mesh_triangles, const int64_t* chart_to_mesh,
-    int64_t use_count, const int64_t* use_patch, const double* use_range,
-    int64_t loop_count, int64_t chord_count, const int64_t* chord_use,
-    const int64_t* chord_loop, const double* chord_uv, const double* chord_range,
-    const int64_t* edge_chord, double tolerance, int32_t max_depth,
-    int64_t output_capacity, double* upper, int32_t* item_status, int32_t* reasons,
-    int32_t* subdivisions, double* maximum_upper, int64_t evidence_capacity,
-    phx_mc_fidelity_finding* evidence, int64_t* evidence_count,
-    const double* triangle_edge_nodes, const double* triangle_cubic_nodes);
+    int64_t use_count, const int64_t* use_patch, const double* use_range, int64_t loop_count,
+    int64_t chord_count, const int64_t* chord_use, const int64_t* chord_loop,
+    const double* chord_uv, const double* chord_range, const int64_t* edge_chord, double tolerance,
+    int32_t max_depth, int64_t output_capacity, double* upper, int32_t* item_status,
+    int32_t* reasons, int32_t* subdivisions, double* maximum_upper, int64_t evidence_capacity,
+    phx_mc_fidelity_finding* evidence, int64_t* evidence_count, const double* triangle_edge_nodes,
+    const double* triangle_cubic_nodes);
 /* phx_mc_verify_cad_trace_fidelity preconditions, checked at entry (refused with
  * PHX_MC_INVALID_INPUT, outputs unchanged): loop_count equals the model's;
  * every surface is on a loop; use_patch is the model's loop surface of each
@@ -3577,11 +3578,7 @@ PHX_MC_API int32_t phx_mc_verify_cad_trace_fidelity(
  * curved node fails. cell_decisions are the final decisions. Counts are
  * always written; a capacity below them is PHX_MC_CAPACITY_EXCEEDED before
  * any other output is written. Output is independent of thread count. */
-enum {
-  PHX_MC_CAD_EDGE_INTERIOR = 0,
-  PHX_MC_CAD_EDGE_SURFACE = 1,
-  PHX_MC_CAD_EDGE_CURVE = 2
-};
+enum { PHX_MC_CAD_EDGE_INTERIOR = 0, PHX_MC_CAD_EDGE_SURFACE = 1, PHX_MC_CAD_EDGE_CURVE = 2 };
 typedef struct phx_mc_cad_quadratic_stats {
   int64_t curve_edges, surface_edges, interior_edges;
   int64_t initial_invalid, initial_unresolved;
@@ -3602,18 +3599,18 @@ typedef struct phx_mc_cad_quadratic_request {
   const int32_t* triangle_patches; /* (S,) */
   const double* triangle_uv;       /* (S, 3, 2) */
   int64_t curve_edge_count;
-  const int32_t* curve_edges;            /* (E, 2) */
-  const int32_t* curve_edge_curves;      /* (E,) */
-  const double* curve_edge_parameters;   /* (E, 2) native curve parameters */
+  const int32_t* curve_edges;          /* (E, 2) */
+  const int32_t* curve_edge_curves;    /* (E,) */
+  const double* curve_edge_parameters; /* (E, 2) native curve parameters */
   double relative_floor;
   int64_t edge_capacity, record_capacity;
-  int32_t* edges;         /* (N, 2) */
-  double* nodes;          /* (N, 3) */
-  int8_t* edge_kinds;     /* (N,) PHX_MC_CAD_EDGE_* */
-  int32_t* edge_entities; /* (N,) face, curve, or -1 */
-  int64_t* cell_edges;    /* (T, 6) */
+  int32_t* edges;          /* (N, 2) */
+  double* nodes;           /* (N, 3) */
+  int8_t* edge_kinds;      /* (N,) PHX_MC_CAD_EDGE_* */
+  int32_t* edge_entities;  /* (N,) face, curve, or -1 */
+  int64_t* cell_edges;     /* (T, 6) */
   int32_t* cell_decisions; /* (T,) PHX_MC_QUADRATIC_VALIDITY_* */
-  int64_t* records;       /* (R, 2) straightened edge, cell */
+  int64_t* records;        /* (R, 2) straightened edge, cell */
   int64_t* edge_count;
   int64_t* record_count;
   phx_mc_cad_quadratic_stats* stats;
@@ -3676,7 +3673,7 @@ typedef struct phx_mc_cad_volume_stats {
    * row (validity, relative determinant, construction or a nonrepresentable
    * shape). unmet_cells counts cells with any row. */
   int64_t unmet_shape_rows, unmet_hard_cells;
-  int64_t cubic_ns;  /* Direct cubic node preparation; excludes geometry proof. */
+  int64_t cubic_ns; /* Direct cubic node preparation; excludes geometry proof. */
   /* Geometry cells that miss the respective requested sampled target. */
   int64_t unmet_scaled_jacobian_cells, unmet_determinant_ratio_cells;
   int64_t unmet_upper_dihedral_cells; /* Never exempted as a forced acute rim. */
@@ -3684,10 +3681,10 @@ typedef struct phx_mc_cad_volume_stats {
 typedef struct phx_mc_cad_boundary_split {
   int32_t reason, entity_kind; /* the refusal that asked for it (forced: reason 0) */
   int64_t entity;
-  int32_t vertices[2];         /* the split surface edge */
-  int32_t vertex;              /* the new surface vertex */
-  int32_t dimension, carrier;  /* 1: curve row, 2: face row */
-  double parameters[2];        /* curve parameter (t, NaN) or face (u, v) */
+  int32_t vertices[2];        /* the split surface edge */
+  int32_t vertex;             /* the new surface vertex */
+  int32_t dimension, carrier; /* 1: curve row, 2: face row */
+  double parameters[2];       /* curve parameter (t, NaN) or face (u, v) */
 } phx_mc_cad_boundary_split;
 typedef struct phx_mc_cad_volume_arrays {
   int64_t point_capacity, tetrahedron_capacity, triangle_capacity;
@@ -3695,12 +3692,15 @@ typedef struct phx_mc_cad_volume_arrays {
   double* points;               /* (P, 3), surface points first */
   int32_t* tetrahedra;          /* (M, 4), det[b-a, c-a, d-a] > 0 */
   int32_t* tetrahedron_regions; /* (M,) */
-  int32_t* boundary_faces;      /* (T, 2): cell and local face (opposite vertex) per surface triangle */
+  int32_t* boundary_faces; /* (T, 2): cell and local face (opposite vertex) per surface triangle */
   /* geometry_order 2 (else N = R = 0): as phx_mc_cad_quadratic_nodes. */
-  int32_t* edges; double* nodes; int8_t* edge_kinds; int32_t* edge_entities;
-  int64_t* cell_edges;          /* (M, 6), null when N = 0 */
-  int32_t* cell_decisions;      /* (M,), null when N = 0 */
-  int64_t* records;             /* (R, 2) */
+  int32_t* edges;
+  double* nodes;
+  int8_t* edge_kinds;
+  int32_t* edge_entities;
+  int64_t* cell_edges;     /* (M, 6), null when N = 0 */
+  int32_t* cell_decisions; /* (M,), null when N = 0 */
+  int64_t* records;        /* (R, 2) */
   phx_mc_cad_boundary_split* splits;
   phx_mc_cad_volume_stats* stats;
   /* Per model curve (curve_capacity >= the model's curve count; left
@@ -3711,19 +3711,19 @@ typedef struct phx_mc_cad_volume_arrays {
   int64_t curve_capacity;
   double* curve_rim_wedges;
   int64_t cubic_node_capacity;
-  double* cubic_nodes;      /* (N3, 3), coordinates not in points. */
+  double* cubic_nodes;       /* (N3, 3), coordinates not in points. */
   int64_t* cubic_cell_nodes; /* (M, 16), indices into cubic_nodes; null when N3 = 0. */
 } phx_mc_cad_volume_arrays;
 PHX_MC_API int32_t phx_mc_cad_tetrahedralize_solid(const phx_mc_cad_model* model,
-                                                  const phx_mc_cad_surface_controls* controls,
-                                                  const phx_mc_cad_volume_controls* volume,
-                                                  phx_mc_cad_surface_result** result,
-                                                  int32_t parallelism);
+                                                   const phx_mc_cad_surface_controls* controls,
+                                                   const phx_mc_cad_volume_controls* volume,
+                                                   phx_mc_cad_surface_result** result,
+                                                   int32_t parallelism);
 /* Sizes: points, cells, surface triangles, P2 edges, P2 records, splits, P3 nodes. */
 PHX_MC_API int32_t phx_mc_cad_volume_bank_sizes(const phx_mc_cad_surface_result* result,
-                                               int64_t sizes[7]);
-PHX_MC_API int32_t phx_mc_cad_export_tetrahedron_banks(
-    const phx_mc_cad_surface_result* result, const phx_mc_cad_volume_arrays* arrays);
+                                                int64_t sizes[7]);
+PHX_MC_API int32_t phx_mc_cad_export_tetrahedron_banks(const phx_mc_cad_surface_result* result,
+                                                       const phx_mc_cad_volume_arrays* arrays);
 
 #ifdef __cplusplus
 }

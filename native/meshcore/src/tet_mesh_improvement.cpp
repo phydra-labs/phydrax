@@ -23,8 +23,7 @@ Vector3 subtract(const double* first, const double* second) noexcept {
 }
 
 Vector3 cross(Vector3 first, Vector3 second) noexcept {
-  return {first.y * second.z - first.z * second.y,
-          first.z * second.x - first.x * second.z,
+  return {first.y * second.z - first.z * second.y, first.z * second.x - first.x * second.z,
           first.x * second.y - first.y * second.x};
 }
 
@@ -32,15 +31,12 @@ double dot(Vector3 first, Vector3 second) noexcept {
   return first.x * second.x + first.y * second.y + first.z * second.z;
 }
 
-double length(Vector3 vector) noexcept {
-  return std::sqrt(dot(vector, vector));
-}
+double length(Vector3 vector) noexcept { return std::sqrt(dot(vector, vector)); }
 
 }  // namespace
 
-bool prepare_relocation_metric_cache(
-    const double* const points[4], std::int32_t moved_corner,
-    RelocationMetricCache& cache) noexcept {
+bool prepare_relocation_metric_cache(const double* const points[4], std::int32_t moved_corner,
+                                     RelocationMetricCache& cache) noexcept {
   if (points == nullptr || moved_corner < 0 || moved_corner >= 4) return false;
   for (int corner = 0; corner < 4; ++corner) {
     if (points[corner] == nullptr) return false;
@@ -53,8 +49,8 @@ bool prepare_relocation_metric_cache(
     double squared_length = 0.0;
     for (int axis = 0; axis < 3; ++axis) {
       const double delta = points[row + 1][axis] - points[0][axis];
-      cache.fixed_shape_rows[static_cast<std::size_t>(row)]
-                            [static_cast<std::size_t>(axis)] = 2.0 * delta;
+      cache.fixed_shape_rows[static_cast<std::size_t>(row)][static_cast<std::size_t>(axis)] =
+          2.0 * delta;
       squared_length += delta * delta;
     }
     cache.fixed_shape_rows[static_cast<std::size_t>(row)][3] = squared_length;
@@ -67,8 +63,8 @@ bool prepare_relocation_metric_cache(
         const double delta = points[first][axis] - points[second][axis];
         squared += delta * delta;
       }
-      cache.fixed_edge_squared[static_cast<std::size_t>(first)]
-                              [static_cast<std::size_t>(second)] = squared;
+      cache.fixed_edge_squared[static_cast<std::size_t>(first)][static_cast<std::size_t>(second)] =
+          squared;
     }
   }
   for (int vector = 0; vector < 3; ++vector) {
@@ -92,8 +88,7 @@ bool prepare_relocation_metric_cache(
   constexpr int faces[4][3] = {{1, 3, 2}, {0, 2, 3}, {0, 3, 1}, {0, 1, 2}};
   for (int face = 0; face < 4; ++face) {
     const int* vertices = faces[face];
-    if (vertices[0] == moved_corner || vertices[1] == moved_corner ||
-        vertices[2] == moved_corner) {
+    if (vertices[0] == moved_corner || vertices[1] == moved_corner || vertices[2] == moved_corner) {
       continue;
     }
     cache.opposite_face = face;
@@ -114,19 +109,18 @@ bool prepare_relocation_metric_cache(
   return true;
 }
 
-
-double relocation_minimum_dihedral_degrees(
-    const double* const points[4], const RelocationMetricCache& cache,
-    double* minimum_cosine) noexcept {
+double relocation_minimum_dihedral_degrees(const double* const points[4],
+                                           const RelocationMetricCache& cache,
+                                           double* minimum_cosine) noexcept {
   if (minimum_cosine != nullptr) *minimum_cosine = -1.0;
   if (!cache.prepared || points == nullptr || !cache.opposite_face_valid) return 0.0;
   constexpr int faces[4][3] = {{1, 3, 2}, {0, 2, 3}, {0, 3, 1}, {0, 1, 2}};
   std::array<Vector3, 4> normals{};
   for (int face = 0; face < 4; ++face) {
     if (face == cache.opposite_face) {
-      normals[static_cast<std::size_t>(face)] = {
-          cache.opposite_face_unit_normal[0], cache.opposite_face_unit_normal[1],
-          cache.opposite_face_unit_normal[2]};
+      normals[static_cast<std::size_t>(face)] = {cache.opposite_face_unit_normal[0],
+                                                 cache.opposite_face_unit_normal[1],
+                                                 cache.opposite_face_unit_normal[2]};
       continue;
     }
     const int* vertices = faces[face];
@@ -146,8 +140,7 @@ double relocation_minimum_dihedral_degrees(
   for (int first = 0; first < 4; ++first) {
     for (int second = first + 1; second < 4; ++second) {
       const double cosine = std::clamp(
-          -dot(normals[static_cast<std::size_t>(first)],
-               normals[static_cast<std::size_t>(second)]),
+          -dot(normals[static_cast<std::size_t>(first)], normals[static_cast<std::size_t>(second)]),
           -1.0, 1.0);
       maximum_cosine = std::max(maximum_cosine, cosine);
       if (minimum_cosine != nullptr) lowest = std::min(lowest, cosine);
@@ -158,16 +151,15 @@ double relocation_minimum_dihedral_degrees(
   return std::isfinite(minimum) ? minimum : 0.0;
 }
 
-double relocation_relative_determinant(
-    const double* const points[4], const RelocationMetricCache& cache) noexcept {
+double relocation_relative_determinant(const double* const points[4],
+                                       const RelocationMetricCache& cache) noexcept {
   if (!cache.prepared || points == nullptr) return 0.0;
   Vector3 vectors[3]{};
   for (int vector = 0; vector < 3; ++vector) {
     if (cache.moved_corner != 0 && cache.moved_corner != vector + 1) {
-      vectors[vector] = {
-          cache.fixed_relative_vectors[static_cast<std::size_t>(vector)][0],
-          cache.fixed_relative_vectors[static_cast<std::size_t>(vector)][1],
-          cache.fixed_relative_vectors[static_cast<std::size_t>(vector)][2]};
+      vectors[vector] = {cache.fixed_relative_vectors[static_cast<std::size_t>(vector)][0],
+                         cache.fixed_relative_vectors[static_cast<std::size_t>(vector)][1],
+                         cache.fixed_relative_vectors[static_cast<std::size_t>(vector)][2]};
     } else {
       vectors[vector] = subtract(points[vector + 1], points[0]);
     }
@@ -187,8 +179,8 @@ double relocation_relative_determinant(
     }
     maximum_product = std::max(maximum_product, product);
   }
-  if (!(determinant > 0.0) || !(maximum_product > 0.0) ||
-      !std::isfinite(determinant) || !std::isfinite(maximum_product)) {
+  if (!(determinant > 0.0) || !(maximum_product > 0.0) || !std::isfinite(determinant) ||
+      !std::isfinite(maximum_product)) {
     return 0.0;
   }
   return determinant / maximum_product;
@@ -239,8 +231,8 @@ double relative_determinant(const double* const points[4]) noexcept {
     }
     maximum_product = std::max(maximum_product, product);
   }
-  if (!(determinant > 0.0) || !(maximum_product > 0.0) ||
-      !std::isfinite(determinant) || !std::isfinite(maximum_product)) {
+  if (!(determinant > 0.0) || !(maximum_product > 0.0) || !std::isfinite(determinant) ||
+      !std::isfinite(maximum_product)) {
     return 0.0;
   }
   return determinant / maximum_product;

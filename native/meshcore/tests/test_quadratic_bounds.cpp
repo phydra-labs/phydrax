@@ -24,8 +24,8 @@ bool same(double first, double second) {
 std::int32_t bounds(const double* q_lower, const double* q_upper, const double* l_lower,
                     const double* l_upper, double* lower, double* upper, std::int64_t count = 1,
                     std::int32_t dimension = 1, std::int32_t components = 1) {
-  return phx_mc_simplex_quadratic_bounds(count, dimension, components, q_lower, q_upper,
-                                         l_lower, l_upper, lower, upper);
+  return phx_mc_simplex_quadratic_bounds(count, dimension, components, q_lower, q_upper, l_lower,
+                                         l_upper, lower, upper);
 }
 
 void exact_and_transformed_coefficients() {
@@ -45,8 +45,7 @@ void exact_and_transformed_coefficients() {
   PHX_CHECK(lower <= 25.0 / 16.0);
   PHX_CHECK(upper >= 49.0 / 16.0);
   for (double t : {0.0, 0.25, 0.5, 0.75, 1.0}) {
-    const double row0[2] = {0.75 * (1.0 - t) + 0.25 * t,
-                            0.25 * (1.0 - t) + 0.75 * t};
+    const double row0[2] = {0.75 * (1.0 - t) + 0.25 * t, 0.25 * (1.0 - t) + 0.75 * t};
     const double row1[2] = {0.5, 0.5};
     const double* rows[2] = {row0, row1};
     for (int i = 0; i < 2; ++i) {
@@ -71,8 +70,8 @@ void exact_and_transformed_coefficients() {
   const Matrix2 l_upper{{0.8, 0.5, 0.5, 0.8}};
   lower = 99.0;
   upper = -99.0;
-  PHX_CHECK(bounds(q_lower.data(), q_upper.data(), l_lower.data(), l_upper.data(),
-                  &lower, &upper) == PHX_MC_OK);
+  PHX_CHECK(bounds(q_lower.data(), q_upper.data(), l_lower.data(), l_upper.data(), &lower,
+                   &upper) == PHX_MC_OK);
   const double sample_l[2][2] = {{0.8, 0.2}, {0.5, 0.5}};
   for (int i = 0; i < 2; ++i) {
     for (int j = i; j < 2; ++j) {
@@ -88,15 +87,14 @@ void exact_and_transformed_coefficients() {
 
   // The identity tetrahedron transform retains all four diagonal coefficients
   // and the zero off-diagonals in its Bernstein hull.
-  const std::array<double, 16> q3{{1.0, 0.0, 0.0, 0.0,
-                                    0.0, 1.0, 0.0, 0.0,
-                                    0.0, 0.0, 1.0, 0.0,
-                                    0.0, 0.0, 0.0, 1.0}};
+  const std::array<double, 16> q3{
+      {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0}};
   std::array<double, 16> l3{};
-  for (int i = 0; i < 4; ++i) l3[4 * i + i] = 1.0;
+  for (int i = 0; i < 4; ++i)
+    l3[4 * i + i] = 1.0;
   double lower3 = -1.0, upper3 = -1.0;
-  PHX_CHECK(bounds(q3.data(), q3.data(), l3.data(), l3.data(), &lower3, &upper3,
-                  1, 3, 1) == PHX_MC_OK);
+  PHX_CHECK(bounds(q3.data(), q3.data(), l3.data(), l3.data(), &lower3, &upper3, 1, 3, 1) ==
+            PHX_MC_OK);
   PHX_CHECK(lower3 == 0.0 && upper3 == 1.0);
 }
 
@@ -106,8 +104,8 @@ void unbounded_coefficients_and_determinism() {
   const Matrix2 q_upper{{infinity, infinity, infinity, infinity}};
   const Matrix2 identity{{1.0, 0.0, 0.0, 1.0}};
   double lower = 0.0, upper = 0.0;
-  PHX_CHECK(bounds(q_lower.data(), q_upper.data(), identity.data(), identity.data(),
-                  &lower, &upper) == PHX_MC_OK);
+  PHX_CHECK(bounds(q_lower.data(), q_upper.data(), identity.data(), identity.data(), &lower,
+                   &upper) == PHX_MC_OK);
   PHX_CHECK(lower == -infinity && upper == infinity);
 
   const Matrix2 q{{1.0, 2.0, 2.0, 4.0}};
@@ -141,23 +139,23 @@ void invalid_inputs_leave_outputs_unchanged() {
 
   const double nan = std::numeric_limits<double>::quiet_NaN();
   Matrix2 nonfinite{{1.0, nan, nan, 4.0}};
-  PHX_CHECK(bounds(nonfinite.data(), nonfinite.data(), identity.data(), identity.data(),
-                  &lower, &upper) == PHX_MC_NONFINITE_INPUT);
+  PHX_CHECK(bounds(nonfinite.data(), nonfinite.data(), identity.data(), identity.data(), &lower,
+                   &upper) == PHX_MC_NONFINITE_INPUT);
   PHX_CHECK(lower == -123.0 && upper == 456.0);
 
   PHX_CHECK(phx_mc_simplex_quadratic_bounds(1, 0, 1, q.data(), q.data(), identity.data(),
-                                             identity.data(), &lower, &upper) ==
-            PHX_MC_INVALID_ARGUMENT);
+                                            identity.data(), &lower,
+                                            &upper) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_simplex_quadratic_bounds(1, 1, 1, q.data(), q.data(), identity.data(),
-                                             identity.data(), nullptr, &upper) ==
-            PHX_MC_INVALID_ARGUMENT);
+                                            identity.data(), nullptr,
+                                            &upper) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_simplex_quadratic_bounds(std::numeric_limits<std::int64_t>::max(), 1, 1,
-                                             q.data(), q.data(), identity.data(), identity.data(),
-                                             &lower, &upper) == PHX_MC_INVALID_ARGUMENT);
+                                            q.data(), q.data(), identity.data(), identity.data(),
+                                            &lower, &upper) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(lower == -123.0 && upper == 456.0);
 
-  PHX_CHECK(phx_mc_simplex_quadratic_bounds(0, 1, 1, nullptr, nullptr, nullptr, nullptr,
-                                             nullptr, nullptr) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_simplex_quadratic_bounds(0, 1, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                            nullptr) == PHX_MC_OK);
 }
 
 void caller_rounding_modes() {
@@ -198,8 +196,8 @@ void subnormal_inputs_under_hazards() {
   const Matrix2 identity{{1.0, 0.0, 0.0, 1.0}};
   const Matrix2 negative_lower{{1.0, -0x1p-1074, 0.0, 1.0}};
   double lower = -123.0, upper = 456.0;
-  PHX_CHECK(bounds(identity.data(), identity.data(), negative_lower.data(), identity.data(),
-                   &lower, &upper) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(bounds(identity.data(), identity.data(), negative_lower.data(), identity.data(), &lower,
+                   &upper) == PHX_MC_INVALID_INPUT);
   PHX_CHECK(lower == -123.0 && upper == 456.0);
   phx::mc::test::under_floating_point_hazards([&](const phx::mc::test::FloatingPointHazard&) {
     double hazard_lower = 0.0, hazard_upper = 0.0;

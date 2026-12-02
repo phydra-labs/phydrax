@@ -21,9 +21,9 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 
 struct Part {
-  std::vector<double> x;    // (n, 3)
-  std::vector<int32_t> c;   // (m, 8), local
-  std::vector<int32_t> f;   // (k, 4), local
+  std::vector<double> x;   // (n, 3)
+  std::vector<int32_t> c;  // (m, 8), local
+  std::vector<int32_t> f;  // (k, 4), local
   std::vector<uint8_t> role;
 };
 
@@ -44,9 +44,9 @@ Part background(int n, double h, bool tets) {
   for (int k = 0; k < n; ++k) {
     for (int j = 0; j < n; ++j) {
       for (int i = 0; i < n; ++i) {
-        const int v[8] = {id(i, j, k),         id(i + 1, j, k),     id(i + 1, j + 1, k),
-                          id(i, j + 1, k),     id(i, j, k + 1),     id(i + 1, j, k + 1),
-                          id(i + 1, j + 1, k + 1), id(i, j + 1, k + 1)};
+        const int v[8] = {
+            id(i, j, k),     id(i + 1, j, k),     id(i + 1, j + 1, k),     id(i, j + 1, k),
+            id(i, j, k + 1), id(i + 1, j, k + 1), id(i + 1, j + 1, k + 1), id(i, j + 1, k + 1)};
         if (!tets) {
           p.c.insert(p.c.end(), v, v + 8);
           continue;
@@ -70,7 +70,8 @@ Part shell(int n, int layers, double r0, double r1, bool tets) {
     const double s = 1.0 / std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
     const double r = r0 + (r1 - r0) * layer / layers;
     const double X = q[0] * s * r, Y = q[1] * s * r, Z = q[2] * s * r;
-    const auto k = std::make_tuple(std::lround(X * 1e9), std::lround(Y * 1e9), std::lround(Z * 1e9));
+    const auto k =
+        std::make_tuple(std::lround(X * 1e9), std::lround(Y * 1e9), std::lround(Z * 1e9));
     const auto it = key.find(k);
     if (it != key.end()) return it->second;
     const int id = static_cast<int>(p.x.size() / 3);
@@ -79,8 +80,10 @@ Part shell(int n, int layers, double r0, double r1, bool tets) {
     return id;
   };
   auto facept = [](int f, double a, double b, double* q) {
-    const double rows[6][3] = {{1, a, b}, {-1, -a, b}, {-a, 1, b}, {a, -1, b}, {-b, a, 1}, {b, a, -1}};
-    for (int d = 0; d < 3; ++d) q[d] = rows[f][d];
+    const double rows[6][3] = {{1, a, b},  {-1, -a, b}, {-a, 1, b},
+                               {a, -1, b}, {-b, a, 1},  {b, a, -1}};
+    for (int d = 0; d < 3; ++d)
+      q[d] = rows[f][d];
   };
   std::vector<int> ids((n + 1) * (n + 1) * (layers + 1));
   for (int f = 0; f < 6; ++f) {
@@ -88,7 +91,8 @@ Part shell(int n, int layers, double r0, double r1, bool tets) {
       for (int j = 0; j <= n; ++j) {
         for (int i = 0; i <= n; ++i) {
           double q[3];
-          facept(f, std::tan(kPi / 4 * (-1 + 2.0 * i / n)), std::tan(kPi / 4 * (-1 + 2.0 * j / n)), q);
+          facept(f, std::tan(kPi / 4 * (-1 + 2.0 * i / n)), std::tan(kPi / 4 * (-1 + 2.0 * j / n)),
+                 q);
           ids[(l * (n + 1) + j) * (n + 1) + i] = node(q, l);
         }
       }
@@ -97,8 +101,9 @@ Part shell(int n, int layers, double r0, double r1, bool tets) {
     for (int l = 0; l < layers; ++l) {
       for (int j = 0; j < n; ++j) {
         for (int i = 0; i < n; ++i) {
-          int v[8] = {I(i, j, l),     I(i + 1, j, l),     I(i + 1, j + 1, l),     I(i, j + 1, l),
-                      I(i, j, l + 1), I(i + 1, j, l + 1), I(i + 1, j + 1, l + 1), I(i, j + 1, l + 1)};
+          int v[8] = {
+              I(i, j, l),     I(i + 1, j, l),     I(i + 1, j + 1, l),     I(i, j + 1, l),
+              I(i, j, l + 1), I(i + 1, j, l + 1), I(i + 1, j + 1, l + 1), I(i, j + 1, l + 1)};
           auto X = [&](int q, int d) { return p.x[3 * v[q] + d]; };
           double e1[3], e3[3], e4[3];
           for (int d = 0; d < 3; ++d) {
@@ -159,10 +164,13 @@ struct Assembly {
   void add(const Part& p) {
     const int32_t base = static_cast<int32_t>(x.size() / 3);
     x.insert(x.end(), p.x.begin(), p.x.end());
-    for (int32_t v : p.c) c.push_back(v < 0 ? -1 : v + base);
-    for (int32_t v : p.f) f.push_back(v < 0 ? -1 : v + base);
+    for (int32_t v : p.c)
+      c.push_back(v < 0 ? -1 : v + base);
+    for (int32_t v : p.f)
+      f.push_back(v < 0 ? -1 : v + base);
     role.insert(role.end(), p.role.begin(), p.role.end());
-    for (size_t k = 0; k < p.c.size() / 8; ++k) ids.push_back(static_cast<int64_t>(k));
+    for (size_t k = 0; k < p.c.size() / 8; ++k)
+      ids.push_back(static_cast<int64_t>(k));
     excluded.resize(c.size() / 8, 0);
     voff.push_back(static_cast<int64_t>(x.size() / 3));
     coff.push_back(static_cast<int64_t>(c.size() / 8));
@@ -187,13 +195,26 @@ struct Assembly {
     r.candidate_parts.assign(nv, 0);
     r.stats.assign(16, 0);
     const phx_mc_overset_parts parts{static_cast<int32_t>(priorities.size()),
-                                     voff.data(), x.data(), coff.data(), c.data(), ids.data(),
-                                     excluded.data(), foff.data(), f.data(), role.data(),
-                                     priorities.data(), ranks.data(), layers, 0, fringe_donors, prove};
+                                     voff.data(),
+                                     x.data(),
+                                     coff.data(),
+                                     c.data(),
+                                     ids.data(),
+                                     excluded.data(),
+                                     foff.data(),
+                                     f.data(),
+                                     role.data(),
+                                     priorities.data(),
+                                     ranks.data(),
+                                     layers,
+                                     0,
+                                     fringe_donors,
+                                     prove};
     const phx_mc_overset_result result{
-        r.vertex_status.data(), r.fringe_layer.data(), r.wall_contact.data(), r.conflict.data(),
-        r.cell_status.data(),   r.ambiguous.data(),    r.donor_status.data(), r.donor_cell.data(),
-        r.reference.data(),     r.residual.data(),     r.measure.data(),      r.candidate_parts.data(),
+        r.vertex_status.data(), r.fringe_layer.data(), r.wall_contact.data(),
+        r.conflict.data(),      r.cell_status.data(),  r.ambiguous.data(),
+        r.donor_status.data(),  r.donor_cell.data(),   r.reference.data(),
+        r.residual.data(),      r.measure.data(),      r.candidate_parts.data(),
         r.stats.data()};
     return phx_mc_overset_assemble(&parts, &result);
   }
@@ -201,7 +222,8 @@ struct Assembly {
   const double* p(int64_t v) const { return x.data() + 3 * v; }
   bool hex(int64_t cell) const { return c[8 * cell + 4] >= 0; }
   int32_t part_of_cell(int64_t cell) const {
-    return static_cast<int32_t>(std::upper_bound(coff.begin(), coff.end(), cell) - coff.begin() - 1);
+    return static_cast<int32_t>(std::upper_bound(coff.begin(), coff.end(), cell) - coff.begin() -
+                                1);
   }
   int32_t part_of_vertex(int64_t v) const {
     return static_cast<int32_t>(std::upper_bound(voff.begin(), voff.end(), v) - voff.begin() - 1);
@@ -226,7 +248,8 @@ double outside_by(const Assembly& a, int64_t cell, const double* q, double* ref)
     for (int k = 0; k < 3; ++k) {
       double mk[3][3];
       for (int i = 0; i < 3; ++i) {
-        for (int j = 0; j < 3; ++j) mk[i][j] = j == k ? b[i] : m[i][j];
+        for (int j = 0; j < 3; ++j)
+          mk[i][j] = j == k ? b[i] : m[i][j];
       }
       ref[k] = (mk[0][0] * (mk[1][1] * mk[2][2] - mk[1][2] * mk[2][1]) -
                 mk[0][1] * (mk[1][0] * mk[2][2] - mk[1][2] * mk[2][0]) +
@@ -235,8 +258,8 @@ double outside_by(const Assembly& a, int64_t cell, const double* q, double* ref)
     }
     return std::max({-ref[0], -ref[1], -ref[2], ref[0] + ref[1] + ref[2] - 1.0});
   }
-  static constexpr int kBit[3][8] = {{0, 1, 1, 0, 0, 1, 1, 0}, {0, 0, 1, 1, 0, 0, 1, 1},
-                                     {0, 0, 0, 0, 1, 1, 1, 1}};
+  static constexpr int kBit[3][8] = {
+      {0, 1, 1, 0, 0, 1, 1, 0}, {0, 0, 1, 1, 0, 0, 1, 1}, {0, 0, 0, 0, 1, 1, 1, 1}};
   ref[0] = ref[1] = ref[2] = 0.5;
   for (int it = 0; it < 60; ++it) {
     double X[3] = {0, 0, 0}, J[3][3] = {};
@@ -262,14 +285,16 @@ double outside_by(const Assembly& a, int64_t cell, const double* q, double* ref)
     for (int k = 0; k < 3; ++k) {
       double mk[3][3];
       for (int i = 0; i < 3; ++i) {
-        for (int j = 0; j < 3; ++j) mk[i][j] = j == k ? res[i] : J[i][j];
+        for (int j = 0; j < 3; ++j)
+          mk[i][j] = j == k ? res[i] : J[i][j];
       }
       delta[k] = (mk[0][0] * (mk[1][1] * mk[2][2] - mk[1][2] * mk[2][1]) -
                   mk[0][1] * (mk[1][0] * mk[2][2] - mk[1][2] * mk[2][0]) +
                   mk[0][2] * (mk[1][0] * mk[2][1] - mk[1][1] * mk[2][0])) /
                  det;
     }
-    for (int k = 0; k < 3; ++k) ref[k] -= delta[k];
+    for (int k = 0; k < 3; ++k)
+      ref[k] -= delta[k];
     if (std::fabs(ref[0]) + std::fabs(ref[1]) + std::fabs(ref[2]) > 50) return 1e300;
   }
   return std::max({-ref[0], -ref[1], -ref[2], ref[0] - 1, ref[1] - 1, ref[2] - 1});
@@ -306,14 +331,18 @@ double winding(const Assembly& a, int32_t part, const double* q) {
       const double* corners[3] = {a.p(r[0]), a.p(r[t]), a.p(r[t + 1])};
       double v[3][3], l[3];
       for (int k = 0; k < 3; ++k) {
-        for (int d = 0; d < 3; ++d) v[k][d] = corners[k][d] - q[d];
+        for (int d = 0; d < 3; ++d)
+          v[k][d] = corners[k][d] - q[d];
         l[k] = std::sqrt(v[k][0] * v[k][0] + v[k][1] * v[k][1] + v[k][2] * v[k][2]);
       }
       const double det = v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1]) -
                          v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0]) +
                          v[0][2] * (v[1][0] * v[2][1] - v[1][1] * v[2][0]);
-      auto dot = [&](int i, int j) { return v[i][0] * v[j][0] + v[i][1] * v[j][1] + v[i][2] * v[j][2]; };
-      const double den = l[0] * l[1] * l[2] + dot(0, 1) * l[2] + dot(1, 2) * l[0] + dot(2, 0) * l[1];
+      auto dot = [&](int i, int j) {
+        return v[i][0] * v[j][0] + v[i][1] * v[j][1] + v[i][2] * v[j][2];
+      };
+      const double den =
+          l[0] * l[1] * l[2] + dot(0, 1) * l[2] + dot(1, 2) * l[0] + dot(2, 0) * l[1];
       total += 2.0 * std::atan2(det, den);
     }
   }
@@ -327,7 +356,8 @@ void check_assembly(const Assembly& a, const Result& r, double wall_radius, doub
   // Holes: the winding number of each other part's wall away from the wall.
   for (int64_t v = 0; v < nv; ++v) {
     const int32_t part = a.part_of_vertex(v);
-    const double radius = std::sqrt(a.p(v)[0] * a.p(v)[0] + a.p(v)[1] * a.p(v)[1] + a.p(v)[2] * a.p(v)[2]);
+    const double radius =
+        std::sqrt(a.p(v)[0] * a.p(v)[0] + a.p(v)[1] * a.p(v)[1] + a.p(v)[2] * a.p(v)[2]);
     if (r.wall_contact[v]) {
       // Contact: on a wall triangle or in a wall quad's corner tetrahedron.
       PHX_CHECK(std::fabs(radius - wall_radius) < 0.05 && r.vertex_status[v] == 2);
@@ -351,7 +381,8 @@ void check_assembly(const Assembly& a, const Result& r, double wall_radius, doub
   for (int64_t cell = 0; cell < nc; ++cell) {
     const int n = a.hex(cell) ? 8 : 4;
     bool hole_vertex = false;
-    for (int k = 0; k < n; ++k) hole_vertex = hole_vertex || r.vertex_status[a.c[8 * cell + k]] == 2;
+    for (int k = 0; k < n; ++k)
+      hole_vertex = hole_vertex || r.vertex_status[a.c[8 * cell + k]] == 2;
     if (hole_vertex) PHX_CHECK(r.cell_status[cell] == 2);
     if (r.cell_status[cell] != 2) continue;
     for (int k = 0; k < n; ++k) {
@@ -388,10 +419,12 @@ void check_assembly(const Assembly& a, const Result& r, double wall_radius, doub
     const int64_t cell = r.donor_cell[v];
     PHX_CHECK(a.part_of_cell(cell) != part);
     PHX_CHECK(!r.ambiguous[cell]);
-    PHX_CHECK(r.cell_status[cell] == 0 || (fringe_donors && !any_active && r.cell_status[cell] == 1));
+    PHX_CHECK(r.cell_status[cell] == 0 ||
+              (fringe_donors && !any_active && r.cell_status[cell] == 1));
     double ref[3];
     PHX_CHECK(outside_by(a, cell, a.p(v), ref) <= 1e-12);
-    for (int k = 0; k < 3; ++k) PHX_CHECK_NEAR(ref[k], r.reference[3 * v + k], 1e-9);
+    for (int k = 0; k < 3; ++k)
+      PHX_CHECK_NEAR(ref[k], r.reference[3 * v + k], 1e-9);
     PHX_CHECK(r.residual[v] <= 1e-12);
     if (!a.hex(cell) && r.cell_status[cell] == 0 && std::isfinite(best)) {
       PHX_CHECK(r.measure[v] <= best * (1 + 1e-12));
@@ -443,7 +476,8 @@ void test_orphans_are_reported() {
   Result r;
   PHX_CHECK(a.run(1, r) == PHX_MC_OK);
   int64_t outside = 0;
-  for (size_t v = 0; v < r.donor_status.size(); ++v) outside += r.donor_status[v] == 1;
+  for (size_t v = 0; v < r.donor_status.size(); ++v)
+    outside += r.donor_status[v] == 1;
   PHX_CHECK(outside > 0);
   PHX_CHECK(r.stats[10] >= static_cast<double>(outside));
 }
@@ -485,12 +519,10 @@ void test_bystander_outside_cell_does_not_poison_closed_star() {
   // boundary face on x = 0 containing vertex 0 = (0.0, 0.5, 0.5).
   const Part receptor_part = make_hex_part(
       {
-          0.0, 0.5, 0.5,    0.5, 0.5, 0.5,    0.5, 0.75, 0.5,   0.0, 0.75, 0.5,
-          0.0, 0.5, 0.75,   0.5, 0.5, 0.75,   0.5, 0.75, 0.75,  0.0, 0.75, 0.75,
+          0.0, 0.5, 0.5,  0.5, 0.5, 0.5,  0.5, 0.75, 0.5,  0.0, 0.75, 0.5,
+          0.0, 0.5, 0.75, 0.5, 0.5, 0.75, 0.5, 0.75, 0.75, 0.0, 0.75, 0.75,
       },
-      {0, 1, 2, 3, 4, 5, 6, 7},
-      {0, 4, 7, 3},
-      {2});
+      {0, 1, 2, 3, 4, 5, 6, 7}, {0, 4, 7, 3}, {2});
   // Part 1: two hexes spanning [-1, 0] x [0, 1]^2 and [0, 1] x [0, 1]^2 sharing
   // a warped hyperbolic-paraboloid face x = 0.05 * (y - 0.5) * (z - 0.5) passing
   // through (0, 0.5, 0.5), where bilinear face_side may stay undecided and rely on
@@ -498,20 +530,67 @@ void test_bystander_outside_cell_does_not_poison_closed_star() {
   const double w = 0.05;
   const Part valid_donor = make_hex_part(
       {
-          -1.0, 0.0, 0.0,   0.0 + w * 0.25, 0.0, 0.0,   0.0 - w * 0.25, 1.0, 0.0,  -1.0, 1.0, 0.0,
-          -1.0, 0.0, 1.0,   0.0 - w * 0.25, 0.0, 1.0,   0.0 + w * 0.25, 1.0, 1.0,  -1.0, 1.0, 1.0,
-           1.0, 0.0, 0.0,   1.0, 1.0, 0.0,              1.0, 0.0, 1.0,              1.0, 1.0, 1.0,
+          -1.0,
+          0.0,
+          0.0,
+          0.0 + w * 0.25,
+          0.0,
+          0.0,
+          0.0 - w * 0.25,
+          1.0,
+          0.0,
+          -1.0,
+          1.0,
+          0.0,
+          -1.0,
+          0.0,
+          1.0,
+          0.0 - w * 0.25,
+          0.0,
+          1.0,
+          0.0 + w * 0.25,
+          1.0,
+          1.0,
+          -1.0,
+          1.0,
+          1.0,
+          1.0,
+          0.0,
+          0.0,
+          1.0,
+          1.0,
+          0.0,
+          1.0,
+          0.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
       },
       {
-          0, 1, 2, 3, 4, 5, 6, 7,
-          1, 8, 9, 2, 5, 10, 11, 6,
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          1,
+          8,
+          9,
+          2,
+          5,
+          10,
+          11,
+          6,
       });
   // Part 2: bystander hex [1e-11, 1.0] x [0, 1]^2 — strictly outside (0, 0.5, 0.5)
   // yet within Krawczyk radius 1e-9 of its exterior face x = 1e-11.
   const Part bystander = make_hex_part(
       {
-          1.0e-11, 0.0, 0.0,  1.0, 0.0, 0.0,  1.0, 1.0, 0.0,  1.0e-11, 1.0, 0.0,
-          1.0e-11, 0.0, 1.0,  1.0, 0.0, 1.0,  1.0, 1.0, 1.0,  1.0e-11, 1.0, 1.0,
+          1.0e-11, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0e-11, 1.0, 0.0,
+          1.0e-11, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0e-11, 1.0, 1.0,
       },
       {0, 1, 2, 3, 4, 5, 6, 7});
 

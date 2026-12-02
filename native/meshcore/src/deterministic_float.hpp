@@ -68,7 +68,8 @@ inline double cube_root(double value) noexcept {
   int exponent = 0;
   std::frexp(value, &exponent);
   double root = std::ldexp(1.0, exponent / 3);
-  for (int step = 0; step < 8; ++step) root = (2.0 * root + value / (root * root)) / 3.0;
+  for (int step = 0; step < 8; ++step)
+    root = (2.0 * root + value / (root * root)) / 3.0;
   return root;
 }
 

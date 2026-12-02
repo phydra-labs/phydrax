@@ -18,7 +18,8 @@ namespace {
 using Big = std::vector<uint32_t>;
 
 void trim(Big& a) {
-  while (!a.empty() && a.back() == 0) a.pop_back();
+  while (!a.empty() && a.back() == 0)
+    a.pop_back();
 }
 
 Big integer(const uint8_t* p, int bytes, bool& negative) {
@@ -67,7 +68,8 @@ void shift(Big& a, uint32_t bit) {
 
 size_t trailing_bits(const Big& a) {
   size_t i = 0;
-  while (a[i] == 0) ++i;
+  while (a[i] == 0)
+    ++i;
   return i * 32 + std::countr_zero(a[i]);
 }
 
@@ -125,14 +127,16 @@ Big divide(const Big& a, const Big& b, Big& remainder) {
     return q;
   }
   const size_t bits = trailing_bits(b);
-  if (bits == (b.size() - 1) * 32 + std::countr_zero(b.back()) &&
-      std::has_single_bit(b.back())) {
+  if (bits == (b.size() - 1) * 32 + std::countr_zero(b.back()) && std::has_single_bit(b.back())) {
     Big q = a;
     remainder.assign(a.begin(), a.begin() + std::min(a.size(), bits / 32));
     if (bits % 32 && bits / 32 < a.size())
       remainder.push_back(a[bits / 32] & ((uint32_t{1} << (bits % 32)) - 1));
     trim(remainder);
-    if (bits / 32 >= q.size()) q.clear(); else shift_right(q, bits);
+    if (bits / 32 >= q.size())
+      q.clear();
+    else
+      shift_right(q, bits);
     return q;
   }
   Big q(a.size(), 0);
@@ -152,10 +156,8 @@ Big gcd(Big a, Big b) {
   if (a.empty()) return b;
   if (b.empty()) return a;
   const size_t common = std::min(trailing_bits(a), trailing_bits(b));
-  if (a.size() == 1 && std::has_single_bit(a[0]))
-    return Big{uint32_t{1} << common};
-  if (b.size() == 1 && std::has_single_bit(b[0]))
-    return Big{uint32_t{1} << common};
+  if (a.size() == 1 && std::has_single_bit(a[0])) return Big{uint32_t{1} << common};
+  if (b.size() == 1 && std::has_single_bit(b[0])) return Big{uint32_t{1} << common};
   shift_right(a, trailing_bits(a));
   do {
     shift_right(b, trailing_bits(b));
@@ -184,26 +186,29 @@ Big multiply(const Big& a, const Big& b) {
 // FIPS 180-4 SHA-256, with input assembled in the public canonical encoding.
 std::array<uint8_t, 32> sha256(const std::string& text) {
   static constexpr uint32_t k[64] = {
-    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+      0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+      0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+      0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+      0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+      0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+      0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+      0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+      0xc67178f2};
   std::array<uint32_t, 8> h{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                             0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
   std::vector<uint8_t> msg(text.begin(), text.end());
   const uint64_t bits = uint64_t(msg.size()) * 8;
   msg.push_back(128);
-  while (msg.size() % 64 != 56) msg.push_back(0);
-  for (int i = 7; i >= 0; --i) msg.push_back(uint8_t(bits >> (8 * i)));
+  while (msg.size() % 64 != 56)
+    msg.push_back(0);
+  for (int i = 7; i >= 0; --i)
+    msg.push_back(uint8_t(bits >> (8 * i)));
   for (size_t off = 0; off < msg.size(); off += 64) {
     uint32_t w[64];
     for (int i = 0; i < 16; ++i) {
-      w[i] = (uint32_t(msg[off + 4 * i]) << 24) |
-             (uint32_t(msg[off + 4 * i + 1]) << 16) |
+      w[i] = (uint32_t(msg[off + 4 * i]) << 24) | (uint32_t(msg[off + 4 * i + 1]) << 16) |
              (uint32_t(msg[off + 4 * i + 2]) << 8) | msg[off + 4 * i + 3];
     }
     for (int i = 16; i < 64; ++i) {
@@ -239,7 +244,8 @@ std::array<uint8_t, 32> sha256(const std::string& text) {
   }
   std::array<uint8_t, 32> out{};
   for (int i = 0; i < 8; ++i) {
-    for (int j = 0; j < 4; ++j) out[4 * i + j] = uint8_t(h[i] >> (24 - 8 * j));
+    for (int j = 0; j < 4; ++j)
+      out[4 * i + j] = uint8_t(h[i] >> (24 - 8 * j));
   }
   return out;
 }
@@ -251,11 +257,13 @@ bool control_shape(int dimension, int domain, const int32_t* indices, int64_t co
     const int32_t* e = indices + j * dimension;
     if (domain == PHX_MC_BERNSTEIN_SIMPLEX) {
       int64_t sum = 0;
-      for (int k = 0; k < dimension; ++k) sum += e[k];
+      for (int k = 0; k < dimension; ++k)
+        sum += e[k];
       if (sum > INT32_MAX) return false;
       degree[0] = std::max(degree[0], int32_t(sum));
     } else if (domain == PHX_MC_BERNSTEIN_BOX) {
-      for (int k = 0; k < dimension; ++k) degree[k] = std::max(degree[k], e[k]);
+      for (int k = 0; k < dimension; ++k)
+        degree[k] = std::max(degree[k], e[k]);
     } else {
       const int64_t sum = int64_t(e[0]) + e[1];
       if (sum > INT32_MAX) return false;
@@ -287,7 +295,8 @@ bool control_shape(int dimension, int domain, const int32_t* indices, int64_t co
 }
 
 void append_u64(std::string& text, uint64_t value) {
-  for (int i = 7; i >= 0; --i) text.push_back(char(value >> (8 * i)));
+  for (int i = 7; i >= 0; --i)
+    text.push_back(char(value >> (8 * i)));
 }
 
 void append_magnitude(std::string& text, const Big& value) {
@@ -298,8 +307,8 @@ void append_magnitude(std::string& text, const Big& value) {
     text.push_back(char(value[i / 4] >> ((i % 4) * 8)));
 }
 
-std::array<uint8_t, 32> control_hash(const std::vector<uint8_t>& controls, int width,
-                                     int64_t count, const Big& scale) {
+std::array<uint8_t, 32> control_hash(const std::vector<uint8_t>& controls, int width, int64_t count,
+                                     const Big& scale) {
   Big divisor = scale;
   for (int64_t j = 0; j < count && !(divisor.size() == 1 && divisor[0] == 1); ++j) {
     bool negative = false;
@@ -323,15 +332,17 @@ std::array<uint8_t, 32> control_hash(const std::vector<uint8_t>& controls, int w
 }
 
 int32_t verdict_item(int64_t row, int d, int domain, const int64_t* offsets,
-                     const int32_t* exponents, const uint8_t* coefficients,
-                     const uint8_t* scales, uint8_t* digests, int32_t* verdict, int limbs) {
+                     const int32_t* exponents, const uint8_t* coefficients, const uint8_t* scales,
+                     uint8_t* digests, int32_t* verdict, int limbs) {
   const int width = limbs * 8, entries = d * d;
   std::vector<int64_t> local(entries + 1);
   const int64_t first = offsets[row * entries];
-  for (int i = 0; i <= entries; ++i) local[i] = offsets[row * entries + i] - first;
+  for (int i = 0; i <= entries; ++i)
+    local[i] = offsets[row * entries + i] - first;
   std::array<int32_t, 3> maxima{};
   for (int64_t i = first; i < offsets[(row + 1) * entries]; ++i) {
-    for (int k = 0; k < d; ++k) maxima[k] = std::max(maxima[k], exponents[i * d + k]);
+    for (int k = 0; k < d; ++k)
+      maxima[k] = std::max(maxima[k], exponents[i * d + k]);
   }
   std::vector<int64_t> caps(d + 1, 0);
   for (int m = 0; m < d; ++m) {
@@ -368,10 +379,10 @@ int32_t verdict_item(int64_t row, int d, int domain, const int64_t* offsets,
     std::vector<uint8_t> controls(nc * width);
     int64_t term_offsets[2] = {0, counts[m]}, control_offsets[2] = {0, nc};
     int64_t den = 0, extremes[2]{};
-    call = phx_mc_bernstein_controls(
-        1, domain, d, degree.data(), term_offsets, indices.data() + caps[m] * d,
-        values.data() + caps[m] * width, control_offsets, controls.data(), &den, extremes,
-        &status, limbs, 1);
+    call = phx_mc_bernstein_controls(1, domain, d, degree.data(), term_offsets,
+                                     indices.data() + caps[m] * d, values.data() + caps[m] * width,
+                                     control_offsets, controls.data(), &den, extremes, &status,
+                                     limbs, 1);
     if (call != PHX_MC_OK) return call;
     if (status != PHX_MC_OK) return status;
     bool least_negative = false;
@@ -391,16 +402,16 @@ int32_t verdict_item(int64_t row, int d, int domain, const int64_t* offsets,
 
 extern "C" PHX_MC_API int32_t phx_mc_symmetric_polynomial_verdicts(
     int64_t count, int32_t dimension, int32_t domain, const int64_t* offsets,
-    const int32_t* exponents, const uint8_t* coefficients, const uint8_t* scales,
-    uint8_t* digests, int32_t* verdicts, int32_t* statuses, int32_t limbs, int32_t workers) {
+    const int32_t* exponents, const uint8_t* coefficients, const uint8_t* scales, uint8_t* digests,
+    int32_t* verdicts, int32_t* statuses, int32_t limbs, int32_t workers) {
   return phx::mc::guarded([&]() -> int32_t {
-    if (count < 0 || count > (INT64_MAX - 1) / 9 || dimension < 1 || dimension > 3 ||
-        domain < 0 || domain > 2 || (domain == 2 && dimension != 3) || workers < 1 ||
+    if (count < 0 || count > (INT64_MAX - 1) / 9 || dimension < 1 || dimension > 3 || domain < 0 ||
+        domain > 2 || (domain == 2 && dimension != 3) || workers < 1 ||
         (limbs != 4 && limbs != 8 && limbs != 16 && limbs != 32 && limbs != 64))
       return PHX_MC_INVALID_ARGUMENT;
     if (count == 0) return PHX_MC_OK;
-    if (!offsets || !exponents || !coefficients || !scales || !digests || !verdicts ||
-        !statuses || offsets[0] != 0 ||
+    if (!offsets || !exponents || !coefficients || !scales || !digests || !verdicts || !statuses ||
+        offsets[0] != 0 ||
         !phx::mc::addressable(count * dimension * dimension + 1, 1, sizeof(int64_t)) ||
         !phx::mc::addressable(count, limbs * 8, 1) ||
         !phx::mc::addressable(count, dimension * 32, 1))
@@ -414,12 +425,13 @@ extern "C" PHX_MC_API int32_t phx_mc_symmetric_polynomial_verdicts(
       return PHX_MC_INVALID_ARGUMENT;
     for (int64_t i = 0; i < offsets[entries] * dimension; ++i)
       if (exponents[i] < 0) return PHX_MC_INVALID_ARGUMENT;
-    return phx::mc::parallel_for(
-        size_t(count), {16, uint32_t(workers)},
-        [&](size_t first, size_t last, phx::mc::ChunkContext&) {
-          for (size_t i = first; i < last; ++i)
-            statuses[i] = verdict_item(int64_t(i), dimension, domain, offsets, exponents,
-                                       coefficients, scales, digests, &verdicts[i * dimension], limbs);
-        });
+    return phx::mc::parallel_for(size_t(count), {16, uint32_t(workers)},
+                                 [&](size_t first, size_t last, phx::mc::ChunkContext&) {
+                                   for (size_t i = first; i < last; ++i)
+                                     statuses[i] =
+                                         verdict_item(int64_t(i), dimension, domain, offsets,
+                                                      exponents, coefficients, scales, digests,
+                                                      &verdicts[i * dimension], limbs);
+                                 });
   });
 }

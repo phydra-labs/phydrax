@@ -65,10 +65,11 @@ class FiveTierArena final {
     for (size_t i = 0; i < sizes_.size(); ++i) {
       if (sizes_[i] == 0) continue;
       const size_t bytes = align_up(sizes_[i], alignment_);
-      const auto status = host_tier(i) ? cudaMallocHost(&bases_[i], bytes)
-                                       : cudaMalloc(&bases_[i], bytes);
+      const auto status =
+          host_tier(i) ? cudaMallocHost(&bases_[i], bytes) : cudaMalloc(&bases_[i], bytes);
       if (status != cudaSuccess) {
-        throw std::runtime_error(std::string("Arena allocation failed: ") + cudaGetErrorString(status));
+        throw std::runtime_error(std::string("Arena allocation failed: ") +
+                                 cudaGetErrorString(status));
       }
       if (reinterpret_cast<uintptr_t>(bases_[i]) % alignment_ != 0) {
         throw std::runtime_error("Arena allocation does not meet requested alignment");

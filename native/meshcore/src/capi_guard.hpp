@@ -42,9 +42,8 @@ inline bool addressable(int64_t count, int64_t width, std::size_t item_bytes) no
   if (count == 0 || width == 0) {
     return true;
   }
-  const int64_t items =
-      static_cast<int64_t>(static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
-                           item_bytes);
+  const int64_t items = static_cast<int64_t>(
+      static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) / item_bytes);
   return count <= items / width;
 }
 

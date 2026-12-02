@@ -85,8 +85,7 @@ int32_t periodic_delaunay_local(const PeriodicLocalDelaunayInput& input,
 int32_t periodic_owner_support_query(const PeriodicSupportQueryInput& input,
                                      PeriodicSupportQueryResult& result);
 
-int32_t periodic_delaunay(const PeriodicDelaunayInput& input,
-                          PeriodicDelaunayResult& result);
+int32_t periodic_delaunay(const PeriodicDelaunayInput& input, PeriodicDelaunayResult& result);
 
 struct PeriodicRefinementResult {
   std::vector<double> points;

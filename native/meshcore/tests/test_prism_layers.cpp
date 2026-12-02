@@ -28,16 +28,16 @@ struct Surface {
 Surface icosphere(int levels) {
   const double t = (1.0 + std::sqrt(5.0)) / 2.0;
   Surface s;
-  const double base[12][3] = {{-1, t, 0}, {1, t, 0},  {-1, -t, 0}, {1, -t, 0},
-                              {0, -1, t}, {0, 1, t},  {0, -1, -t}, {0, 1, -t},
-                              {t, 0, -1}, {t, 0, 1},  {-t, 0, -1}, {-t, 0, 1}};
+  const double base[12][3] = {{-1, t, 0}, {1, t, 0}, {-1, -t, 0}, {1, -t, 0},
+                              {0, -1, t}, {0, 1, t}, {0, -1, -t}, {0, 1, -t},
+                              {t, 0, -1}, {t, 0, 1}, {-t, 0, -1}, {-t, 0, 1}};
   for (const auto& p : base) {
     const double l = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
     s.x.insert(s.x.end(), {p[0] / l, p[1] / l, p[2] / l});
   }
-  s.f = {0, 11, 5, 0, 5,  1, 0, 1, 7, 0, 7,  10, 0, 10, 11, 1, 5, 9, 5, 11,
-         4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3, 9,  4,  3,  4,  2, 3, 2, 6, 3,
-         6, 8,  3,  8, 9,  4, 9, 5, 2, 4, 11, 6, 2,  10, 8,  6, 7, 9, 8, 1};
+  s.f = {0, 11, 5,  0, 5,  1, 0, 1, 7, 0, 7,  10, 0, 10, 11, 1, 5, 9, 5, 11,
+         4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3,  9,  4, 3,  4,  2, 3, 2, 6, 3,
+         6, 8,  3,  8, 9,  4, 9, 5, 2, 4, 11, 6,  2, 10, 8,  6, 7, 9, 8, 1};
   for (int level = 0; level < levels; ++level) {
     std::map<std::pair<int32_t, int32_t>, int32_t> mid;
     auto middle = [&](int32_t a, int32_t b) {
@@ -45,7 +45,8 @@ Surface icosphere(int levels) {
       const auto it = mid.find(key);
       if (it != mid.end()) return it->second;
       double p[3];
-      for (int k = 0; k < 3; ++k) p[k] = s.x[3 * a + k] + s.x[3 * b + k];
+      for (int k = 0; k < 3; ++k)
+        p[k] = s.x[3 * a + k] + s.x[3 * b + k];
       const double l = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
       const int32_t id = static_cast<int32_t>(s.x.size() / 3);
       s.x.insert(s.x.end(), {p[0] / l, p[1] / l, p[2] / l});
@@ -72,7 +73,8 @@ Surface box(double lx, double ly, double lz, int n) {
     const auto it = ids.find(g);
     if (it != ids.end()) return it->second;
     const int32_t id = static_cast<int32_t>(s.x.size() / 3);
-    for (int a = 0; a < 3; ++a) s.x.push_back(size[a] * g[a] / n);
+    for (int a = 0; a < 3; ++a)
+      s.x.push_back(size[a] * g[a] / n);
     ids.emplace(g, id);
     return id;
   };
@@ -104,7 +106,8 @@ Surface box(double lx, double ly, double lz, int n) {
 }
 
 void flip(Surface& s) {
-  for (size_t i = 0; i < s.f.size(); i += 3) std::swap(s.f[i + 1], s.f[i + 2]);
+  for (size_t i = 0; i < s.f.size(); i += 3)
+    std::swap(s.f[i + 1], s.f[i + 2]);
 }
 
 struct Layers {
@@ -132,7 +135,15 @@ Layers grow(const Surface& s, const std::vector<double>& heights, int prove,
   r.kind.assign(static_cast<size_t>(n), 9);
   r.stats.assign(21, 0.0);
   const phx_mc_prism_layers_request request{
-      n,      s.x.data(), m,  s.f.data(), layers, heights.data(), 30.0, minimum_scale, prove,
+      n,
+      s.x.data(),
+      m,
+      s.f.data(),
+      layers,
+      heights.data(),
+      30.0,
+      minimum_scale,
+      prove,
       frames.normals.empty() ? nullptr : frames.normals.data(),
       frames.shapes.empty() ? nullptr : frames.shapes.data()};
   const phx_mc_prism_layers_result result{r.points.data(), r.prisms.data(), r.displacement.data(),
@@ -146,7 +157,8 @@ long double lowest_corner(const Layers& r) {
   long double lowest = 1.0L;
   for (size_t p = 0; p < r.prisms.size(); p += 6) {
     const double* q[6];
-    for (int c = 0; c < 6; ++c) q[c] = &r.points[3 * static_cast<size_t>(r.prisms[p + c])];
+    for (int c = 0; c < 6; ++c)
+      q[c] = &r.points[3 * static_cast<size_t>(r.prisms[p + c])];
     for (int c = 0; c < 3; ++c) {
       const int a = c, b = (c + 1) % 3, d = (c + 2) % 3;
       for (int top = 0; top < 2; ++top) {
@@ -174,11 +186,11 @@ void sphere_levels_at_true_distance() {
   flip(s);  // grow inward
   const Layers r = grow(s, kHeights, 1);
   PHX_CHECK(r.status == PHX_MC_OK);
-  PHX_CHECK(r.stats[16] == 1.0);   // certified
-  PHX_CHECK(r.stats[14] == 0.0);   // invalid prisms
-  PHX_CHECK(r.stats[15] == 0.0);   // top contacts
+  PHX_CHECK(r.stats[16] == 1.0);  // certified
+  PHX_CHECK(r.stats[14] == 0.0);  // invalid prisms
+  PHX_CHECK(r.stats[15] == 0.0);  // top contacts
   PHX_CHECK(r.stats[7] == 0.0 && r.stats[8] == 0.0);
-  PHX_CHECK(r.stats[10] == 0.0);   // nothing thinned
+  PHX_CHECK(r.stats[10] == 0.0);  // nothing thinned
   PHX_CHECK(lowest_corner(r) > 0.0L);
   const size_t n = s.x.size() / 3;
   double worst = 0.0;
@@ -186,11 +198,13 @@ void sphere_levels_at_true_distance() {
     const double h = k == 0 ? 0.0 : kHeights[k - 1];
     for (size_t v = 0; v < n; ++v) {
       const double* p = &r.points[3 * (k * n + v)];
-      worst = std::max(worst, std::fabs(1.0 - std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) - h));
+      worst =
+          std::max(worst, std::fabs(1.0 - std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) - h));
     }
   }
   PHX_CHECK(worst < 1e-3 * kHeights.back());
-  for (size_t i = 0; i < 3 * n; ++i) PHX_CHECK(r.points[i] == s.x[i]);  // level 0 bitwise
+  for (size_t i = 0; i < 3 * n; ++i)
+    PHX_CHECK(r.points[i] == s.x[i]);  // level 0 bitwise
   // prove = false constructs the same levels without the certificate.
   const Layers u = grow(s, kHeights, 0);
   PHX_CHECK(u.status == PHX_MC_OK);
@@ -252,8 +266,8 @@ void box_tops_at_offset() {
   PHX_CHECK(r.status == PHX_MC_OK);
   PHX_CHECK(r.stats[16] == 1.0);
   PHX_CHECK(r.stats[10] == 0.0);
-  PHX_CHECK(r.stats[8] == 8.0);                    // corners
-  PHX_CHECK(r.stats[7] == 12.0 * 3.0);             // ridge vertices (3 interior per edge)
+  PHX_CHECK(r.stats[8] == 8.0);         // corners
+  PHX_CHECK(r.stats[7] == 12.0 * 3.0);  // ridge vertices (3 interior per edge)
   PHX_CHECK(lowest_corner(r) > 0.0L);
   // The inward offset of a box is the inner box: every top is at distance D
   // from each face plane it leaves and at least D from the others.
@@ -280,8 +294,8 @@ void slab_is_thinned_until_embedded() {
   const Layers r = grow(s, kHeights, 1);
   PHX_CHECK(r.status == PHX_MC_OK);
   PHX_CHECK(r.stats[16] == 1.0);
-  PHX_CHECK(r.stats[10] > 0.0);       // thinned columns
-  PHX_CHECK(r.stats[12] < 0.68);      // 2 D s < 0.1 needs s < 0.672
+  PHX_CHECK(r.stats[10] > 0.0);   // thinned columns
+  PHX_CHECK(r.stats[12] < 0.68);  // 2 D s < 0.1 needs s < 0.672
   PHX_CHECK(lowest_corner(r) > 0.0L);
   // With no room to thin, the failure is reported.
   const Layers stuck = grow(s, kHeights, 1, 1.0);
@@ -319,7 +333,8 @@ void extreme_curvature_shape_operator_terminates_finitely() {
     double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
                    e1[0] * e2[1] - e1[1] * e2[0]};
     const double len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-    for (int a = 0; a < 3; ++a) n[a] /= len;
+    for (int a = 0; a < 3; ++a)
+      n[a] /= len;
     for (int c = 0; c < 3; ++c) {
       frames.normals.insert(frames.normals.end(), {n[0], n[1], n[2]});
       // Tangent-projected shape operator with huge negative curvature -1e160.
@@ -331,8 +346,10 @@ void extreme_curvature_shape_operator_terminates_finitely() {
   }
   const Layers r = grow(s, {0.02, 0.05}, 1, 0.05, frames);
   PHX_CHECK(r.status == PHX_MC_OK);
-  for (const double v : r.points) PHX_CHECK(std::isfinite(v));
-  for (const double v : r.displacement) PHX_CHECK(std::isfinite(v));
+  for (const double v : r.points)
+    PHX_CHECK(std::isfinite(v));
+  for (const double v : r.displacement)
+    PHX_CHECK(std::isfinite(v));
 }
 
 void graded_wall_large_triangle_crossing_grid_bounded() {

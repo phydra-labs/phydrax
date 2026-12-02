@@ -16,15 +16,15 @@ namespace {
 using phx::mc::addressable;
 
 template <class Kernel>
-int32_t map_scalars(int64_t count, const double* values, double* results,
-                    Kernel kernel) noexcept {
+int32_t map_scalars(int64_t count, const double* values, double* results, Kernel kernel) noexcept {
   if (!addressable(count, 1, sizeof(double)) ||
       (count > 0 && (values == nullptr || results == nullptr))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   const phx::mc::GradualNearestScope mode;
   if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-  for (int64_t row = 0; row < count; ++row) results[row] = kernel(values[row]);
+  for (int64_t row = 0; row < count; ++row)
+    results[row] = kernel(values[row]);
   return PHX_MC_OK;
 }
 
@@ -37,7 +37,8 @@ int32_t map_pairs(int64_t count, const double* first, const double* second, doub
   }
   const phx::mc::GradualNearestScope mode;
   if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-  for (int64_t row = 0; row < count; ++row) results[row] = kernel(first[row], second[row]);
+  for (int64_t row = 0; row < count; ++row)
+    results[row] = kernel(first[row], second[row]);
   return PHX_MC_OK;
 }
 
@@ -66,8 +67,8 @@ int32_t phx_mc_angle_between(int64_t count, const double* across, const double* 
   return map_pairs(count, across, along, results, phx::mc::angle::between);
 }
 
-int32_t phx_mc_angle_arctangent2(int64_t count, const double* ordinates,
-                                 const double* abscissas, double* results) {
+int32_t phx_mc_angle_arctangent2(int64_t count, const double* ordinates, const double* abscissas,
+                                 double* results) {
   return map_pairs(count, ordinates, abscissas, results, phx::mc::angle::arctangent2);
 }
 

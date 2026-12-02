@@ -31,7 +31,8 @@ void notify(std::atomic<bool>& flag) {
 }
 
 void await(const std::atomic<bool>& flag) {
-  while (!flag.load(std::memory_order_acquire)) flag.wait(false, std::memory_order_acquire);
+  while (!flag.load(std::memory_order_acquire))
+    flag.wait(false, std::memory_order_acquire);
 }
 
 #if !defined(_WIN32)
@@ -56,7 +57,7 @@ void test_zero_count_and_fork_before_pool_initialization() {
           output[begin] = static_cast<int>(begin + 1);
         });
     std::exit(status == PHX_MC_OK && output == std::array<int, 2>{1, 2} ? EXIT_SUCCESS
-                                                                      : EXIT_FAILURE);
+                                                                        : EXIT_FAILURE);
   }
   if (child > 0) {
     int status = 0;
@@ -131,14 +132,14 @@ ParallelResult run_chunk_merge(uint32_t parallelism) {
         double partial = 0.0;
         int32_t chunk_status = PHX_MC_OK;
         for (std::size_t i = begin; i < end; ++i) {
-          const double value = i % 3 == 0 ? 1.0e16
-                              : i % 3 == 1 ? static_cast<double>(i) * 0.25 - 7.0
-                                           : -1.0e16;
+          const double value = i % 3 == 0   ? 1.0e16
+                               : i % 3 == 1 ? static_cast<double>(i) * 0.25 - 7.0
+                                            : -1.0e16;
           result.output[i] = std::bit_cast<uint64_t>(value);
           partial += value;
-          const int32_t item_status =
-              i % 19 == 3 ? PHX_MC_NONFINITE_INPUT
-                          : (i % 17 == 2 ? PHX_MC_DEGENERATE_INPUT : PHX_MC_OK);
+          const int32_t item_status = i % 19 == 3
+                                          ? PHX_MC_NONFINITE_INPUT
+                                          : (i % 17 == 2 ? PHX_MC_DEGENERATE_INPUT : PHX_MC_OK);
           result.item_status[i] = item_status;
           if (chunk_status == PHX_MC_OK) chunk_status = item_status;
         }
@@ -146,7 +147,8 @@ ParallelResult run_chunk_merge(uint32_t parallelism) {
         return chunk_status;
       });
   double reduction = 0.0;
-  for (const uint64_t partial : result.chunk_partials) reduction += std::bit_cast<double>(partial);
+  for (const uint64_t partial : result.chunk_partials)
+    reduction += std::bit_cast<double>(partial);
   result.reduction = std::bit_cast<uint64_t>(reduction);
   return result;
 }
@@ -155,12 +157,12 @@ void test_indexed_outputs_statuses_and_ordered_merge() {
   const ParallelResult reference = run_chunk_merge(1);
   PHX_CHECK(reference.status == PHX_MC_DEGENERATE_INPUT);
   for (std::size_t i = 0; i < reference.output.size(); ++i) {
-    const double value = i % 3 == 0 ? 1.0e16
-                        : i % 3 == 1 ? static_cast<double>(i) * 0.25 - 7.0
-                                     : -1.0e16;
-    const int32_t status = i % 19 == 3 ? PHX_MC_NONFINITE_INPUT
-                          : i % 17 == 2 ? PHX_MC_DEGENERATE_INPUT
-                                        : PHX_MC_OK;
+    const double value = i % 3 == 0   ? 1.0e16
+                         : i % 3 == 1 ? static_cast<double>(i) * 0.25 - 7.0
+                                      : -1.0e16;
+    const int32_t status = i % 19 == 3   ? PHX_MC_NONFINITE_INPUT
+                           : i % 17 == 2 ? PHX_MC_DEGENERATE_INPUT
+                                         : PHX_MC_OK;
     PHX_CHECK(reference.output[i] == std::bit_cast<uint64_t>(value));
     PHX_CHECK(reference.item_status[i] == status);
   }
@@ -210,18 +212,17 @@ void test_nested_regions_run_serially_on_the_calling_thread() {
   ParallelRequest outer;
   outer.parallelism = 3;
   outer.chunk_size = 1;
-  PHX_CHECK(parallel_for(outer_count, outer, [&](std::size_t begin, std::size_t,
-                                                 ChunkContext&) {
+  PHX_CHECK(parallel_for(outer_count, outer, [&](std::size_t begin, std::size_t, ChunkContext&) {
               const std::thread::id caller = std::this_thread::get_id();
               ParallelRequest inner;
               inner.parallelism = 8;
               inner.chunk_size = 1;
-              inner_status[begin] = parallel_for(
-                  inner_count, inner, [&](std::size_t row, std::size_t,
-                                            ChunkContext&) {
-                    if (std::this_thread::get_id() != caller) wrong_thread[begin] = 1;
-                    output[begin][row] = begin + row;
-                  });
+              inner_status[begin] = parallel_for(inner_count, inner,
+                                                 [&](std::size_t row, std::size_t, ChunkContext&) {
+                                                   if (std::this_thread::get_id() != caller)
+                                                     wrong_thread[begin] = 1;
+                                                   output[begin][row] = begin + row;
+                                                 });
             }) == PHX_MC_OK);
   for (std::size_t outer_index = 0; outer_index < outer_count; ++outer_index) {
     PHX_CHECK(inner_status[outer_index] == PHX_MC_OK);
@@ -245,8 +246,7 @@ void test_lowest_exception_is_rethrown_after_all_chunks_join() {
     request.chunk_size = 1;
     std::size_t caught = count;
     try {
-      parallel_for(count, request, [&](std::size_t begin, std::size_t,
-                                       ChunkContext&) {
+      parallel_for(count, request, [&](std::size_t begin, std::size_t, ChunkContext&) {
         visited[begin].store(1, std::memory_order_relaxed);
         if (begin == 3) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         if (begin == 13) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -259,7 +259,8 @@ void test_lowest_exception_is_rethrown_after_all_chunks_join() {
     for (const auto& flag : visited) {
       PHX_CHECK(flag.load(std::memory_order_relaxed) == 1);
     }
-    for (auto& flag : visited) flag.store(0, std::memory_order_relaxed);
+    for (auto& flag : visited)
+      flag.store(0, std::memory_order_relaxed);
   }
 }
 
@@ -276,8 +277,7 @@ void test_top_level_callers_do_not_overlap_pool_regions() {
   int32_t first_status = PHX_MC_INTERNAL_ERROR;
   int32_t second_status = PHX_MC_INTERNAL_ERROR;
   std::jthread first([&] {
-    first_status = parallel_for(8, request, [&](std::size_t begin, std::size_t,
-                                                ChunkContext&) {
+    first_status = parallel_for(8, request, [&](std::size_t begin, std::size_t, ChunkContext&) {
       if (begin == 0) {
         notify(first_entered);
         await(release_first);
@@ -287,10 +287,8 @@ void test_top_level_callers_do_not_overlap_pool_regions() {
   await(first_entered);
   std::jthread second([&] {
     notify(second_started);
-    second_status = parallel_for(2, serial, [&](std::size_t, std::size_t,
-                                                 ChunkContext&) {
-      notify(second_entered);
-    });
+    second_status = parallel_for(
+        2, serial, [&](std::size_t, std::size_t, ChunkContext&) { notify(second_entered); });
   });
   await(second_started);
   std::this_thread::sleep_for(std::chrono::milliseconds(20));

@@ -1,0 +1,7 @@
+---
+InheritParentConfig: true
+# Deterministic fixed PRNG seeds and static fixture tables are intentional in C++ unit tests.
+Checks: >
+  -bugprone-random-generator-seed,
+  -bugprone-throwing-static-initialization
+...

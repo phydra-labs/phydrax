@@ -79,7 +79,12 @@ struct CadRefine2DStats {
 };
 
 enum class CadRefine2DRefusal : uint8_t {
-  none, encroachment, outside, proximity, nonstar, excluded
+  none,
+  encroachment,
+  outside,
+  proximity,
+  nonstar,
+  excluded
 };
 
 struct CadRefine2DUnresolved {
@@ -146,8 +151,7 @@ int32_t cad_refine2d(const CadRefine2DInput& input, CadRefine2DResult& result);
 // and criteria as refinement; the callback context remains caller-owned.
 // Returns the metric status and sets the flags on success; it also records the
 // callback evaluation and any invalid metric point in result.stats.
-int32_t cad_refine2d_bad_triangle(const CadRefine2DInput& input,
-                                  CadRefine2DResult& result, int32_t triangle,
-                                  bool& bad_size, bool& bad_angle);
+int32_t cad_refine2d_bad_triangle(const CadRefine2DInput& input, CadRefine2DResult& result,
+                                  int32_t triangle, bool& bad_size, bool& bad_angle);
 
 }  // namespace phx::mc

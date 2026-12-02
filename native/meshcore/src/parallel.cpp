@@ -77,9 +77,9 @@ void release_global_lease() noexcept {
 }
 
 void close_global_lease() noexcept {
-  uint32_t state = global_lease_state.fetch_or(kLeaseClosing | kLeaseWaiters,
-                                               std::memory_order_seq_cst) |
-                   kLeaseClosing | kLeaseWaiters;
+  uint32_t state =
+      global_lease_state.fetch_or(kLeaseClosing | kLeaseWaiters, std::memory_order_seq_cst) |
+      kLeaseClosing | kLeaseWaiters;
   global_lease_state.notify_all();
   while ((state & kLeaseHeld) != 0) {
     if ((state & kLeaseWaiters) == 0) {
@@ -310,18 +310,16 @@ class WorkerPool final {
     const std::size_t initial_generation = generation_;
     while (workers_.size() < count) {
       const std::size_t index = workers_.size();
-      workers_.emplace_back([this, index, initial_generation] {
-        worker(index, initial_generation);
-      });
+      workers_.emplace_back(
+          [this, index, initial_generation] { worker(index, initial_generation); });
     }
   }
 
   void worker(std::size_t index, std::size_t seen_generation) noexcept {
     std::unique_lock lock(work_mutex_);
     for (;;) {
-      work_changed_.wait(lock, [this, &seen_generation] {
-        return stopping_ || generation_ != seen_generation;
-      });
+      work_changed_.wait(
+          lock, [this, &seen_generation] { return stopping_ || generation_ != seen_generation; });
       if (stopping_) return;
       seen_generation = generation_;
       if (index >= active_workers_) continue;
@@ -354,7 +352,7 @@ struct PoolLifetime final {
     // Destroying inherited jthreads or synchronization objects in a forked
     // child is unsafe; the child refuses every call before reaching this pool.
     if (pool_process.load(std::memory_order_acquire) != process_id()) {
-      pool.release();
+      [[maybe_unused]] const WorkerPool* leaked = pool.release();
       return;
     }
     shutting_down.store(true, std::memory_order_seq_cst);
@@ -392,8 +390,7 @@ int32_t parallel_detail::parallel_for_erased(std::size_t count, ParallelRequest 
   }
 
   const GlobalLease lease;
-  const std::size_t participants =
-      std::min(chunks, static_cast<std::size_t>(request.parallelism));
+  const std::size_t participants = std::min(chunks, static_cast<std::size_t>(request.parallelism));
   if (participants <= 1) {
     return run_inline(count, request, chunks, context, body);
   }

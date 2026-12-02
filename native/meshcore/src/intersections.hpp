@@ -55,11 +55,10 @@ struct Contact {
 // collinear triangle or zero-length segment, or PHX_MC_INVALID_INPUT for
 // repeated ids within one input or equal ids at distinct positions.
 int32_t intersect_triangles(const double* const first[3], const double* const second[3],
-                            const int64_t* first_ids, const int64_t* second_ids,
-                            Contact& contact);
-int32_t intersect_segment_triangle(const double* const segment[2],
-                                   const double* const triangle[3], const int64_t* segment_ids,
-                                   const int64_t* triangle_ids, Contact& contact);
+                            const int64_t* first_ids, const int64_t* second_ids, Contact& contact);
+int32_t intersect_segment_triangle(const double* const segment[2], const double* const triangle[3],
+                                   const int64_t* segment_ids, const int64_t* triangle_ids,
+                                   Contact& contact);
 
 // Location of a point relative to a nondegenerate triangle: side receives
 // orient3d(t0, t1, t2, x); returns the feature containing x, or kFeatureNone

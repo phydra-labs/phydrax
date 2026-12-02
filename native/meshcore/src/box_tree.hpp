@@ -111,8 +111,8 @@ int32_t possible_zero_boxes(const IntervalProgramView& interval, const ProgramVi
 // an unreached budget the leaves are possible_zero_boxes'. Returns a PHX_MC
 // status.
 int32_t possible_zero_leaves(const IntervalProgramView& interval, const double* lower,
-                             const double* upper, int32_t target_level,
-                             const BoxAcceptance* accept, int64_t budget,
-                             int64_t& evaluated_boxes, std::vector<DyadicLeaf>& leaves);
+                             const double* upper, int32_t target_level, const BoxAcceptance* accept,
+                             int64_t budget, int64_t& evaluated_boxes,
+                             std::vector<DyadicLeaf>& leaves);
 
 }  // namespace phx::mc
