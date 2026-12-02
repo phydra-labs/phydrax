@@ -9,12 +9,15 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, assert_never
+from typing import Any, assert_never, final, get_args, Literal
+
+import equinox as eqx
 
 from ._execution_resources import (
     DeterminismScope,
     DeviceResource,
     DistributionMode,
+    ExecutionAdmissionError,
     ExecutionGroupSpec,
     ExecutionPolicy,
     ExecutionResourceEvidence,
@@ -23,8 +26,31 @@ from ._execution_resources import (
     ResourceRequest,
 )
 from ._fingerprint import canonical_fingerprint
+from ._strict import StrictModule
+from ._trainable import NonTrainableState
 from ._validation import normalized_identifier
 from .axes import AxisKey
+from .typing import checked, parse
+
+
+type MemorySpaceKind = Literal["device", "host-pinned", "host"]
+"""Memory space hosting a stage port's buffer."""
+
+type ConnectionCopyMode = Literal["zero-copy", "staged-copy"]
+"""Resolved transport mode across one pipeline or coupling edge."""
+
+type PipelineArenaTier = Literal[
+    "static-desc-host",
+    "static-desc-device",
+    "dynamic-desc-host",
+    "dynamic-desc-device",
+    "device-tensors",
+]
+"""Five-tier static bump arena tiers for compiled pipelines."""
+
+PIPELINE_ARENA_TIERS: tuple[PipelineArenaTier, ...] = get_args(
+    PipelineArenaTier.__value__
+)
 
 
 def _identifier(value: str, name: str) -> str:
@@ -795,10 +821,6 @@ class ExecutionPlan:
         return plan
 
 
-class ExecutionAdmissionError(RuntimeError):
-    """No owner-approved execution candidate satisfies policy and resources."""
-
-
 def resolve_execution_plan(
     policy: ExecutionPolicy,
     inventory: ResourceInventory,
@@ -975,16 +997,355 @@ def resolve_execution_plan(
     )
 
 
+def _power_of_two_alignment(value: int, name: str, /) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer.")
+    if value <= 0 or (value & (value - 1)) != 0:
+        raise ValueError(f"{name} must be a positive power of two; got {value}.")
+    return value
+
+
+def _nonnegative_bytes(value: int, name: str, /) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer.")
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative; got {value}.")
+    return value
+
+
+def _align_up(offset: int, alignment: int, /) -> int:
+    mask = alignment - 1
+    return (offset + mask) & ~mask
+
+
+@final
+class BufferAddressContract(StrictModule, NonTrainableState):
+    """Port address-stability, alignment, and memory-space contract.
+
+    Used by :func:`negotiate_port_copy_mode` to determine whether an upstream
+    port can feed a downstream port zero-copy or must stage through a fixed
+    destination buffer.
+    """
+
+    provides_fixed_address: bool = eqx.field(static=True)
+    requires_fixed_address: bool = eqx.field(static=True)
+    alignment_bytes: int = eqx.field(static=True)
+    memory_space: MemorySpaceKind = eqx.field(static=True)
+    contract_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        provides_fixed_address: bool,
+        requires_fixed_address: bool,
+        alignment_bytes: int = 128,
+        memory_space: MemorySpaceKind = "device",
+    ) -> None:
+        if not isinstance(provides_fixed_address, bool):
+            raise TypeError("provides_fixed_address must be a bool.")
+        if not isinstance(requires_fixed_address, bool):
+            raise TypeError("requires_fixed_address must be a bool.")
+        alignment = _power_of_two_alignment(alignment_bytes, "alignment_bytes")
+        space = parse(memory_space, MemorySpaceKind, "memory_space")
+        self.provides_fixed_address = provides_fixed_address
+        self.requires_fixed_address = requires_fixed_address
+        self.alignment_bytes = alignment
+        self.memory_space = space
+        self.contract_id = canonical_fingerprint(self.to_payload())
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "kind": "buffer-address-contract",
+            "provides_fixed_address": self.provides_fixed_address,
+            "requires_fixed_address": self.requires_fixed_address,
+            "alignment_bytes": self.alignment_bytes,
+            "memory_space": self.memory_space,
+        }
+
+
+@checked
+def negotiate_port_copy_mode(
+    upstream: BufferAddressContract,
+    downstream: BufferAddressContract,
+    /,
+) -> ConnectionCopyMode:
+    """Resolve zero-copy vs staged-copy across one directed port connection.
+
+    Zero-copy is admitted iff:
+      1. Both ports inhabit the same ``memory_space``,
+      2. Upstream alignment is at least downstream's required alignment, and
+      3. ``(not downstream.requires_fixed_address) or upstream.provides_fixed_address``.
+    """
+    if upstream.memory_space != downstream.memory_space:
+        return "staged-copy"
+    if upstream.alignment_bytes < downstream.alignment_bytes:
+        return "staged-copy"
+    if (not downstream.requires_fixed_address) or upstream.provides_fixed_address:
+        return "zero-copy"
+    return "staged-copy"
+
+
+@final
+class StageBufferRequirement(StrictModule, NonTrainableState):
+    """Named allocation requirement inside one of the five pipeline arena tiers."""
+
+    stage_id: str = eqx.field(static=True)
+    buffer_name: str = eqx.field(static=True)
+    tier: PipelineArenaTier = eqx.field(static=True)
+    size_bytes: int = eqx.field(static=True)
+    alignment_bytes: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        stage_id: str,
+        buffer_name: str,
+        tier: PipelineArenaTier,
+        size_bytes: int,
+        /,
+        *,
+        alignment_bytes: int = 128,
+    ) -> None:
+        self.stage_id = _identifier(stage_id, "stage_id")
+        self.buffer_name = _identifier(buffer_name, "buffer_name")
+        self.tier = parse(tier, PipelineArenaTier, "tier")
+        self.size_bytes = _nonnegative_bytes(size_bytes, "size_bytes")
+        self.alignment_bytes = _power_of_two_alignment(alignment_bytes, "alignment_bytes")
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "stage_id": self.stage_id,
+            "buffer_name": self.buffer_name,
+            "tier": self.tier,
+            "size_bytes": self.size_bytes,
+            "alignment_bytes": self.alignment_bytes,
+        }
+
+
+@final
+class StageBufferSlice(StrictModule, NonTrainableState):
+    """Resolved static aligned slice inside one arena tier."""
+
+    stage_id: str = eqx.field(static=True)
+    buffer_name: str = eqx.field(static=True)
+    tier: PipelineArenaTier = eqx.field(static=True)
+    offset_bytes: int = eqx.field(static=True)
+    size_bytes: int = eqx.field(static=True)
+    alignment_bytes: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        stage_id: str,
+        buffer_name: str,
+        tier: PipelineArenaTier,
+        offset_bytes: int,
+        size_bytes: int,
+        alignment_bytes: int,
+        /,
+    ) -> None:
+        stage = _identifier(stage_id, "stage_id")
+        buf = _identifier(buffer_name, "buffer_name")
+        tier_ = parse(tier, PipelineArenaTier, "tier")
+        offset = _nonnegative_bytes(offset_bytes, "offset_bytes")
+        size = _nonnegative_bytes(size_bytes, "size_bytes")
+        alignment = _power_of_two_alignment(alignment_bytes, "alignment_bytes")
+        if offset % alignment != 0:
+            raise ValueError(
+                f"offset_bytes ({offset}) must be aligned to {alignment} bytes."
+            )
+        self.stage_id = stage
+        self.buffer_name = buf
+        self.tier = tier_
+        self.offset_bytes = offset
+        self.size_bytes = size
+        self.alignment_bytes = alignment
+
+    @property
+    def end_bytes(self) -> int:
+        return self.offset_bytes + self.size_bytes
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "stage_id": self.stage_id,
+            "buffer_name": self.buffer_name,
+            "tier": self.tier,
+            "offset_bytes": self.offset_bytes,
+            "size_bytes": self.size_bytes,
+            "alignment_bytes": self.alignment_bytes,
+        }
+
+
+@final
+class PipelineBufferPlan(StrictModule, NonTrainableState):
+    """Deterministic five-tier static bump arena layout for a compiled pipeline."""
+
+    tier_bytes: tuple[tuple[PipelineArenaTier, int], ...] = eqx.field(static=True)
+    slices: tuple[StageBufferSlice, ...]
+    default_alignment_bytes: int = eqx.field(static=True)
+    total_host_bytes: int = eqx.field(static=True)
+    total_device_bytes: int = eqx.field(static=True)
+    dynamic_upload_bytes: int = eqx.field(static=True)
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        tier_bytes: Mapping[PipelineArenaTier, int],
+        slices: Sequence[StageBufferSlice],
+        /,
+        *,
+        default_alignment_bytes: int = 128,
+    ) -> None:
+        alignment = _power_of_two_alignment(
+            default_alignment_bytes, "default_alignment_bytes"
+        )
+        canonical_tiers = tuple(
+            (tier, _nonnegative_bytes(tier_bytes.get(tier, 0), f"tier {tier!r} bytes"))
+            for tier in PIPELINE_ARENA_TIERS
+        )
+        tier_map = dict(canonical_tiers)
+        slice_tuple = tuple(slices)
+        if any(not isinstance(item, StageBufferSlice) for item in slice_tuple):
+            raise TypeError("slices must contain StageBufferSlice values.")
+        host_bytes = tier_map["static-desc-host"] + tier_map["dynamic-desc-host"]
+        device_bytes = (
+            tier_map["static-desc-device"]
+            + tier_map["dynamic-desc-device"]
+            + tier_map["device-tensors"]
+        )
+        self.tier_bytes = canonical_tiers
+        self.slices = slice_tuple
+        self.default_alignment_bytes = alignment
+        self.total_host_bytes = host_bytes
+        self.total_device_bytes = device_bytes
+        self.dynamic_upload_bytes = tier_map["dynamic-desc-device"]
+        self.plan_id = canonical_fingerprint(self.to_payload())
+
+    def tier_size(self, tier: PipelineArenaTier, /) -> int:
+        target = parse(tier, PipelineArenaTier, "tier")
+        for candidate, size in self.tier_bytes:
+            if candidate == target:
+                return size
+        raise KeyError(f"Unknown pipeline arena tier {target!r}.")
+
+    def tier_slices(self, tier: PipelineArenaTier, /) -> tuple[StageBufferSlice, ...]:
+        target = parse(tier, PipelineArenaTier, "tier")
+        return tuple(item for item in self.slices if item.tier == target)
+
+    def slice_for(
+        self,
+        stage_id: str,
+        buffer_name: str,
+        /,
+        *,
+        tier: PipelineArenaTier | None = None,
+    ) -> StageBufferSlice:
+        stage = _identifier(stage_id, "stage_id")
+        buf = _identifier(buffer_name, "buffer_name")
+        tier_ = None if tier is None else parse(tier, PipelineArenaTier, "tier")
+        matches = tuple(
+            item
+            for item in self.slices
+            if item.stage_id == stage
+            and item.buffer_name == buf
+            and (tier_ is None or item.tier == tier_)
+        )
+        if not matches:
+            raise KeyError(
+                f"No buffer slice for stage {stage!r}, buffer {buf!r}, tier {tier_!r}."
+            )
+        if len(matches) > 1:
+            raise ValueError(
+                f"Ambiguous buffer slice lookup for stage {stage!r}, buffer {buf!r}; "
+                "specify tier explicitly."
+            )
+        return matches[0]
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "kind": "pipeline-buffer-plan",
+            "default_alignment_bytes": self.default_alignment_bytes,
+            "tier_bytes": [[tier, size] for tier, size in self.tier_bytes],
+            "slices": [item.to_payload() for item in self.slices],
+        }
+
+
+def resolve_pipeline_buffer_plan(
+    requirements: Sequence[StageBufferRequirement],
+    /,
+    *,
+    default_alignment_bytes: int = 128,
+) -> PipelineBufferPlan:
+    """Resolve deterministic, power-of-two aligned non-overlapping arena offsets.
+
+    Assigns monotonic offsets independently within each of the five arena tiers
+    (``static-desc-host``, ``static-desc-device``, ``dynamic-desc-host``,
+    ``dynamic-desc-device``, ``device-tensors``). Zero-sized requirements obtain
+    an aligned zero-length slice without advancing the tier cursor, so tiers
+    with only zero-sized requirements remain 0 bytes.
+    """
+    default_alignment = _power_of_two_alignment(
+        default_alignment_bytes, "default_alignment_bytes"
+    )
+    reqs = tuple(requirements)
+    if any(not isinstance(req, StageBufferRequirement) for req in reqs):
+        raise TypeError("requirements must contain StageBufferRequirement values.")
+    seen_keys: set[tuple[str, str, PipelineArenaTier]] = set()
+    for req in reqs:
+        key = (req.stage_id, req.buffer_name, req.tier)
+        if key in seen_keys:
+            raise ValueError(
+                f"Duplicate buffer requirement for stage {req.stage_id!r}, "
+                f"buffer {req.buffer_name!r} in tier {req.tier!r}."
+            )
+        seen_keys.add(key)
+
+    cursors: dict[PipelineArenaTier, int] = {tier: 0 for tier in PIPELINE_ARENA_TIERS}
+    slices: list[StageBufferSlice] = []
+    for req in reqs:
+        alignment = max(default_alignment, req.alignment_bytes)
+        offset = _align_up(cursors[req.tier], alignment)
+        if req.size_bytes > 0:
+            cursors[req.tier] = offset + req.size_bytes
+        slices.append(
+            StageBufferSlice(
+                req.stage_id,
+                req.buffer_name,
+                req.tier,
+                offset,
+                req.size_bytes,
+                alignment,
+            )
+        )
+    tier_totals: dict[PipelineArenaTier, int] = {
+        tier: _align_up(cursor, default_alignment) if cursor > 0 else 0
+        for tier, cursor in cursors.items()
+    }
+    return PipelineBufferPlan(
+        tier_totals,
+        slices,
+        default_alignment_bytes=default_alignment,
+    )
+
+
 __all__ = (
     "AxisBinding",
+    "BufferAddressContract",
+    "ConnectionCopyMode",
     "ExecutionAdmissionError",
     "ExecutionCandidate",
     "ExecutionPlan",
     "ExecutionRequirements",
     "LogicalAxis",
     "LogicalAxisKind",
+    "MemorySpaceKind",
+    "PIPELINE_ARENA_TIERS",
+    "PipelineArenaTier",
+    "PipelineBufferPlan",
     "PlacementKind",
     "ProviderBinding",
+    "StageBufferRequirement",
+    "StageBufferSlice",
     "ValuePlacement",
+    "negotiate_port_copy_mode",
     "resolve_execution_plan",
+    "resolve_pipeline_buffer_plan",
 )

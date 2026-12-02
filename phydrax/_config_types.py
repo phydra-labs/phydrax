@@ -38,6 +38,8 @@ LibrarySetting: TypeAlias = Literal[
     "cuda_collective",
     "cuda_cudecomp",
     "cuda_cudss_mgmn",
+    "cuda_graph_pipeline",
+    "cuda_ray_trace",
 ]
 EnvironmentMerge: TypeAlias = Literal["override", "defaults"]
 

@@ -53,6 +53,8 @@ type CudaNativeComponentName = Literal[
     "collective",
     "cudecomp",
     "cudss_mgmn",
+    "graph_pipeline",
+    "ray_trace",
 ]
 
 # This table owns target identity; Python callers use these same native names.
@@ -95,6 +97,11 @@ CUDA_NATIVE_HANDLERS: dict[CudaNativeComponentName, tuple[str, ...]] = {
     )
     + tuple(f"phydrax_cudss_mgmn_reduce_{dtype}" for dtype in ("f32", "f64", "i32"))
     + ("phydrax_cudss_mgmn_release",),
+    "graph_pipeline": (
+        "phydrax_graph_pipeline_execute",
+        "phydrax_graph_pipeline_capture_child",
+    ),
+    "ray_trace": ("phydrax_ray_trace_triangles",),
 }
 _SETTINGS: dict[CudaNativeComponentName, LibrarySetting] = {
     "cudss": "cuda_cudss",
@@ -106,6 +113,8 @@ _SETTINGS: dict[CudaNativeComponentName, LibrarySetting] = {
     "collective": "cuda_collective",
     "cudecomp": "cuda_cudecomp",
     "cudss_mgmn": "cuda_cudss_mgmn",
+    "graph_pipeline": "cuda_graph_pipeline",
+    "ray_trace": "cuda_ray_trace",
 }
 _GROUP_OWNED_COMPONENTS: frozenset[CudaNativeComponentName] = frozenset(
     ("collective", "cudecomp", "cudss_mgmn")
@@ -546,7 +555,7 @@ def load_cuda_component(name: CudaNativeComponentName, /) -> CudaNativeComponent
     name = parse(name, CudaNativeComponentName, "name")
     if sys.platform == "win32":
         match name:
-            case "cudss" | "amgx" | "quda" | "cutensor":
+            case "cudss" | "amgx" | "quda" | "cutensor" | "graph_pipeline" | "ray_trace":
                 pass
             case "cutensornet" | "cuest" | "collective" | "cudecomp" | "cudss_mgmn":
                 raise _refuse(
