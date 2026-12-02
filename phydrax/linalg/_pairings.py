@@ -153,7 +153,7 @@ class DiagonalPairing(AbstractPairing):
     def inner(self, left: PyTree[Any], right: PyTree[Any], /) -> Array:
         left_arrays, right_arrays = self._validated(left, right)
         products = [
-            jnp.vdot(left_leaf, weight * right_leaf)
+            jnp.vdot(left_leaf, _match_weight_dtype(weight, right_leaf) * right_leaf)
             for left_leaf, right_leaf, weight in zip(
                 jax.tree.leaves(left_arrays),
                 jax.tree.leaves(right_arrays),
@@ -165,11 +165,29 @@ class DiagonalPairing(AbstractPairing):
 
     def riesz(self, vector: PyTree[Any], /) -> PyTree[Array]:
         values, _ = self._validated(vector, vector)
-        return jax.tree.map(lambda weight, value: weight * value, self.weights, values)
+        return jax.tree.map(
+            lambda weight, value: _match_weight_dtype(weight, value) * value,
+            self.weights,
+            values,
+        )
 
     def inverse_riesz(self, covector: PyTree[Any], /) -> PyTree[Array]:
         values, _ = self._validated(covector, covector)
-        return jax.tree.map(lambda weight, value: value / weight, self.weights, values)
+        return jax.tree.map(
+            lambda weight, value: value / _match_weight_dtype(weight, value),
+            self.weights,
+            values,
+        )
+
+
+def _match_weight_dtype(weight: Array, value: Array, /) -> Array:
+    if (
+        jnp.iscomplexobj(value)
+        and not jnp.iscomplexobj(weight)
+        and weight.dtype == value.real.dtype
+    ):
+        return weight.astype(value.dtype)
+    return weight
 
 
 __all__ = ["AbstractPairing", "DiagonalPairing", "EuclideanPairing"]

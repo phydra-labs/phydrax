@@ -770,29 +770,51 @@ Post-solve runtime certification stays in exact lockstep with the active
 refused fail-closed for direct providers, external backends, recycling plans, and
 least-squares/minimum-norm problems.
 
-### Mixed precision and refinement
+### Mixed precision and iterative refinement
 
 `MixedPrecisionPolicy` names the arithmetic requested for operator storage,
 factorization, preconditioning, Krylov work, residual certification, and correction
-accumulation. A provider must either implement every requested stage or reject the
-policy during planning.
-Two routes are implemented. Explicit square dense `DenseLU` keeps the operator
-and certified residual in stored precision, forms a lower same-kind LU factor,
-screens the condition number before factorization, and accumulates iterative
+accumulation. Lowered precision stages must embed in the coordinate format under
+the exact value-set partial order (`format_embeds`: e.g., `float16` and
+`bfloat16` both embed in `float32`, `float32` embeds in `float64`, and
+`float16`/`bfloat16` are mutually incomparable). A provider must either implement
+every requested stage or reject the policy during planning.
+
+Direct mixed-precision `DenseLU` keeps the operator and certified residual in
+stored precision, forms a lower same-kind LU factor with an `O(n^2)`
+Hager--Higham 1-norm condition screen, applies exact power-of-two residual
+scaling across the low-precision triangular solve, and accumulates iterative
 refinement corrections in stored precision. Native `GMRES`/`FGMRES` keeps
 operator actions, Arnoldi inner products, Hessenberg solves, convergence
 decisions, and final residuals in coordinate precision while optionally storing
-Krylov and preconditioned basis vectors in `krylov_dtype`. A Jacobi
-preconditioner may independently store/apply its diagonal in
-`preconditioner_dtype`; explicit adapters cast residuals into that space and
-corrections back.
+Krylov and preconditioned basis vectors in `krylov_dtype`. Lowered
+preconditioner builders (`JacobiPreconditionerBuilder`,
+`BlockJacobiPreconditionerBuilder`, `GaussSeidelPreconditionerBuilder`,
+`ILUPreconditionerBuilder`,
+`ILUTPreconditionerBuilder`, `IncompleteCholeskyPreconditionerBuilder`,
+`SparseFactorizationPreconditionerBuilder`, and
+`LinearSolvePreconditionerBuilder`) prepare factors in `preconditioner_dtype`
+(accumulating sub-`float32` sparse factorizations in `float32`) and wrap linear
+actions in exact power-of-two cast adapters (`PrecisionCastScaling`) while
+leaving nonlinear preconditioners unscaled.
+
+`IterativeRefinement` composes arbitrary `LinearSolvePolicy` children, optional
+lowered precision (`child_dtype` via `lower_space`/`lower_operator`), optional
+equilibration (`EquilibrationPolicy`), committed-displacement residual or
+certified-PD energy acceptance (`RefinementAcceptancePolicy`), compensated or
+promoted `float64` residual accumulation (`ResidualAccumulationMode`), optional
+shared-factor GMRES-IR (`gmres_fallback`), and an optional lazy Tier-2 fallback
+(`fallback`) inside the standard `plan`/`prepare`/`refresh`/`solve` lifecycle.
+Nested refinement cascades compose recursively and expose full
+`RefinementDiagnostics` and nested `PrecisionEvidenceEnvelope` trees, support
+`solve_transpose`/`solve_adjoint` and all four `DifferentiationPolicy` modes
+(including `route="primal-factors"` for direct children), and reuse prepared
+direct factors without redundant matrix copies (`reuse_direct_factors_only=True`).
 
 Planning rejects unsupported methods, providers, real/complex-kind changes, or
-wider low-precision stages before execution. Resource estimates use the actual
-factor, basis, and preconditioner item sizes, including cast workspace.
-Provenance retains both requested and resolved effective dtypes. Other
-preconditioner builders, compressed non-GMRES bases, half-precision LU, and
-mixed residual/accumulation precision remain capability-rejected.
+incomparable/wider low-precision stages before execution. Resource estimates use
+the actual factor, basis, equilibration, and preconditioner item sizes, including
+cast workspace. Provenance retains both requested and resolved effective dtypes.
 
 Standalone Hermitian eigendecompositions, matrix functions, and Sylvester
 inverses use `HermitianPrecisionPolicy` rather than pretending they are ordinary
@@ -2701,7 +2723,7 @@ general `U V*` equation solves are rejected without a dense fallback; the genera
 `FactoredMatrixSolution` type is a representation contract, not a claim that those
 solvers exist.
 
-## Low-rank updates, transformation, and resilience
+## Low-rank updates, equilibration, and structure compilation
 
 `BasePlusLowRankLinearOperator` represents `B + U C V*` for any reusable base
 operator. Its dedicated plan/prepare/refresh/solve lifecycle factors the base
@@ -2744,17 +2766,19 @@ expansion.
 
 `EquilibrationPolicy` (`EquilibrationMode`) provides `"none"`, `"explicit"`
 two-sided scaling, `"ruiz"`, `"symmetric-ruiz"`, and `"symmetric-jacobi"`
-scaling. `"symmetric-jacobi"` extracts the exact diagonal via
-`assemble_diagonal` without dense materialization, forms
+scaling. Sparse operators execute `"ruiz"` and `"symmetric-ruiz"` directly in
+`O(nnz)` without dense materialization and scale sparse coefficients in place
+while sharing sparsity plans. `"symmetric-jacobi"` extracts the exact diagonal
+via `assemble_diagonal` without dense materialization, forms
 `D = diag(clip(|diag(A)|^(-1/2), minimum_scale, maximum_scale))` (with unit
-scale on zero diagonal entries), and constructs a congruence-preserving
-`TwoSidedScaledLinearOperator` (`D A D`) on real compatible spaces with
-diagonal pairings. `ResilientSolvePolicy` composes that
-transformation with an ordinary `LinearSolvePolicy` and bounded iterative
-refinement. `solve_resilient` verifies the residual in the original coordinates
-and reports the initial/final residual, backward error, refinement history,
-condition estimates, scaling spread, base status, and terminal resilience
-status.
+scale on zero diagonal entries), and preserves congruence on real compatible
+spaces with diagonal pairings. `diagnose_condition=False` (the default) avoids
+dense condition-number evaluation during equilibration. Composing
+`EquilibrationPolicy` with `IterativeRefinement` executes equilibrated child
+solves, certifies residuals in the original coordinates, and records
+`RefinementDiagnostics` (initial residual, backward error, accepted/rejected
+sweeps, active tier, escalations, contraction ratios, equilibration spread,
+condition estimates, and recursive `PrecisionEvidenceEnvelope`).
 
 `compile_linear_structure` is an explicit host-side optimizer for materializable
 endomorphisms. In declared candidate order it can recognize exact diagonal,
@@ -3087,7 +3111,7 @@ python tools/linalg_benchmarks.py \
 `tools/linalg_advanced_benchmarks.py` measures the reusable Krylov,
 scalar and matrix-valued continued fractions, shared shifted/rational,
 matrix-equation,
-spectral-projector derivative, arbitrary-base low-rank, resilient
+spectral-projector derivative, arbitrary-base low-rank,
 equilibration/refinement, and adaptive stochastic paths:
 
 ```console
@@ -3531,6 +3555,42 @@ runtime.
 ---
 
 ::: phydrax.linalg.MixedPrecisionPolicy
+
+---
+
+::: phydrax.linalg.IterativeRefinement
+
+---
+
+::: phydrax.linalg.RefinementAcceptancePolicy
+
+---
+
+::: phydrax.linalg.RefinementDiagnostics
+
+---
+
+::: phydrax.linalg.LinearSolvePreconditionerBuilder
+
+---
+
+::: phydrax.linalg.lower_space
+
+---
+
+::: phydrax.linalg.lower_operator
+
+---
+
+::: phydrax.linalg.CastLinearOperator
+
+---
+
+::: phydrax.linalg.PrecisionCastScaling
+
+---
+
+::: phydrax.linalg.LoweringKind
 
 ---
 ::: phydrax.linalg.HermitianPrecisionPolicy
@@ -4291,7 +4351,7 @@ or `"mgs2"`).
 
 ::: phydrax.linalg.adaptive_stochastic_log_determinant
 
-### Low-rank and resilient solves
+### Low-rank solves
 
 ::: phydrax.linalg.LowRankSolvePolicy
 
@@ -4397,7 +4457,7 @@ or `"mgs2"`).
 
 ::: phydrax.linalg.evaluate_pfaffian
 
----
+### Equilibration and iterative refinement
 
 ::: phydrax.linalg.EquilibrationMode
 
@@ -4407,39 +4467,27 @@ or `"mgs2"`).
 
 ---
 
-::: phydrax.linalg.RefinementPolicy
+::: phydrax.linalg.DiagonalSystemTransform
 
 ---
 
-::: phydrax.linalg.ResilientSolvePolicy
+::: phydrax.linalg.RefinementCriterion
 
 ---
 
-::: phydrax.linalg.ResilientSolvePlan
+::: phydrax.linalg.RefinementViolationAction
 
 ---
 
-::: phydrax.linalg.PreparedResilientSolve
+::: phydrax.linalg.ResidualScalingMode
 
 ---
 
-::: phydrax.linalg.ResilientSolveResult
+::: phydrax.linalg.ResidualAccumulationMode
 
 ---
 
-::: phydrax.linalg.plan_resilient_solve
-
----
-
-::: phydrax.linalg.prepare_resilient_solve
-
----
-
-::: phydrax.linalg.refresh_resilient_solve
-
----
-
-::: phydrax.linalg.solve_resilient
+::: phydrax.linalg.ZeroResidualGuard
 
 ### Matrix equations
 

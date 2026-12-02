@@ -304,6 +304,55 @@
       "path": "patches/20-mlx-compiled-scalar-output-aliases.patch",
       "sha256": "4828c4c4e29e765234155a6965a853af103e3db24b9f522ae7c6540e4bc64f41",
       "strip": 1
+    },
+    {
+      "target": "jax-mps",
+      "origin": "native/metal",
+      "path": "patches/21-device-region-parallel-and-scratch.patch",
+      "sha256": "368a2bc6666c286f593109cf890e1a60afefabdb3c74fecfa2ff422450fd83a3",
+      "strip": 1
+    },
+    {
+      "target": "jax-mps",
+      "origin": "native/metal",
+      "path": "patches/22-control-flow-inlining-and-sync.patch",
+      "sha256": "20c0dbb9387fd0b4362f503ff5a4d0a2c1b0785d2635970e1c0813a10069f7f4",
+      "strip": 1
+    },
+    {
+      "target": "jax-mps",
+      "origin": "native/metal",
+      "path": "patches/23-fused-threadgroup-sort.patch",
+      "sha256": "572738907152ebb84e1a29fc871d05d5da8959bd7303f403819571c91818dcbe",
+      "strip": 1
+    },
+    {
+      "target": "jax-mps",
+      "origin": "native/metal",
+      "path": "patches/24-parallel-extrema-reductions.patch",
+      "sha256": "febf99d09a4d8bb7b34cc1c510d3806af373e6913cbabd8594079870fc2f2aec",
+      "strip": 1
+    },
+    {
+      "target": "jax-mps",
+      "origin": "native/metal",
+      "path": "patches/25-sram-and-batched-device-regions.patch",
+      "sha256": "287cd4665c801b2ca0ea6ac79fdf986c8730aa3f1406a40228ba7656f3f03ce4",
+      "strip": 1
+    },
+    {
+      "target": "jax-mps",
+      "origin": "native/metal",
+      "path": "patches/26-segment-parallel-and-case-sync.patch",
+      "sha256": "bdd4e22866915b61911dcf07790396cf9f068b91c0815d60527260657746ea75",
+      "strip": 1
+    },
+    {
+      "target": "mlx",
+      "origin": "native/metal",
+      "path": "patches/27-mlx-compile-graph-invariants.patch",
+      "sha256": "8e6051937c9f5514f88d9f7f74ed47398e1ee46120b530f504fe7f4f0a775441",
+      "strip": 1
     }
   ]
 }

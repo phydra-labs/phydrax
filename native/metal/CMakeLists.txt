@@ -108,6 +108,7 @@ add_library(pjrt_plugin_mps SHARED
   "${JAX_MPS}/src/pjrt_plugin/ops/collectives.cc"
   "${JAX_MPS}/src/pjrt_plugin/ops/linalg.cc"
   "${JAX_MPS}/src/pjrt_plugin/ops/control_flow.cc"
+  "${JAX_MPS}/src/pjrt_plugin/ops/device_region_codegen.cc"
   "${JAX_MPS}/src/pjrt_plugin/ops/device_regions.cc"
   "${JAX_MPS}/src/pjrt_plugin/ops/host_callback.cc"
   "${JAX_MPS}/src/pjrt_plugin/ops/sort_fft_complex.cc")

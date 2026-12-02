@@ -23,6 +23,10 @@ from .linalg import (
     PreparedPreconditioner,
     refresh as refresh_linear,
 )
+from .linalg.backends._native_refinement import (
+    NativeRefinementRefreshSeed,
+    NativeRefinementState,
+)
 from .typing import checked
 
 
@@ -37,6 +41,7 @@ class LinearRefreshState(StrictModule):
     preconditioner_numeric_version: Array
     preconditioner_built_numeric_version: Array
     preconditioner_refresh_kind: str = eqx.field(static=True)
+    child_refresh_state: LinearRefreshState | None
 
     @checked
     def __init__(
@@ -76,6 +81,11 @@ class LinearRefreshState(StrictModule):
             ("none" if previous is None else previous.refresh_kind)
             if preconditioner_refresh_kind is None
             else str(preconditioner_refresh_kind)
+        )
+        self.child_refresh_state = (
+            LinearRefreshState(prepared.state.child_prepared)
+            if isinstance(prepared.state, NativeRefinementState)
+            else None
         )
 
     @property
@@ -117,6 +127,23 @@ class LinearRefreshState(StrictModule):
             ),
         )
 
+    def _previous_state(self) -> NativeRefinementRefreshSeed | None:
+        child = self.child_refresh_state
+        if child is None:
+            return None
+        return NativeRefinementRefreshSeed(
+            child_preconditioner_arrays=child.preconditioner_arrays,
+            child_preconditioner_static=child.preconditioner_static,
+            child_preconditioner_numeric_version=child.preconditioner_numeric_version,
+            child_preconditioner_built_numeric_version=(
+                child.preconditioner_built_numeric_version
+            ),
+            child_preconditioner_refresh_kind=child.preconditioner_refresh_kind,
+            child_numeric_version=child.numeric_version,
+            nested_seed=child._previous_state(),
+            numeric_version=self.numeric_version,
+        )
+
     @checked
     def refresh(
         self,
@@ -132,7 +159,7 @@ class LinearRefreshState(StrictModule):
         seed = PreparedLinearSolve(
             problem,
             self.template,
-            None,
+            self._previous_state(),
             preconditioning_state=self._previous_preconditioner(problem),
             numeric_version=self.numeric_version,
         )

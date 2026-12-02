@@ -1606,14 +1606,21 @@ def _register_fe_linalg_solver_archive_types() -> None:
         CompositionEntry,
     )
     from ...linalg._complexes import ComplexMap, HilbertComplex
+    from ...linalg._equilibration import EquilibrationPolicy
     from ...linalg._materialization import MaterializationPolicy
     from ...linalg._operator_pairing import OperatorPairing, OperatorPairingArchiveRecipe
     from ...linalg._pairings import DiagonalPairing, EuclideanPairing
     from ...linalg._policies import (
+        AutoLinearMethod,
+        DenseCholesky,
+        DenseLU,
         DifferentiationPolicy,
         FailurePolicy,
+        FGMRES,
+        GMRES,
         LinearDerivativeSolvePolicy,
         LinearSolvePolicy,
+        MixedPrecisionPolicy,
         PCG,
         RankPolicy,
         SolveResourcePolicy,
@@ -1621,9 +1628,14 @@ def _register_fe_linalg_solver_archive_types() -> None:
     )
     from ...linalg._preconditioning import (
         JacobiPreconditionerBuilder,
+        LinearSolvePreconditionerBuilder,
         PreconditioningPolicy,
     )
     from ...linalg._properties import OperatorCapabilities, OperatorProperties
+    from ...linalg._refinement import (
+        IterativeRefinement,
+        RefinementAcceptancePolicy,
+    )
     from ...linalg._spaces import ArraySpace, ArraySpaceArchiveRecipe
     from ...solver._finite_element_schedule import (
         FiniteElementAcceptedElementRecipe,
@@ -1677,7 +1689,13 @@ def _register_fe_linalg_solver_archive_types() -> None:
             ("phydrax.linalg", OperatorPairing),
             ("phydrax.linalg._operator_pairing", OperatorPairingArchiveRecipe),
             ("phydrax.linalg._spaces", ArraySpaceArchiveRecipe),
+            ("phydrax.linalg._policies", AutoLinearMethod),
+            ("phydrax.linalg._policies", DenseCholesky),
+            ("phydrax.linalg._policies", DenseLU),
+            ("phydrax.linalg._policies", FGMRES),
+            ("phydrax.linalg._policies", GMRES),
             ("phydrax.linalg._policies", LinearSolvePolicy),
+            ("phydrax.linalg._policies", MixedPrecisionPolicy),
             ("phydrax.linalg._policies", PCG),
             ("phydrax.linalg._policies", TolerancePolicy),
             ("phydrax.linalg._policies", RankPolicy),
@@ -1686,8 +1704,12 @@ def _register_fe_linalg_solver_archive_types() -> None:
             ("phydrax.linalg._policies", LinearDerivativeSolvePolicy),
             ("phydrax.linalg._policies", SolveResourcePolicy),
             ("phydrax.linalg._materialization", MaterializationPolicy),
+            ("phydrax.linalg._equilibration", EquilibrationPolicy),
+            ("phydrax.linalg._refinement", IterativeRefinement),
+            ("phydrax.linalg._refinement", RefinementAcceptancePolicy),
             ("phydrax.linalg._preconditioning", PreconditioningPolicy),
             ("phydrax.linalg._preconditioning", JacobiPreconditionerBuilder),
+            ("phydrax.linalg._preconditioning", LinearSolvePreconditionerBuilder),
             ("phydrax.equations", MaterialCheckpointPayload),
             ("phydrax.equations", MaterialSiteId),
             ("phydrax.equations", MaterialSiteOwnership),

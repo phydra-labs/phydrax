@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from functools import partial
 from hashlib import sha256
-from math import isfinite, isqrt, prod
+from math import isfinite, isqrt, prod, sqrt
 from numbers import Integral
 from typing import Any, Literal, NoReturn, TypeAlias
 
@@ -23,6 +23,15 @@ from jax.extend import core as jex_core
 from jax.interpreters import ad, batching, mlir
 from jax.typing import ArrayLike, DTypeLike
 
+from .._dtype_names import (
+    accumulation_dtype_for,
+    canonical_dtype,
+    format_embeds,
+    is_precision_dtype,
+    join_precision_dtype,
+    precision_dtype_name,
+    strictly_narrower,
+)
 from .._strict import StrictModule
 from ..typing import parse
 from . import _sparse_supernodal as _supernodal
@@ -189,6 +198,8 @@ class SparseFactorizationPlan(StrictModule):
     ``ordering_work`` is its share of ``symbolic_work``.
     ``value_dtype`` fixes the numeric dtype admitted by the resource estimate;
     numeric refresh cannot widen retained factor or workspace allocations.
+    ``accumulation_dtype`` fixes the working precision used during elimination
+    and triangular substitution (at least ``float32`` for narrower real factors).
     """
 
     permutation: Array
@@ -212,6 +223,8 @@ class SparseFactorizationPlan(StrictModule):
     ordering_id: str = eqx.field(static=True)
     ordering_work: int = eqx.field(static=True)
     value_dtype: str = eqx.field(static=True)
+    accumulation_dtype: str = eqx.field(static=True)
+    input_dtype: str = eqx.field(static=True)
     supernodal: SupernodalAnalysis | None = eqx.field(static=True, default=None)
     storage_plan: Any = None
 
@@ -347,6 +360,37 @@ class PreparedSparseFactorization(StrictModule):
         )
 
 
+def _validate_solve_rhs_dtype(
+    factor_dtype: np.dtype,
+    rhs_dtype: np.dtype,
+    /,
+) -> None:
+    if not jnp.issubdtype(rhs_dtype, jnp.inexact):
+        raise TypeError("right_hand_side must use an inexact dtype.")
+    if jnp.issubdtype(factor_dtype, jnp.complexfloating) != jnp.issubdtype(
+        rhs_dtype, jnp.complexfloating
+    ):
+        raise TypeError(
+            "Sparse factor values and right_hand_side must share real or complex kind; "
+            f"got {factor_dtype.name} and {rhs_dtype.name}."
+        )
+
+
+def _elimination_solve_dtypes(
+    plan: SparseFactorizationPlan,
+    factor_dtype: np.dtype,
+    rhs_dtype: np.dtype,
+    /,
+) -> tuple[np.dtype, np.dtype]:
+    """Return ``(accumulation_dtype, output_dtype)`` for one elimination solve."""
+    _validate_solve_rhs_dtype(factor_dtype, rhs_dtype)
+    output_dtype = canonical_dtype(join_precision_dtype(factor_dtype, rhs_dtype))
+    accum_dtype = canonical_dtype(
+        join_precision_dtype(plan.accumulation_dtype, output_dtype)
+    )
+    return accum_dtype, output_dtype
+
+
 def _elimination_solve(
     plan: SparseFactorizationPlan,
     schedule: SparseEliminationSchedule,
@@ -359,7 +403,18 @@ def _elimination_solve(
     """Level-scheduled triangular sweeps of one pivot-by-pivot factor."""
     permuted_rhs = value[plan.permutation]
     lower_values = factor_values[schedule.lower_positions]
-    tolerance = plan.policy.pivot_tolerance
+    tolerance = (
+        sqrt(plan.policy.pivot_tolerance)
+        if plan.kind == "cholesky"
+        else plan.policy.pivot_tolerance
+    )
+    solve_accum, output_dtype = _elimination_solve_dtypes(
+        plan, factor_values.dtype, permuted_rhs.dtype
+    )
+    # Keep the intermediate triangular solution in working accumulation dtype
+    # across both sweeps so narrow formats such as float16 do not overflow or
+    # truncate between L and U.
+    rhs_work = permuted_rhs.astype(solve_accum)
     if plan.kind == "lu":
         lower_values = jnp.where(
             schedule.lower_analysis.row_indices == schedule.lower_analysis.indices,
@@ -373,9 +428,10 @@ def _elimination_solve(
             upper = solve_sparse_triangular(
                 schedule.upper_analysis,
                 upper_values,
-                permuted_rhs,
+                rhs_work,
                 pivot_tolerance=tolerance,
                 adjoint=True,
+                accumulation_dtype=solve_accum,
             )
             lower = solve_sparse_triangular(
                 schedule.lower_analysis,
@@ -383,28 +439,32 @@ def _elimination_solve(
                 upper.value,
                 pivot_tolerance=tolerance,
                 adjoint=True,
+                accumulation_dtype=solve_accum,
             )
-            permuted_solution = lower.value
+            permuted_work = lower.value
         else:
             lower = solve_sparse_triangular(
                 schedule.lower_analysis,
                 lower_values,
-                permuted_rhs,
+                rhs_work,
                 pivot_tolerance=tolerance,
+                accumulation_dtype=solve_accum,
             )
             upper = solve_sparse_triangular(
                 schedule.upper_analysis,
                 upper_values,
                 lower.value,
                 pivot_tolerance=tolerance,
+                accumulation_dtype=solve_accum,
             )
-            permuted_solution = upper.value
+            permuted_work = upper.value
     else:
         lower = solve_sparse_triangular(
             schedule.lower_analysis,
             lower_values,
-            permuted_rhs,
+            rhs_work,
             pivot_tolerance=tolerance,
+            accumulation_dtype=solve_accum,
         )
         upper = solve_sparse_triangular(
             schedule.lower_analysis,
@@ -412,12 +472,22 @@ def _elimination_solve(
             lower.value,
             pivot_tolerance=tolerance,
             adjoint=True,
+            accumulation_dtype=solve_accum,
         )
-        permuted_solution = upper.value
+        permuted_work = upper.value
+    permuted_solution = permuted_work.astype(output_dtype)
+    cast_nonfinite = ~jnp.all(jnp.isfinite(permuted_solution))
+    nonfinite_status = jnp.asarray(int(SparseTriangularStatus.NONFINITE), dtype=jnp.int32)
+    lower_status = lower.status
+    upper_status = upper.status
+    if plan.kind == "lu" and adjoint:
+        lower_status = jnp.where(cast_nonfinite, nonfinite_status, lower_status)
+    else:
+        upper_status = jnp.where(cast_nonfinite, nonfinite_status, upper_status)
     solution = (
         jnp.zeros_like(permuted_solution).at[plan.permutation].set(permuted_solution)
     )
-    return solution, lower.status, upper.status
+    return solution, lower_status, upper_status
 
 
 def _solve_status(
@@ -488,12 +558,24 @@ def _supernodal_matvec(
     if plan.entry_routes is None or plan.entry_conjugate is None:
         raise ValueError("A supernodal plan must carry its factored entry routes.")
     sources, rows, columns = plan.entry_routes
-    entries = values[sources]
+    entries = values[sources].astype(value.dtype)
     entries = jnp.where(plan.entry_conjugate, jnp.conj(entries), entries)
     mirrored = jnp.where(rows == columns, jnp.zeros((), entries.dtype), jnp.conj(entries))
     result = jnp.zeros_like(value).at[rows].add(entries[:, None] * value[columns])
     result = result.at[columns].add(mirrored[:, None] * value[rows])
-    return result + plan.policy.diagonal_shift * value
+    return result + jnp.asarray(plan.policy.diagonal_shift, dtype=value.dtype) * value
+
+
+def _resolve_supernodal_solve_dtype(
+    factor_dtype: np.dtype,
+    rhs_dtype: np.dtype,
+    /,
+) -> np.dtype:
+    """Resolve the compatible solve dtype for a supernodal factor and RHS."""
+    _validate_solve_rhs_dtype(factor_dtype, rhs_dtype)
+    return canonical_dtype(
+        accumulation_dtype_for(join_precision_dtype(factor_dtype, rhs_dtype))
+    )
 
 
 def _supernodal_solve(
@@ -513,7 +595,7 @@ def _supernodal_solve(
     if analysis is None:
         raise ValueError("A supernodal solve requires a supernodal plan.")
     panels = jax.lax.stop_gradient(factor_values)
-    dtype = jnp.result_type(factor_values.dtype, right_hand_side.dtype)
+    dtype = _resolve_supernodal_solve_dtype(factor_values.dtype, right_hand_side.dtype)
     complex_ = jnp.issubdtype(dtype, jnp.complexfloating)
     callback = _SupernodalSolveCallback(analysis)
 
@@ -719,13 +801,14 @@ def _symbolic_resource_tracker(
     base_bytes: int,
     /,
     *,
+    value_itemsize: int,
     supernodal: bool,
 ) -> _SymbolicResourceTracker:
     tracker = _SymbolicResourceTracker(
         size=storage.shape[0],
         kind=kind,
         batch_count=prod(storage.batch_shape or (1,)),
-        value_itemsize=storage.values.dtype.itemsize,
+        value_itemsize=value_itemsize,
         index_itemsize=storage.indices.dtype.itemsize,
         max_factor_nnz=policy.max_factor_nnz,
         max_factor_bytes=policy.max_factor_bytes,
@@ -1008,33 +1091,84 @@ def _triangular_pattern(
     )
 
 
-# Symbolic planning reads concrete host patterns. Evaluate it eagerly even
-# when a caller prepares inside an ambient trace such as a guarded cond.
-@jax.ensure_compile_time_eval()
-def prepare_sparse_factorization(
-    operator: AbstractSparseLinearOperator,
-    policy: SparseFactorizationPolicy | None = None,
+def _validate_pivot_replacement_dtype(
+    target_dtype: np.dtype,
+    target_name: str,
+    kind: Literal["lu", "cholesky"],
+    policy: SparseFactorizationPolicy,
     /,
-    *,
-    ordering: PreparedSparseOrdering | None = None,
-) -> SparseFactorizationPlan:
-    """Build a bounded host symbolic factorization plan without reading values.
+) -> None:
+    if not policy.allow_pivot_replacement:
+        return
+    effective_replacement = max(policy.replacement_value, policy.pivot_tolerance)
+    stored_value = (
+        sqrt(effective_replacement) if kind == "cholesky" else effective_replacement
+    )
+    finfo = jnp.finfo(target_dtype)
+    storage_real_dtype = np.dtype(finfo.dtype)
+    if stored_value > float(finfo.max):
+        raise ValueError(
+            f"Effective pivot replacement {effective_replacement!r} rounds to "
+            f"inf in {target_name!r}; choose a representable finite nonzero "
+            "replacement_value."
+        )
+    rounded = np.asarray(stored_value, dtype=storage_real_dtype)
+    if not bool(np.isfinite(rounded)) or bool(
+        rounded == np.asarray(0, dtype=storage_real_dtype)
+    ):
+        raise ValueError(
+            f"Effective pivot replacement {effective_replacement!r} rounds to "
+            f"{rounded!r} in {target_name!r}; choose a representable finite nonzero "
+            "replacement_value."
+        )
 
-    Factor fill is bounded by the policy's own ``max_factor_nnz``,
-    ``max_factor_bytes`` and ``max_symbolic_work``. Factoring stored sparse
-    values is not a dense materialization, so ``MaterializationPolicy`` does not
-    apply; solve plans charge the retained factor to
-    ``SolveResourcePolicy.preconditioner_bytes``.
 
-    ``ordering`` reuses a `PreparedSparseOrdering` of this exact pattern whose
-    method matches ``policy.ordering``; otherwise the policy's ordering is
-    prepared with default capacities. Ordering work is charged first, so a
-    work cap below it refuses before any factor entry is reserved.
-    """
-    policy_ = SparseFactorizationPolicy() if policy is None else policy
-    if not isinstance(policy_, SparseFactorizationPolicy):
-        raise TypeError("policy must be SparseFactorizationPolicy or None.")
-    storage, input_indices, input_indptr = _validated_pattern(operator)
+def _resolve_plan_dtypes(
+    storage_dtype: np.dtype,
+    value_dtype: DTypeLike | None,
+    kind: Literal["lu", "cholesky"],
+    policy: SparseFactorizationPolicy,
+    /,
+) -> tuple[np.dtype, str, str, str]:
+    """Validate and resolve factor storage, accumulation, and input dtypes."""
+    if not is_precision_dtype(storage_dtype):
+        raise LinearCapabilityError(
+            f"Sparse factorization operator dtype {storage_dtype.name!r} is unsupported."
+        )
+    input_name = precision_dtype_name(storage_dtype)
+    if value_dtype is None:
+        target_dtype = storage_dtype
+    else:
+        target_dtype = canonical_dtype(value_dtype)
+        if not jnp.issubdtype(target_dtype, jnp.inexact):
+            raise LinearCapabilityError(
+                "Sparse factorization value_dtype must be an inexact precision dtype; "
+                f"got {target_dtype.name!r}."
+            )
+    if not is_precision_dtype(target_dtype):
+        raise LinearCapabilityError(
+            f"Sparse factorization value_dtype {target_dtype.name!r} is unsupported "
+            f"for operator dtype {storage_dtype.name!r}."
+        )
+    target_name = precision_dtype_name(target_dtype)
+    if target_name.startswith("float8_"):
+        raise LinearCapabilityError(
+            f"Sparse factorization does not support float8 dtype {target_name!r}."
+        )
+    if not format_embeds(target_name, storage_dtype):
+        raise LinearCapabilityError(
+            f"Sparse factorization value_dtype {target_name!r} does not embed "
+            f"in operator value dtype {storage_dtype.name!r}."
+        )
+    accum_name = accumulation_dtype_for(target_name)
+    _validate_pivot_replacement_dtype(target_dtype, target_name, kind, policy)
+    return target_dtype, target_name, accum_name, input_name
+
+
+def _plan_storage_plan(
+    operator: AbstractSparseLinearOperator,
+    /,
+) -> tuple[Any, int]:
     # Canonicalization is symbolic work. Retain its route-to-CSR scatter for
     # numeric Jacobians carried through cond/while_loop, where even invariant
     # relation indices are traced arrays and cannot be converted to NumPy.
@@ -1048,7 +1182,7 @@ def prepare_sparse_factorization(
         isinstance(operator, SparseCoordinateOperator)
         and operator._storage_plan is not None
     ):
-        storage_plan = operator._storage_plan
+        storage_plan: Any = operator._storage_plan
     elif isinstance(operator, (SparseCoordinateOperator, SparseLinearMap)):
         storage_plan = _SparseStoragePlan(
             operator.relation,
@@ -1068,16 +1202,181 @@ def prepare_sparse_factorization(
     base_bytes = sum(
         array.size * array.dtype.itemsize for array in storage_plan_arrays.values()
     )
-    kind: Literal["lu", "cholesky"]
-    if policy_.kind == "auto":
-        kind = "cholesky" if operator.properties.certifies("positive_definite") else "lu"
-    else:
-        kind = policy_.kind
+    return storage_plan, base_bytes
+
+
+def _build_plan_id(
+    input_pattern_id: str,
+    kind: Literal["lu", "cholesky"],
+    ordering_id: str,
+    storage: SparseStorage,
+    policy: SparseFactorizationPolicy,
+    tracker: _SymbolicResourceTracker,
+    value_dtype_name: str,
+    accum_dtype_name: str,
+    input_dtype_name: str,
+    pattern_payload: tuple[bytes, ...],
+    /,
+) -> str:
+    extra_input = (
+        (f"input_dtype={input_dtype_name}".encode(),)
+        if input_dtype_name != value_dtype_name
+        else ()
+    )
+    plan_payload = b"|".join(
+        (
+            input_pattern_id.encode(),
+            kind.encode(),
+            ordering_id.encode(),
+            str(policy.fill_level).encode(),
+            str(storage.batch_shape).encode(),
+            str(storage.index_width).encode(),
+            str(policy.max_factor_nnz).encode(),
+            str(policy.max_factor_bytes).encode(),
+            str(policy.max_symbolic_work).encode(),
+            str(tracker.factor_bytes).encode(),
+            str(tracker.symbolic_work).encode(),
+            f"value_dtype={value_dtype_name}".encode(),
+            f"accumulation_dtype={accum_dtype_name}".encode(),
+            *extra_input,
+            *pattern_payload,
+        )
+    )
+    return sha256(plan_payload).hexdigest()
+
+
+def _charge_elimination_level_schedules(
+    elimination: SparseEliminationSchedule,
+    tracker: _SymbolicResourceTracker,
+    /,
+) -> None:
+    # Level schedules are sized by the analyzed level histogram, so they
+    # are charged once both analyses exist; the plan identity keeps the
+    # pattern-determined bytes counted during symbolic construction.
+    tracker.add_fixed_bytes(
+        sum(
+            triangular.level_schedule.nbytes + triangular.transpose_level_schedule.nbytes
+            for triangular in (
+                elimination.lower_analysis,
+                elimination.upper_analysis,
+            )
+            if triangular is not None
+        )
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _SymbolicFactorData:
+    analysis: SupernodalAnalysis | None
+    elimination: SparseEliminationSchedule | None
+    entry_routes: Array | None
+    entry_conjugate: Array | None
+    diagonal: np.ndarray
+    factor_size: int
+    factor_flops: int
+    pattern_payload: tuple[bytes, ...]
+
+
+def _build_symbolic_factor(
+    storage: SparseStorage,
+    input_indices: np.ndarray,
+    input_indptr: np.ndarray,
+    prepared_ordering: PreparedSparseOrdering,
+    kind: Literal["lu", "cholesky"],
+    policy: SparseFactorizationPolicy,
+    tracker: _SymbolicResourceTracker,
+    *,
+    supernodal: bool,
+) -> _SymbolicFactorData:
+    index_dtype = storage.indices.dtype
+    if supernodal:
+        analysis, routes, conjugate = _supernodal_analysis(
+            storage, input_indices, input_indptr, prepared_ordering, tracker
+        )
+        return _SymbolicFactorData(
+            analysis=analysis,
+            elimination=None,
+            entry_routes=jnp.asarray(routes, dtype=index_dtype),
+            entry_conjugate=jnp.asarray(conjugate),
+            diagonal=analysis.diagonal_targets,
+            factor_size=analysis.factor_size,
+            factor_flops=analysis.factor_flops,
+            pattern_payload=(analysis.analysis_id.encode(),),
+        )
+    elimination, diagonal, factor_flops, pattern_payload = _elimination_schedule(
+        storage,
+        input_indices,
+        input_indptr,
+        prepared_ordering,
+        kind,
+        policy,
+        tracker,
+    )
+    return _SymbolicFactorData(
+        analysis=None,
+        elimination=elimination,
+        entry_routes=None,
+        entry_conjugate=None,
+        diagonal=diagonal,
+        factor_size=elimination.factor_indices.size,
+        factor_flops=factor_flops,
+        pattern_payload=pattern_payload,
+    )
+
+
+# Symbolic planning reads concrete host patterns. Evaluate it eagerly even
+# when a caller prepares inside an ambient trace such as a guarded cond.
+@jax.ensure_compile_time_eval()
+def prepare_sparse_factorization(
+    operator: AbstractSparseLinearOperator,
+    policy: SparseFactorizationPolicy | None = None,
+    /,
+    *,
+    ordering: PreparedSparseOrdering | None = None,
+    value_dtype: DTypeLike | None = None,
+) -> SparseFactorizationPlan:
+    """Build a bounded host symbolic factorization plan without reading values.
+
+    Factor fill is bounded by the policy's own ``max_factor_nnz``,
+    ``max_factor_bytes`` and ``max_symbolic_work``. Factoring stored sparse
+    values is not a dense materialization, so ``MaterializationPolicy`` does not
+    apply; solve plans charge the retained factor to
+    ``SolveResourcePolicy.preconditioner_bytes``.
+
+    ``ordering`` reuses a `PreparedSparseOrdering` of this exact pattern whose
+    method matches ``policy.ordering``; otherwise the policy's ordering is
+    prepared with default capacities. Ordering work is charged first, so a
+    work cap below it refuses before any factor entry is reserved.
+
+    ``value_dtype`` optionally lowers the stored factor dtype to any precision
+    dtype embedded in the operator's value dtype; elimination and triangular
+    solves accumulate in ``accumulation_dtype_for(value_dtype)``.
+    """
+    policy_ = SparseFactorizationPolicy() if policy is None else policy
+    if not isinstance(policy_, SparseFactorizationPolicy):
+        raise TypeError("policy must be SparseFactorizationPolicy or None.")
+    storage, input_indices, input_indptr = _validated_pattern(operator)
+    kind: Literal["lu", "cholesky"] = (
+        ("cholesky" if operator.properties.certifies("positive_definite") else "lu")
+        if policy_.kind == "auto"
+        else policy_.kind
+    )
+    target_dtype, value_dtype_name, accum_dtype_name, input_dtype_name = (
+        _resolve_plan_dtypes(storage.values.dtype, value_dtype, kind, policy_)
+    )
     if kind == "cholesky" and not operator.properties.certifies("self_adjoint"):
         raise ValueError("Sparse Cholesky requires a certified self-adjoint operator.")
-    supernodal = _supernodal_route(kind, policy_)
+    storage_plan, base_bytes = _plan_storage_plan(operator)
+    supernodal = not strictly_narrower(target_dtype, "float32") and _supernodal_route(
+        kind, policy_
+    )
     tracker = _symbolic_resource_tracker(
-        storage, policy_, kind, base_bytes, supernodal=supernodal
+        storage,
+        policy_,
+        kind,
+        base_bytes,
+        value_itemsize=target_dtype.itemsize,
+        supernodal=supernodal,
     )
     input_pattern_id = _pattern_identifier(storage.shape, input_indices, input_indptr)
     prepared_ordering = _resolved_ordering(
@@ -1091,95 +1390,67 @@ def prepare_sparse_factorization(
     )
     ordering_work = tracker.symbolic_work
     index_dtype = storage.indices.dtype
-    analysis: SupernodalAnalysis | None = None
-    elimination: SparseEliminationSchedule | None = None
-    entry_routes: Array | None = None
-    entry_conjugate: Array | None = None
-    if supernodal:
-        analysis, routes, conjugate = _supernodal_analysis(
-            storage, input_indices, input_indptr, prepared_ordering, tracker
-        )
-        entry_routes = jnp.asarray(routes, dtype=index_dtype)
-        entry_conjugate = jnp.asarray(conjugate)
-        diagonal = analysis.diagonal_targets
-        factor_size = analysis.factor_size
-        factor_flops = analysis.factor_flops
-        pattern_payload = (analysis.analysis_id.encode(),)
-    else:
-        elimination, diagonal, factor_flops, pattern_payload = _elimination_schedule(
-            storage,
-            input_indices,
-            input_indptr,
-            prepared_ordering,
-            kind,
-            policy_,
-            tracker,
-        )
-        factor_size = int(elimination.factor_indices.size)
-    plan_payload = b"|".join(
-        (
-            input_pattern_id.encode(),
-            kind.encode(),
-            prepared_ordering.ordering_id.encode(),
-            str(policy_.fill_level).encode(),
-            str(storage.batch_shape).encode(),
-            str(storage.index_width).encode(),
-            str(policy_.max_factor_nnz).encode(),
-            str(policy_.max_factor_bytes).encode(),
-            str(policy_.max_symbolic_work).encode(),
-            str(tracker.factor_bytes).encode(),
-            str(tracker.symbolic_work).encode(),
-            *pattern_payload,
-        )
+    symbolic = _build_symbolic_factor(
+        storage,
+        input_indices,
+        input_indptr,
+        prepared_ordering,
+        kind,
+        policy_,
+        tracker,
+        supernodal=supernodal,
     )
-    if elimination is not None:
-        # Level schedules are sized by the analyzed level histogram, so they
-        # are charged once both analyses exist; the plan identity keeps the
-        # pattern-determined bytes counted during symbolic construction.
-        tracker.add_fixed_bytes(
-            sum(
-                triangular.level_schedule.nbytes
-                + triangular.transpose_level_schedule.nbytes
-                for triangular in (
-                    elimination.lower_analysis,
-                    elimination.upper_analysis,
-                )
-                if triangular is not None
-            )
-        )
+    plan_id = _build_plan_id(
+        input_pattern_id,
+        kind,
+        prepared_ordering.ordering_id,
+        storage,
+        policy_,
+        tracker,
+        value_dtype_name,
+        accum_dtype_name,
+        input_dtype_name,
+        symbolic.pattern_payload,
+    )
+    if symbolic.elimination is not None:
+        _charge_elimination_level_schedules(symbolic.elimination, tracker)
     return SparseFactorizationPlan(
         permutation=jnp.asarray(prepared_ordering.permutation, dtype=index_dtype),
         inverse_permutation=jnp.asarray(
             prepared_ordering.inverse_permutation, dtype=index_dtype
         ),
-        diagonal_positions=jnp.asarray(diagonal, dtype=index_dtype),
-        elimination=elimination,
-        entry_routes=entry_routes,
-        entry_conjugate=entry_conjugate,
+        diagonal_positions=jnp.asarray(symbolic.diagonal, dtype=index_dtype),
+        elimination=symbolic.elimination,
+        entry_routes=symbolic.entry_routes,
+        entry_conjugate=symbolic.entry_conjugate,
         shape=storage.shape,
         batch_shape=storage.batch_shape,
         kind=kind,
         policy=policy_,
         input_pattern_id=input_pattern_id,
-        plan_id=sha256(plan_payload).hexdigest(),
+        plan_id=plan_id,
         input_nnz=input_indices.size,
         factor_nnz=tracker.factor_nnz,
-        factor_size=factor_size,
+        factor_size=symbolic.factor_size,
         factor_bytes=tracker.factor_bytes,
-        factor_flops=factor_flops,
+        factor_flops=symbolic.factor_flops,
         symbolic_work=tracker.symbolic_work,
         ordering_id=prepared_ordering.ordering_id,
         ordering_work=ordering_work,
-        value_dtype=storage.values.dtype.name,
-        supernodal=analysis,
+        value_dtype=value_dtype_name,
+        accumulation_dtype=accum_dtype_name,
+        input_dtype=input_dtype_name,
+        supernodal=symbolic.analysis,
         storage_plan=storage_plan,
     )
 
 
 def _supernodal_route(
-    kind: Literal["lu", "cholesky"], policy: SparseFactorizationPolicy, /
+    kind: Literal["lu", "cholesky"],
+    policy: SparseFactorizationPolicy,
+    /,
 ) -> bool:
-    """Complete Cholesky factors are supernodal; incomplete and LU are not."""
+    """Complete Cholesky plans use the supernodal route when the dtype allows it."""
     return (
         kind == "cholesky"
         and policy.fill_level is None
@@ -1375,9 +1646,13 @@ def _prune_row(
         schedule.factor_indptr[row], schedule.factor_indptr[row + 1], schedule.row_width
     )
     row_values = values[safe_positions]
+    real_dtype = row_values.real.dtype
     diagonal = safe_positions == plan.diagonal_positions[row]
-    row_scale = jnp.max(jnp.where(valid, jnp.abs(row_values), 0.0))
-    threshold_keep = jnp.abs(row_values) >= (plan.policy.drop_tolerance * row_scale)
+    row_scale = jnp.max(
+        jnp.where(valid, jnp.abs(row_values), jnp.zeros((), dtype=real_dtype))
+    )
+    drop_tol = jnp.asarray(plan.policy.drop_tolerance, dtype=real_dtype)
+    threshold_keep = jnp.abs(row_values) >= (drop_tol * row_scale)
     candidate = valid & ~diagonal & threshold_keep
     if plan.policy.maximum_fill_per_row is None:
         selected = candidate
@@ -1385,11 +1660,14 @@ def _prune_row(
         selected = jnp.zeros_like(candidate)
     else:
         count = min(plan.policy.maximum_fill_per_row, schedule.row_width)
-        scores = jnp.where(candidate, jnp.abs(row_values), -jnp.inf)
+        scores = jnp.where(
+            candidate, jnp.abs(row_values), jnp.asarray(-jnp.inf, dtype=real_dtype)
+        )
         _, selected_indices = jax.lax.top_k(scores, count)
         selected = (
             jnp.any(
-                jnp.arange(scores.size)[:, None] == selected_indices[None, :],
+                jnp.arange(scores.size, dtype=selected_indices.dtype)[:, None]
+                == selected_indices[None, :],
                 axis=1,
             )
             & candidate
@@ -1460,9 +1738,10 @@ def _refresh_workspace_bytes(plan: SparseFactorizationPlan, itemsize: int, /) ->
 
     A supernodal refresh holds the largest dense front, the multifrontal
     stack of pending update matrices at its peak, and the gathered input
-    pairs. A pivot-by-pivot refresh holds the dense column marker and a
+    pairs. A pivot-by-pivot refresh holds the dense column marker, a
     ``column_width x row_width`` target window (positions, columns, slots,
-    update values and masks).
+    update values and masks), and—when elimination accumulates in a wider
+    dtype than the stored factor—the full-factor accumulation buffer.
     """
     if plan.supernodal is not None:
         analysis = plan.supernodal
@@ -1473,8 +1752,15 @@ def _refresh_workspace_bytes(plan: SparseFactorizationPlan, itemsize: int, /) ->
     if schedule is None:
         raise ValueError("Sparse factorization plan has no elimination schedule.")
     index = schedule.factor_indices.dtype.itemsize
-    window = schedule.column_width * schedule.row_width * (3 * index + itemsize + 2)
-    return plan.shape[0] * index + window
+    accum_itemsize = jnp.dtype(plan.accumulation_dtype).itemsize
+    work_itemsize = max(itemsize, accum_itemsize)
+    window = schedule.column_width * schedule.row_width * (3 * index + work_itemsize + 2)
+    accum_buffer = (
+        plan.factor_size * accum_itemsize
+        if plan.accumulation_dtype != plan.value_dtype
+        else 0
+    )
+    return plan.shape[0] * index + window + accum_buffer
 
 
 def refresh_sparse_factorization(
@@ -1513,6 +1799,272 @@ def refresh_sparse_factorization(
     return refresh_sparse_factorization_values(plan, storage.values)
 
 
+@dataclass(frozen=True, slots=True)
+class _EliminationConstants:
+    storage_dtype: np.dtype
+    accum_dtype: np.dtype
+    accum_real_dtype: np.dtype
+    zero_real: Array
+    one_real: Array
+    one_accum: Array
+    pivot_tol_real: Array
+    diagonal_shift_accum: Array
+    replacement_magnitude: Array
+    hermitian_eps: Array
+
+
+def _elimination_constants(plan: SparseFactorizationPlan, /) -> _EliminationConstants:
+    storage_dtype = jnp.dtype(plan.value_dtype)
+    accum_dtype = jnp.dtype(plan.accumulation_dtype)
+    accum_real_dtype = np.dtype(jnp.finfo(accum_dtype).dtype)
+    return _EliminationConstants(
+        storage_dtype=storage_dtype,
+        accum_dtype=accum_dtype,
+        accum_real_dtype=accum_real_dtype,
+        zero_real=jnp.zeros((), dtype=accum_real_dtype),
+        one_real=jnp.ones((), dtype=accum_real_dtype),
+        one_accum=jnp.ones((), dtype=accum_dtype),
+        pivot_tol_real=jnp.asarray(plan.policy.pivot_tolerance, dtype=accum_real_dtype),
+        diagonal_shift_accum=jnp.asarray(plan.policy.diagonal_shift, dtype=accum_dtype),
+        replacement_magnitude=jnp.asarray(
+            max(plan.policy.replacement_value, plan.policy.pivot_tolerance),
+            dtype=accum_dtype,
+        ),
+        hermitian_eps=(
+            jnp.asarray(64.0, dtype=accum_real_dtype) * jnp.finfo(accum_real_dtype).eps
+        ),
+    )
+
+
+def _validated_refresh_values(
+    plan: SparseFactorizationPlan,
+    values: ArrayLike,
+    /,
+) -> Array:
+    numeric_values = jnp.asarray(values)
+    if numeric_values.shape != plan.batch_shape + (plan.input_nnz,):
+        raise ValueError("Sparse factorization values must match the plan's input shape.")
+    if not jnp.issubdtype(numeric_values.dtype, jnp.inexact):
+        raise TypeError("Sparse factorization values must have an inexact dtype.")
+    expected_dtypes = (jnp.dtype(plan.value_dtype), jnp.dtype(plan.input_dtype))
+    if numeric_values.dtype not in expected_dtypes:
+        expected_desc = (
+            plan.value_dtype
+            if plan.value_dtype == plan.input_dtype
+            else f"{plan.value_dtype} or {plan.input_dtype}"
+        )
+        raise ValueError(
+            "Sparse factorization refresh requires an unchanged value dtype "
+            f"({expected_desc}); got {numeric_values.dtype.name}."
+        )
+    return numeric_values
+
+
+def _finalize_elimination_factor(
+    values: Array,
+    status: Array,
+    minimum_pivot: Array,
+    rejected: Array,
+    plan: SparseFactorizationPlan,
+    storage_dtype: np.dtype,
+    accum_dtype: np.dtype,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    """Validate finiteness, cast to storage dtype, and re-verify stored pivots."""
+    finite = jnp.all(jnp.isfinite(values)) & (
+        status != int(SparseFactorizationStatus.NONFINITE)
+    )
+    status = jnp.where(
+        ~finite,
+        int(SparseFactorizationStatus.NONFINITE),
+        status,
+    ).astype(jnp.int32)
+    if storage_dtype != accum_dtype:
+        values = values.astype(storage_dtype)
+        post_finite = finite & jnp.all(jnp.isfinite(values))
+        if plan.shape[0] > 0:
+            accum_real_dtype = np.dtype(jnp.finfo(accum_dtype).dtype)
+            post_diag = values[plan.diagonal_positions]
+            post_real_dtype = post_diag.real.dtype
+            post_diag_accum = jnp.abs(post_diag).astype(accum_real_dtype)
+            post_tol = jnp.asarray(plan.policy.pivot_tolerance, dtype=accum_real_dtype)
+            if plan.kind == "cholesky":
+                post_pivot_mag = post_diag_accum**2
+                post_pivot_ok = (
+                    jnp.isfinite(post_diag)
+                    & (jnp.real(post_diag) > jnp.zeros((), dtype=post_real_dtype))
+                    & (post_pivot_mag > post_tol)
+                )
+                post_failure = int(SparseFactorizationStatus.NONPOSITIVE_PIVOT)
+                post_min_pivot = jnp.min(post_pivot_mag)
+            else:
+                post_pivot_ok = jnp.isfinite(post_diag) & (post_diag_accum > post_tol)
+                post_failure = int(SparseFactorizationStatus.ZERO_PIVOT)
+                post_min_pivot = jnp.min(post_diag_accum)
+            post_bad = ~jnp.all(post_pivot_ok)
+            was_success = status == int(SparseFactorizationStatus.SUCCESS)
+            rejected = rejected + jnp.where(
+                was_success,
+                jnp.sum(~post_pivot_ok, dtype=jnp.int32),
+                jnp.asarray(0, dtype=jnp.int32),
+            )
+            status = jnp.where(
+                ~post_finite,
+                int(SparseFactorizationStatus.NONFINITE),
+                jnp.where(was_success & post_bad, post_failure, status),
+            ).astype(jnp.int32)
+            minimum_pivot = jnp.minimum(minimum_pivot, post_min_pivot)
+        else:
+            status = jnp.where(
+                ~post_finite,
+                int(SparseFactorizationStatus.NONFINITE),
+                status,
+            ).astype(jnp.int32)
+        finite = post_finite
+    factor_nonzeros = jnp.count_nonzero(values).astype(jnp.int32)
+    return values, status, minimum_pivot, rejected, factor_nonzeros, finite
+
+
+def _elimination_pivot_step(
+    pivot_index: Array,
+    carry: tuple[Array, Array, Array, Array, Array, Array, Array],
+    plan: SparseFactorizationPlan,
+    schedule: SparseEliminationSchedule,
+    constants: _EliminationConstants,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
+    current, marker, status, replaced, rejected, dropped, minimum_pivot = carry
+    if plan.policy.drop_tolerance > 0.0 or plan.policy.maximum_fill_per_row is not None:
+        current, row_dropped = _prune_row(current, plan, schedule, pivot_index)
+        dropped = dropped + row_dropped
+    pivot_position = plan.diagonal_positions[pivot_index]
+    pivot = current[pivot_position]
+    finite = jnp.isfinite(pivot)
+    if plan.kind == "cholesky":
+        real_pivot = jnp.real(pivot)
+        hermitian_roundoff = constants.hermitian_eps * jnp.maximum(
+            constants.one_real, jnp.abs(real_pivot)
+        )
+        imaginary_tolerance = jnp.maximum(constants.pivot_tol_real, hermitian_roundoff)
+        acceptable = (
+            finite
+            & (real_pivot > constants.pivot_tol_real)
+            & (jnp.abs(jnp.imag(pivot)) <= imaginary_tolerance)
+        )
+        failure_status = int(SparseFactorizationStatus.NONPOSITIVE_PIVOT)
+        replacement = constants.replacement_magnitude
+    else:
+        abs_pivot = jnp.abs(pivot)
+        acceptable = finite & (abs_pivot > constants.pivot_tol_real)
+        failure_status = int(SparseFactorizationStatus.ZERO_PIVOT)
+        safe_abs = jnp.where(
+            abs_pivot > constants.zero_real, abs_pivot, constants.one_real
+        )
+        phase = jnp.where(
+            abs_pivot > constants.zero_real,
+            pivot / safe_abs.astype(constants.accum_dtype),
+            constants.one_accum,
+        )
+        replacement = phase * constants.replacement_magnitude
+    bad = ~acceptable
+    rejected = rejected + bad.astype(jnp.int32)
+    status = jnp.where(
+        ~finite,
+        int(SparseFactorizationStatus.NONFINITE),
+        jnp.where(
+            (status == int(SparseFactorizationStatus.SUCCESS)) & bad,
+            failure_status,
+            status,
+        ),
+    ).astype(jnp.int32)
+    use_replacement = bad & plan.policy.allow_pivot_replacement
+    effective_pivot = jnp.where(
+        acceptable,
+        pivot,
+        jnp.where(use_replacement, replacement, constants.one_accum),
+    )
+    replaced = replaced + use_replacement.astype(jnp.int32)
+    status = jnp.where(
+        use_replacement & (status == failure_status),
+        int(SparseFactorizationStatus.SUCCESS),
+        status,
+    ).astype(jnp.int32)
+    minimum_pivot = jnp.minimum(minimum_pivot, jnp.abs(effective_pivot))
+    if plan.kind == "cholesky":
+        factor_pivot = jnp.sqrt(jnp.real(effective_pivot)).astype(constants.accum_dtype)
+        current = current.at[pivot_position].set(factor_pivot)
+        denominator = factor_pivot
+    else:
+        current = current.at[pivot_position].set(effective_pivot)
+        denominator = effective_pivot
+    current, marker = _eliminate_pivot(
+        current, marker, plan, schedule, pivot_index, denominator
+    )
+    return current, marker, status, replaced, rejected, dropped, minimum_pivot
+
+
+def _factor_elimination_single(
+    input_values: Array,
+    plan: SparseFactorizationPlan,
+    schedule: SparseEliminationSchedule,
+    constants: _EliminationConstants,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
+    input_accum = input_values.astype(constants.accum_dtype)
+    safe_input = jnp.maximum(schedule.input_positions, 0)
+    gathered = input_accum[safe_input]
+    gathered = jnp.where(schedule.input_conjugate, jnp.conj(gathered), gathered)
+    values = jnp.where(
+        schedule.input_positions >= 0,
+        gathered,
+        jnp.zeros((), dtype=constants.accum_dtype),
+    )
+    values = values.at[plan.diagonal_positions].add(constants.diagonal_shift_accum)
+    initial = (
+        values,
+        jnp.full((plan.shape[0],), -1, dtype=schedule.factor_indices.dtype),
+        jnp.asarray(int(SparseFactorizationStatus.SUCCESS), dtype=jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(jnp.inf, dtype=constants.accum_real_dtype),
+    )
+    values, _, status, replaced, rejected, dropped, minimum_pivot = jax.lax.fori_loop(
+        0,
+        plan.shape[0],
+        lambda pivot_index, carry: _elimination_pivot_step(
+            pivot_index, carry, plan, schedule, constants
+        ),
+        initial,
+    )
+    (
+        values,
+        status,
+        minimum_pivot,
+        rejected,
+        factor_nonzeros,
+        finite,
+    ) = _finalize_elimination_factor(
+        values,
+        status,
+        minimum_pivot,
+        rejected,
+        plan,
+        constants.storage_dtype,
+        constants.accum_dtype,
+    )
+    return (
+        values,
+        status,
+        minimum_pivot,
+        replaced,
+        rejected,
+        dropped,
+        factor_nonzeros,
+        finite,
+    )
+
+
 def refresh_sparse_factorization_values(
     plan: SparseFactorizationPlan,
     values: ArrayLike,
@@ -1527,167 +2079,18 @@ def refresh_sparse_factorization_values(
     """
     if not isinstance(plan, SparseFactorizationPlan):
         raise TypeError("plan must be a SparseFactorizationPlan.")
-    numeric_values = jnp.asarray(values)
-    if numeric_values.shape != plan.batch_shape + (plan.input_nnz,):
-        raise ValueError("Sparse factorization values must match the plan's input shape.")
-    if not jnp.issubdtype(numeric_values.dtype, jnp.inexact):
-        raise TypeError("Sparse factorization values must have an inexact dtype.")
-    if numeric_values.dtype.name != plan.value_dtype:
-        raise ValueError(
-            "Sparse factorization refresh requires an unchanged value dtype "
-            f"({plan.value_dtype}); got {numeric_values.dtype.name}."
-        )
-
+    numeric_values = _validated_refresh_values(plan, values)
     if plan.supernodal is not None:
-        return _refresh_supernodal(plan, plan.supernodal, numeric_values)
+        supernodal_values = numeric_values.astype(jnp.dtype(plan.value_dtype))
+        return _refresh_supernodal(plan, plan.supernodal, supernodal_values)
     schedule = plan.elimination
     if schedule is None:
         raise ValueError("Sparse factorization plan has no elimination schedule.")
-
-    def factor_one(
-        input_values: Array,
-    ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
-        safe_input = jnp.maximum(schedule.input_positions, 0)
-        gathered = input_values[safe_input]
-        gathered = jnp.where(schedule.input_conjugate, jnp.conj(gathered), gathered)
-        values = jnp.where(
-            schedule.input_positions >= 0,
-            gathered,
-            jnp.zeros((), dtype=input_values.dtype),
-        )
-        values = values.at[plan.diagonal_positions].add(plan.policy.diagonal_shift)
-        initial = (
-            values,
-            jnp.full((plan.shape[0],), -1, dtype=schedule.factor_indices.dtype),
-            jnp.asarray(int(SparseFactorizationStatus.SUCCESS), dtype=jnp.int32),
-            jnp.asarray(0, dtype=jnp.int32),
-            jnp.asarray(0, dtype=jnp.int32),
-            jnp.asarray(0, dtype=jnp.int32),
-            jnp.asarray(jnp.inf, dtype=values.real.dtype),
-        )
-
-        def factor_step(
-            pivot_index: Array,
-            carry: tuple[Array, Array, Array, Array, Array, Array, Array],
-        ) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
-            current, marker, status, replaced, rejected, dropped, minimum_pivot = carry
-            if (
-                plan.policy.drop_tolerance > 0.0
-                or plan.policy.maximum_fill_per_row is not None
-            ):
-                current, row_dropped = _prune_row(current, plan, schedule, pivot_index)
-                dropped = dropped + row_dropped
-            pivot_position = plan.diagonal_positions[pivot_index]
-            pivot = current[pivot_position]
-            finite = jnp.isfinite(pivot)
-            if plan.kind == "cholesky":
-                real_pivot = jnp.real(pivot)
-                real_dtype = real_pivot.dtype
-                hermitian_roundoff = (
-                    64.0
-                    * jnp.finfo(real_dtype).eps
-                    * jnp.maximum(
-                        jnp.ones((), dtype=real_dtype),
-                        jnp.abs(real_pivot),
-                    )
-                )
-                imaginary_tolerance = jnp.maximum(
-                    jnp.asarray(plan.policy.pivot_tolerance, dtype=real_dtype),
-                    hermitian_roundoff,
-                )
-                acceptable = (
-                    finite
-                    & (real_pivot > plan.policy.pivot_tolerance)
-                    & (jnp.abs(jnp.imag(pivot)) <= imaginary_tolerance)
-                )
-                failure_status = int(SparseFactorizationStatus.NONPOSITIVE_PIVOT)
-                replacement = jnp.asarray(
-                    max(
-                        plan.policy.replacement_value,
-                        plan.policy.pivot_tolerance,
-                    ),
-                    dtype=current.dtype,
-                )
-            else:
-                acceptable = finite & (jnp.abs(pivot) > plan.policy.pivot_tolerance)
-                failure_status = int(SparseFactorizationStatus.ZERO_PIVOT)
-                phase = jnp.where(
-                    jnp.abs(pivot) > 0.0,
-                    pivot / jnp.abs(pivot),
-                    jnp.ones((), dtype=current.dtype),
-                )
-                replacement = phase * jnp.asarray(
-                    max(
-                        plan.policy.replacement_value,
-                        plan.policy.pivot_tolerance,
-                    ),
-                    dtype=current.dtype,
-                )
-            bad = ~acceptable
-            rejected = rejected + bad.astype(jnp.int32)
-            status = jnp.where(
-                ~finite,
-                int(SparseFactorizationStatus.NONFINITE),
-                jnp.where(
-                    (status == int(SparseFactorizationStatus.SUCCESS)) & bad,
-                    failure_status,
-                    status,
-                ),
-            ).astype(jnp.int32)
-            use_replacement = bad & plan.policy.allow_pivot_replacement
-            effective_pivot = jnp.where(
-                acceptable,
-                pivot,
-                jnp.where(
-                    use_replacement,
-                    replacement,
-                    jnp.ones((), dtype=current.dtype),
-                ),
-            )
-            replaced = replaced + use_replacement.astype(jnp.int32)
-            status = jnp.where(
-                use_replacement & (status == failure_status),
-                int(SparseFactorizationStatus.SUCCESS),
-                status,
-            ).astype(jnp.int32)
-            minimum_pivot = jnp.minimum(minimum_pivot, jnp.abs(effective_pivot))
-            if plan.kind == "cholesky":
-                factor_pivot = jnp.sqrt(jnp.real(effective_pivot)).astype(current.dtype)
-                current = current.at[pivot_position].set(factor_pivot)
-                denominator = factor_pivot
-            else:
-                current = current.at[pivot_position].set(effective_pivot)
-                denominator = effective_pivot
-            current, marker = _eliminate_pivot(
-                current, marker, plan, schedule, pivot_index, denominator
-            )
-            return current, marker, status, replaced, rejected, dropped, minimum_pivot
-
-        values, _, status, replaced, rejected, dropped, minimum_pivot = jax.lax.fori_loop(
-            0, plan.shape[0], factor_step, initial
-        )
-        finite = jnp.all(jnp.isfinite(values))
-        status = jnp.where(
-            ~finite,
-            int(SparseFactorizationStatus.NONFINITE),
-            status,
-        ).astype(jnp.int32)
-        factor_nonzeros = jnp.count_nonzero(values).astype(jnp.int32)
-        return (
-            values,
-            status,
-            minimum_pivot,
-            replaced,
-            rejected,
-            dropped,
-            factor_nonzeros,
-            finite,
-        )
-
-    batch_count = int(np.prod(plan.batch_shape)) if plan.batch_shape else 1
+    constants = _elimination_constants(plan)
+    batch_count = prod(plan.batch_shape) if plan.batch_shape else 1
     flattened_input = numeric_values.reshape((batch_count, plan.input_nnz))
     (
-        values,
+        values_out,
         status,
         minimum_pivot,
         replaced,
@@ -1695,10 +2098,12 @@ def refresh_sparse_factorization_values(
         dropped,
         factor_nonzeros,
         finite,
-    ) = jax.vmap(factor_one)(flattened_input)
+    ) = jax.vmap(
+        lambda single: _factor_elimination_single(single, plan, schedule, constants)
+    )(flattened_input)
     return _prepared(
         plan,
-        values.reshape(plan.batch_shape + (plan.factor_size,)),
+        values_out.reshape(plan.batch_shape + (plan.factor_size,)),
         status.reshape(plan.batch_shape),
         minimum_pivot.reshape(plan.batch_shape),
         replaced.reshape(plan.batch_shape),
@@ -1912,14 +2317,9 @@ def admit_sparse_factorization_values(
         raise TypeError("plan must be a SparseFactorizationPlan.")
     if plan.supernodal is None:
         raise ValueError("Numeric admission requires a supernodal Cholesky plan.")
-    numeric_values = jnp.asarray(values)
-    if numeric_values.shape != plan.batch_shape + (plan.input_nnz,):
-        raise ValueError("Sparse factorization values must match the plan's input shape.")
-    if numeric_values.dtype.name != plan.value_dtype:
-        raise ValueError(
-            "Sparse factorization refresh requires an unchanged value dtype "
-            f"({plan.value_dtype}); got {numeric_values.dtype.name}."
-        )
+    numeric_values = _validated_refresh_values(plan, values).astype(
+        jnp.dtype(plan.value_dtype)
+    )
     policy = plan.policy
     callback = _SupernodalAdmissionCallback(
         plan.supernodal,

@@ -168,6 +168,11 @@ from ._distributed_line import (
 )
 from ._distributed_sparse import DistributedCSRLinearOperator, DistributedCSRStorage
 from ._empirical import EmpiricalGramLinearOperator
+from ._equilibration import (
+    DiagonalSystemTransform,
+    EquilibrationMode,
+    EquilibrationPolicy,
+)
 from ._exact_proof_resources import ExactProofResourceError, ExactProofResources
 from ._exact_psd import certify_exact_psd, ExactPSDCertificate, verify_exact_psd
 from ._exponential_phi_combination import matrix_exponential_phi_combination_action
@@ -329,6 +334,12 @@ from ._low_rank_updates import (
     skew_row_column_low_rank_update,
     solve_low_rank,
     solve_low_rank_sequence,
+)
+from ._lowering import (
+    CastLinearOperator,
+    lower_operator,
+    lower_space,
+    LoweringKind,
 )
 from ._materialization import MaterializationPolicy, materialize
 from ._matrix_continued_fraction import (
@@ -507,6 +518,7 @@ from ._polynomial_preconditioning import (
     ChebyshevPreconditionerBuilder,
     ChebyshevScaling,
 )
+from ._precision_scaling import PrecisionCastScaling
 from ._preconditioner_properties import PreconditionerProperties
 from ._preconditioners import (
     AbstractPreconditioner,
@@ -524,6 +536,7 @@ from ._preconditioning import (
     BlockJacobiPreconditionerBuilder,
     DenseInversePreconditionerBuilder,
     JacobiPreconditionerBuilder,
+    LinearSolvePreconditionerBuilder,
     PlannedPreconditionerSetup,
     PreconditionerPlan,
     PreconditionerRefreshKind,
@@ -597,30 +610,21 @@ from ._recycling import (
     RecyclingSubspace,
     RecyclingUpdateStatus,
 )
+from ._refinement import (
+    IterativeRefinement,
+    RefinementAcceptancePolicy,
+    RefinementCriterion,
+    RefinementDiagnostics,
+    RefinementViolationAction,
+    ResidualAccumulationMode,
+    ResidualScalingMode,
+    ZeroResidualGuard,
+)
 from ._regularization import (
     condition_target_covariance,
     ConditionTargetBound,
     ConditionTargetPolicy,
     ConditionTargetResult,
-)
-from ._resilience import (
-    DiagonalSystemTransform,
-    EquilibrationMode,
-    EquilibrationPolicy,
-    plan_resilient_solve,
-    prepare_resilient_solve,
-    PreparedResilientSolve,
-    RefinementPolicy,
-    refresh_resilient_solve,
-    ResilienceResourcePolicy,
-    ResilientCostEstimate,
-    ResilientSolveDiagnostics,
-    ResilientSolvePlan,
-    ResilientSolvePolicy,
-    ResilientSolveProvenance,
-    ResilientSolveResult,
-    ResilientSolveStatus,
-    solve_resilient,
 )
 from ._results import (
     CudssMemoryEvidence,
@@ -936,6 +940,7 @@ __all__ = [
     "BorderedBlockAssemblyPlan",
     "BorderedBlockLinearOperator",
     "BoundedLUPreconditionerBuilder",
+    "CastLinearOperator",
     "CertificateEvidence",
     "CertificateScope",
     "ChebyshevBoundsSource",
@@ -1063,6 +1068,7 @@ __all__ = [
     "InitialGuessDiagnostics",
     "IntervalPSDCertificate",
     "InverseResidualCertificate",
+    "IterativeRefinement",
     "JacobiPreconditionerBuilder",
     "JacobianLinearOperator",
     "KernelCertificate",
@@ -1097,6 +1103,7 @@ __all__ = [
     "LinearSolvePlan",
     "LinearSolvePolicy",
     "LinearSolvePreconditioner",
+    "LinearSolvePreconditionerBuilder",
     "LinearSolveProvenance",
     "LinearSolveResult",
     "LinearSolveStatus",
@@ -1129,6 +1136,7 @@ __all__ = [
     "LowRankUpdate",
     "LowRankUpdateRoute",
     "LowRankWoodburyPreconditioner",
+    "LoweringKind",
     "MINRES",
     "MappedBlockFactorizationPreconditioner",
     "MappedBlockFactorizationPreconditionerBuilder",
@@ -1200,6 +1208,7 @@ __all__ = [
     "PolarRotation3Status",
     "SignedPolarRotation2Result",
     "SignedPolarRotation3Result",
+    "PrecisionCastScaling",
     "PrecisionDType",
     "PreconditionerCostEstimate",
     "PreconditionerPlan",
@@ -1228,7 +1237,6 @@ __all__ = [
     "PreparedPreconditioner",
     "PreparedRationalFunctionAction",
     "PreparedRealCoordinateTree",
-    "PreparedResilientSolve",
     "PreparedShiftedSolve",
     "PreparedSparseAssembly",
     "PreparedSparseFactorization",
@@ -1272,17 +1280,14 @@ __all__ = [
     "RecyclingState",
     "RecyclingSubspace",
     "RecyclingUpdateStatus",
-    "RefinementPolicy",
+    "RefinementAcceptancePolicy",
+    "RefinementCriterion",
+    "RefinementDiagnostics",
+    "RefinementViolationAction",
     "RematerializationPolicy",
-    "ResilienceResourcePolicy",
-    "ResilientCostEstimate",
-    "ResilientSolveDiagnostics",
-    "ResilientSolvePlan",
-    "ResilientSolvePolicy",
-    "ResilientSolveProvenance",
-    "ResilientSolveResult",
-    "ResilientSolveStatus",
+    "ResidualAccumulationMode",
     "ResidualScalingKind",
+    "ResidualScalingMode",
     "RowGramLinearOperator",
     "SPARSE_PROVIDER_CATALOG",
     "ScaledLinearOperator",
@@ -1397,6 +1402,7 @@ __all__ = [
     "TridiagonalLinearOperator",
     "TrigonometricTransformKind",
     "TwoSidedScaledLinearOperator",
+    "ZeroResidualGuard",
     "accept_low_rank_update",
     "adaptive_stochastic_log_determinant",
     "adaptive_stochastic_trace",
@@ -1473,6 +1479,8 @@ __all__ = [
     "lanczos_resolvent_form",
     "lift_real_operator_to_algebra",
     "linear_status_message",
+    "lower_operator",
+    "lower_space",
     "mass_form",
     "materialize",
     "matrix_continued_fraction",
@@ -1493,7 +1501,6 @@ __all__ = [
     "plan_matrix_equation",
     "plan_pfaffian",
     "plan_rational_function_action",
-    "plan_resilient_solve",
     "plan_shifted_solve",
     "plan_sparse_assembly",
     "plan_taylor_exponential_action",
@@ -1518,7 +1525,6 @@ __all__ = [
     "prepare_rational_function_action",
     "prepare_real_coordinate_tree",
     "prepare_recycling_subspace",
-    "prepare_resilient_solve",
     "prepare_shifted_solve",
     "prepare_sparse_assembly",
     "prepare_sparse_factorization",
@@ -1544,7 +1550,6 @@ __all__ = [
     "refresh_pfaffian",
     "refresh_rational_function_action",
     "refresh_recycling",
-    "refresh_resilient_solve",
     "refresh_shifted_solve",
     "refresh_sparse_assembly",
     "refresh_sparse_factorization",
@@ -1578,7 +1583,6 @@ __all__ = [
     "solve_many",
     "solve_matrix_equation",
     "solve_recycled",
-    "solve_resilient",
     "solve_shifted",
     "solve_small_linear",
     "solve_sparse_triangular",

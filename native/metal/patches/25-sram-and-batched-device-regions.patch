@@ -1,0 +1,2612 @@
+diff --git a/src/pjrt_plugin/ops/device_region_codegen.cc b/src/pjrt_plugin/ops/device_region_codegen.cc
+index b1da856..71be21d 100644
+--- a/src/pjrt_plugin/ops/device_region_codegen.cc
++++ b/src/pjrt_plugin/ops/device_region_codegen.cc
+@@ -423,6 +423,16 @@ inline float hlo_tanh(float x) {
+ )";
+ }
+ 
++void ReplaceAll(std::string& text, std::string_view from, std::string_view to) {
++    if (from.empty())
++        return;
++    size_t pos = 0;
++    while ((pos = text.find(from, pos)) != std::string::npos) {
++        text.replace(pos, from.size(), to);
++        pos += to.size();
++    }
++}
++
+ mlx::core::array FlattenTo1D(const mlx::core::array& arr, int64_t fullSize) {
+     if (arr.ndim() == 0) {
+         return mlx::core::contiguous(mlx::core::reshape(arr, {1}));
+@@ -430,6 +440,12 @@ mlx::core::array FlattenTo1D(const mlx::core::array& arr, int64_t fullSize) {
+     return mlx::core::reshape(mlx::core::contiguous(arr), {static_cast<int32_t>(fullSize)});
+ }
+ 
++mlx::core::array FlattenBatchedTo2D(const mlx::core::array& arr, int64_t batchSize,
++                                    int64_t sliceSize) {
++    return mlx::core::reshape(mlx::core::contiguous(arr),
++                              {static_cast<int32_t>(batchSize), static_cast<int32_t>(sliceSize)});
++}
++
+ std::optional<Tensor> DescribeTensor(mlir::Type t, std::string name) {
+     auto type = mlir::dyn_cast<mlir::RankedTensorType>(t);
+     if (!type || !type.hasStaticShape() || type.getRank() > 5 ||
+@@ -467,6 +483,7 @@ std::string Tensor::at(const std::string& index) const {
+         case StorageKind::ThreadgroupScalar:
+             return name + "[0]";
+         case StorageKind::SlabInput:
++        case StorageKind::SharedSlabInput:
+         case StorageKind::SlabOutput:
+         case StorageKind::SlabScratch:
+             return name + "[" + std::to_string(slabOffset) + "u+(" + index + ")]";
+@@ -611,10 +628,49 @@ std::optional<Tensor> RegionCodegen::captureInput(mlir::Value value, bool forceL
+             return std::nullopt;
+     }
+ 
+-    if (mode_ == RegionMode::CooperativeSlab) {
++    if (isCoopMode()) {
+         auto cls = ClassifySlabDtype(tensor->type.getElementType());
+         if (!cls)
+             return std::nullopt;
++        if (mode_ == RegionMode::BatchedCooperativeSlab && forceLaneSliced &&
++            tensor->type.getRank() >= 1 && tensor->type.getDimSize(0) == laneCount_) {
++            tensor->laneKind = LaneSliceKind::Batch;
++            tensor->laneSliced = true;
++            tensor->laneCount = laneCount_;
++            tensor->localShape.assign(tensor->localShape.begin() + 1, tensor->localShape.end());
++            tensor->size = tensor->fullSize / laneCount_;
++            tensor->laneStride = tensor->size;
++            if (tensor->size > kMaxCoopSlabElementExtent)
++                return std::nullopt;
++            int64_t off = 0;
++            if (!inputSlabs.allocate(tensor->type.getElementType(), tensor->size, off))
++                return std::nullopt;
++            tensor->name = std::string("in_row_") + SlabSuffix(*cls);
++            tensor->storage = StorageKind::SlabInput;
++            tensor->slabOffset = off;
++            slabInputs[static_cast<size_t>(*cls)].push_back(
++                FlattenBatchedTo2D(it->second, laneCount_, tensor->size));
++            maxTensorSize = std::max(maxTensorSize, tensor->size);
++            captures_.emplace(ToKey(value), *tensor);
++            return tensor;
++        }
++        if (mode_ == RegionMode::BatchedCooperativeSlab) {
++            if (tensor->fullSize > kMaxCoopSlabElementExtent)
++                return std::nullopt;
++            int64_t off = 0;
++            if (!sharedInputSlabs.allocate(tensor->type.getElementType(), tensor->fullSize, off))
++                return std::nullopt;
++            tensor->name = std::string("shared_in_") + SlabSuffix(*cls);
++            tensor->storage = StorageKind::SharedSlabInput;
++            tensor->slabOffset = off;
++            sharedSlabInputs[static_cast<size_t>(*cls)].push_back(
++                FlattenTo1D(it->second, tensor->fullSize));
++            maxTensorSize = std::max(maxTensorSize, tensor->fullSize);
++            captures_.emplace(ToKey(value), *tensor);
++            return tensor;
++        }
++        if (tensor->fullSize > kMaxCoopSlabElementExtent)
++            return std::nullopt;
+         int64_t off = 0;
+         if (!inputSlabs.allocate(tensor->type.getElementType(), tensor->fullSize, off))
+             return std::nullopt;
+@@ -675,20 +731,30 @@ std::optional<Tensor> RegionCodegen::allocateState(mlir::Type type, const Tensor
+                                                    bool mutableState) {
+     if (!mutableState)
+         return initial;
+-    if (mode_ == RegionMode::CooperativeSlab) {
++    if (isCoopMode()) {
+         auto t = DescribeTensor(type, "");
+         if (!t)
+             return std::nullopt;
++        if (mode_ == RegionMode::BatchedCooperativeSlab && initial.laneSliced) {
++            if (t->type.getRank() < 1 || t->type.getDimSize(0) != laneCount_)
++                return std::nullopt;
++            t->laneKind = LaneSliceKind::Batch;
++            t->laneSliced = true;
++            t->laneCount = laneCount_;
++            t->localShape.assign(t->localShape.begin() + 1, t->localShape.end());
++            t->size = t->fullSize / laneCount_;
++            t->laneStride = t->size;
++        }
+         auto cls = ClassifySlabDtype(t->type.getElementType());
+         if (!cls)
+             return std::nullopt;
+         int64_t off = 0;
+-        if (!outputSlabs.allocate(t->type.getElementType(), t->fullSize, off))
++        if (!outputSlabs.allocate(t->type.getElementType(), t->size, off))
+             return std::nullopt;
+-        t->name = std::string("out_slab_") + SlabSuffix(*cls);
++        t->name = std::string("state_buf_") + SlabSuffix(*cls);
+         t->storage = StorageKind::SlabOutput;
+         t->slabOffset = off;
+-        maxTensorSize = std::max(maxTensorSize, t->fullSize);
++        maxTensorSize = std::max(maxTensorSize, t->size);
+         emitCopy(*t, initial);
+         return t;
+     }
+@@ -746,26 +812,51 @@ std::optional<Tensor> RegionCodegen::allocateTemp(mlir::Type type, bool laneSlic
+             t->laneStride = trailingChannels_;
+             t->localShape.pop_back();
+             t->size = t->fullSize / trailingChannels_;
++        } else if (mode_ == RegionMode::BatchedCooperativeSlab) {
++            if (t->type.getRank() < 1 || t->type.getDimSize(0) != laneCount_)
++                return std::nullopt;
++            t->laneKind = LaneSliceKind::Batch;
++            t->laneSliced = true;
++            t->laneCount = laneCount_;
++            t->localShape.assign(t->localShape.begin() + 1, t->localShape.end());
++            t->size = t->fullSize / laneCount_;
++            t->laneStride = t->size;
+         }
+     }
+     maxTensorSize = std::max(maxTensorSize, t->size);
+ 
+-    if (mode_ == RegionMode::CooperativeSlab) {
+-        if (t->fullSize == 1) {
++    if (isCoopMode()) {
++        if (t->size == 1) {
+             // Keep scalar temporaries in uniform per-thread private registers so
+-            // every thread computes identical scalar control/index values without
+-            // emitting hundreds of threadgroup variables and barriers.
++            // every thread in the threadgroup computes identical scalar values without
++            // emitting per-scalar barriers.
+             t->storage = StorageKind::LocalPrivate;
+             source << MetalType(t->type.getElementType()) << " " << t->name << "[1];\n";
+             return t;
+         }
++        if (t->size > kMaxCoopSlabElementExtent)
++            return std::nullopt;
+         auto cls = ClassifySlabDtype(t->type.getElementType());
+         if (!cls)
+             return std::nullopt;
+         int64_t off = 0;
+-        if (!scratchSlabs.allocate(t->type.getElementType(), t->fullSize, off))
++        bool reused = false;
++        for (size_t i = 0; i < freeScratchSlots_.size(); ++i) {
++            if (freeScratchSlots_[i].dtype == *cls && freeScratchSlots_[i].elements == t->size) {
++                off = freeScratchSlots_[i].offset;
++                bool needsBarrier =
++                    freeScratchSlots_[i].crossLaneRead || (coopDirty_ && coopDirtySize_ != t->size);
++                freeScratchSlots_.erase(freeScratchSlots_.begin() + static_cast<ptrdiff_t>(i));
++                if (needsBarrier) {
++                    emitBarrierIfCoop(true);
++                }
++                reused = true;
++                break;
++            }
++        }
++        if (!reused && !scratchSlabs.allocate(t->type.getElementType(), t->size, off))
+             return std::nullopt;
+-        t->name = std::string("scratch_slab_") + SlabSuffix(*cls);
++        t->name = std::string("scratch_buf_") + SlabSuffix(*cls);
+         t->storage = StorageKind::SlabScratch;
+         t->slabOffset = off;
+         return t;
+@@ -783,15 +874,24 @@ std::optional<Tensor> RegionCodegen::allocateTemp(mlir::Type type, bool laneSlic
+ }
+ 
+ void RegionCodegen::emitBarrierIfCoop(bool deviceMem) {
+-    if (mode_ == RegionMode::CooperativeSlab) {
+-        source << (deviceMem ? "threadgroup_barrier(mem_flags::mem_device);\n"
++    if (isCoopMode()) {
++        source << (deviceMem ? std::string(kCoopBarrierToken) + "\n"
+                              : "threadgroup_barrier(mem_flags::mem_threadgroup);\n");
++        coopDirty_ = false;
++        coopDirtySize_ = 0;
++    }
++}
++
++void RegionCodegen::flushCoopBarrier() {
++    if (isCoopMode() && coopDirty_) {
++        emitBarrierIfCoop(true);
+     }
+ }
+ 
+ void RegionCodegen::emitElementLoop(const Tensor& target,
+-                                    const std::function<void(const std::string&)>& body) {
+-    if (mode_ == RegionMode::CooperativeSlab) {
++                                    const std::function<void(const std::string&)>& body,
++                                    bool elideBarrier) {
++    if (isCoopMode()) {
+         if (target.storage == StorageKind::LocalPrivate) {
+             if (target.size == 1) {
+                 body("0u");
+@@ -803,15 +903,23 @@ void RegionCodegen::emitElementLoop(const Tensor& target,
+             return;
+         }
+         if (target.size == 1) {
++            flushCoopBarrier();
+             source << "if (tid == 0u) {\n";
+             body("0u");
+             source << "}\n";
+             emitBarrierIfCoop(true);
+         } else {
++            if (!elideBarrier || (coopDirty_ && coopDirtySize_ != target.size))
++                flushCoopBarrier();
+             source << "for (uint e = tid; e < " << target.size << "u; e += tg_size) {\n";
+             body("e");
+             source << "}\n";
+-            emitBarrierIfCoop(true);
++            if (elideBarrier) {
++                coopDirty_ = true;
++                coopDirtySize_ = target.size;
++            } else {
++                emitBarrierIfCoop(true);
++            }
+         }
+         return;
+     }
+@@ -824,14 +932,46 @@ void RegionCodegen::emitElementLoop(const Tensor& target,
+     }
+ }
+ 
+-void RegionCodegen::emitCopy(const Tensor& dst, const Tensor& src) {
+-    emitElementLoop(dst, [&](const std::string& e) {
+-        source << dst.at(e) << " = " << src.at(e) << ";\n";
+-    });
++void RegionCodegen::emitCopy(const Tensor& dst, const Tensor& src, bool elideBarrier) {
++    bool canElide = elideBarrier && dst.storage != StorageKind::LocalPrivate && dst.size > 1 &&
++                    src.size == dst.size;
++    emitElementLoop(
++        dst, [&](const std::string& e) { source << dst.at(e) << " = " << src.at(e) << ";\n"; },
++        canElide);
++}
++
++bool RegionCodegen::canElideSameLaneBarrier(mlir::Operation& op, const std::vector<Tensor>& args,
++                                            const Tensor& r) const {
++    if (!isCoopMode() || r.storage == StorageKind::LocalPrivate || r.size <= 1)
++        return false;
++    auto name = op.getName().getStringRef();
++    if (auto c = mlir::dyn_cast<mlir::stablehlo::ConstantOp>(op)) {
++        auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(c.getValue());
++        return dense && dense.isSplat();
++    }
++    if (name == "stablehlo.reshape")
++        return args.size() == 1 && args[0].size == r.size;
++    if (name == "stablehlo.broadcast_in_dim")
++        return args.size() == 1 && args[0].size == 1;
++    // Cross-lane / indexing / reduction / matmul ops never elide barriers.
++    if (name == "stablehlo.dynamic_slice" || name == "stablehlo.dynamic_update_slice" ||
++        name == "stablehlo.gather" || name == "stablehlo.scatter" || name == "stablehlo.slice" ||
++        name == "stablehlo.pad" || name == "stablehlo.concatenate" ||
++        name == "stablehlo.transpose" || name == "stablehlo.iota" ||
++        name == "stablehlo.dot_general" || name == "stablehlo.reduce")
++        return false;
++    // Pointwise op: safe iff every non-scalar operand matches r.size (so thread tid
++    // only reads indices e == tid (mod tg_size) that it itself produced).
++    for (const auto& a : args) {
++        if (a.size != 1 && a.size != r.size)
++            return false;
++    }
++    return true;
+ }
+ 
+ bool RegionCodegen::isResultLaneSliced(mlir::Operation& op, const std::vector<Tensor>& args) const {
+-    if (mode_ != RegionMode::LeadingLaneParallel && mode_ != RegionMode::TrailingChannelParallel)
++    if (mode_ != RegionMode::LeadingLaneParallel && mode_ != RegionMode::TrailingChannelParallel &&
++        mode_ != RegionMode::BatchedCooperativeSlab)
+         return false;
+     auto resTy = mlir::dyn_cast<mlir::RankedTensorType>(op.getResult(0).getType());
+     if (!resTy)
+@@ -839,6 +979,11 @@ bool RegionCodegen::isResultLaneSliced(mlir::Operation& op, const std::vector<Te
+     bool anyArgSliced = false;
+     for (const auto& a : args)
+         anyArgSliced = anyArgSliced || a.laneSliced;
++    if (mode_ == RegionMode::BatchedCooperativeSlab) {
++        if (resTy.getRank() < 1 || resTy.getDimSize(0) != laneCount_)
++            return false;
++        return anyArgSliced;
++    }
+     if (mode_ == RegionMode::LeadingLaneParallel) {
+         int lRank = static_cast<int>(leadingLaneShape_.size());
+         if (resTy.getRank() < lRank)
+@@ -856,14 +1001,215 @@ bool RegionCodegen::isResultLaneSliced(mlir::Operation& op, const std::vector<Te
+            op.getName().getStringRef() == "stablehlo.constant";
+ }
+ 
++namespace {
++
++bool HasLeadingBatchDim(mlir::Type type, int64_t batchSize) {
++    auto rt = mlir::dyn_cast<mlir::RankedTensorType>(type);
++    return rt && rt.hasStaticShape() && rt.getRank() >= 1 && rt.getDimSize(0) == batchSize;
++}
++
++bool IsBatchDemandCandidate(mlir::Value value, mlir::Block& block, const Bindings& env,
++                            const ValueMap& values, int64_t batchSize) {
++    if (!HasLeadingBatchDim(value.getType(), batchSize))
++        return false;
++    if (env.count(ToKey(value)))
++        return false;
++    if (auto* def = value.getDefiningOp()) {
++        if (def->getBlock() != &block)
++            return values.count(ToKey(value)) > 0;
++        if (auto c = mlir::dyn_cast<mlir::stablehlo::ConstantOp>(*def)) {
++            auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(c.getValue());
++            return dense && dense.isSplat();
++        }
++        if (auto b = mlir::dyn_cast<mlir::stablehlo::BroadcastInDimOp>(*def)) {
++            for (int64_t d : b.getBroadcastDimensions()) {
++                if (d == 0)
++                    return false;
++            }
++            return true;
++        }
++        return false;
++    }
++    return values.count(ToKey(value)) > 0;
++}
++
++bool InnerWhileArgMeetsBatched(mlir::stablehlo::WhileOp innerWhile, size_t argIdx,
++                               const std::unordered_set<void*>& outerBatched, int64_t batchSize) {
++    if (!innerWhile.getBody().hasOneBlock())
++        return false;
++    auto& body = innerWhile.getBody().front();
++    std::unordered_set<void*> innerBatched;
++    for (size_t i = 0; i < innerWhile.getNumOperands(); ++i) {
++        if (outerBatched.count(ToKey(innerWhile->getOperand(i))))
++            innerBatched.insert(ToKey(body.getArgument(i)));
++    }
++    if (innerBatched.empty())
++        return false;
++    for (auto& op : body) {
++        bool anyB = false;
++        for (auto operand : op.getOperands()) {
++            if (innerBatched.count(ToKey(operand)))
++                anyB = true;
++        }
++        if (anyB) {
++            for (auto res : op.getResults()) {
++                if (HasLeadingBatchDim(res.getType(), batchSize))
++                    innerBatched.insert(ToKey(res));
++            }
++        }
++    }
++    mlir::Value targetArg = body.getArgument(argIdx);
++    for (auto& op : body) {
++        bool usesTarget = false;
++        bool usesBatched = false;
++        for (auto operand : op.getOperands()) {
++            if (operand == targetArg)
++                usesTarget = true;
++            else if (innerBatched.count(ToKey(operand)))
++                usesBatched = true;
++        }
++        if (usesTarget && usesBatched)
++            return true;
++    }
++    return false;
++}
++
++std::unordered_set<void*> ComputeBatchedDemand(mlir::Block& block, const Bindings& env,
++                                               const ValueMap& values, mlir::ModuleOp module,
++                                               int64_t batchSize) {
++    std::unordered_set<void*> knownBatched;
++    for (const auto& [k, t] : env) {
++        if (t.laneSliced)
++            knownBatched.insert(k);
++    }
++    std::unordered_set<void*> forceBatched;
++    auto propagateForward = [&]() {
++        bool changed = false;
++        for (auto& op : block) {
++            auto name = op.getName().getStringRef();
++            if (auto innerWhile = mlir::dyn_cast<mlir::stablehlo::WhileOp>(op)) {
++                for (size_t i = 0; i < innerWhile.getNumOperands(); ++i) {
++                    if (knownBatched.count(ToKey(innerWhile->getOperand(i))) &&
++                        HasLeadingBatchDim(innerWhile.getResult(i).getType(), batchSize)) {
++                        changed |= knownBatched.insert(ToKey(innerWhile.getResult(i))).second;
++                    }
++                }
++                continue;
++            }
++            if (name == "stablehlo.return" || name == "func.return")
++                continue;
++            bool anyB = false;
++            for (auto operand : op.getOperands()) {
++                if (knownBatched.count(ToKey(operand)))
++                    anyB = true;
++            }
++            if (anyB) {
++                for (auto res : op.getResults()) {
++                    if (HasLeadingBatchDim(res.getType(), batchSize))
++                        changed |= knownBatched.insert(ToKey(res)).second;
++                }
++            }
++        }
++        return changed;
++    };
++
++    propagateForward();
++    for (int iter = 0; iter < 8; ++iter) {
++        bool changed = false;
++        for (auto& op : block) {
++            auto name = op.getName().getStringRef();
++            if (name == "stablehlo.return" || name == "func.return") {
++                if (op.getNumOperands() == block.getNumArguments()) {
++                    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++                        if (knownBatched.count(ToKey(block.getArgument(i))) &&
++                            !knownBatched.count(ToKey(op.getOperand(i))) &&
++                            IsBatchDemandCandidate(op.getOperand(i), block, env, values,
++                                                   batchSize)) {
++                            forceBatched.insert(ToKey(op.getOperand(i)));
++                            knownBatched.insert(ToKey(op.getOperand(i)));
++                            changed = true;
++                        }
++                    }
++                }
++                continue;
++            }
++            if (auto innerWhile = mlir::dyn_cast<mlir::stablehlo::WhileOp>(op)) {
++                for (size_t i = 0; i < innerWhile.getNumOperands(); ++i) {
++                    mlir::Value v = innerWhile->getOperand(i);
++                    if (!knownBatched.count(ToKey(v)) &&
++                        IsBatchDemandCandidate(v, block, env, values, batchSize) &&
++                        InnerWhileArgMeetsBatched(innerWhile, i, knownBatched, batchSize)) {
++                        forceBatched.insert(ToKey(v));
++                        knownBatched.insert(ToKey(v));
++                        changed = true;
++                    }
++                }
++                continue;
++            }
++            if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op)) {
++                auto fn = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
++                if (fn && !fn.isExternal() && fn.getBody().hasOneBlock()) {
++                    bool anyBatchedArg = false;
++                    for (auto operand : call.getOperands()) {
++                        if (knownBatched.count(ToKey(operand)))
++                            anyBatchedArg = true;
++                    }
++                    if (anyBatchedArg) {
++                        for (auto operand : call.getOperands()) {
++                            if (!knownBatched.count(ToKey(operand)) &&
++                                IsBatchDemandCandidate(operand, block, env, values, batchSize)) {
++                                forceBatched.insert(ToKey(operand));
++                                knownBatched.insert(ToKey(operand));
++                                changed = true;
++                            }
++                        }
++                    }
++                }
++                continue;
++            }
++            bool anyBatchedOperand = false;
++            for (auto operand : op.getOperands()) {
++                if (knownBatched.count(ToKey(operand)))
++                    anyBatchedOperand = true;
++            }
++            if (!anyBatchedOperand)
++                continue;
++            // Ops where co-operands must share batch slicing when any operand is batched:
++            if (name == "stablehlo.dot_general" || name == "stablehlo.gather")
++                continue;
++            for (auto operand : op.getOperands()) {
++                if (!knownBatched.count(ToKey(operand)) &&
++                    IsBatchDemandCandidate(operand, block, env, values, batchSize)) {
++                    forceBatched.insert(ToKey(operand));
++                    knownBatched.insert(ToKey(operand));
++                    changed = true;
++                }
++            }
++        }
++        changed |= propagateForward();
++        if (!changed)
++            break;
++    }
++    return forceBatched;
++}
++
++}  // namespace
++
+ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+     mlir::Block& block, Bindings env, const std::unordered_set<void*>& inPlaceAllowed, size_t depth,
+-    size_t whileDepth) {
++    size_t whileDepth, mlir::Operation* stopAtOp) {
+     if (depth > kMaxCallDepth)
+         return std::nullopt;
+     auto remainingUses = CountBlockUses(block);
+     std::unordered_set<void*> ownedBuffers = inPlaceAllowed;
+     std::unordered_set<mlir::Operation*> fusedDusSkipped;
++    std::unordered_set<void*> forceBatched;
++    if (mode_ == RegionMode::BatchedCooperativeSlab) {
++        forceBatched = ComputeBatchedDemand(block, env, values_, module_, laneCount_);
++    }
++    const bool trackScratchReuse = isCoopMode() && depth == 0 && whileDepth == 0;
++    std::unordered_set<void*> allocatedScratchKeys;
++    std::unordered_map<void*, bool> scratchCrossLaneRead;
+ 
+     // Pre-scan for add(carry, dynamic_update_slice(0, w, starts)) pairs so we skip
+     // emitting the dead zero-base dynamic_update_slice temporary and its dead zero-splat
+@@ -887,6 +1233,56 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             remainingUses[ToKey(operand)] -= 1;
+     };
+ 
++    auto releaseDeadScratch = [&](mlir::Operation& op, bool crossLane,
++                                  const std::vector<Tensor>& opResults) {
++        if (!trackScratchReuse)
++            return;
++        if (crossLane) {
++            for (auto operand : op.getOperands()) {
++                void* k = ToKey(operand);
++                if (allocatedScratchKeys.count(k))
++                    scratchCrossLaneRead[k] = true;
++            }
++        }
++        std::unordered_set<void*> seen;
++        for (auto operand : op.getOperands()) {
++            void* k = ToKey(operand);
++            if (!seen.insert(k).second)
++                continue;
++            if (remainingUses[k] != 0 || !allocatedScratchKeys.count(k))
++                continue;
++            auto it = env.find(k);
++            if (it == env.end())
++                continue;
++            const Tensor& t = it->second;
++            if (t.storage != StorageKind::SlabScratch || t.size <= 1)
++                continue;
++            bool aliased = false;
++            for (const auto& r : opResults) {
++                if (r.name == t.name && r.slabOffset == t.slabOffset) {
++                    aliased = true;
++                    break;
++                }
++            }
++            if (!aliased) {
++                for (const auto& [ok, ot] : env) {
++                    if (ok != k && remainingUses[ok] > 0 && ot.name == t.name &&
++                        ot.slabOffset == t.slabOffset) {
++                        aliased = true;
++                        break;
++                    }
++                }
++            }
++            if (aliased)
++                continue;
++            if (auto cls = ClassifySlabDtype(t.type.getElementType())) {
++                freeScratchSlots_.push_back(
++                    FreeScratchSlot{*cls, t.size, t.slabOffset, scratchCrossLaneRead[k]});
++                allocatedScratchKeys.erase(k);
++            }
++        }
++    };
++
+     for (auto& op : block) {
+         if (++operations > kMaxOperations)
+             return std::nullopt;
+@@ -901,8 +1297,11 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             auto getOrCapture = [&](mlir::Value v) -> std::optional<Tensor> {
+                 if (auto it = env.find(ToKey(v)); it != env.end())
+                     return it->second;
+-                return captureInput(v, mode_ == RegionMode::TrailingChannelParallel ||
+-                                           mode_ == RegionMode::LeadingLaneParallel);
++                bool capSliced = (mode_ == RegionMode::TrailingChannelParallel ||
++                                  mode_ == RegionMode::LeadingLaneParallel) ||
++                                 (mode_ == RegionMode::BatchedCooperativeSlab &&
++                                  forceBatched.count(ToKey(v)) > 0);
++                return captureInput(v, capSliced);
+             };
+             auto carry = getOrCapture(fused.carry);
+             auto window = getOrCapture(fused.dus.getUpdate());
+@@ -917,6 +1316,7 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             }
+             consumeOperands(*fused.dus.getOperation());
+             consumeOperands(op);
++            flushCoopBarrier();
+             bool carryAliasesWin =
+                 carry->name == window->name && carry->slabOffset == window->slabOffset;
+             bool inPlace = !carryAliasesWin && ownedBuffers.count(ToKey(fused.carry)) > 0 &&
+@@ -926,14 +1326,22 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+                 res = *carry;
+                 ownedBuffers.erase(ToKey(fused.carry));
+                 ownedBuffers.insert(ToKey(op.getResult(0)));
++                if (trackScratchReuse && allocatedScratchKeys.erase(ToKey(fused.carry)) > 0) {
++                    allocatedScratchKeys.insert(ToKey(op.getResult(0)));
++                    scratchCrossLaneRead[ToKey(op.getResult(0))] = true;
++                }
+             } else {
+                 res = allocateTemp(op.getResult(0).getType(), carry->laneSliced);
+                 if (!res)
+                     return std::nullopt;
++                if (trackScratchReuse && res->storage == StorageKind::SlabScratch && res->size > 1)
++                    allocatedScratchKeys.insert(ToKey(op.getResult(0)));
+             }
+             if (!emitFusedAddDus(fused, *carry, *window, starts, *res, inPlace))
+                 return std::nullopt;
+             env.insert_or_assign(ToKey(op.getResult(0)), *res);
++            releaseDeadScratch(*fused.dus.getOperation(), true, {*res});
++            releaseDeadScratch(op, true, {*res});
+             continue;
+         }
+ 
+@@ -950,6 +1358,8 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             }
+             // In LeadingLaneParallel, gather's operand 0 (haystack) must NOT be lane-sliced.
+             bool captureSliced = allowLaneCapture;
++            if (mode_ == RegionMode::BatchedCooperativeSlab)
++                captureSliced = forceBatched.count(ToKey(value)) > 0;
+             if (mode_ == RegionMode::LeadingLaneParallel && name == "stablehlo.gather" &&
+                 value == op.getOperand(0))
+                 captureSliced = false;
+@@ -959,11 +1369,23 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             args.push_back(*t);
+         }
+ 
+-        if (name == "stablehlo.return" || name == "func.return")
++        if (stopAtOp && &op == stopAtOp) {
++            flushCoopBarrier();
++            if (trackScratchReuse)
++                freeScratchSlots_.clear();
+             return args;
++        }
++
++        if (name == "stablehlo.return" || name == "func.return") {
++            flushCoopBarrier();
++            if (trackScratchReuse)
++                freeScratchSlots_.clear();
++            return args;
++        }
+ 
+         if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op)) {
+             consumeOperands(op);
++            flushCoopBarrier();
+             auto fn = module_.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+             if (!fn || fn.isExternal() || !fn.getBody().hasOneBlock() ||
+                 fn.getNumArguments() != args.size() || activeCalls_.count(fn.getOperation()))
+@@ -984,7 +1406,9 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+ 
+         if (auto caseOp = mlir::dyn_cast<mlir::stablehlo::CaseOp>(op)) {
+             consumeOperands(op);
+-            if (args.size() != 1 || args[0].size != 1 || args[0].laneSliced ||
++            flushCoopBarrier();
++            if (args.size() != 1 || args[0].size != 1 ||
++                (args[0].laneSliced && mode_ != RegionMode::BatchedCooperativeSlab) ||
+                 !mlir::isa<mlir::IntegerType>(args[0].type.getElementType()))
+                 return std::nullopt;
+             auto branches = caseOp.getBranches();
+@@ -1007,12 +1431,15 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             }
+ 
+             std::vector<Tensor> results;
+-            for (auto type : op.getResultTypes()) {
++            for (size_t ri = 0; ri < op.getNumResults(); ++ri) {
++                auto type = op.getResult(ri).getType();
+                 bool sliced = false;
+                 if (mode_ == RegionMode::TrailingChannelParallel) {
+                     auto rt = mlir::dyn_cast<mlir::RankedTensorType>(type);
+                     sliced = rt && rt.getRank() > 0 &&
+                              rt.getDimSize(rt.getRank() - 1) == trailingChannels_;
++                } else if (mode_ == RegionMode::BatchedCooperativeSlab) {
++                    sliced = forceBatched.count(ToKey(op.getResult(ri))) > 0;
+                 }
+                 auto t = allocateTemp(type, sliced);
+                 if (!t)
+@@ -1030,8 +1457,12 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+                 auto bVals = emitBlock(branches[b].front(), env, {}, depth + 1, whileDepth);
+                 if (!bVals || bVals->size() != results.size())
+                     return std::nullopt;
+-                for (size_t i = 0; i < results.size(); ++i)
++                for (size_t i = 0; i < results.size(); ++i) {
++                    if (results[i].size != (*bVals)[i].size ||
++                        results[i].laneSliced != (*bVals)[i].laneSliced)
++                        return std::nullopt;
+                     emitCopy(results[i], (*bVals)[i]);
++                }
+                 source << "break; }\n";
+             }
+             source << "}\n";
+@@ -1042,7 +1473,8 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+ 
+         if (auto innerWhile = mlir::dyn_cast<mlir::stablehlo::WhileOp>(op)) {
+             consumeOperands(op);
+-            if (mode_ != RegionMode::CooperativeSlab || whileDepth >= kMaxNestedWhileDepth)
++            flushCoopBarrier();
++            if (!isCoopMode() || whileDepth >= kMaxNestedWhileDepth)
+                 return std::nullopt;
+             if (RegionHasHostEffects(innerWhile.getCond()) ||
+                 RegionHasHostEffects(innerWhile.getBody()))
+@@ -1066,7 +1498,7 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+                 bool inv = (iRet->getOperand(i) == iBody.getArgument(i));
+                 Tensor cur = args[i];
+                 if (!inv) {
+-                    auto loc = allocateTemp(args[i].type, false);
++                    auto loc = allocateTemp(args[i].type, args[i].laneSliced);
+                     if (!loc)
+                         return std::nullopt;
+                     emitCopy(*loc, args[i]);
+@@ -1095,12 +1527,14 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             std::vector<Tensor> assigned;
+             for (size_t i : iChanged) {
+                 const auto& val = (*nextRes)[i];
++                if (val.size != iState[i].size || val.laneSliced != iState[i].laneSliced)
++                    return std::nullopt;
+                 bool aliases = std::any_of(iChanged.begin(), iChanged.end(), [&](size_t j) {
+                     return j != i && val.name == iState[j].name &&
+                            val.slabOffset == iState[j].slabOffset;
+                 });
+                 if (aliases) {
+-                    auto snap = allocateTemp(iState[i].type, false);
++                    auto snap = allocateTemp(iState[i].type, iState[i].laneSliced);
+                     if (!snap)
+                         return std::nullopt;
+                     emitCopy(*snap, val);
+@@ -1137,11 +1571,12 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             continue;
+         }
+ 
+-        // Multi-result stablehlo.reduce (2-input argmax/argmin).
++        // Multi-result stablehlo.reduce (2-input argmax/argmin) and single-result reduce.
+         if (auto redOp = mlir::dyn_cast<mlir::stablehlo::ReduceOp>(op)) {
+             consumeOperands(op);
++            flushCoopBarrier();
+             if (redOp.getInputs().size() == 2 && op.getNumResults() == 2) {
+-                if (mode_ != RegionMode::CooperativeSlab && mode_ != RegionMode::DirectSequential)
++                if (!isCoopMode() && mode_ != RegionMode::DirectSequential)
+                     return std::nullopt;
+                 auto dims = redOp.getDimensions();
+                 if (dims.size() != 1 || args.size() != 4)
+@@ -1150,7 +1585,8 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+                 const auto& in1 = args[1];
+                 const auto& init0 = args[2];
+                 const auto& init1 = args[3];
+-                if (in0.type.getRank() != 1 || in1.type.getRank() != 1 ||
++                if (in0.laneSliced || in1.laneSliced || init0.laneSliced || init1.laneSliced ||
++                    in0.type.getRank() != 1 || in1.type.getRank() != 1 ||
+                     in0.fullSize != in1.fullSize || in0.fullSize > 256)
+                     return std::nullopt;
+                 auto res0 = allocateTemp(op.getResult(0).getType(), false);
+@@ -1160,7 +1596,7 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+                 auto& body = redOp.getBody();
+                 if (!body.hasOneBlock() || body.front().getNumArguments() != 4)
+                     return std::nullopt;
+-                // Execute scalar paired reduction on tid == 0 (tiny 1D array <= 256).
++                // Execute scalar paired reduction (tiny 1D array <= 256).
+                 auto acc0 = allocateTemp(op.getResult(0).getType(), false);
+                 auto acc1 = allocateTemp(op.getResult(1).getType(), false);
+                 auto cur0 = allocateTemp(op.getResult(0).getType(), false);
+@@ -1193,14 +1629,19 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+                 emitCopy(*res1, *acc1);
+                 env.insert_or_assign(ToKey(op.getResult(0)), *res0);
+                 env.insert_or_assign(ToKey(op.getResult(1)), *res1);
++                releaseDeadScratch(op, true, {*res0, *res1});
+                 continue;
+             }
+             if (redOp.getInputs().size() != 1 || op.getNumResults() != 1)
+                 return std::nullopt;
+-            auto res = allocateTemp(op.getResult(0).getType(), false);
++            bool resSliced = isResultLaneSliced(op, args);
++            auto res = allocateTemp(op.getResult(0).getType(), resSliced);
+             if (!res || !emitReduce(redOp, args, *res))
+                 return std::nullopt;
++            if (trackScratchReuse && res->storage == StorageKind::SlabScratch && res->size > 1)
++                allocatedScratchKeys.insert(ToKey(op.getResult(0)));
+             env.insert_or_assign(ToKey(op.getResult(0)), *res);
++            releaseDeadScratch(op, true, {*res});
+             continue;
+         }
+ 
+@@ -1228,10 +1669,18 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+                 inPlaceTarget = &args[0];
+                 ownedBuffers.erase(ToKey(op.getOperand(0)));
+                 ownedBuffers.insert(ToKey(op.getResult(0)));
++                if (trackScratchReuse && allocatedScratchKeys.erase(ToKey(op.getOperand(0))) > 0) {
++                    allocatedScratchKeys.insert(ToKey(op.getResult(0)));
++                    scratchCrossLaneRead[ToKey(op.getResult(0))] = true;
++                }
+             }
+         }
+ 
+-        bool resSliced = inPlaceTarget ? inPlaceTarget->laneSliced : isResultLaneSliced(op, args);
++        bool resSliced = inPlaceTarget
++                             ? inPlaceTarget->laneSliced
++                             : (isResultLaneSliced(op, args) ||
++                                (mode_ == RegionMode::BatchedCooperativeSlab &&
++                                 forceBatched.count(ToKey(op.getResult(0))) > 0));
+ 
+         // Zero-copy view for pure rank/shape-reinterpreting broadcast_in_dim (inserting
+         // size-1 axes in order) or reshape on read-only non-lane-sliced inputs. Avoids
+@@ -1240,7 +1689,8 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+         if (!inPlaceTarget && !resSliced && args.size() == 1 && !args[0].laneSliced &&
+             (args[0].storage == StorageKind::InputStrided ||
+              args[0].storage == StorageKind::InputFlat ||
+-             args[0].storage == StorageKind::SlabInput)) {
++             args[0].storage == StorageKind::SlabInput ||
++             args[0].storage == StorageKind::SharedSlabInput)) {
+             bool canAlias = false;
+             if (auto bcast = mlir::dyn_cast<mlir::stablehlo::BroadcastInDimOp>(op)) {
+                 auto dims = bcast.getBroadcastDimensions();
+@@ -1267,16 +1717,23 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             }
+         }
+ 
+-        auto result = emitOp(op, args, resSliced, inPlaceTarget);
++        bool elided = false;
++        auto result = emitOp(op, args, resSliced, inPlaceTarget, &elided);
+         if (!result)
+             return std::nullopt;
++        if (!inPlaceTarget && trackScratchReuse && result->storage == StorageKind::SlabScratch &&
++            result->size > 1) {
++            allocatedScratchKeys.insert(ToKey(op.getResult(0)));
++        }
+         env.insert_or_assign(ToKey(op.getResult(0)), *result);
++        releaseDeadScratch(op, !elided, {*result});
+     }
+     return std::nullopt;
+ }
+ 
+ std::optional<Tensor> RegionCodegen::emitOp(mlir::Operation& op, const std::vector<Tensor>& args,
+-                                            bool resultLaneSliced, const Tensor* inPlaceTarget) {
++                                            bool resultLaneSliced, const Tensor* inPlaceTarget,
++                                            bool* outElided) {
+     Tensor r;
+     if (inPlaceTarget) {
+         r = *inPlaceTarget;
+@@ -1286,14 +1743,29 @@ std::optional<Tensor> RegionCodegen::emitOp(mlir::Operation& op, const std::vect
+             return std::nullopt;
+         r = *allocated;
+     }
++    bool elide = !inPlaceTarget && canElideSameLaneBarrier(op, args, r);
++    if (outElided)
++        *outElided = elide;
++    if (!elide && isCoopMode()) {
++        bool readsMutableVectorSlab = false;
++        for (const auto& a : args) {
++            if ((a.storage == StorageKind::SlabOutput || a.storage == StorageKind::SlabScratch) &&
++                a.size > 1) {
++                readsMutableVectorSlab = true;
++                break;
++            }
++        }
++        if (readsMutableVectorSlab)
++            flushCoopBarrier();
++    }
+     auto name = op.getName().getStringRef();
+     bool ok = false;
+     if (auto c = mlir::dyn_cast<mlir::stablehlo::ConstantOp>(op))
+-        ok = emitConstant(c, r);
++        ok = emitConstant(c, r, elide);
+     else if (name == "stablehlo.reshape")
+-        ok = emitReshape(args, r);
++        ok = emitReshape(args, r, elide);
+     else if (auto b = mlir::dyn_cast<mlir::stablehlo::BroadcastInDimOp>(op))
+-        ok = emitBroadcast(b, args, r);
++        ok = emitBroadcast(b, args, r, elide);
+     else if (name == "stablehlo.dynamic_slice" || name == "stablehlo.dynamic_update_slice")
+         ok = emitDynamicSliceOrUpdate(op, args, r, inPlaceTarget);
+     else if (auto g = mlir::dyn_cast<mlir::stablehlo::GatherOp>(op))
+@@ -1313,14 +1785,15 @@ std::optional<Tensor> RegionCodegen::emitOp(mlir::Operation& op, const std::vect
+     else if (auto dot = mlir::dyn_cast<mlir::stablehlo::DotGeneralOp>(op))
+         ok = emitDotGeneral(dot, args, r);
+     else
+-        ok = emitPointwise(op, args, r);
++        ok = emitPointwise(op, args, r, elide);
+ 
+     if (!ok)
+         return std::nullopt;
+     return r;
+ }
+ 
+-bool RegionCodegen::emitConstant(mlir::stablehlo::ConstantOp op, const Tensor& r) {
++bool RegionCodegen::emitConstant(mlir::stablehlo::ConstantOp op, const Tensor& r,
++                                 bool elideBarrier) {
+     auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(op.getValue());
+     if (!dense)
+         return false;
+@@ -1328,7 +1801,9 @@ bool RegionCodegen::emitConstant(mlir::stablehlo::ConstantOp op, const Tensor& r
+     if (dense.isSplat()) {
+         std::string lit = elemTy.isF32() ? FloatLiteral(dense.getSplatValue<llvm::APFloat>())
+                                          : IntLiteral(elemTy, dense.getSplatValue<llvm::APInt>());
+-        emitElementLoop(r, [&](const std::string& e) { source << r.at(e) << " = " << lit << ";\n"; });
++        emitElementLoop(
++            r, [&](const std::string& e) { source << r.at(e) << " = " << lit << ";\n"; },
++            elideBarrier);
+         return true;
+     }
+     if (r.laneSliced || r.fullSize > 512)
+@@ -1342,32 +1817,73 @@ bool RegionCodegen::emitConstant(mlir::stablehlo::ConstantOp op, const Tensor& r
+         for (auto v : dense.getValues<llvm::APInt>())
+             lits.push_back(IntLiteral(elemTy, v));
+     }
+-    if (mode_ == RegionMode::CooperativeSlab && r.storage != StorageKind::LocalPrivate)
++    if (isCoopMode() && r.storage != StorageKind::LocalPrivate) {
++        flushCoopBarrier();
+         source << "if (tid == 0u) {\n";
++    }
+     for (size_t i = 0; i < lits.size(); ++i)
+         source << r.at(std::to_string(i) + "u") << " = " << lits[i] << ";\n";
+-    if (mode_ == RegionMode::CooperativeSlab && r.storage != StorageKind::LocalPrivate) {
++    if (isCoopMode() && r.storage != StorageKind::LocalPrivate) {
+         source << "}\n";
+         emitBarrierIfCoop(true);
+     }
+     return true;
+ }
+ 
+-bool RegionCodegen::emitReshape(const std::vector<Tensor>& a, const Tensor& r) {
++bool RegionCodegen::emitReshape(const std::vector<Tensor>& a, const Tensor& r, bool elideBarrier) {
+     if (a.size() != 1 || a[0].size != r.size || a[0].laneSliced != r.laneSliced)
+         return false;
+-    emitCopy(r, a[0]);
++    emitCopy(r, a[0], elideBarrier);
+     return true;
+ }
+ 
+ bool RegionCodegen::emitBroadcast(mlir::stablehlo::BroadcastInDimOp op,
+-                                  const std::vector<Tensor>& a, const Tensor& r) {
++                                  const std::vector<Tensor>& a, const Tensor& r,
++                                  bool elideBarrier) {
+     if (a.size() != 1)
+         return false;
+     auto dims = op.getBroadcastDimensions();
+     if (dims.size() != static_cast<size_t>(a[0].type.getRank()))
+         return false;
+ 
++    if (mode_ == RegionMode::BatchedCooperativeSlab && r.laneSliced) {
++        if (a[0].laneSliced) {
++            if (dims.empty() || dims[0] != 0)
++                return false;
++            emitElementLoop(
++                r,
++                [&](const std::string& e) {
++                    std::string idx = "0u";
++                    for (size_t d = 1; d < dims.size(); ++d) {
++                        int64_t sz = a[0].type.getDimSize(d);
++                        idx = "(" + idx + "*" + std::to_string(sz) + "u+" +
++                              (sz == 1 ? "0u" : CoordinateExpr(r.localShape, dims[d] - 1, e)) + ")";
++                    }
++                    source << r.at(e) << " = " << a[0].at(idx) << ";\n";
++                },
++                elideBarrier);
++            return true;
++        }
++        // Unbatched operand broadcast into a batched tensor (axis 0 must NOT appear in dims).
++        for (int64_t targetDim : dims) {
++            if (targetDim == 0)
++                return false;
++        }
++        emitElementLoop(
++            r,
++            [&](const std::string& e) {
++                std::string idx = "0u";
++                for (size_t d = 0; d < dims.size(); ++d) {
++                    int64_t sz = a[0].type.getDimSize(d);
++                    idx = "(" + idx + "*" + std::to_string(sz) + "u+" +
++                          (sz == 1 ? "0u" : CoordinateExpr(r.localShape, dims[d] - 1, e)) + ")";
++                }
++                source << r.at(e) << " = " << a[0].at(idx) << ";\n";
++            },
++            elideBarrier);
++        return true;
++    }
++
+     // Validate lane slicing consistency.
+     if (mode_ == RegionMode::LeadingLaneParallel && r.laneSliced) {
+         int lRank = static_cast<int>(leadingLaneShape_.size());
+@@ -1447,15 +1963,18 @@ bool RegionCodegen::emitBroadcast(mlir::stablehlo::BroadcastInDimOp op,
+ 
+     if (a[0].laneSliced != r.laneSliced)
+         return false;
+-    emitElementLoop(r, [&](const std::string& e) {
+-        std::string idx = "0u";
+-        for (size_t d = 0; d < dims.size(); ++d) {
+-            int64_t sz = a[0].type.getDimSize(d);
+-            idx = "(" + idx + "*" + std::to_string(sz) + "u+" +
+-                  (sz == 1 ? "0u" : CoordinateExpr(r.localShape, dims[d], e)) + ")";
+-        }
+-        source << r.at(e) << " = " << a[0].at(idx) << ";\n";
+-    });
++    emitElementLoop(
++        r,
++        [&](const std::string& e) {
++            std::string idx = "0u";
++            for (size_t d = 0; d < dims.size(); ++d) {
++                int64_t sz = a[0].type.getDimSize(d);
++                idx = "(" + idx + "*" + std::to_string(sz) + "u+" +
++                      (sz == 1 ? "0u" : CoordinateExpr(r.localShape, dims[d], e)) + ")";
++            }
++            source << r.at(e) << " = " << a[0].at(idx) << ";\n";
++        },
++        elideBarrier);
+     return true;
+ }
+ 
+@@ -1472,25 +1991,37 @@ bool RegionCodegen::emitDynamicSliceOrUpdate(mlir::Operation& op, const std::vec
+         a[0].laneSliced != r.laneSliced)
+         return false;
+ 
++    int startDim = 0;
+     int activeRank = fullRank;
+     if (a[0].laneSliced) {
+-        if (mode_ != RegionMode::TrailingChannelParallel)
+-            return false;
+-        // Trailing channel axis must be sliced in full from start 0.
+-        if (window.type.getDimSize(fullRank - 1) != trailingChannels_)
+-            return false;
+-        auto lastStart = MatchStaticIntConst(op.getOperand(fullRank - 1 + (update ? 2 : 1)));
+-        if (!lastStart || *lastStart != 0)
++        if (mode_ == RegionMode::TrailingChannelParallel) {
++            // Trailing channel axis must be sliced in full from start 0.
++            if (window.type.getDimSize(fullRank - 1) != trailingChannels_)
++                return false;
++            auto lastStart = MatchStaticIntConst(op.getOperand(fullRank - 1 + (update ? 2 : 1)));
++            if (!lastStart || *lastStart != 0)
++                return false;
++            activeRank = fullRank - 1;
++        } else if (mode_ == RegionMode::BatchedCooperativeSlab) {
++            // Leading batch axis must be sliced in full from start 0.
++            if (window.type.getDimSize(0) != laneCount_)
++                return false;
++            auto firstStart = MatchStaticIntConst(op.getOperand(update ? 2 : 1));
++            if (!firstStart || *firstStart != 0)
++                return false;
++            startDim = 1;
++        } else {
+             return false;
+-        activeRank = fullRank - 1;
++        }
+     }
+ 
+     std::vector<std::string> starts;
+-    starts.reserve(activeRank);
+-    for (int d = 0; d < activeRank; ++d) {
++    starts.reserve(activeRank - startDim);
++    for (int d = startDim; d < activeRank; ++d) {
+         const auto& st = a[d + (update ? 2 : 1)];
+         auto integer = mlir::dyn_cast<mlir::IntegerType>(st.type.getElementType());
+-        if (st.size != 1 || st.laneSliced || !integer || integer.getWidth() == 1)
++        if (st.size != 1 || (st.laneSliced && mode_ != RegionMode::BatchedCooperativeSlab) ||
++            !integer || integer.getWidth() == 1)
+             return false;
+         int64_t bound = a[0].type.getDimSize(d) - window.type.getDimSize(d);
+         if (bound < 0)
+@@ -1510,9 +2041,10 @@ bool RegionCodegen::emitDynamicSliceOrUpdate(mlir::Operation& op, const std::vec
+ 
+     auto buildOffset = [&](const std::string& e) {
+         std::string idx = "0l";
+-        for (int d = 0; d < activeRank; ++d) {
+-            idx = "(" + idx + "*" + std::to_string(a[0].localShape[d]) + "l+" + starts[d] +
+-                  "+long(" + CoordinateExpr(window.localShape, d, e) + "))";
++        for (int d = startDim; d < activeRank; ++d) {
++            int ld = d - startDim;
++            idx = "(" + idx + "*" + std::to_string(a[0].localShape[ld]) + "l+" + starts[ld] +
++                  "+long(" + CoordinateExpr(window.localShape, ld, e) + "))";
+         }
+         return "uint(" + idx + ")";
+     };
+@@ -1522,12 +2054,12 @@ bool RegionCodegen::emitDynamicSliceOrUpdate(mlir::Operation& op, const std::vec
+             source << r.at(e) << " = " << a[0].at(buildOffset(e)) << ";\n";
+         });
+     } else {
+-        // Guard WAR hazards when mutating a shared device buffer in place, and always
++        // Guard WAR hazards when mutating a shared buffer in place, and always
+         // synchronize on the destination's storage class (not window's, which may be
+         // a uniform LocalPrivate scalar in CooperativeSlab).
+         if (inPlaceTarget && r.storage != StorageKind::LocalPrivate)
+             emitBarrierIfCoop(true);
+-        if (mode_ == RegionMode::CooperativeSlab && r.storage != StorageKind::LocalPrivate) {
++        if (isCoopMode() && r.storage != StorageKind::LocalPrivate) {
+             if (window.size == 1) {
+                 source << "if (tid == 0u) {\n";
+                 source << r.at(buildOffset("0u")) << " = " << window.at("0u") << ";\n";
+@@ -1559,24 +2091,35 @@ bool RegionCodegen::emitFusedAddDus(FusedAddDus& fused, const Tensor& carry,
+     if (!isF32 && (!mlir::isa<mlir::IntegerType>(elemTy) || elemTy.isInteger(1)))
+         return false;
+ 
++    int startDim = 0;
+     int activeRank = fullRank;
+     if (carry.laneSliced) {
+-        if (mode_ != RegionMode::TrailingChannelParallel)
+-            return false;
+-        if (window.type.getDimSize(fullRank - 1) != trailingChannels_)
+-            return false;
+-        auto lastStart = MatchStaticIntConst(fused.dus.getStartIndices()[fullRank - 1]);
+-        if (!lastStart || *lastStart != 0)
++        if (mode_ == RegionMode::TrailingChannelParallel) {
++            if (window.type.getDimSize(fullRank - 1) != trailingChannels_)
++                return false;
++            auto lastStart = MatchStaticIntConst(fused.dus.getStartIndices()[fullRank - 1]);
++            if (!lastStart || *lastStart != 0)
++                return false;
++            activeRank = fullRank - 1;
++        } else if (mode_ == RegionMode::BatchedCooperativeSlab) {
++            if (window.type.getDimSize(0) != laneCount_)
++                return false;
++            auto firstStart = MatchStaticIntConst(fused.dus.getStartIndices()[0]);
++            if (!firstStart || *firstStart != 0)
++                return false;
++            startDim = 1;
++        } else {
+             return false;
+-        activeRank = fullRank - 1;
++        }
+     }
+ 
+     std::vector<std::string> startVars;
+-    startVars.reserve(activeRank);
+-    for (int d = 0; d < activeRank; ++d) {
++    startVars.reserve(activeRank - startDim);
++    for (int d = startDim; d < activeRank; ++d) {
+         const auto& st = starts[d];
+         auto integer = mlir::dyn_cast<mlir::IntegerType>(st.type.getElementType());
+-        if (st.size != 1 || st.laneSliced || !integer || integer.getWidth() == 1)
++        if (st.size != 1 || (st.laneSliced && mode_ != RegionMode::BatchedCooperativeSlab) ||
++            !integer || integer.getWidth() == 1)
+             return false;
+         int64_t bound = carry.type.getDimSize(d) - window.type.getDimSize(d);
+         if (bound < 0)
+@@ -1596,9 +2139,10 @@ bool RegionCodegen::emitFusedAddDus(FusedAddDus& fused, const Tensor& carry,
+ 
+     auto buildOffset = [&](const std::string& e) {
+         std::string idx = "0l";
+-        for (int d = 0; d < activeRank; ++d) {
+-            idx = "(" + idx + "*" + std::to_string(carry.localShape[d]) + "l+" + startVars[d] +
+-                  "+long(" + CoordinateExpr(window.localShape, d, e) + "))";
++        for (int d = startDim; d < activeRank; ++d) {
++            int ld = d - startDim;
++            idx = "(" + idx + "*" + std::to_string(carry.localShape[ld]) + "l+" + startVars[ld] +
++                  "+long(" + CoordinateExpr(window.localShape, ld, e) + "))";
+         }
+         return "uint(" + idx + ")";
+     };
+@@ -1614,7 +2158,7 @@ bool RegionCodegen::emitFusedAddDus(FusedAddDus& fused, const Tensor& carry,
+ 
+     if (inPlace && r.storage != StorageKind::LocalPrivate)
+         emitBarrierIfCoop(true);
+-    if (mode_ == RegionMode::CooperativeSlab && r.storage != StorageKind::LocalPrivate) {
++    if (isCoopMode() && r.storage != StorageKind::LocalPrivate) {
+         if (window.size == 1) {
+             source << "if (tid == 0u) {\n";
+             emitAccum("0u");
+@@ -1670,6 +2214,8 @@ bool RegionCodegen::emitGather(mlir::stablehlo::GatherOp op, const std::vector<T
+         return false;
+ 
+     // LeadingLaneParallel check: operand must NOT be lane-sliced; startIdx and r ARE lane-sliced.
++    bool batchedOpGather = false;
++    bool batchedIdxGather = false;
+     if (mode_ == RegionMode::LeadingLaneParallel && r.laneSliced) {
+         if (operand.laneSliced || !startIdx.laneSliced)
+             return false;
+@@ -1683,6 +2229,18 @@ bool RegionCodegen::emitGather(mlir::stablehlo::GatherOp op, const std::vector<T
+         if (offsetDims.empty() || offsetDims.back() != outRank - 1 ||
+             sliceSizes[opRank - 1] != trailingChannels_)
+             return false;
++    } else if (mode_ == RegionMode::BatchedCooperativeSlab && r.laneSliced) {
++        if (operand.laneSliced && !startIdx.laneSliced) {
++            if (sliceSizes[0] != laneCount_)
++                return false;
++            batchedOpGather = true;
++        } else if (!operand.laneSliced && startIdx.laneSliced) {
++            if (idxVecDim < 1)
++                return false;
++            batchedIdxGather = true;
++        } else {
++            return false;
++        }
+     } else if (operand.laneSliced || startIdx.laneSliced || r.laneSliced) {
+         return false;
+     }
+@@ -1713,6 +2271,16 @@ bool RegionCodegen::emitGather(mlir::stablehlo::GatherOp op, const std::vector<T
+     for (size_t i = 0; i < startMap.size(); ++i)
+         opDimToStartComp[startMap[i]] = static_cast<int64_t>(i);
+ 
++    if (batchedOpGather) {
++        if (opOffsetToOutDim[0] != 0 || opDimToStartComp.count(0) > 0 || collapsedSet.count(0) > 0 ||
++            opBatchToIdxBatchPos.count(0) > 0)
++            return false;
++    }
++    if (batchedIdxGather) {
++        if (outBatchAxes.empty() || outBatchAxes[0] != 0)
++            return false;
++    }
++
+     std::vector<int64_t> fullOutShape(r.type.getShape().begin(), r.type.getShape().end());
+     int lRank = static_cast<int>(leadingLaneShape_.size());
+ 
+@@ -1727,6 +2295,11 @@ bool RegionCodegen::emitGather(mlir::stablehlo::GatherOp op, const std::vector<T
+                 return "lane_id";
+             return CoordinateExpr(r.localShape, outDim, e);
+         }
++        if (mode_ == RegionMode::BatchedCooperativeSlab && r.laneSliced) {
++            if (outDim == 0)
++                return "bid";
++            return CoordinateExpr(r.localShape, outDim - 1, e);
++        }
+         return CoordinateExpr(fullOutShape, outDim, e);
+     };
+ 
+@@ -1734,7 +2307,11 @@ bool RegionCodegen::emitGather(mlir::stablehlo::GatherOp op, const std::vector<T
+         // Compute linear index into startIdx for each component.
+         auto startIdxAt = [&](int64_t comp) -> std::string {
+             std::string lin = "0u";
+-            int firstAxis = (mode_ == RegionMode::LeadingLaneParallel && startIdx.laneSliced) ? lRank : 0;
++            int firstAxis = 0;
++            if (mode_ == RegionMode::LeadingLaneParallel && startIdx.laneSliced)
++                firstAxis = lRank;
++            else if (batchedIdxGather)
++                firstAxis = 1;
+             size_t bPos = 0;
+             for (int d = 0; d < idxRank; ++d) {
+                 std::string cExpr;
+@@ -1750,10 +2327,11 @@ bool RegionCodegen::emitGather(mlir::stablehlo::GatherOp op, const std::vector<T
+             return startIdx.at(lin);
+         };
+ 
++        int opStartDim = batchedOpGather ? 1 : 0;
+         int opActiveRank =
+             (mode_ == RegionMode::TrailingChannelParallel && operand.laneSliced) ? opRank - 1 : opRank;
+         std::string opLin = "0l";
+-        for (int d = 0; d < opActiveRank; ++d) {
++        for (int d = opStartDim; d < opActiveRank; ++d) {
+             std::string coord = "0l";
+             if (auto bit = opBatchToIdxBatchPos.find(d); bit != opBatchToIdxBatchPos.end()) {
+                 coord = "long(" + outCoordExpr(outBatchAxes[bit->second], e) + ")";
+@@ -1835,14 +2413,24 @@ bool RegionCodegen::emitScatter(mlir::stablehlo::ScatterOp op, const std::vector
+     for (size_t i = 0; i < scatterToOp.size(); ++i)
+         opDimToComp[scatterToOp[i]] = static_cast<int64_t>(i);
+ 
++    int opStartDim = 0;
+     int opActiveRank = opRank;
++    int updShift = 0;
+     if (operand.laneSliced) {
+-        if (mode_ != RegionMode::TrailingChannelParallel)
+-            return false;
+-        if (opToWinDim[opRank - 1] != updRank - 1 || opDimToComp.count(opRank - 1) > 0 ||
+-            updates.type.getDimSize(updRank - 1) != trailingChannels_)
++        if (mode_ == RegionMode::TrailingChannelParallel) {
++            if (opToWinDim[opRank - 1] != updRank - 1 || opDimToComp.count(opRank - 1) > 0 ||
++                updates.type.getDimSize(updRank - 1) != trailingChannels_)
++                return false;
++            opActiveRank = opRank - 1;
++        } else if (mode_ == RegionMode::BatchedCooperativeSlab) {
++            if (opToWinDim[0] != 0 || opDimToComp.count(0) > 0 ||
++                updates.type.getDimSize(0) != laneCount_)
++                return false;
++            opStartDim = 1;
++            updShift = 1;
++        } else {
+             return false;
+-        opActiveRank = opRank - 1;
++        }
+     }
+ 
+     if (!inPlaceTarget)
+@@ -1852,7 +2440,7 @@ bool RegionCodegen::emitScatter(mlir::stablehlo::ScatterOp op, const std::vector
+     std::string okVar = "sc_ok_" + std::to_string(next_++);
+     source << "bool " << okVar << " = true;\n";
+     std::vector<std::string> starts(opActiveRank, "0l");
+-    for (int d = 0; d < opActiveRank; ++d) {
++    for (int d = opStartDim; d < opActiveRank; ++d) {
+         int64_t winExt = (opToWinDim[d] < 0) ? 1 : updates.type.getDimSize(opToWinDim[d]);
+         int64_t maxStart = operand.type.getDimSize(d) - winExt;
+         if (maxStart < 0) {
+@@ -1877,10 +2465,12 @@ bool RegionCodegen::emitScatter(mlir::stablehlo::ScatterOp op, const std::vector
+ 
+     auto emitWrite = [&](const std::string& e) {
+         std::string dest = "0l";
+-        for (int d = 0; d < opActiveRank; ++d) {
++        for (int d = opStartDim; d < opActiveRank; ++d) {
+             std::string c = (opToWinDim[d] < 0)
+                                 ? "0l"
+-                                : ("long(" + CoordinateExpr(updates.localShape, opToWinDim[d], e) + ")");
++                                : ("long(" +
++                                   CoordinateExpr(updates.localShape, opToWinDim[d] - updShift, e) +
++                                   ")");
+             dest = "(" + dest + "*" + std::to_string(operand.type.getDimSize(d)) + "l+" +
+                    starts[d] + "+" + c + ")";
+         }
+@@ -1898,7 +2488,7 @@ bool RegionCodegen::emitScatter(mlir::stablehlo::ScatterOp op, const std::vector
+     if (inPlaceTarget && r.storage != StorageKind::LocalPrivate)
+         emitBarrierIfCoop(true);
+     source << "if (" << okVar << ") {\n";
+-    if (mode_ == RegionMode::CooperativeSlab && r.storage != StorageKind::LocalPrivate) {
++    if (isCoopMode() && r.storage != StorageKind::LocalPrivate) {
+         if (updates.size == 1) {
+             source << "if (tid == 0u) {\n";
+             emitWrite("0u");
+@@ -1923,15 +2513,22 @@ bool RegionCodegen::emitScatter(mlir::stablehlo::ScatterOp op, const std::vector
+ 
+ bool RegionCodegen::emitSlice(mlir::stablehlo::SliceOp op, const std::vector<Tensor>& a,
+                               const Tensor& r) {
+-    if (a.size() != 1 || a[0].laneSliced || r.laneSliced)
++    if (a.size() != 1 || a[0].laneSliced != r.laneSliced)
+         return false;
+     auto starts = op.getStartIndices();
+     auto strides = op.getStrides();
+     int rank = r.type.getRank();
++    int startDim = 0;
++    if (r.laneSliced) {
++        if (mode_ != RegionMode::BatchedCooperativeSlab || starts[0] != 0 || strides[0] != 1 ||
++            r.type.getDimSize(0) != laneCount_)
++            return false;
++        startDim = 1;
++    }
+     emitElementLoop(r, [&](const std::string& e) {
+         std::string idx = "0u";
+-        for (int d = 0; d < rank; ++d) {
+-            std::string c = CoordinateExpr(r.localShape, d, e);
++        for (int d = startDim; d < rank; ++d) {
++            std::string c = CoordinateExpr(r.localShape, d - startDim, e);
+             idx = "(" + idx + "*" + std::to_string(a[0].type.getDimSize(d)) + "u+" +
+                   std::to_string(starts[d]) + "u+" + c + "*" + std::to_string(strides[d]) + "u)";
+         }
+@@ -1942,21 +2539,30 @@ bool RegionCodegen::emitSlice(mlir::stablehlo::SliceOp op, const std::vector<Ten
+ 
+ bool RegionCodegen::emitPad(mlir::stablehlo::PadOp op, const std::vector<Tensor>& a,
+                             const Tensor& r) {
+-    if (a.size() != 2 || a[0].laneSliced || a[1].laneSliced || r.laneSliced || a[1].size != 1)
++    if (a.size() != 2 || a[0].laneSliced != r.laneSliced || a[1].size != 1 ||
++        (a[1].laneSliced && mode_ != RegionMode::BatchedCooperativeSlab))
+         return false;
+     auto low = op.getEdgePaddingLow();
++    auto high = op.getEdgePaddingHigh();
+     auto interior = op.getInteriorPadding();
+     for (int64_t ip : interior)
+         if (ip != 0)
+             return false;
+     int rank = r.type.getRank();
++    int startDim = 0;
++    if (r.laneSliced) {
++        if (mode_ != RegionMode::BatchedCooperativeSlab || low[0] != 0 || high[0] != 0 ||
++            r.type.getDimSize(0) != laneCount_)
++            return false;
++        startDim = 1;
++    }
+     emitElementLoop(r, [&](const std::string& e) {
+         source << "bool inb = true;\n";
+         std::string idx = "0l";
+-        for (int d = 0; d < rank; ++d) {
++        for (int d = startDim; d < rank; ++d) {
+             std::string c = "c_" + std::to_string(d);
+-            source << "long " << c << " = long(" << CoordinateExpr(r.localShape, d, e) << ") - ("
+-                   << low[d] << "l);\n";
++            source << "long " << c << " = long(" << CoordinateExpr(r.localShape, d - startDim, e)
++                   << ") - (" << low[d] << "l);\n";
+             source << "if (" << c << " < 0l || " << c << " >= " << a[0].type.getDimSize(d)
+                    << "l) inb = false;\n";
+             idx = "(" + idx + "*" + std::to_string(a[0].type.getDimSize(d)) + "l+" + c + ")";
+@@ -1969,15 +2575,21 @@ bool RegionCodegen::emitPad(mlir::stablehlo::PadOp op, const std::vector<Tensor>
+ 
+ bool RegionCodegen::emitConcatenate(mlir::stablehlo::ConcatenateOp op, const std::vector<Tensor>& a,
+                                     const Tensor& r) {
+-    if (a.empty() || r.laneSliced)
++    if (a.empty())
+         return false;
+     for (const auto& x : a)
+-        if (x.laneSliced)
++        if (x.laneSliced != r.laneSliced)
+             return false;
+     int axis = static_cast<int>(op.getDimension());
+     int rank = r.type.getRank();
++    int startDim = 0;
++    if (r.laneSliced) {
++        if (mode_ != RegionMode::BatchedCooperativeSlab || axis == 0)
++            return false;
++        startDim = 1;
++    }
+     emitElementLoop(r, [&](const std::string& e) {
+-        source << "uint ax = " << CoordinateExpr(r.localShape, axis, e) << ";\n";
++        source << "uint ax = " << CoordinateExpr(r.localShape, axis - startDim, e) << ";\n";
+         int64_t offset = 0;
+         for (size_t k = 0; k < a.size(); ++k) {
+             int64_t dimK = a[k].type.getDimSize(axis);
+@@ -1988,9 +2600,9 @@ bool RegionCodegen::emitConcatenate(mlir::stablehlo::ConcatenateOp op, const std
+             else
+                 source << "else if (ax < " << (offset + dimK) << "u) {\n";
+             std::string idx = "0u";
+-            for (int d = 0; d < rank; ++d) {
++            for (int d = startDim; d < rank; ++d) {
+                 std::string c = (d == axis) ? ("(ax - " + std::to_string(offset) + "u)")
+-                                            : CoordinateExpr(r.localShape, d, e);
++                                            : CoordinateExpr(r.localShape, d - startDim, e);
+                 idx = "(" + idx + "*" + std::to_string(a[k].type.getDimSize(d)) + "u+" + c + ")";
+             }
+             source << r.at(e) << " = " << a[k].at(idx) << ";\n}\n";
+@@ -2002,18 +2614,24 @@ bool RegionCodegen::emitConcatenate(mlir::stablehlo::ConcatenateOp op, const std
+ 
+ bool RegionCodegen::emitTranspose(mlir::stablehlo::TransposeOp op, const std::vector<Tensor>& a,
+                                   const Tensor& r) {
+-    if (a.size() != 1 || a[0].laneSliced || r.laneSliced)
++    if (a.size() != 1 || a[0].laneSliced != r.laneSliced)
+         return false;
+     auto perm = op.getPermutation();
+     int rank = r.type.getRank();
++    int startDim = 0;
++    if (r.laneSliced) {
++        if (mode_ != RegionMode::BatchedCooperativeSlab || perm[0] != 0)
++            return false;
++        startDim = 1;
++    }
+     std::vector<int> inv(rank);
+     for (int d = 0; d < rank; ++d)
+         inv[perm[d]] = d;
+     emitElementLoop(r, [&](const std::string& e) {
+         std::string idx = "0u";
+-        for (int d = 0; d < rank; ++d) {
++        for (int d = startDim; d < rank; ++d) {
+             idx = "(" + idx + "*" + std::to_string(a[0].type.getDimSize(d)) + "u+" +
+-                  CoordinateExpr(r.localShape, inv[d], e) + ")";
++                  CoordinateExpr(r.localShape, inv[d] - startDim, e) + ")";
+         }
+         source << r.at(e) << " = " << a[0].at(idx) << ";\n";
+     });
+@@ -2033,8 +2651,14 @@ bool RegionCodegen::emitIota(mlir::stablehlo::IotaOp op, const Tensor& r) {
+ 
+ bool RegionCodegen::emitReduce(mlir::stablehlo::ReduceOp op, const std::vector<Tensor>& a,
+                                const Tensor& r) {
+-    if (a.size() != 2 || a[0].laneSliced || a[1].laneSliced || r.laneSliced)
++    if (a.size() != 2 || a[1].laneSliced || a[0].laneSliced != r.laneSliced)
+         return false;
++    int startDim = 0;
++    if (a[0].laneSliced) {
++        if (mode_ != RegionMode::BatchedCooperativeSlab)
++            return false;
++        startDim = 1;
++    }
+     auto& body = op.getBody();
+     if (!body.hasOneBlock())
+         return false;
+@@ -2078,15 +2702,13 @@ bool RegionCodegen::emitReduce(mlir::stablehlo::ReduceOp op, const std::vector<T
+         });
+         return true;
+     }
+-    if (a[0].fullSize > 4096)
++    if (a[0].size > 4096)
+         return false;
+ 
+     std::set<int64_t> redSet(dims.begin(), dims.end());
++    if (startDim > 0 && redSet.count(0) > 0)
++        return false;
+     std::vector<int64_t> redAxes(redSet.begin(), redSet.end());
+-    std::vector<int64_t> keepAxes;
+-    for (int d = 0; d < a[0].type.getRank(); ++d)
+-        if (!redSet.count(d))
+-            keepAxes.push_back(d);
+     int64_t redSize = 1;
+     std::vector<int64_t> redShape;
+     for (int64_t ax : redAxes) {
+@@ -2101,7 +2723,7 @@ bool RegionCodegen::emitReduce(mlir::stablehlo::ReduceOp op, const std::vector<T
+         source << "for (uint ri = 0u; ri < " << redSize << "u; ++ri) {\n";
+         std::string inIdx = "0u";
+         size_t kPos = 0, rPos = 0;
+-        for (int d = 0; d < a[0].type.getRank(); ++d) {
++        for (int d = startDim; d < a[0].type.getRank(); ++d) {
+             std::string c = redSet.count(d) ? CoordinateExpr(redShape, rPos++, "ri")
+                                             : CoordinateExpr(r.localShape, kPos++, e);
+             inIdx = "(" + inIdx + "*" + std::to_string(a[0].type.getDimSize(d)) + "u+" + c + ")";
+@@ -2114,12 +2736,17 @@ bool RegionCodegen::emitReduce(mlir::stablehlo::ReduceOp op, const std::vector<T
+ 
+ bool RegionCodegen::emitDotGeneral(mlir::stablehlo::DotGeneralOp op, const std::vector<Tensor>& a,
+                                    const Tensor& r) {
+-    if (a.size() != 2 || a[0].laneSliced || a[1].laneSliced || r.laneSliced)
++    if (a.size() != 2)
++        return false;
++    bool batched = (mode_ == RegionMode::BatchedCooperativeSlab && r.laneSliced);
++    if (!batched && (a[0].laneSliced || a[1].laneSliced || r.laneSliced))
++        return false;
++    if (batched && !a[0].laneSliced && !a[1].laneSliced)
+         return false;
+     if (!a[0].type.getElementType().isF32() || !a[1].type.getElementType().isF32() ||
+         !r.type.getElementType().isF32())
+         return false;
+-    if (r.fullSize > 4096)
++    if (r.size > 4096)
+         return false;
+     auto dn = op.getDotDimensionNumbers();
+     auto lhsBatch = dn.getLhsBatchingDimensions();
+@@ -2157,6 +2784,27 @@ bool RegionCodegen::emitDotGeneral(mlir::stablehlo::DotGeneralOp op, const std::
+         if (!rhsBSet.count(d) && !rhsCSet.count(d))
+             rhsDimToOut[d] = outCursor++;
+ 
++    int rShift = batched ? 1 : 0;
++    if (batched) {
++        // Verify batch axis 0 maps consistently to output dim 0 without contracting.
++        if (a[0].laneSliced) {
++            if (lhsCSet.count(0) > 0 || !lhsDimToOut.count(0) || lhsDimToOut[0] != 0)
++                return false;
++        } else {
++            for (const auto& [d, od] : lhsDimToOut)
++                if (od == 0)
++                    return false;
++        }
++        if (a[1].laneSliced) {
++            if (rhsCSet.count(0) > 0 || !rhsDimToOut.count(0) || rhsDimToOut[0] != 0)
++                return false;
++        } else {
++            for (const auto& [d, od] : rhsDimToOut)
++                if (od == 0)
++                    return false;
++        }
++    }
++
+     std::unordered_map<int64_t, int> lhsContractPos, rhsContractPos;
+     for (size_t i = 0; i < lhsContract.size(); ++i) {
+         lhsContractPos[lhsContract[i]] = static_cast<int>(i);
+@@ -2170,10 +2818,11 @@ bool RegionCodegen::emitDotGeneral(mlir::stablehlo::DotGeneralOp op, const std::
+         auto buildSide = [&](const Tensor& side, const std::unordered_map<int64_t, int>& outMap,
+                              const std::unordered_map<int64_t, int>& cMap) {
+             std::string idx = "0u";
+-            for (int d = 0; d < side.type.getRank(); ++d) {
++            int sideStart = (batched && side.laneSliced) ? 1 : 0;
++            for (int d = sideStart; d < side.type.getRank(); ++d) {
+                 std::string c = cMap.count(d)
+                                     ? CoordinateExpr(contractShape, cMap.at(d), "ci")
+-                                    : CoordinateExpr(r.localShape, outMap.at(d), e);
++                                    : CoordinateExpr(r.localShape, outMap.at(d) - rShift, e);
+                 idx = "(" + idx + "*" + std::to_string(side.type.getDimSize(d)) + "u+" + c + ")";
+             }
+             return side.at(idx);
+@@ -2187,33 +2836,38 @@ bool RegionCodegen::emitDotGeneral(mlir::stablehlo::DotGeneralOp op, const std::
+ }
+ 
+ bool RegionCodegen::emitPointwise(mlir::Operation& op, const std::vector<Tensor>& a,
+-                                  const Tensor& r) {
++                                  const Tensor& r, bool elideBarrier) {
+     auto name = op.getName().getStringRef();
+     auto each = [&](const std::string& expr) {
+-        emitElementLoop(r, [&](const std::string& e) {
+-            std::string replaced = expr;
+-            if (e != "e") {
+-                size_t pos = 0;
+-                while ((pos = replaced.find("$$E$$", pos)) != std::string::npos) {
+-                    replaced.replace(pos, 5, e);
+-                    pos += e.size();
+-                }
+-            } else {
+-                size_t pos = 0;
+-                while ((pos = replaced.find("$$E$$", pos)) != std::string::npos) {
+-                    replaced.replace(pos, 5, "e");
+-                    pos += 1;
++        emitElementLoop(
++            r,
++            [&](const std::string& e) {
++                std::string replaced = expr;
++                if (e != "e") {
++                    size_t pos = 0;
++                    while ((pos = replaced.find("$$E$$", pos)) != std::string::npos) {
++                        replaced.replace(pos, 5, e);
++                        pos += e.size();
++                    }
++                } else {
++                    size_t pos = 0;
++                    while ((pos = replaced.find("$$E$$", pos)) != std::string::npos) {
++                        replaced.replace(pos, 5, "e");
++                        pos += 1;
++                    }
+                 }
+-            }
+-            source << r.at(e) << " = " << replaced << ";\n";
+-        });
++                source << r.at(e) << " = " << replaced << ";\n";
++            },
++            elideBarrier);
+         return true;
+     };
+ 
+     if (name == "stablehlo.select") {
+         if (a.size() != 3 || !a[0].type.getElementType().isInteger(1))
+             return false;
+-        bool scalarPred = (a[0].fullSize == 1);
++        bool scalarPred =
++            (a[0].size == 1 && (!a[0].laneSliced || (mode_ == RegionMode::BatchedCooperativeSlab &&
++                                                     r.laneSliced)));
+         if (!scalarPred && (a[0].size != r.size || a[0].laneSliced != r.laneSliced))
+             return false;
+         if (a[1].size != r.size || a[2].size != r.size || a[1].laneSliced != r.laneSliced ||
+diff --git a/src/pjrt_plugin/ops/device_region_codegen.h b/src/pjrt_plugin/ops/device_region_codegen.h
+index a18f6af..32b9011 100644
+--- a/src/pjrt_plugin/ops/device_region_codegen.h
++++ b/src/pjrt_plugin/ops/device_region_codegen.h
+@@ -25,11 +25,14 @@ constexpr int64_t kMaxDirectStateElements = 2048;
+ constexpr int64_t kMaxDirectTempBytes = 32768;
+ constexpr int64_t kMaxDirectElementWork = 4 * 1024 * 1024;
+ constexpr int64_t kMaxSlabBytes = 64 * 1024 * 1024;
++constexpr int64_t kMaxCoopSlabElementExtent = 4096;
++constexpr int64_t kMaxCoopSramBytes = 24 * 1024;
+ constexpr int64_t kMaxThreadgroupScalarBytes = 16384;
+ constexpr size_t kMaxOperations = 2500;
+ constexpr size_t kMaxCallDepth = 12;
+ constexpr size_t kMaxNestedWhileDepth = 2;
+ constexpr int64_t kDynamicChunkTrips = 256;
++constexpr const char* kCoopBarrierToken = "/*COOP_BARRIER*/";
+ 
+ enum class SlabDtype : size_t {
+     F32 = 0,
+@@ -51,6 +54,7 @@ enum class RegionMode {
+     LeadingLaneParallel,
+     TrailingChannelParallel,
+     CooperativeSlab,
++    BatchedCooperativeSlab,
+ };
+ 
+ enum class StorageKind {
+@@ -59,6 +63,7 @@ enum class StorageKind {
+     InputFlat,
+     OutputDirect,
+     SlabInput,
++    SharedSlabInput,
+     SlabOutput,
+     SlabScratch,
+     ThreadgroupScalar,
+@@ -68,6 +73,7 @@ enum class LaneSliceKind : uint8_t {
+     None = 0,
+     Leading = 1,
+     Trailing = 2,
++    Batch = 3,
+ };
+ 
+ struct Tensor {
+@@ -100,6 +106,13 @@ mlx::core::array FlattenTo1D(const mlx::core::array& arr, int64_t fullSize);
+ // Deterministic 128-bit (32 hex chars) SHA-256 digest for kernel identifiers.
+ std::string Sha256Hex32(std::string_view input);
+ 
++// In-place substring replacement helper for finalizing SRAM/device slab placeholders.
++void ReplaceAll(std::string& text, std::string_view from, std::string_view to);
++
++// Flatten a batched [B, ...] array into contiguous 2-D [B, sliceSize].
++mlx::core::array FlattenBatchedTo2D(const mlx::core::array& arr, int64_t batchSize,
++                                    int64_t sliceSize);
++
+ std::string MetalType(mlir::Type t);
+ std::optional<SlabDtype> ClassifySlabDtype(mlir::Type t);
+ mlx::core::Dtype SlabMlxDtype(SlabDtype d);
+@@ -143,15 +156,20 @@ public:
+     std::optional<Tensor> allocateState(mlir::Type type, const Tensor& initial, bool mutableState);
+     std::optional<Tensor> allocateTemp(mlir::Type type, bool laneSliced);
+ 
+-    void emitCopy(const Tensor& dst, const Tensor& src);
++    void emitCopy(const Tensor& dst, const Tensor& src, bool elideBarrier = false);
+     void emitBarrierIfCoop(bool deviceMem = true);
++    void flushCoopBarrier();
++    bool isCoopMode() const {
++        return mode_ == RegionMode::CooperativeSlab || mode_ == RegionMode::BatchedCooperativeSlab;
++    }
+ 
+     // Emit an MLIR block, returning the Tensor handles for its terminator operands.
+     // `inPlaceAllowed` lists values whose underlying buffer may be mutated in place
+     // when consumed by their final use in the block.
+     std::optional<std::vector<Tensor>> emitBlock(mlir::Block& block, Bindings env,
+                                                  const std::unordered_set<void*>& inPlaceAllowed,
+-                                                 size_t depth = 0, size_t whileDepth = 0);
++                                                 size_t depth = 0, size_t whileDepth = 0,
++                                                 mlir::Operation* stopAtOp = nullptr);
+ 
+     std::ostringstream tgDecls;
+     std::ostringstream source;
+@@ -160,7 +178,10 @@ public:
+ 
+     // Slab-mode input/output/scratch bookkeeping.
+     std::array<std::vector<mlx::core::array>, static_cast<size_t>(SlabDtype::Count)> slabInputs;
++    std::array<std::vector<mlx::core::array>, static_cast<size_t>(SlabDtype::Count)>
++        sharedSlabInputs;
+     SlabAllocation inputSlabs;
++    SlabAllocation sharedInputSlabs;
+     SlabAllocation outputSlabs;
+     SlabAllocation scratchSlabs;
+     int64_t tgScalarBytes = 0;
+@@ -181,11 +202,12 @@ public:
+ 
+ private:
+     std::optional<Tensor> emitOp(mlir::Operation& op, const std::vector<Tensor>& args,
+-                                 bool resultLaneSliced, const Tensor* inPlaceTarget);
+-    bool emitConstant(mlir::stablehlo::ConstantOp op, const Tensor& r);
+-    bool emitReshape(const std::vector<Tensor>& a, const Tensor& r);
++                                 bool resultLaneSliced, const Tensor* inPlaceTarget,
++                                 bool* outElided = nullptr);
++    bool emitConstant(mlir::stablehlo::ConstantOp op, const Tensor& r, bool elideBarrier = false);
++    bool emitReshape(const std::vector<Tensor>& a, const Tensor& r, bool elideBarrier = false);
+     bool emitBroadcast(mlir::stablehlo::BroadcastInDimOp op, const std::vector<Tensor>& a,
+-                       const Tensor& r);
++                       const Tensor& r, bool elideBarrier = false);
+     bool emitDynamicSliceOrUpdate(mlir::Operation& op, const std::vector<Tensor>& a,
+                                   const Tensor& r, const Tensor* inPlaceTarget);
+     bool emitFusedAddDus(FusedAddDus& fused, const Tensor& carry, const Tensor& window,
+@@ -203,11 +225,25 @@ private:
+     bool emitReduce(mlir::stablehlo::ReduceOp op, const std::vector<Tensor>& a, const Tensor& r);
+     bool emitDotGeneral(mlir::stablehlo::DotGeneralOp op, const std::vector<Tensor>& a,
+                         const Tensor& r);
+-    bool emitPointwise(mlir::Operation& op, const std::vector<Tensor>& a, const Tensor& r);
++    bool emitPointwise(mlir::Operation& op, const std::vector<Tensor>& a, const Tensor& r,
++                       bool elideBarrier = false);
+ 
+     // Emit element loop header/footer adapting automatically to CooperativeSlab vs thread-local.
+-    void emitElementLoop(const Tensor& target, const std::function<void(const std::string&)>& body);
++    void emitElementLoop(const Tensor& target, const std::function<void(const std::string&)>& body,
++                         bool elideBarrier = false);
+     bool isResultLaneSliced(mlir::Operation& op, const std::vector<Tensor>& args) const;
++    bool canElideSameLaneBarrier(mlir::Operation& op, const std::vector<Tensor>& args,
++                                 const Tensor& r) const;
++    int batchShift(const Tensor& t) const {
++        return (mode_ == RegionMode::BatchedCooperativeSlab && t.laneSliced) ? 1 : 0;
++    }
++
++    struct FreeScratchSlot {
++        SlabDtype dtype;
++        int64_t elements;
++        int64_t offset;
++        bool crossLaneRead;
++    };
+ 
+     const ValueMap& values_;
+     mlir::ModuleOp module_;
+@@ -219,6 +255,9 @@ private:
+     int64_t privateBytes_ = 0;
+     int64_t work_ = 0;
+     size_t next_ = 0;
++    bool coopDirty_ = false;
++    int64_t coopDirtySize_ = 0;
++    std::vector<FreeScratchSlot> freeScratchSlots_;
+     Bindings captures_;
+     std::unordered_set<mlir::Operation*> activeCalls_;
+ };
+diff --git a/src/pjrt_plugin/ops/device_regions.cc b/src/pjrt_plugin/ops/device_regions.cc
+index 50b066f..1efba62 100644
+--- a/src/pjrt_plugin/ops/device_regions.cc
++++ b/src/pjrt_plugin/ops/device_regions.cc
+@@ -744,9 +744,147 @@ std::optional<std::vector<mlx::core::array>> TryEmitDirectSequential(
+     return results;
+ }
+ 
++const char* SlabMetalType(SlabDtype d) {
++    switch (d) {
++        case SlabDtype::F32:
++            return "float";
++        case SlabDtype::I32:
++            return "int";
++        case SlabDtype::U32:
++            return "uint";
++        case SlabDtype::I64:
++            return "long";
++        case SlabDtype::U64:
++            return "ulong";
++        case SlabDtype::I8:
++            return "char";
++        case SlabDtype::U8:
++            return "uchar";
++        case SlabDtype::I16:
++            return "short";
++        case SlabDtype::U16:
++            return "ushort";
++        case SlabDtype::Bool:
++            return "bool";
++        default:
++            return "float";
++    }
++}
++
++// Structural DAG equivalence under block-argument correspondence between `cond` and `body`,
++// used to certify that per-trajectory early exit in BatchedCooperativeSlab matches JAX's
++// `vmap(while_loop)` select-masking semantics bit-for-bit.
++bool ValuesEquivalentUnderArgs(mlir::Value a, mlir::Block& blockA, mlir::Value b,
++                               mlir::Block& blockB, int depth = 0) {
++    if (depth > 32)
++        return false;
++    if (a == b)
++        return true;
++    if (a.getType() != b.getType())
++        return false;
++    auto argA = mlir::dyn_cast<mlir::BlockArgument>(a);
++    auto argB = mlir::dyn_cast<mlir::BlockArgument>(b);
++    if (argA || argB) {
++        return argA && argB && argA.getOwner() == &blockA && argB.getOwner() == &blockB &&
++               argA.getArgNumber() == argB.getArgNumber();
++    }
++    auto* opA = a.getDefiningOp();
++    auto* opB = b.getDefiningOp();
++    if (!opA || !opB || opA->getBlock() != &blockA || opB->getBlock() != &blockB)
++        return false;
++    if (opA->getName() != opB->getName() || opA->getNumOperands() != opB->getNumOperands() ||
++        opA->getNumResults() != opB->getNumResults())
++        return false;
++    if (mlir::cast<mlir::OpResult>(a).getResultNumber() !=
++        mlir::cast<mlir::OpResult>(b).getResultNumber())
++        return false;
++    if (opA->getAttrDictionary() != opB->getAttrDictionary())
++        return false;
++    if (opA->getNumRegions() != opB->getNumRegions())
++        return false;
++    if (opA->getNumRegions() > 0) {
++        auto redA = mlir::dyn_cast<mlir::stablehlo::ReduceOp>(opA);
++        auto redB = mlir::dyn_cast<mlir::stablehlo::ReduceOp>(opB);
++        if (!redA || !redB || !redA.getBody().hasOneBlock() || !redB.getBody().hasOneBlock())
++            return false;
++        auto& rbA = redA.getBody().front();
++        auto& rbB = redB.getBody().front();
++        if (rbA.getOperations().size() != 2 || rbB.getOperations().size() != 2 ||
++            rbA.front().getName() != rbB.front().getName())
++            return false;
++    }
++    for (size_t i = 0; i < opA->getNumOperands(); ++i) {
++        if (!ValuesEquivalentUnderArgs(opA->getOperand(i), blockA, opB->getOperand(i), blockB,
++                                       depth + 1))
++            return false;
++    }
++    return true;
++}
++
++// Match `reduce_or(axis=[0], active[B], false)` at the end of a `vmap(while_loop)` cond block.
++struct PerTrajectoryCond {
++    mlir::stablehlo::ReduceOp reduceOp;
++    mlir::Value activeCond;
++};
++
++std::optional<PerTrajectoryCond> MatchPerTrajectoryCond(mlir::Block& cond, int64_t batchSize) {
++    auto ret = mlir::dyn_cast<mlir::stablehlo::ReturnOp>(cond.getTerminator());
++    if (!ret || ret.getNumOperands() != 1)
++        return std::nullopt;
++    auto red = ret.getOperand(0).getDefiningOp<mlir::stablehlo::ReduceOp>();
++    if (!red || red->getBlock() != &cond || red.getInputs().size() != 1 ||
++        red.getInitValues().size() != 1)
++        return std::nullopt;
++    auto dims = red.getDimensions();
++    if (dims.size() != 1 || dims[0] != 0)
++        return std::nullopt;
++    auto inTy = mlir::dyn_cast<mlir::RankedTensorType>(red.getInputs()[0].getType());
++    if (!inTy || !inTy.hasStaticShape() || inTy.getRank() != 1 || inTy.getDimSize(0) != batchSize ||
++        !inTy.getElementType().isInteger(1))
++        return std::nullopt;
++    auto initConst = MatchIntConst(red.getInitValues()[0]);
++    if (!initConst || *initConst != 0)
++        return std::nullopt;
++    if (!red.getBody().hasOneBlock())
++        return std::nullopt;
++    auto& rblock = red.getBody().front();
++    if (rblock.getNumArguments() != 2 || rblock.getOperations().size() != 2)
++        return std::nullopt;
++    if (rblock.front().getName().getStringRef() != "stablehlo.or")
++        return std::nullopt;
++    return PerTrajectoryCond{red, red.getInputs()[0]};
++}
++
++// Verify every mutated carry in `body` is frozen via `select(bcast?(activeBody), _, carryArg)`
++// where `activeBody` is structurally identical to `activeCond`.
++bool BodyFreezesInactiveTrajectories(mlir::Block& cond, mlir::Block& body, mlir::Value activeCond,
++                                     const std::vector<size_t>& changed) {
++    auto* ret = body.getTerminator();
++    if (!ret)
++        return false;
++    mlir::Value activeBody;
++    for (size_t i : changed) {
++        auto sel = ret->getOperand(i).getDefiningOp<mlir::stablehlo::SelectOp>();
++        if (!sel || sel->getBlock() != &body || sel.getOnFalse() != body.getArgument(i))
++            return false;
++        mlir::Value pred = sel.getPred();
++        if (auto bcast = pred.getDefiningOp<mlir::stablehlo::BroadcastInDimOp>()) {
++            auto bdims = bcast.getBroadcastDimensions();
++            if (bdims.size() == 1 && bdims[0] == 0)
++                pred = bcast.getOperand();
++        }
++        if (!activeBody)
++            activeBody = pred;
++        else if (pred != activeBody)
++            return false;
++    }
++    if (!activeBody)
++        return false;
++    return ValuesEquivalentUnderArgs(activeCond, cond, activeBody, body);
++}
++
+ // ============================================================================
+-// Mode 3B: CooperativeSlab + ChunkedDeviceWhilePrimitive (supports >32 operands,
+-// >32 KiB device scratch, nested bounded while, and dynamic while in 256-step chunks)
++// Mode 3B: CooperativeSlab + BatchedCooperativeSlab + ChunkedDeviceWhilePrimitive
+ // ============================================================================
+ class ChunkedDeviceWhilePrimitive : public mlx::core::Primitive {
+ public:
+@@ -754,12 +892,14 @@ public:
+         std::function<std::vector<mlx::core::array>(const std::vector<mlx::core::array>&)>;
+ 
+     ChunkedDeviceWhilePrimitive(mlx::core::Stream stream, KernelFn chunkKernel, size_t nStateSlabs,
+-                                size_t nExtSlabs, std::vector<mlx::core::Shape> outShapes)
++                                size_t nExtSlabs, std::vector<mlx::core::Shape> outShapes,
++                                bool reduceAllDone = false)
+         : Primitive(stream),
+           chunkKernel_(std::move(chunkKernel)),
+           nStateSlabs_(nStateSlabs),
+           nExtSlabs_(nExtSlabs),
+-          outShapes_(std::move(outShapes)) {}
++          outShapes_(std::move(outShapes)),
++          reduceAllDone_(reduceAllDone) {}
+ 
+     void eval_cpu(const std::vector<mlx::core::array>& inputs,
+                   std::vector<mlx::core::array>& outputs) override {
+@@ -785,11 +925,12 @@ private:
+         std::vector<mlx::core::array> curInputs(inputs.begin(), inputs.end());
+         while (true) {
+             auto res = chunkKernel_(curInputs);
+-            // res layout: [done_flag, state_out_slabs..., scratch_slabs...]
++            // res layout: [done_flag, state_out_slabs..., (scratch_slabs... if !useSram)]
+             std::vector<mlx::core::array> toEval;
+             toEval.reserve(1 + nStateSlabs_);
+-            for (size_t i = 0; i < 1 + nStateSlabs_; ++i)
+-                toEval.push_back(res[i]);
++            toEval.push_back(reduceAllDone_ ? mlx::core::all(res[0]) : res[0]);
++            for (size_t i = 0; i < nStateSlabs_; ++i)
++                toEval.push_back(res[1 + i]);
+             mlx::core::eval(toEval);
+             mlx::core::scheduler::rethrow_pending_exception();
+             for (size_t i = 0; i < nStateSlabs_; ++i)
+@@ -805,6 +946,7 @@ private:
+     size_t nStateSlabs_;
+     size_t nExtSlabs_;
+     std::vector<mlx::core::Shape> outShapes_;
++    bool reduceAllDone_;
+ };
+ 
+ std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
+@@ -826,11 +968,9 @@ std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
+     int64_t maxLoopIters = isDynamic ? kDynamicChunkTrips : *staticTrips;
+ 
+     RegionCodegen cg(values, module, RegionMode::CooperativeSlab, maxLoopIters);
+-    cg.source << "uint tid = thread_position_in_threadgroup.x;\n";
+-    cg.source << "uint tg_size = threads_per_threadgroup.x;\n";
+ 
+-    // Separate mutated carries (packed into state_in_slab / state_out_slab with matching layout!)
+-    // from invariant carries & external captures (packed into in_slab_).
++    // Separate mutated carries (packed into state_in_ / state_buf_ / state_out_ with matching
++    // layout) from invariant carries & external captures (packed into in_slab_).
+     std::vector<size_t> changed;
+     std::vector<Tensor> state;
+     std::vector<Tensor> initialStateTensors;
+@@ -856,7 +996,8 @@ std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
+         if (it == values.end())
+             return std::nullopt;
+         auto t = DescribeTensor(op->getOperand(i).getType(), "");
+-        if (!t || it->second.size() != static_cast<size_t>(t->fullSize) ||
++        if (!t || t->fullSize > kMaxCoopSlabElementExtent ||
++            it->second.size() != static_cast<size_t>(t->fullSize) ||
+             it->second.dtype() != MlirTypeToMlxDtype(t->type.getElementType()))
+             return std::nullopt;
+         auto cls = ClassifySlabDtype(t->type.getElementType());
+@@ -871,7 +1012,7 @@ std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
+         inT.slabOffset = off;
+ 
+         Tensor outT = *t;
+-        outT.name = std::string("state_out_") + SlabSuffix(*cls);
++        outT.name = std::string("state_buf_") + SlabSuffix(*cls);
+         outT.storage = StorageKind::SlabOutput;
+         outT.slabOffset = off;
+ 
+@@ -910,7 +1051,7 @@ std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
+         return std::nullopt;
+     if (isDynamic) {
+         cg.source << "if (!" << (*condRes)[0].at("0u")
+-                  << ") { if (tid == 0u) done_flag[0] = true; threadgroup_barrier(mem_flags::mem_device); break; }\n";
++                  << ") { if (tid == 0u) done_flag[0] = true; break; }\n";
+     } else {
+         cg.source << "if (!" << (*condRes)[0].at("0u") << ") break;\n";
+     }
+@@ -968,6 +1109,11 @@ std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
+         cg.emitBarrierIfCoop(true);
+     cg.source << "}\n";
+ 
++    int64_t totalMemBytes = stateSlabs.totalBytes + cg.scratchSlabs.totalBytes;
++    if (totalMemBytes > kMaxSlabBytes)
++        return std::nullopt;
++    bool useSram = (totalMemBytes <= kMaxCoopSramBytes);
++
+     // Assemble packed MLX kernel inputs & outputs.
+     std::vector<std::string> kInNames, kOutNames;
+     std::vector<mlx::core::array> kInArrays;
+@@ -1001,7 +1147,7 @@ std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
+         ++nExtSlabs;
+     }
+ 
+-    // Output layout: [done_flag (if dynamic)], state_out_slabs..., scratch_slabs...
++    // Output layout: [done_flag (if dynamic)], state_out_slabs..., (scratch_slabs... if !useSram)
+     if (isDynamic) {
+         kOutNames.push_back("done_flag");
+         kOutShapes.push_back({1});
+@@ -1015,28 +1161,65 @@ std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
+         kOutShapes.push_back({static_cast<int32_t>(stateSlabs.sizes[d])});
+         kOutDtypes.push_back(SlabMlxDtype(sd));
+     }
+-    for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
+-        if (cg.scratchSlabs.sizes[d] == 0)
+-            continue;
+-        auto sd = static_cast<SlabDtype>(d);
+-        kOutNames.push_back(std::string("scratch_slab_") + SlabSuffix(sd));
+-        kOutShapes.push_back({static_cast<int32_t>(cg.scratchSlabs.sizes[d])});
+-        kOutDtypes.push_back(SlabMlxDtype(sd));
++    if (!useSram) {
++        for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++            if (cg.scratchSlabs.sizes[d] == 0)
++                continue;
++            auto sd = static_cast<SlabDtype>(d);
++            kOutNames.push_back(std::string("scratch_slab_") + SlabSuffix(sd));
++            kOutShapes.push_back({static_cast<int32_t>(cg.scratchSlabs.sizes[d])});
++            kOutDtypes.push_back(SlabMlxDtype(sd));
++        }
+     }
+ 
+     if (kInNames.size() + kOutNames.size() > 29)
+         return std::nullopt;
+-    int64_t totalMemBytes = stateSlabs.totalBytes + cg.scratchSlabs.totalBytes;
+-    if (totalMemBytes > kMaxSlabBytes)
+-        return std::nullopt;
++
++    std::ostringstream prolog, epilog;
++    prolog << "uint tid = thread_position_in_threadgroup.x;\n";
++    prolog << "uint tg_size = threads_per_threadgroup.x;\n";
++    std::string bodySrc = cg.source.str();
++    if (useSram) {
++        for (auto sd : activeStateDtypes) {
++            size_t d = static_cast<size_t>(sd);
++            prolog << "threadgroup " << SlabMetalType(sd) << " state_buf_" << SlabSuffix(sd) << "["
++                   << stateSlabs.sizes[d] << "];\n";
++        }
++        for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++            if (cg.scratchSlabs.sizes[d] == 0)
++                continue;
++            auto sd = static_cast<SlabDtype>(d);
++            prolog << "threadgroup " << SlabMetalType(sd) << " scratch_buf_" << SlabSuffix(sd)
++                   << "[" << cg.scratchSlabs.sizes[d] << "];\n";
++        }
++        ReplaceAll(bodySrc, kCoopBarrierToken, "threadgroup_barrier(mem_flags::mem_threadgroup);");
++        epilog << "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
++        for (auto sd : activeStateDtypes) {
++            size_t d = static_cast<size_t>(sd);
++            const char* suf = SlabSuffix(sd);
++            int64_t sz = stateSlabs.sizes[d];
++            if (sz == 1) {
++                epilog << "if (tid == 0u) state_out_" << suf << "[0] = state_buf_" << suf
++                       << "[0];\n";
++            } else {
++                epilog << "for (uint e = tid; e < " << sz << "u; e += tg_size) state_out_" << suf
++                       << "[e] = state_buf_" << suf << "[e];\n";
++            }
++        }
++    } else {
++        ReplaceAll(bodySrc, "state_buf_", "state_out_");
++        ReplaceAll(bodySrc, "scratch_buf_", "scratch_slab_");
++        ReplaceAll(bodySrc, kCoopBarrierToken, "threadgroup_barrier(mem_flags::mem_device);");
++    }
+ 
+     int tgSize =
+-        (cg.maxTensorSize <= 16)
++        (cg.maxTensorSize <= 4)
+             ? 1
+             : static_cast<int>(std::min<int64_t>(256, cg.maxTensorSize));
+-    std::string src = cg.tgDecls.str() + cg.source.str();
+-    std::string kname = MakeKernelName(isDynamic ? "phydrax_region_coop_dyn" : "phydrax_region_coop",
+-                                       src, kInArrays, kOutDtypes);
++    std::string src = cg.tgDecls.str() + prolog.str() + bodySrc + epilog.str();
++    std::string kname =
++        MakeKernelName(isDynamic ? "phydrax_region_coop_dyn" : "phydrax_region_coop", src,
++                       kInArrays, kOutDtypes);
+     auto kernel = mlx::core::fast::metal_kernel(kname, kInNames, kOutNames, src, RegionMslHeader(),
+                                                 true, false, {});
+ 
+@@ -1059,7 +1242,7 @@ std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
+                 kOutDtypes.begin() + 1, kOutDtypes.begin() + 1 + static_cast<ptrdiff_t>(nStateSlabs));
+             auto cpuStream = mlx::core::default_stream(mlx::core::Device::cpu);
+             auto prim = std::make_shared<ChunkedDeviceWhilePrimitive>(
+-                cpuStream, std::move(chunkRunner), nStateSlabs, nExtSlabs, primOutShapes);
++                cpuStream, std::move(chunkRunner), nStateSlabs, nExtSlabs, primOutShapes, false);
+             finalStateSlabs = mlx::core::array::make_arrays(std::move(primOutShapes), primOutDtypes,
+                                                             prim, kInArrays);
+         } else {
+@@ -1100,6 +1283,505 @@ std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
+     return results;
+ }
+ 
++// ============================================================================
++// Mode 3C: BatchedCooperativeSlab (1 threadgroup per trajectory: grid = {B*tg, 1, 1})
++// ============================================================================
++std::optional<std::vector<mlx::core::array>> TryEmitBatchedCooperativeSlab(
++    mlir::stablehlo::WhileOp op, std::optional<int64_t> staticTrips, const ValueMap& values,
++    mlir::ModuleOp module, ExecContext* ctxForDynamic) {
++    if (!op.getBody().hasOneBlock() || !op.getCond().hasOneBlock())
++        return std::nullopt;
++    auto& body = op.getBody().front();
++    auto& cond = op.getCond().front();
++    auto* ret = body.getTerminator();
++    if (!ret || ret->getNumOperands() != op.getNumOperands() || op.getNumOperands() == 0)
++        return std::nullopt;
++    if (RegionHasHostEffects(op.getBody()) || RegionHasHostEffects(op.getCond()))
++        return std::nullopt;
++    if (staticTrips && (*staticTrips < 0 || *staticTrips > kMaxSequentialTrips))
++        return std::nullopt;
++
++    // Discover leading batch extent B in [2, 65536] from mutated carries.
++    int64_t batchSize = 0;
++    std::vector<size_t> mutatedIndices;
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (ret->getOperand(i) == body.getArgument(i))
++            continue;
++        mutatedIndices.push_back(i);
++        auto ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++        if (!ty || !ty.hasStaticShape())
++            return std::nullopt;
++        if (batchSize == 0 && ty.getRank() >= 1 && ty.getDimSize(0) >= 2 &&
++            ty.getDimSize(0) <= 65536) {
++            batchSize = ty.getDimSize(0);
++        }
++    }
++    if (batchSize < 2 || mutatedIndices.empty())
++        return std::nullopt;
++
++    // Check whether cond is uniform or per-trajectory `reduce_or(axis=[0], active[B], false)`.
++    auto perTrajCond = MatchPerTrajectoryCond(cond, batchSize);
++    bool isPerTrajectoryCond = false;
++    if (perTrajCond) {
++        bool allMutatedBatched = true;
++        for (size_t i : mutatedIndices) {
++            auto ty = mlir::cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++            if (ty.getRank() < 1 || ty.getDimSize(0) != batchSize) {
++                allMutatedBatched = false;
++                break;
++            }
++        }
++        if (!allMutatedBatched ||
++            !BodyFreezesInactiveTrajectories(cond, body, perTrajCond->activeCond, mutatedIndices)) {
++            return std::nullopt;
++        }
++        isPerTrajectoryCond = true;
++    }
++
++    // Identify invariant carries that participate in batched computations (e.g. per-trajectory
++    // parameters [B, ...] vs shared unbatched tables [2, 2]).
++    std::unordered_set<void*> batchedArgs;
++    for (size_t i : mutatedIndices) {
++        auto ty = mlir::cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++        if (ty.getRank() >= 1 && ty.getDimSize(0) == batchSize) {
++            batchedArgs.insert(ToKey(body.getArgument(i)));
++            batchedArgs.insert(ToKey(cond.getArgument(i)));
++        }
++    }
++    auto propagateBlock = [&](mlir::Block& blk) {
++        for (auto& blkOp : blk) {
++            bool anyB = false;
++            for (auto operand : blkOp.getOperands())
++                if (batchedArgs.count(ToKey(operand)))
++                    anyB = true;
++            if (!anyB)
++                continue;
++            for (auto res : blkOp.getResults()) {
++                auto rt = mlir::dyn_cast<mlir::RankedTensorType>(res.getType());
++                if (rt && rt.hasStaticShape() && rt.getRank() >= 1 &&
++                    rt.getDimSize(0) == batchSize) {
++                    batchedArgs.insert(ToKey(res));
++                }
++            }
++        }
++    };
++    propagateBlock(body);
++    propagateBlock(cond);
++    auto invariantIsBatched = [&](size_t idx) -> bool {
++        auto ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(idx).getType());
++        if (!ty || !ty.hasStaticShape() || ty.getRank() < 1 || ty.getDimSize(0) != batchSize)
++            return false;
++        auto checkUses = [&](mlir::BlockArgument arg) {
++            for (auto& use : arg.getUses()) {
++                mlir::Operation* user = use.getOwner();
++                auto uname = user->getName().getStringRef();
++                if (uname == "stablehlo.dot_general" || uname == "stablehlo.gather")
++                    continue;
++                for (auto operand : user->getOperands()) {
++                    if (operand != arg && batchedArgs.count(ToKey(operand)))
++                        return true;
++                }
++            }
++            return false;
++        };
++        return checkUses(body.getArgument(idx)) || checkUses(cond.getArgument(idx));
++    };
++
++    bool isDynamic = !staticTrips.has_value();
++    int64_t maxLoopIters = isDynamic ? kDynamicChunkTrips : *staticTrips;
++
++    RegionCodegen cg(values, module, RegionMode::BatchedCooperativeSlab, maxLoopIters, batchSize);
++
++    std::vector<size_t> changed;
++    std::vector<Tensor> state;
++    std::vector<Tensor> initialStateTensors;
++    Bindings bodyEnv, condEnv;
++    std::unordered_set<void*> inPlace;
++
++    SlabAllocation stateSlabs;
++    std::array<std::vector<mlx::core::array>, static_cast<size_t>(SlabDtype::Count)> stateInPieces;
++    std::vector<std::pair<Tensor, Tensor>> scalarStateInit;
++
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        bool inv = (ret->getOperand(i) == body.getArgument(i));
++        if (inv) {
++            auto cap = cg.captureInput(op->getOperand(i), invariantIsBatched(i));
++            if (!cap)
++                return std::nullopt;
++            state.push_back(*cap);
++            bodyEnv.emplace(ToKey(body.getArgument(i)), *cap);
++            condEnv.emplace(ToKey(cond.getArgument(i)), *cap);
++            continue;
++        }
++        auto it = values.find(ToKey(op->getOperand(i)));
++        if (it == values.end())
++            return std::nullopt;
++        auto t = DescribeTensor(op->getOperand(i).getType(), "");
++        if (!t || it->second.size() != static_cast<size_t>(t->fullSize) ||
++            it->second.dtype() != MlirTypeToMlxDtype(t->type.getElementType()))
++            return std::nullopt;
++        bool isBatched = (t->type.getRank() >= 1 && t->type.getDimSize(0) == batchSize);
++        if (isBatched) {
++            t->laneKind = LaneSliceKind::Batch;
++            t->laneSliced = true;
++            t->laneCount = batchSize;
++            t->localShape.assign(t->localShape.begin() + 1, t->localShape.end());
++            t->size = t->fullSize / batchSize;
++            t->laneStride = t->size;
++        }
++        if (t->size > kMaxCoopSlabElementExtent)
++            return std::nullopt;
++        auto cls = ClassifySlabDtype(t->type.getElementType());
++        if (!cls)
++            return std::nullopt;
++        int64_t off = 0;
++        if (!stateSlabs.allocate(t->type.getElementType(), t->size, off))
++            return std::nullopt;
++
++        Tensor inT = *t;
++        inT.name = std::string("state_in_row_") + SlabSuffix(*cls);
++        inT.storage = StorageKind::SlabInput;
++        inT.slabOffset = off;
++
++        Tensor outT = *t;
++        outT.name = std::string("state_buf_") + SlabSuffix(*cls);
++        outT.storage = StorageKind::SlabOutput;
++        outT.slabOffset = off;
++
++        if (isBatched) {
++            stateInPieces[static_cast<size_t>(*cls)].push_back(
++                FlattenBatchedTo2D(it->second, batchSize, t->size));
++        } else {
++            auto row = mlx::core::reshape(FlattenTo1D(it->second, t->fullSize),
++                                          {1, static_cast<int32_t>(t->fullSize)});
++            stateInPieces[static_cast<size_t>(*cls)].push_back(mlx::core::contiguous(
++                mlx::core::broadcast_to(
++                    row, {static_cast<int32_t>(batchSize), static_cast<int32_t>(t->fullSize)})));
++        }
++        cg.maxTensorSize = std::max(cg.maxTensorSize, t->size);
++        if (outT.size == 1) {
++            scalarStateInit.emplace_back(outT, inT);
++        } else {
++            cg.emitCopy(outT, inT);
++        }
++
++        changed.push_back(i);
++        inPlace.insert(ToKey(body.getArgument(i)));
++        state.push_back(outT);
++        initialStateTensors.push_back(outT);
++        bodyEnv.emplace(ToKey(body.getArgument(i)), outT);
++        condEnv.emplace(ToKey(cond.getArgument(i)), outT);
++    }
++
++    if (!scalarStateInit.empty() || isDynamic) {
++        cg.source << "if (tid == 0u) {\n";
++        for (const auto& [dst, src] : scalarStateInit)
++            cg.source << dst.at("0u") << " = " << src.at("0u") << ";\n";
++        if (isDynamic)
++            cg.source << "done_flag[bid] = false;\n";
++        cg.source << "}\n";
++        cg.emitBarrierIfCoop(true);
++    }
++
++    cg.source << "for (uint iteration = 0u; iteration < " << maxLoopIters << "u; ++iteration) {\n";
++    auto condRes =
++        cg.emitBlock(cond, std::move(condEnv), {}, 0, 0,
++                     isPerTrajectoryCond ? perTrajCond->reduceOp.getOperation() : nullptr);
++    if (!condRes || condRes->empty() || (*condRes)[0].size != 1 ||
++        !(*condRes)[0].type.getElementType().isInteger(1))
++        return std::nullopt;
++    if (!isPerTrajectoryCond && (condRes->size() != 1 || (*condRes)[0].laneSliced))
++        return std::nullopt;
++    if (isPerTrajectoryCond && !(*condRes)[0].laneSliced)
++        return std::nullopt;
++    if (isDynamic) {
++        cg.source << "if (!" << (*condRes)[0].at("0u")
++                  << ") { if (tid == 0u) done_flag[bid] = true; break; }\n";
++    } else {
++        cg.source << "if (!" << (*condRes)[0].at("0u") << ") break;\n";
++    }
++
++    auto next = cg.emitBlock(body, std::move(bodyEnv), inPlace);
++    if (!next || next->size() != state.size())
++        return std::nullopt;
++
++    std::vector<Tensor> assigned;
++    for (size_t i : changed) {
++        const auto& val = (*next)[i];
++        if (val.size != state[i].size || val.laneSliced != state[i].laneSliced)
++            return std::nullopt;
++        bool aliases = std::any_of(changed.begin(), changed.end(), [&](size_t j) {
++            return j != i && val.name == state[j].name && val.slabOffset == state[j].slabOffset;
++        });
++        if (aliases) {
++            auto snap = cg.allocateTemp(state[i].type, state[i].laneSliced);
++            if (!snap)
++                return std::nullopt;
++            cg.emitCopy(*snap, val);
++            assigned.push_back(*snap);
++        } else {
++            assigned.push_back(val);
++        }
++    }
++    cg.emitBarrierIfCoop(true);
++    bool hasScalarWriteback = false;
++    for (size_t j = 0; j < changed.size(); ++j) {
++        const auto& dst = state[changed[j]];
++        const auto& src = assigned[j];
++        if (dst.name != src.name || dst.slabOffset != src.slabOffset) {
++            if (dst.size == 1) {
++                if (!hasScalarWriteback) {
++                    cg.source << "if (tid == 0u) {\n";
++                    hasScalarWriteback = true;
++                }
++                cg.source << dst.at("0u") << " = " << src.at("0u") << ";\n";
++            }
++        }
++    }
++    if (hasScalarWriteback) {
++        cg.source << "}\n";
++        cg.emitBarrierIfCoop(true);
++    }
++    bool hasVectorWriteback = false;
++    for (size_t j = 0; j < changed.size(); ++j) {
++        const auto& dst = state[changed[j]];
++        const auto& src = assigned[j];
++        if (dst.size > 1 && (dst.name != src.name || dst.slabOffset != src.slabOffset)) {
++            cg.emitCopy(dst, src);
++            hasVectorWriteback = true;
++        }
++    }
++    if (!hasScalarWriteback && !hasVectorWriteback)
++        cg.emitBarrierIfCoop(true);
++    cg.source << "}\n";
++
++    int64_t perBatchBytes = stateSlabs.totalBytes + cg.scratchSlabs.totalBytes;
++    bool useSram = (perBatchBytes <= kMaxCoopSramBytes);
++    if (!useSram && (perBatchBytes > kMaxSlabBytes / batchSize))
++        return std::nullopt;
++    if (stateSlabs.totalBytes > kMaxSlabBytes / batchSize)
++        return std::nullopt;
++
++    // Assemble packed MLX kernel inputs & outputs.
++    std::vector<std::string> kInNames, kOutNames;
++    std::vector<mlx::core::array> kInArrays;
++    std::vector<mlx::core::Shape> kOutShapes;
++    std::vector<mlx::core::Dtype> kOutDtypes;
++
++    std::vector<SlabDtype> activeStateDtypes;
++    std::array<size_t, static_cast<size_t>(SlabDtype::Count)> stateDtypeToOutSlot{};
++
++    // 1. Batched state inputs [B, stateSize].
++    for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++        if (stateSlabs.sizes[d] == 0)
++            continue;
++        auto sd = static_cast<SlabDtype>(d);
++        activeStateDtypes.push_back(sd);
++        kInNames.push_back(std::string("state_in_") + SlabSuffix(sd));
++        auto& pieces = stateInPieces[d];
++        kInArrays.push_back(pieces.size() == 1 ? pieces[0] : mlx::core::concatenate(pieces, 1));
++    }
++    size_t nStateSlabs = activeStateDtypes.size();
++
++    // 2. Batched invariant inputs [B, inSize] and shared unbatched inputs [sharedSize].
++    size_t nExtSlabs = 0;
++    for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++        if (cg.inputSlabs.sizes[d] == 0)
++            continue;
++        auto sd = static_cast<SlabDtype>(d);
++        kInNames.push_back(std::string("in_slab_") + SlabSuffix(sd));
++        auto& pieces = cg.slabInputs[d];
++        kInArrays.push_back(pieces.size() == 1 ? pieces[0] : mlx::core::concatenate(pieces, 1));
++        ++nExtSlabs;
++    }
++    for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++        if (cg.sharedInputSlabs.sizes[d] == 0)
++            continue;
++        auto sd = static_cast<SlabDtype>(d);
++        kInNames.push_back(std::string("shared_in_") + SlabSuffix(sd));
++        auto& pieces = cg.sharedSlabInputs[d];
++        kInArrays.push_back(pieces.size() == 1 ? pieces[0] : mlx::core::concatenate(pieces, 0));
++        ++nExtSlabs;
++    }
++
++    // 3. Outputs: [done_flag (if dynamic)], state_out_slabs [B, stateSize], (scratch_slabs if !useSram).
++    if (isDynamic) {
++        kOutNames.push_back("done_flag");
++        kOutShapes.push_back({static_cast<int32_t>(batchSize)});
++        kOutDtypes.push_back(mlx::core::bool_);
++    }
++    for (size_t idx = 0; idx < activeStateDtypes.size(); ++idx) {
++        auto sd = activeStateDtypes[idx];
++        size_t d = static_cast<size_t>(sd);
++        stateDtypeToOutSlot[d] = idx;
++        kOutNames.push_back(std::string("state_out_") + SlabSuffix(sd));
++        kOutShapes.push_back(
++            {static_cast<int32_t>(batchSize), static_cast<int32_t>(stateSlabs.sizes[d])});
++        kOutDtypes.push_back(SlabMlxDtype(sd));
++    }
++    if (!useSram) {
++        for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++            if (cg.scratchSlabs.sizes[d] == 0)
++                continue;
++            auto sd = static_cast<SlabDtype>(d);
++            kOutNames.push_back(std::string("scratch_slab_") + SlabSuffix(sd));
++            kOutShapes.push_back(
++                {static_cast<int32_t>(batchSize), static_cast<int32_t>(cg.scratchSlabs.sizes[d])});
++            kOutDtypes.push_back(SlabMlxDtype(sd));
++        }
++    }
++
++    if (kInNames.size() + kOutNames.size() > 29)
++        return std::nullopt;
++
++    std::ostringstream prolog, epilog;
++    prolog << "uint bid = threadgroup_position_in_grid.x;\n";
++    prolog << "uint tid = thread_position_in_threadgroup.x;\n";
++    prolog << "uint tg_size = threads_per_threadgroup.x;\n";
++    prolog << "if (bid >= " << batchSize << "u) return;\n";
++    for (auto sd : activeStateDtypes) {
++        size_t d = static_cast<size_t>(sd);
++        const char* suf = SlabSuffix(sd);
++        prolog << "const device " << SlabMetalType(sd) << "* state_in_row_" << suf
++               << " = state_in_" << suf << " + ulong(bid) * " << stateSlabs.sizes[d] << "ul;\n";
++    }
++    for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++        if (cg.inputSlabs.sizes[d] == 0)
++            continue;
++        auto sd = static_cast<SlabDtype>(d);
++        const char* suf = SlabSuffix(sd);
++        prolog << "const device " << SlabMetalType(sd) << "* in_row_" << suf << " = in_slab_"
++               << suf << " + ulong(bid) * " << cg.inputSlabs.sizes[d] << "ul;\n";
++    }
++
++    std::string bodySrc = cg.source.str();
++    if (useSram) {
++        for (auto sd : activeStateDtypes) {
++            size_t d = static_cast<size_t>(sd);
++            prolog << "threadgroup " << SlabMetalType(sd) << " state_buf_" << SlabSuffix(sd) << "["
++                   << stateSlabs.sizes[d] << "];\n";
++        }
++        for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++            if (cg.scratchSlabs.sizes[d] == 0)
++                continue;
++            auto sd = static_cast<SlabDtype>(d);
++            prolog << "threadgroup " << SlabMetalType(sd) << " scratch_buf_" << SlabSuffix(sd)
++                   << "[" << cg.scratchSlabs.sizes[d] << "];\n";
++        }
++        ReplaceAll(bodySrc, kCoopBarrierToken, "threadgroup_barrier(mem_flags::mem_threadgroup);");
++        epilog << "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
++        for (auto sd : activeStateDtypes) {
++            size_t d = static_cast<size_t>(sd);
++            const char* suf = SlabSuffix(sd);
++            int64_t sz = stateSlabs.sizes[d];
++            epilog << "device " << SlabMetalType(sd) << "* state_out_row_" << suf
++                   << " = state_out_" << suf << " + ulong(bid) * " << sz << "ul;\n";
++            if (sz == 1) {
++                epilog << "if (tid == 0u) state_out_row_" << suf << "[0] = state_buf_" << suf
++                       << "[0];\n";
++            } else {
++                epilog << "for (uint e = tid; e < " << sz << "u; e += tg_size) state_out_row_"
++                       << suf << "[e] = state_buf_" << suf << "[e];\n";
++            }
++        }
++    } else {
++        for (auto sd : activeStateDtypes) {
++            size_t d = static_cast<size_t>(sd);
++            const char* suf = SlabSuffix(sd);
++            prolog << "device " << SlabMetalType(sd) << "* state_buf_" << suf << " = state_out_"
++                   << suf << " + ulong(bid) * " << stateSlabs.sizes[d] << "ul;\n";
++        }
++        for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++            if (cg.scratchSlabs.sizes[d] == 0)
++                continue;
++            auto sd = static_cast<SlabDtype>(d);
++            const char* suf = SlabSuffix(sd);
++            prolog << "device " << SlabMetalType(sd) << "* scratch_buf_" << suf
++                   << " = scratch_slab_" << suf << " + ulong(bid) * " << cg.scratchSlabs.sizes[d]
++                   << "ul;\n";
++        }
++        ReplaceAll(bodySrc, kCoopBarrierToken, "threadgroup_barrier(mem_flags::mem_device);");
++    }
++
++    int tgSize =
++        (cg.maxTensorSize <= 4)
++            ? 1
++            : static_cast<int>(std::min<int64_t>(256, cg.maxTensorSize));
++    int64_t gridX64 = batchSize * static_cast<int64_t>(tgSize);
++    if (gridX64 > std::numeric_limits<int>::max())
++        return std::nullopt;
++    int gridX = static_cast<int>(gridX64);
++
++    std::string src = cg.tgDecls.str() + prolog.str() + bodySrc + epilog.str();
++    std::string kname =
++        MakeKernelName(isDynamic ? "phydrax_region_bcoop_dyn" : "phydrax_region_bcoop", src,
++                       kInArrays, kOutDtypes);
++    auto kernel = mlx::core::fast::metal_kernel(kname, kInNames, kOutNames, src, RegionMslHeader(),
++                                                true, false, {});
++
++    std::vector<mlx::core::array> finalStateSlabs;
++    if (!isDynamic) {
++        auto out = kernel(kInArrays, kOutShapes, kOutDtypes, {gridX, 1, 1}, {tgSize, 1, 1}, {},
++                          std::nullopt, false, mlx::core::Device::gpu);
++        finalStateSlabs.assign(out.begin(), out.begin() + static_cast<ptrdiff_t>(nStateSlabs));
++    } else {
++        auto chunkRunner = [kernel, kOutShapes, kOutDtypes, gridX, tgSize](
++                               const std::vector<mlx::core::array>& inputs) {
++            return kernel(inputs, kOutShapes, kOutDtypes, {gridX, 1, 1}, {tgSize, 1, 1}, {},
++                          std::nullopt, false, mlx::core::Device::gpu);
++        };
++        if (ctxForDynamic && ctxForDynamic->inside_compile) {
++            ctxForDynamic->produced_control_flow = true;
++            std::vector<mlx::core::Shape> primOutShapes(
++                kOutShapes.begin() + 1, kOutShapes.begin() + 1 + static_cast<ptrdiff_t>(nStateSlabs));
++            std::vector<mlx::core::Dtype> primOutDtypes(
++                kOutDtypes.begin() + 1, kOutDtypes.begin() + 1 + static_cast<ptrdiff_t>(nStateSlabs));
++            auto cpuStream = mlx::core::default_stream(mlx::core::Device::cpu);
++            auto prim = std::make_shared<ChunkedDeviceWhilePrimitive>(
++                cpuStream, std::move(chunkRunner), nStateSlabs, nExtSlabs, primOutShapes, true);
++            finalStateSlabs = mlx::core::array::make_arrays(std::move(primOutShapes), primOutDtypes,
++                                                            prim, kInArrays);
++        } else {
++            auto cur = kInArrays;
++            while (true) {
++                auto out = chunkRunner(cur);
++                std::vector<mlx::core::array> toEval;
++                toEval.reserve(1 + nStateSlabs);
++                toEval.push_back(mlx::core::all(out[0]));
++                for (size_t i = 0; i < nStateSlabs; ++i)
++                    toEval.push_back(out[1 + i]);
++                mlx::core::eval(toEval);
++                mlx::core::scheduler::rethrow_pending_exception();
++                for (size_t i = 0; i < nStateSlabs; ++i)
++                    cur[i] = std::move(out[1 + i]);
++                if (toEval[0].item<bool>())
++                    break;
++            }
++            finalStateSlabs.assign(cur.begin(), cur.begin() + static_cast<ptrdiff_t>(nStateSlabs));
++        }
++    }
++
++    // Unpack final mutated carries from finalStateSlabs ([B, stateSize]).
++    std::vector<mlx::core::array> results;
++    results.reserve(op.getNumOperands());
++    size_t cCursor = 0;
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (cCursor < changed.size() && changed[cCursor] == i) {
++            const auto& t = initialStateTensors[cCursor++];
++            auto cls = *ClassifySlabDtype(t.type.getElementType());
++            const auto& slab = finalStateSlabs[stateDtypeToOutSlot[static_cast<size_t>(cls)]];
++            int32_t rows = t.laneSliced ? static_cast<int32_t>(batchSize) : 1;
++            auto sliced = mlx::core::contiguous(
++                mlx::core::slice(slab, {0, static_cast<int32_t>(t.slabOffset)},
++                                 {rows, static_cast<int32_t>(t.slabOffset + t.size)}));
++            results.push_back(mlx::core::reshape(sliced, GetShape(t.type)));
++        } else {
++            results.push_back(values.at(ToKey(op->getOperand(i))));
++        }
++    }
++    return results;
++}
++
+ }  // namespace
+ 
+ std::optional<std::vector<mlx::core::array>> TryDeviceCountedRegion(mlir::stablehlo::WhileOp op,
+@@ -1124,12 +1806,16 @@ std::optional<std::vector<mlx::core::array>> TryDeviceCountedRegion(mlir::stable
+         return res;
+     if (auto res = TryEmitDirectSequential(op, counterIndex, trips, values, module))
+         return res;
++    if (auto res = TryEmitBatchedCooperativeSlab(op, trips, values, module, nullptr))
++        return res;
+     return TryEmitCooperativeSlab(op, trips, values, module, nullptr);
+ }
+ 
+ std::optional<std::vector<mlx::core::array>> TryDeviceDynamicRegion(mlir::stablehlo::WhileOp op,
+                                                                     const ValueMap& values,
+                                                                     ExecContext& ctx) {
++    if (auto res = TryEmitBatchedCooperativeSlab(op, std::nullopt, values, ctx.module, &ctx))
++        return res;
+     return TryEmitCooperativeSlab(op, std::nullopt, values, ctx.module, &ctx);
+ }
+ 

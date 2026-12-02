@@ -5,13 +5,14 @@
 from __future__ import annotations
 
 from math import prod
-from typing import Literal, TypeAlias
+from typing import Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 
 from .._cuda_capabilities import windows_topology_refusal
+from .._dtype_names import format_embeds, strictly_narrower
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from ..typing import parse
@@ -19,6 +20,14 @@ from ._assembly import assemble_sparse, SparseAssemblyPolicy
 from ._bordered import _bordered_base
 from ._costs import LinearCostEstimate
 from ._dense_svd import economy_svd_workspace_bytes
+from ._equilibration import (
+    equilibrated_problem,
+    equilibration_materialization_bytes,
+    equilibration_storage_bytes,
+    placeholder_transform,
+    validate_equilibration,
+)
+from ._lowering import lower_operator_with_kind, lower_space
 from ._operators import (
     AbstractLinearOperator,
     AdjointLinearOperator,
@@ -44,6 +53,8 @@ from ._policies import (
     DenseLU,
     DenseQR,
     DenseSVD,
+    DifferentiationPolicy,
+    FailurePolicy,
     FGMRES,
     GeneralizedLSMR,
     GMRES,
@@ -71,6 +82,7 @@ from ._problems import (
     MinimumNormProblem,
 )
 from ._properties import LinearCapabilityError
+from ._refinement import IterativeRefinement
 from ._spaces import (
     _coordinate_dtype,
     _has_diagonal_pairing,
@@ -96,8 +108,13 @@ from ._structured_operators import (
     TriangularLinearOperator,
     TridiagonalLinearOperator,
 )
+from ._subspaces import LinearSubspace, NullspacePolicy
 from ._transform_operators import TransformDiagonalLinearOperator
 from ._tree import TreeLinearOperator
+from .backends._compensated_residual import (
+    supports_compensated_residual,
+    supports_float64_residual,
+)
 
 
 LinearBackend: TypeAlias = Literal[
@@ -109,6 +126,7 @@ LinearBackend: TypeAlias = Literal[
     "cudss-mgmn",
     "native-krylov",
     "native-block-krylov",
+    "native-refinement",
     "lineax",
 ]
 
@@ -122,6 +140,15 @@ def _derivative_uses_pcg(problem: AbstractLinearProblem, method: str, /) -> bool
         and _has_euclidean_pairing(problem.operator.source)
         and _has_euclidean_pairing(problem.operator.target)
     )
+
+
+class _RefinementSubplans(NamedTuple):
+    child_plan: LinearSolvePlan
+    fallback_plan: LinearSolvePlan | None
+    eq_mat_bytes: int
+    eq_storage_bytes: int
+    lowered_copy_bytes: int
+    equilibrated_copy_bytes: int
 
 
 class LinearSolvePlan(StrictModule):
@@ -144,6 +171,10 @@ class LinearSolvePlan(StrictModule):
     plan_id: str = eqx.field(static=True)
     recycling_capacity: int = eqx.field(static=True)
     recycling_state_bytes: int = eqx.field(static=True)
+    uses_host_sparse: bool = eqx.field(static=True)
+    uses_non_traceable_backend: bool = eqx.field(static=True)
+    primal_krylov_basis_bytes_per_rhs: int = eqx.field(static=True)
+    supports_primal_factors: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -158,6 +189,8 @@ class LinearSolvePlan(StrictModule):
         rejected: tuple[str, ...] = (),
         candidates: tuple[LinearCostEstimate, ...] = (),
         sparse_lu_analysis: SparseLUSymbolicAnalysis | None = None,
+        refinement_subplans: _RefinementSubplans | None = None,
+        primal_krylov_basis_bytes_per_rhs: int | None = None,
     ) -> None:
         backend = parse(backend, LinearBackend, "backend")
         values = (str(method), str(reason))
@@ -194,10 +227,43 @@ class LinearSolvePlan(StrictModule):
         # the same true-residual contract, so it is excluded from plan identity.
         self.derivative_pcg = _derivative_uses_pcg(problem, method)
         self.rejected = tuple(str(value) for value in rejected)
-        self.recycling_capacity = (
-            0 if policy.recycling is None else policy.recycling.capacity
-        )
-        self.recycling_state_bytes = _recycling_state_bytes(problem, policy)
+        if refinement_subplans is not None:
+            child_plan = refinement_subplans.child_plan
+            fb_plan = refinement_subplans.fallback_plan
+            self.recycling_capacity = max(
+                child_plan.recycling_capacity,
+                0 if fb_plan is None else fb_plan.recycling_capacity,
+            )
+            self.recycling_state_bytes = child_plan.recycling_state_bytes + (
+                0 if fb_plan is None else fb_plan.recycling_state_bytes
+            )
+            self.uses_host_sparse = child_plan.uses_host_sparse or (
+                fb_plan is not None and fb_plan.uses_host_sparse
+            )
+            self.uses_non_traceable_backend = child_plan.uses_non_traceable_backend or (
+                fb_plan is not None and fb_plan.uses_non_traceable_backend
+            )
+            self.supports_primal_factors = child_plan.supports_primal_factors and (
+                fb_plan is None or fb_plan.supports_primal_factors
+            )
+        else:
+            self.recycling_capacity = (
+                0 if policy.recycling is None else policy.recycling.capacity
+            )
+            self.recycling_state_bytes = _recycling_state_bytes(problem, policy)
+            self.uses_host_sparse = backend == "host-sparse"
+            self.uses_non_traceable_backend = backend in ("host-sparse", "lineax")
+            self.supports_primal_factors = _backend_supports_primal_factors(
+                problem, backend, method
+            )
+        if primal_krylov_basis_bytes_per_rhs is not None:
+            self.primal_krylov_basis_bytes_per_rhs = primal_krylov_basis_bytes_per_rhs
+        elif backend in ("native-krylov", "native-block-krylov", "lineax") and candidates:
+            self.primal_krylov_basis_bytes_per_rhs = candidates[
+                -1
+            ].krylov_basis_bytes_per_rhs
+        else:
+            self.primal_krylov_basis_bytes_per_rhs = 0
         self.plan_id = canonical_fingerprint(
             {
                 "problem": problem.problem_id,
@@ -205,6 +271,18 @@ class LinearSolvePlan(StrictModule):
                 "problem_signature": self.problem_signature,
                 "backend": backend,
                 "method": _method_configuration(method, policy),
+                **(
+                    {}
+                    if refinement_subplans is None
+                    else {
+                        "refinement_child_plan": refinement_subplans.child_plan.plan_id,
+                        "refinement_fallback_plan": (
+                            None
+                            if refinement_subplans.fallback_plan is None
+                            else refinement_subplans.fallback_plan.plan_id
+                        ),
+                    }
+                ),
                 "operator": problem.operator.operator_id,
                 "source": problem.operator.source.space_id,
                 "target": problem.operator.target.space_id,
@@ -360,17 +438,30 @@ def plan(
                 "GCRO-DR recycling with a preconditioner is not yet supported."
             )
     preconditioned = _preconditioned_operator(problem, selected.name, policy_)
-    backend = _validate_method(problem, selected, policy_, rhs_layout, preconditioned)
+    refinement_subplans: _RefinementSubplans | None = None
+    if isinstance(selected, IterativeRefinement):
+        backend, refinement_subplans = _validate_iterative_refinement(
+            problem,
+            selected,
+            policy_,
+            problem.operator,
+            policy_.preconditioning,
+            rhs_layout,
+        )
+    else:
+        backend = _validate_method(problem, selected, policy_, rhs_layout, preconditioned)
     _validate_tolerance_policy(problem, selected, backend, policy_)
     _validate_precision_policy(problem, selected, backend, policy_)
-    _validate_derivative_route(problem, selected, policy_)
+    _validate_derivative_route(
+        problem, selected, policy_, refinement_subplans=refinement_subplans
+    )
     if policy_.require_device_binding and backend in ("host-sparse", "lineax"):
         raise ValueError(
             f"Selected backend {backend!r} cannot bind numerical state on device."
         )
     preconditioner_plan = _make_preconditioner_plan(selected, policy_, preconditioned)
     sparse_lu_analysis = _sparse_lu_analysis(problem, selected, backend)
-    selected_estimate = _selected_estimate(
+    selected_estimate, primal_krylov_bytes = _selected_estimate_with_primal_krylov(
         problem,
         selected,
         backend,
@@ -379,12 +470,14 @@ def plan(
         rhs_layout,
         reason,
         sparse_lu_analysis,
+        refinement_subplans,
     )
     _require_selected_resources(
         selected_estimate,
         policy_,
         1 if rhs_layout is None else rhs_layout.size,
         backend=backend,
+        primal_krylov_basis_bytes_per_rhs=primal_krylov_bytes,
     )
     estimates = tuple(_rejected_estimate(entry) for entry in rejected) + (
         selected_estimate,
@@ -400,6 +493,8 @@ def plan(
         rejected=rejected,
         candidates=estimates,
         sparse_lu_analysis=sparse_lu_analysis,
+        refinement_subplans=refinement_subplans,
+        primal_krylov_basis_bytes_per_rhs=primal_krylov_bytes,
     )
 
 
@@ -459,10 +554,16 @@ def _validate_tolerance_policy(
     )
     if not has_krylov_controls:
         return
-    if backend != "native-krylov":
+    if backend not in ("native-krylov", "native-refinement"):
         raise ValueError(
             "Non-default residual_scaling, min_steps, and check_frequency require "
-            f"the 'native-krylov' backend; selected {backend!r} ({method.name})."
+            f"the 'native-krylov' or 'native-refinement' backend; selected {backend!r} ({method.name})."
+        )
+    if backend == "native-refinement" and (
+        tolerance.residual_scaling != "rhs-norm" or tolerance.check_frequency > 1
+    ):
+        raise ValueError(
+            "IterativeRefinement currently supports residual_scaling='rhs-norm' and check_frequency=1."
         )
     if isinstance(problem, (LeastSquaresProblem, MinimumNormProblem)) or isinstance(
         method, (LSMR, GeneralizedLSMR, Craig)
@@ -487,11 +588,72 @@ def _validate_tolerance_policy(
             )
 
 
+def _backend_supports_primal_factors(
+    problem: AbstractLinearProblem,
+    backend: LinearBackend,
+    method_name: str,
+    /,
+) -> bool:
+    if backend == "jax-dense":
+        return method_name in (DenseLU().name, DenseCholesky().name)
+    if backend == "jax-structured":
+        return _bordered_base(problem.operator) is not None or (
+            isinstance(problem.operator, BandedLinearOperator)
+            and not problem.operator.batch_shape
+        )
+    if backend == "cudss":
+        return True
+    return False
+
+
+def _method_supports_primal_factors(
+    problem: AbstractLinearProblem,
+    method: AbstractLinearMethod,
+    /,
+    *,
+    resolved_plan: LinearSolvePlan | None = None,
+) -> bool:
+    if resolved_plan is not None:
+        return resolved_plan.supports_primal_factors
+    if isinstance(method, (DenseLU, DenseCholesky)):
+        return True
+    if isinstance(method, StructuredDirect):
+        return _bordered_base(problem.operator) is not None or (
+            isinstance(problem.operator, BandedLinearOperator)
+            and not problem.operator.batch_shape
+        )
+    if isinstance(method, IterativeRefinement):
+        return _refinement_supports_primal_factors(problem, method)
+    return False
+
+
+def _refinement_supports_primal_factors(
+    problem: AbstractLinearProblem,
+    method: IterativeRefinement,
+    /,
+    *,
+    refinement_subplans: _RefinementSubplans | None = None,
+) -> bool:
+    if not isinstance(problem, LinearSystem):
+        return False
+    if refinement_subplans is not None:
+        child_ok = refinement_subplans.child_plan.supports_primal_factors
+        fb_plan = refinement_subplans.fallback_plan
+        return child_ok and (fb_plan is None or fb_plan.supports_primal_factors)
+    if not _method_supports_primal_factors(problem, method.child.method):
+        return False
+    return method.fallback is None or _method_supports_primal_factors(
+        problem, method.fallback.method
+    )
+
+
 def _validate_derivative_route(
     problem: AbstractLinearProblem,
     method: AbstractLinearMethod,
     policy: LinearSolvePolicy,
     /,
+    *,
+    refinement_subplans: _RefinementSubplans | None = None,
 ) -> None:
     route = policy.derivative_solve.route
     match route:
@@ -500,15 +662,26 @@ def _validate_derivative_route(
         case "primal-factors":
             structured_factors = isinstance(method, StructuredDirect) and (
                 _bordered_base(problem.operator) is not None
-                or isinstance(problem.operator, BandedLinearOperator)
+                or (
+                    isinstance(problem.operator, BandedLinearOperator)
+                    and not problem.operator.batch_shape
+                )
+            )
+            refinement_factors = isinstance(
+                method, IterativeRefinement
+            ) and _refinement_supports_primal_factors(
+                problem,
+                method,
+                refinement_subplans=refinement_subplans,
             )
             if (
                 not isinstance(method, (DenseLU, DenseCholesky))
                 and not structured_factors
+                and not refinement_factors
             ):
                 raise ValueError(
-                    "route='primal-factors' requires square direct dense, banded, or bordered "
-                    f"factors; the selected method is {method.name}."
+                    "route='primal-factors' requires square direct dense, banded, bordered, "
+                    f"or direct-child iterative refinement factors; the selected method is {method.name}."
                 )
             if not isinstance(problem, LinearSystem):
                 raise TypeError("route='primal-factors' requires a LinearSystem.")
@@ -533,6 +706,11 @@ def _validate_precision_policy(
         return
 
     rejection = "MixedPrecisionPolicy is capability-rejected"
+    if isinstance(method, IterativeRefinement):
+        raise LinearCapabilityError(
+            f"{rejection}: configure IterativeRefinement precision via child_dtype, "
+            "child.precision, and acceptance.residual_accumulation."
+        )
     if isinstance(method, SparseLDLT):
         coordinate_dtype = _coordinate_dtype(problem.operator.source)
         requested_operator = (
@@ -615,10 +793,7 @@ def _validate_precision_policy(
                     f"{rejection}: compressed basis storage currently supports GMRES/FGMRES only."
                 )
             krylov_dtype = jnp.dtype(precision.krylov_dtype)
-            same_kind = jnp.issubdtype(
-                coordinate_dtype, jnp.complexfloating
-            ) == jnp.issubdtype(krylov_dtype, jnp.complexfloating)
-            if not same_kind or krylov_dtype.itemsize > coordinate_dtype.itemsize:
+            if not format_embeds(krylov_dtype, coordinate_dtype):
                 raise LinearCapabilityError(
                     f"{rejection}: Krylov dtype must have the coordinate kind and no greater precision."
                 )
@@ -628,10 +803,7 @@ def _validate_precision_policy(
                     f"{rejection}: preconditioner_dtype requires preconditioning."
                 )
             preconditioner_dtype = jnp.dtype(precision.preconditioner_dtype)
-            same_kind = jnp.issubdtype(
-                coordinate_dtype, jnp.complexfloating
-            ) == jnp.issubdtype(preconditioner_dtype, jnp.complexfloating)
-            if not same_kind or preconditioner_dtype.itemsize > coordinate_dtype.itemsize:
+            if not format_embeds(preconditioner_dtype, coordinate_dtype):
                 raise LinearCapabilityError(
                     f"{rejection}: preconditioner dtype must have the coordinate kind and no greater precision."
                 )
@@ -712,15 +884,12 @@ def _validate_precision_policy(
         raise LinearCapabilityError(
             f"{rejection}: jax-dense LU does not support factorization_dtype={factorization_dtype.name!r}."
         )
-    same_scalar_kind = jnp.issubdtype(
-        operator_dtype, jnp.complexfloating
-    ) == jnp.issubdtype(factorization_dtype, jnp.complexfloating)
-    if not same_scalar_kind or factorization_dtype.itemsize > operator_dtype.itemsize:
+    if not format_embeds(factorization_dtype, operator_dtype):
         raise LinearCapabilityError(
             f"{rejection}: factorization_dtype must have the stored operator's "
             "real/complex kind and no greater precision."
         )
-    lower_factorization = factorization_dtype.itemsize < operator_dtype.itemsize
+    lower_factorization = strictly_narrower(factorization_dtype, operator_dtype)
     if (
         precision.maximum_refinement_steps > 0 or precision.condition_limit is not None
     ) and not lower_factorization:
@@ -812,6 +981,18 @@ def _preconditioner_properties(
 ) -> PreconditionerProperties | None:
     if policy.preconditioning is None:
         return None
+    if (
+        policy.preconditioning.builder is not None
+        and policy.precision is not None
+        and policy.precision.preconditioner_dtype is not None
+    ):
+        compute_dtype = jnp.dtype(policy.precision.preconditioner_dtype)
+        if format_embeds(compute_dtype, _coordinate_dtype(operator.source)):
+            setup = policy.preconditioning.resolve_setup_operator(operator)
+            return policy.preconditioning.builder.properties_for_lowered(
+                setup,
+                compute_dtype=compute_dtype.name,
+            )
     return policy.preconditioning.properties_for(operator)
 
 
@@ -1500,6 +1681,329 @@ def _validate_iterative_problem(
         )
 
 
+_DIRECT_BACKENDS: frozenset[LinearBackend] = frozenset(
+    {
+        "jax-dense",
+        "jax-structured",
+        "jax-sparse",
+        "host-sparse",
+        "cudss",
+        "cudss-mgmn",
+    }
+)
+
+
+def _lower_nullspace_policy(
+    policy: NullspacePolicy | None,
+    target_dtype: jnp.dtype,
+    /,
+) -> NullspacePolicy | None:
+    if policy is None:
+        return None
+    right = (
+        None
+        if policy.right is None
+        else LinearSubspace(
+            lower_space(policy.right.space, target_dtype),
+            policy.right.basis.astype(target_dtype),
+            dimension=policy.right.dimension,
+            subspace_id=f"{policy.right.subspace_id}:lowered:{target_dtype.name}",
+        )
+    )
+    left = (
+        None
+        if policy.left is None
+        else LinearSubspace(
+            lower_space(policy.left.space, target_dtype),
+            policy.left.basis.astype(target_dtype),
+            dimension=policy.left.dimension,
+            subspace_id=f"{policy.left.subspace_id}:lowered:{target_dtype.name}",
+        )
+    )
+    return NullspacePolicy(
+        right=right,
+        left=left,
+        certificate=None,
+        compatibility=policy.compatibility,
+        gauge=policy.gauge,
+    )
+
+
+def _refinement_child_policy(
+    inner: LinearSolvePolicy,
+    outer_diff_mode: str,
+    outer_require_device_binding: bool,
+    /,
+) -> LinearSolvePolicy:
+    diff_mode = "algorithmic" if outer_diff_mode == "algorithmic" else "none"
+    require_device = outer_require_device_binding or inner.require_device_binding
+    return LinearSolvePolicy(
+        inner.method,
+        tolerance=inner.tolerance,
+        rank=inner.rank,
+        materialization=inner.materialization,
+        preconditioning=inner.preconditioning,
+        recycling=inner.recycling,
+        differentiation=DifferentiationPolicy(diff_mode),
+        derivative_solve=inner.derivative_solve,
+        failure=FailurePolicy("status"),
+        resources=inner.resources,
+        precision=inner.precision,
+        require_device_binding=require_device,
+    )
+
+
+def _lowered_operator_copy_bytes(
+    operator: AbstractLinearOperator,
+    lowering_kind: str,
+    child_dtype: jnp.dtype,
+    /,
+) -> int:
+    if lowering_kind != "native-lowered":
+        return 0
+    if isinstance(operator, DenseLinearOperator):
+        batch_count = prod(operator.batch_shape or (1,))
+        return (
+            batch_count
+            * operator.target.size
+            * operator.source.size
+            * child_dtype.itemsize
+        )
+    from ..sparse._linear import SparseCoordinateOperator, SparseLinearMap
+
+    if isinstance(operator, (SparseCoordinateOperator, SparseLinearMap)):
+        return operator.coefficients.size * child_dtype.itemsize
+    return estimate_operator_action_cost(operator).storage_bytes
+
+
+def _refinement_subplans(
+    problem: LinearSystem,
+    method: IterativeRefinement,
+    policy: LinearSolvePolicy,
+    rhs_layout: RHSLayout | None,
+    /,
+) -> _RefinementSubplans:
+    coord_dtype = _coordinate_dtype(problem.operator.source)
+    child_dtype = (
+        coord_dtype if method.child_dtype is None else jnp.dtype(method.child_dtype)
+    )
+    if method.equilibration is None:
+        eq_problem = problem
+        eq_mat_bytes = 0
+        eq_storage_bytes = 0
+        equilibrated_copy_bytes = 0
+    else:
+        eq_problem = equilibrated_problem(
+            problem,
+            placeholder_transform(problem, method.equilibration),
+            preserve_structure=True,
+        )
+        eq_mat_bytes = equilibration_materialization_bytes(
+            problem.operator, method.equilibration
+        )
+        eq_storage_bytes = equilibration_storage_bytes(problem, method.equilibration)
+        batch_count = prod(problem.operator.batch_shape or (1,))
+        equilibrated_copy_bytes = (
+            batch_count
+            * problem.operator.target.size
+            * problem.operator.source.size
+            * coord_dtype.itemsize
+            if (
+                method.equilibration.mode != "none"
+                and eq_mat_bytes == 0
+                and isinstance(problem.operator, DenseLinearOperator)
+            )
+            else 0
+        )
+    if child_dtype == coord_dtype:
+        child_problem = eq_problem
+        lowered_copy_bytes = 0
+    else:
+        lowered_op, lowering_kind = lower_operator_with_kind(
+            eq_problem.operator, child_dtype
+        )
+        child_problem = LinearSystem(
+            lowered_op,
+            nullspace_policy=_lower_nullspace_policy(
+                eq_problem.nullspace_policy, child_dtype
+            ),
+            problem_id=f"{eq_problem.problem_id}:lowered:{child_dtype.name}",
+        )
+        lowered_copy_bytes = _lowered_operator_copy_bytes(
+            lowered_op, lowering_kind, child_dtype
+        )
+    child_plan = plan(
+        child_problem,
+        _refinement_child_policy(
+            method.child,
+            policy.differentiation.mode,
+            policy.require_device_binding,
+        ),
+        rhs_layout=rhs_layout,
+    )
+    fallback_plan = (
+        None
+        if method.fallback is None
+        else plan(
+            problem,
+            _refinement_child_policy(
+                method.fallback,
+                policy.differentiation.mode,
+                policy.require_device_binding,
+            ),
+            rhs_layout=rhs_layout,
+        )
+    )
+    return _RefinementSubplans(
+        child_plan=child_plan,
+        fallback_plan=fallback_plan,
+        eq_mat_bytes=eq_mat_bytes,
+        eq_storage_bytes=eq_storage_bytes,
+        lowered_copy_bytes=lowered_copy_bytes,
+        equilibrated_copy_bytes=equilibrated_copy_bytes,
+    )
+
+
+def _plan_uses_host_sparse(subplan: LinearSolvePlan, /) -> bool:
+    return subplan.uses_host_sparse
+
+
+def _plan_uses_non_traceable_backend(subplan: LinearSolvePlan, /) -> bool:
+    return subplan.uses_non_traceable_backend
+
+
+def _validate_refinement_acceptance(
+    operator: AbstractLinearOperator,
+    method: IterativeRefinement,
+    /,
+) -> None:
+    acceptance = method.acceptance
+    if acceptance.criterion == "energy" and not (
+        _certified_self_adjoint(operator) and _certified_positive_definite(operator)
+    ):
+        raise ValueError(
+            "RefinementAcceptancePolicy(criterion='energy') requires a certified "
+            "self-adjoint positive-definite operator."
+        )
+    if (
+        acceptance.residual_accumulation == "compensated"
+        and not supports_compensated_residual(operator)
+    ):
+        raise LinearCapabilityError(
+            "residual_accumulation='compensated' is not supported for this operator structure."
+        )
+    if acceptance.residual_accumulation == "float64":
+        if jax.dtypes.canonicalize_dtype(jnp.float64) != jnp.dtype(jnp.float64):
+            raise LinearCapabilityError(
+                "residual_accumulation='float64' requires x64 support."
+            )
+        if not supports_float64_residual(operator):
+            raise LinearCapabilityError(
+                "residual_accumulation='float64' is not supported for this operator structure."
+            )
+
+
+def _validate_refinement_gmres_fallback(
+    operator: AbstractLinearOperator,
+    method: IterativeRefinement,
+    child_plan: LinearSolvePlan,
+    /,
+) -> None:
+    gmres_fallback = method.gmres_fallback
+    if gmres_fallback is None:
+        return
+    if operator.batch_shape:
+        raise ValueError(
+            "IterativeRefinement gmres_fallback does not support batched operators."
+        )
+    if not operator.source.compatible(operator.target):
+        raise ValueError(
+            "IterativeRefinement gmres_fallback requires compatible source and target spaces."
+        )
+    if _plan_uses_non_traceable_backend(child_plan):
+        raise ValueError(
+            "IterativeRefinement gmres_fallback requires a JAX-traceable child backend; "
+            "use SparseLU(provider='jax-cpu') or a device-bindable child."
+        )
+    if isinstance(gmres_fallback, GMRES):
+        if not _has_diagonal_pairing(operator.source):
+            raise ValueError(
+                "IterativeRefinement gmres_fallback=GMRES requires a Euclidean or "
+                "diagonal source pairing; use FGMRES."
+            )
+        child_is_stationary = child_plan.backend in _DIRECT_BACKENDS and not (
+            child_plan.backend == "jax-dense"
+            and child_plan.policy.precision is not None
+            and child_plan.policy.precision.maximum_refinement_steps > 0
+        )
+        if not child_is_stationary:
+            raise ValueError(
+                "IterativeRefinement gmres_fallback=GMRES requires a stationary direct "
+                "child solver; use FGMRES for iterative or nested children."
+            )
+
+
+def _validate_iterative_refinement(
+    problem: AbstractLinearProblem,
+    method: IterativeRefinement,
+    policy: LinearSolvePolicy,
+    operator: AbstractLinearOperator,
+    preconditioner: PreconditioningPolicy | None,
+    rhs_layout: RHSLayout | None,
+    /,
+) -> tuple[LinearBackend, _RefinementSubplans]:
+    if not isinstance(problem, LinearSystem):
+        raise TypeError("IterativeRefinement requires a LinearSystem.")
+    if preconditioner is not None:
+        raise ValueError(
+            "IterativeRefinement does not accept an outer preconditioner; "
+            "attach preconditioning to child or fallback."
+        )
+    if _has_rank_cutoff(policy):
+        raise ValueError("IterativeRefinement cannot enforce a numerical rank cutoff.")
+    if policy.rank.require_full_rank and not _certifies_full_rank(operator):
+        raise ValueError(
+            "IterativeRefinement full-rank requirements need a full-rank operator certificate."
+        )
+    coord_dtype = _coordinate_dtype(operator.source)
+    if strictly_narrower(coord_dtype, "float32"):
+        raise LinearCapabilityError(
+            "IterativeRefinement requires coordinate precision at least float32 "
+            f"for certified residuals; got {coord_dtype.name!r}."
+        )
+    if method.child_dtype is not None:
+        child_dtype = jnp.dtype(method.child_dtype)
+        if not format_embeds(child_dtype, coord_dtype):
+            raise LinearCapabilityError(
+                f"IterativeRefinement child_dtype={child_dtype.name!r} does not embed "
+                f"in coordinate precision {coord_dtype.name!r}."
+            )
+    _validate_refinement_acceptance(operator, method)
+    if method.equilibration is not None:
+        if operator.batch_shape:
+            raise ValueError(
+                "IterativeRefinement equilibration does not support batched operators."
+            )
+        validate_equilibration(problem, method.equilibration)
+    subplans = _refinement_subplans(problem, method, policy, rhs_layout)
+    if _plan_uses_host_sparse(subplans.child_plan) and (
+        policy.differentiation.mode != "none"
+    ):
+        raise ValueError(
+            "IterativeRefinement with a host-sparse child requires DifferentiationPolicy('none')."
+        )
+    if (
+        subplans.fallback_plan is not None
+        and _plan_uses_host_sparse(subplans.fallback_plan)
+        and policy.differentiation.mode != "none"
+    ):
+        raise ValueError(
+            "IterativeRefinement with a host-sparse fallback requires DifferentiationPolicy('none')."
+        )
+    _validate_refinement_gmres_fallback(operator, method, subplans.child_plan)
+    return "native-refinement", subplans
+
+
 def _validate_method(
     problem: AbstractLinearProblem,
     method: AbstractLinearMethod,
@@ -1536,6 +2040,11 @@ def _validate_method(
         )
     if isinstance(method, (SparseQR, SparseLU, SparseCholesky, SparseLDLT)):
         return _validate_sparse_direct(problem, method, policy, operator, preconditioner)
+    if isinstance(method, IterativeRefinement):
+        backend, _ = _validate_iterative_refinement(
+            problem, method, policy, operator, preconditioner, rhs_layout
+        )
+        return backend
     _validate_iterative_problem(problem, method, policy, operator)
     if isinstance(method, (BlockCG, BlockGMRES)):
         return _validate_block_krylov(
@@ -1974,6 +2483,193 @@ def _stores_dense_matrix(operator: AbstractLinearOperator, /) -> bool:
     return False
 
 
+def _sum_optional_cost(primary: int, fallback: int | None, /) -> int:
+    return primary if fallback is None else primary + fallback
+
+
+def _max_optional_cost(primary: int, fallback: int | None, /) -> int:
+    return primary if fallback is None else max(primary, fallback)
+
+
+def _refinement_selected_estimate(
+    problem: LinearSystem,
+    method: IterativeRefinement,
+    policy: LinearSolvePolicy,
+    rhs_layout: RHSLayout | None,
+    reason: str,
+    /,
+    *,
+    refinement_subplans: _RefinementSubplans | None = None,
+) -> tuple[LinearCostEstimate, int]:
+    rows, columns = problem.operator.target.size, problem.operator.source.size
+    itemsize = _coordinate_dtype(problem.operator.source).itemsize
+    batch_count = prod(problem.operator.batch_shape or (1,))
+    operator_action_cost = estimate_operator_action_cost(problem.operator)
+    subplans = (
+        _refinement_subplans(problem, method, policy, rhs_layout)
+        if refinement_subplans is None
+        else refinement_subplans
+    )
+    child_plan = subplans.child_plan
+    fallback_plan = subplans.fallback_plan
+    child_est = child_plan.candidates[-1]
+    fb_est = None if fallback_plan is None else fallback_plan.candidates[-1]
+    gmres_ir_bytes = 0
+    if method.gmres_fallback is not None and columns > 0:
+        restart = min(max(method.gmres_fallback.restart, 1), columns)
+        gmres_ir_bytes = (
+            batch_count
+            * ((2 * restart + 1) * columns + (restart + 1) * restart)
+            * itemsize
+        )
+    fb_primal_krylov = (
+        None if fallback_plan is None else fallback_plan.primal_krylov_basis_bytes_per_rhs
+    )
+    primal_krylov_bytes = max(
+        _max_optional_cost(
+            child_plan.primal_krylov_basis_bytes_per_rhs, fb_primal_krylov
+        ),
+        gmres_ir_bytes,
+    )
+    implicit_krylov_bytes = _implicit_storage_bytes(problem, policy, itemsize, method)
+    krylov_basis_bytes_per_rhs = max(
+        primal_krylov_bytes,
+        _max_optional_cost(
+            child_est.krylov_basis_bytes_per_rhs,
+            None if fb_est is None else fb_est.krylov_basis_bytes_per_rhs,
+        ),
+        implicit_krylov_bytes,
+    )
+    parent_workspace = batch_count * 4 * (rows + columns) * itemsize
+    solve_workspace_bytes_per_rhs = parent_workspace + _max_optional_cost(
+        child_est.solve_workspace_bytes_per_rhs,
+        None if fb_est is None else fb_est.solve_workspace_bytes_per_rhs,
+    )
+    operator_apply_workspace = max(
+        operator_action_cost.apply_workspace_bytes_per_rhs,
+        _max_optional_cost(
+            child_est.operator_apply_workspace_bytes_per_rhs,
+            None if fb_est is None else fb_est.operator_apply_workspace_bytes_per_rhs,
+        ),
+    )
+    copy_bytes = subplans.lowered_copy_bytes + subplans.equilibrated_copy_bytes
+    stripped_dense_lu = (
+        method.reuse_direct_factors_only
+        and child_plan.backend == "jax-dense"
+        and child_plan.method == DenseLU().name
+    )
+    resident_copy_bytes = 0 if stripped_dense_lu else copy_bytes
+    recycling_capacity = _max_optional_cost(
+        child_plan.recycling_capacity,
+        None if fallback_plan is None else fallback_plan.recycling_capacity,
+    )
+    recycling_state_bytes = _sum_optional_cost(
+        child_plan.recycling_state_bytes,
+        None if fallback_plan is None else fallback_plan.recycling_state_bytes,
+    )
+    fb_fields = (
+        (None, None, None, None, None, None, None)
+        if fb_est is None
+        else (
+            fb_est.additional_matrix_bytes,
+            fb_est.factorization_bytes,
+            fb_est.preparation_workspace_bytes,
+            fb_est.preconditioner_storage_bytes,
+            fb_est.preconditioner_preparation_workspace_bytes,
+            fb_est.preconditioner_apply_workspace_bytes_per_rhs,
+            fb_est.preconditioner_setup_matvec_count,
+        )
+    )
+    estimate = LinearCostEstimate(
+        provider="native-refinement",
+        method=method.name,
+        existing_storage_bytes=operator_action_cost.storage_bytes,
+        additional_matrix_bytes=(
+            _sum_optional_cost(child_est.additional_matrix_bytes, fb_fields[0])
+            + subplans.eq_mat_bytes
+            + resident_copy_bytes
+        ),
+        factorization_bytes=_sum_optional_cost(
+            child_est.factorization_bytes, fb_fields[1]
+        ),
+        preparation_workspace_bytes=(
+            _max_optional_cost(child_est.preparation_workspace_bytes, fb_fields[2])
+            + subplans.eq_storage_bytes
+            + copy_bytes
+        ),
+        solve_workspace_bytes_per_rhs=solve_workspace_bytes_per_rhs,
+        operator_apply_workspace_bytes_per_rhs=operator_apply_workspace,
+        krylov_basis_bytes_per_rhs=krylov_basis_bytes_per_rhs,
+        preconditioner_storage_bytes=_sum_optional_cost(
+            child_est.preconditioner_storage_bytes, fb_fields[3]
+        ),
+        preconditioner_preparation_workspace_bytes=_max_optional_cost(
+            child_est.preconditioner_preparation_workspace_bytes, fb_fields[4]
+        ),
+        preconditioner_apply_workspace_bytes_per_rhs=_max_optional_cost(
+            child_est.preconditioner_apply_workspace_bytes_per_rhs, fb_fields[5]
+        ),
+        preconditioner_setup_matvec_count=_sum_optional_cost(
+            child_est.preconditioner_setup_matvec_count, fb_fields[6]
+        ),
+        recycling_capacity=recycling_capacity,
+        recycling_state_bytes=recycling_state_bytes,
+        row_blocks=_row_blocks(problem),
+        forward_actions_per_rhs=None,
+        adjoint_actions_per_rhs=None,
+        certificate_storage_bytes=0,
+        operation_class="iterative-refinement",
+        accepted=True,
+        reason=reason,
+    )
+    return estimate, primal_krylov_bytes
+
+
+def _selected_estimate_with_primal_krylov(
+    problem: AbstractLinearProblem,
+    method: AbstractLinearMethod,
+    backend: LinearBackend,
+    policy: LinearSolvePolicy,
+    preconditioner_plan: PreconditionerPlan | None,
+    rhs_layout: RHSLayout | None,
+    reason: str,
+    sparse_lu_analysis: SparseLUSymbolicAnalysis | None,
+    refinement_subplans: _RefinementSubplans | None,
+    /,
+) -> tuple[LinearCostEstimate, int]:
+    if backend == "native-refinement":
+        if not isinstance(problem, LinearSystem) or not isinstance(
+            method, IterativeRefinement
+        ):
+            raise TypeError(
+                "native-refinement cost estimation requires a LinearSystem and IterativeRefinement."
+            )
+        return _refinement_selected_estimate(
+            problem,
+            method,
+            policy,
+            rhs_layout,
+            reason,
+            refinement_subplans=refinement_subplans,
+        )
+    estimate = _selected_estimate(
+        problem,
+        method,
+        backend,
+        policy,
+        preconditioner_plan,
+        rhs_layout,
+        reason,
+        sparse_lu_analysis,
+    )
+    primal_krylov = (
+        estimate.krylov_basis_bytes_per_rhs
+        if backend in ("native-krylov", "native-block-krylov", "lineax")
+        else 0
+    )
+    return estimate, primal_krylov
+
+
 def _selected_estimate(
     problem: AbstractLinearProblem,
     method: AbstractLinearMethod,
@@ -1985,6 +2681,17 @@ def _selected_estimate(
     sparse_lu_analysis: SparseLUSymbolicAnalysis | None,
     /,
 ) -> LinearCostEstimate:
+    if backend == "native-refinement":
+        if not isinstance(problem, LinearSystem) or not isinstance(
+            method, IterativeRefinement
+        ):
+            raise TypeError(
+                "native-refinement cost estimation requires a LinearSystem and IterativeRefinement."
+            )
+        estimate, _ = _refinement_selected_estimate(
+            problem, method, policy, rhs_layout, reason
+        )
+        return estimate
     rows, columns = problem.operator.target.size, problem.operator.source.size
     from ._distributed_sparse import DistributedCSRLinearOperator
 
@@ -2404,10 +3111,20 @@ def _require_selected_resources(
     /,
     *,
     backend: LinearBackend,
+    primal_krylov_basis_bytes_per_rhs: int | None = None,
 ) -> None:
-    basis_rhs_count = (
-        rhs_count if backend in ("native-krylov", "native-block-krylov", "lineax") else 1
-    )
+    if primal_krylov_basis_bytes_per_rhs is not None:
+        required_krylov_basis = max(
+            rhs_count * primal_krylov_basis_bytes_per_rhs,
+            estimate.krylov_basis_bytes_per_rhs,
+        )
+    else:
+        basis_rhs_count = (
+            rhs_count
+            if backend in ("native-krylov", "native-block-krylov", "lineax")
+            else 1
+        )
+        required_krylov_basis = basis_rhs_count * estimate.krylov_basis_bytes_per_rhs
     checks = (
         (
             "factorization",
@@ -2432,7 +3149,7 @@ def _require_selected_resources(
         ),
         (
             "Krylov basis",
-            basis_rhs_count * estimate.krylov_basis_bytes_per_rhs,
+            required_krylov_basis,
             policy.resources.krylov_basis_bytes,
         ),
         (
@@ -2551,6 +3268,150 @@ def _certifies_full_rank(operator: AbstractLinearOperator, /) -> bool:
     )
 
 
+def _policy_configuration(policy: LinearSolvePolicy, /) -> dict[str, object]:
+    precond = policy.preconditioning
+    precond_payload: dict[str, object] | None = None
+    if precond is not None:
+        precond_payload = {
+            "side": precond.side,
+            "refresh": precond.refresh_policy,
+            "preconditioner": (
+                None
+                if precond.preconditioner is None
+                else precond.preconditioner.preconditioner_id
+            ),
+            "builder": None if precond.builder is None else precond.builder.builder_id,
+            "setup_operator": (
+                None
+                if precond.setup_operator is None
+                else precond.setup_operator.operator_id
+            ),
+        }
+    return {
+        "method": _method_configuration(policy.method.name, policy),
+        "tolerance": {
+            "relative": policy.tolerance.relative,
+            "absolute": policy.tolerance.absolute,
+            "max_steps": policy.tolerance.max_steps,
+            "residual_scaling": policy.tolerance.residual_scaling,
+            "min_steps": policy.tolerance.min_steps,
+            "check_frequency": policy.tolerance.check_frequency,
+        },
+        "rank": {
+            "relative_cutoff": policy.rank.relative_cutoff,
+            "absolute_cutoff": policy.rank.absolute_cutoff,
+            "require_full_rank": policy.rank.require_full_rank,
+        },
+        "materialization": {
+            "max_entries": policy.materialization.max_entries,
+            "max_bytes": policy.materialization.max_bytes,
+            "max_workspace_bytes": policy.materialization.max_workspace_bytes,
+        },
+        "preconditioning": precond_payload,
+        "recycling": (
+            None
+            if policy.recycling is None
+            else {
+                "capacity": policy.recycling.capacity,
+                "extraction": policy.recycling.extraction,
+                "refresh": policy.recycling.refresh,
+            }
+        ),
+        "differentiation": {
+            "mode": policy.differentiation.mode,
+            "derivative_solve": {
+                "relative_tolerance": policy.derivative_solve.relative_tolerance,
+                "absolute_tolerance": policy.derivative_solve.absolute_tolerance,
+                "maximum_steps": policy.derivative_solve.maximum_steps,
+                "nullspace_tolerance": policy.derivative_solve.nullspace_tolerance,
+                "require_nullspace": policy.derivative_solve.require_nullspace,
+                "stability_certificate": (
+                    None
+                    if policy.derivative_solve.stability_lower_bound is None
+                    else policy.derivative_solve.stability_lower_bound.certificate_id
+                ),
+                "route": policy.derivative_solve.route,
+            },
+        },
+        "failure": policy.failure.mode,
+        "resources": {
+            "factorization_bytes": policy.resources.factorization_bytes,
+            "workspace_bytes": policy.resources.workspace_bytes,
+            "krylov_basis_bytes": policy.resources.krylov_basis_bytes,
+            "preconditioner_bytes": policy.resources.preconditioner_bytes,
+            "recycling_state_bytes": policy.resources.recycling_state_bytes,
+        },
+        "precision": (
+            None
+            if policy.precision is None
+            else {
+                "operator_dtype": policy.precision.operator_dtype,
+                "factorization_dtype": policy.precision.factorization_dtype,
+                "preconditioner_dtype": policy.precision.preconditioner_dtype,
+                "krylov_dtype": policy.precision.krylov_dtype,
+                "residual_dtype": policy.precision.residual_dtype,
+                "accumulation_dtype": policy.precision.accumulation_dtype,
+                "maximum_refinement_steps": policy.precision.maximum_refinement_steps,
+                "condition_limit": policy.precision.condition_limit,
+            }
+        ),
+        "require_device_binding": policy.require_device_binding,
+    }
+
+
+def _refinement_configuration(method: IterativeRefinement, /) -> dict[str, object]:
+    eq = method.equilibration
+    acc = method.acceptance
+    gmres_fb = method.gmres_fallback
+    return {
+        "child": _policy_configuration(method.child),
+        "child_dtype": method.child_dtype,
+        "equilibration": (
+            None
+            if eq is None
+            else {
+                "mode": eq.mode,
+                "max_steps": eq.max_steps,
+                "tolerance": eq.tolerance,
+                "minimum_scale": eq.minimum_scale,
+                "maximum_scale": eq.maximum_scale,
+                "diagnose_condition": eq.diagnose_condition,
+                "materialization": {
+                    "max_entries": eq.materialization.max_entries,
+                    "max_bytes": eq.materialization.max_bytes,
+                    "max_workspace_bytes": eq.materialization.max_workspace_bytes,
+                },
+            }
+        ),
+        "acceptance": {
+            "criterion": acc.criterion,
+            "on_violation": acc.on_violation,
+            "residual_scaling": acc.residual_scaling,
+            "residual_accumulation": acc.residual_accumulation,
+            "zero_guard": acc.zero_guard,
+            "ulp_slack": acc.ulp_slack,
+            "progress_threshold": acc.progress_threshold,
+            "damping": acc.damping,
+            "max_damping": acc.max_damping,
+            "stagnation_steps": acc.stagnation_steps,
+            "stagnation_threshold": acc.stagnation_threshold,
+            "dynamic_child_tolerance": acc.dynamic_child_tolerance,
+        },
+        "gmres_fallback": (
+            None
+            if gmres_fb is None
+            else _method_configuration(
+                gmres_fb.name,
+                LinearSolvePolicy(gmres_fb),
+            )
+        ),
+        "fallback": (
+            None if method.fallback is None else _policy_configuration(method.fallback)
+        ),
+        "reuse_direct_factors_only": method.reuse_direct_factors_only,
+    }
+
+
 def _method_configuration(
     selected_name: str,
     policy: LinearSolvePolicy,
@@ -2621,6 +3482,8 @@ def _method_configuration(
             }
             configuration["refinement_steps"] = method.refinement_steps
             configuration["factor_cache_capacity"] = method.factor_cache_capacity
+    elif isinstance(method, IterativeRefinement):
+        configuration.update(_refinement_configuration(method))
     return configuration
 
 

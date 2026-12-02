@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import abc
 from math import isfinite
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
+import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
 from jaxtyping import PyTree
@@ -17,12 +18,14 @@ from .._fingerprint import canonical_fingerprint
 from .._trainable import NonTrainableState
 from ..typing import checked, parse
 from ._costs import PreconditionerCostEstimate
+from ._lowering import lower_operator, lower_space
 from ._materialization import MaterializationPolicy
 from ._operators import AbstractLinearOperator
 from ._preconditioner_properties import PreconditionerProperties
 from ._preconditioners import AbstractPreconditioner
 from ._preconditioning import AbstractPreconditionerBuilder, PlannedPreconditionerSetup
 from ._properties import LinearCapabilityError
+from ._spaces import _coordinate_dtype, AbstractVectorSpace
 from ._sparse_contract import AbstractSparseLinearOperator
 from ._sparse_factorizations import (
     _refresh_workspace_bytes,
@@ -36,6 +39,7 @@ from ._sparse_factorizations import (
 from ._sparse_ordering import SparseOrdering
 
 
+@final
 class SparseFactorizationPreconditioner(AbstractPreconditioner, NonTrainableState):
     """Sparse exact or incomplete factor solve through the preconditioner API."""
 
@@ -50,6 +54,7 @@ class SparseFactorizationPreconditioner(AbstractPreconditioner, NonTrainableStat
         *,
         properties: PreconditionerProperties,
         preconditioner_id: str,
+        space: AbstractVectorSpace | None = None,
     ) -> None:
         if not operator.source.compatible(operator.target):
             raise ValueError(
@@ -58,6 +63,21 @@ class SparseFactorizationPreconditioner(AbstractPreconditioner, NonTrainableStat
         identifier = str(preconditioner_id)
         if not identifier:
             raise ValueError("preconditioner_id must be non-empty.")
+        if factorization.plan.shape != (operator.target.size, operator.source.size):
+            raise ValueError(
+                "Sparse factorization plan shape must match operator dimensions."
+            )
+        space_ = operator.source if space is None else space
+        if space_.size != operator.source.size:
+            raise ValueError(
+                f"space size ({space_.size}) must match operator source size ({operator.source.size})."
+            )
+        space_dtype = _coordinate_dtype(space_).name
+        if space_dtype != factorization.plan.value_dtype:
+            raise ValueError(
+                f"space coordinate dtype ({space_dtype!r}) must match factorization "
+                f"value dtype ({factorization.plan.value_dtype!r})."
+            )
         cholesky = factorization.plan.kind == "cholesky"
         expected_positive = cholesky and operator.properties.certifies(
             "positive_definite"
@@ -75,10 +95,18 @@ class SparseFactorizationPreconditioner(AbstractPreconditioner, NonTrainableStat
             raise ValueError(
                 "Sparse factor preconditioner claims must match the factor kind and setup-operator evidence."
             )
-        self.space = operator.source
+        self.space = space_
         self.properties = properties
         self.preconditioner_id = identifier
         self.factorization = factorization
+
+    @property
+    def preparation_failed(self) -> Array:
+        success = jnp.asarray(
+            int(SparseFactorizationStatus.SUCCESS),
+            dtype=self.factorization.status.dtype,
+        )
+        return jnp.any(self.factorization.status != success)
 
     def apply(
         self,
@@ -104,10 +132,15 @@ class SparseFactorizationPreconditioner(AbstractPreconditioner, NonTrainableStat
     def _apply(self, residual: PyTree[Any], /, *, adjoint: bool) -> PyTree[Array]:
         coordinates = self.space.flatten(self.space.validate(residual))
         solved = self.factorization.solve(coordinates, adjoint=adjoint)
-        value = eqx.error_if(
+        success = jnp.asarray(
+            int(SparseFactorizationStatus.SUCCESS),
+            dtype=solved.status.dtype,
+        )
+        failed = self.preparation_failed | jnp.any(solved.status != success)
+        value = jnp.where(
+            failed,
+            jnp.full((), jnp.nan, dtype=solved.value.dtype),
             solved.value,
-            solved.status != int(SparseFactorizationStatus.SUCCESS),
-            "Sparse factor preconditioner solve failed; inspect factor diagnostics.",
         )
         return self.space.unflatten(value)
 
@@ -316,6 +349,149 @@ class _AbstractSparseFactorizationBuilder(AbstractPreconditionerBuilder):
             factorization,
             properties=properties,
             preconditioner_id=preconditioner.preconditioner_id,
+        )
+
+    def plan_lowered_setup(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PlannedPreconditionerSetup:
+        del materialization
+        self.properties_for(setup_operator)
+        if not isinstance(setup_operator, AbstractSparseLinearOperator):
+            return PlannedPreconditionerSetup(
+                PreconditionerCostEstimate(
+                    component=self.builder_id,
+                    accepted=False,
+                    reason="sparse factorization requires canonical sparse operator storage",
+                )
+            )
+        low_dtype = jnp.dtype(compute_dtype)
+        lower_space(setup_operator.source, low_dtype)
+        plan = prepare_sparse_factorization(
+            setup_operator,
+            self.policy(),
+            value_dtype=low_dtype,
+        )
+        low_itemsize = low_dtype.itemsize
+        accum_itemsize = jnp.dtype(plan.accumulation_dtype).itemsize
+        high_itemsize = _coordinate_dtype(setup_operator.source).itemsize
+        factor_entries = plan.factor_size
+        cost = PreconditionerCostEstimate(
+            component=self.builder_id,
+            storage_bytes=plan.factor_bytes,
+            preparation_workspace_bytes=factor_entries * low_itemsize
+            + _refresh_workspace_bytes(plan, accum_itemsize),
+            apply_workspace_bytes_per_rhs=plan.shape[0]
+            * (high_itemsize + 2 * low_itemsize + 4 * accum_itemsize),
+            accepted=True,
+            reason=(
+                f"fixed-pattern sparse factorization lowered to {low_dtype.name}; "
+                f"factor_nnz={plan.factor_nnz}, factor_bytes={plan.factor_bytes}, "
+                f"symbolic_work={plan.symbolic_work}"
+            ),
+        )
+        return PlannedPreconditionerSetup(
+            cost,
+            construction=plan,
+            content_id=f"{setup_operator.operator_id}:{low_dtype.name}",
+        )
+
+    def lowered_cost(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PreconditionerCostEstimate:
+        return self.plan_lowered_setup(
+            setup_operator,
+            compute_dtype=compute_dtype,
+            materialization=materialization,
+        ).cost
+
+    def prepare_lowered_planned(
+        self,
+        planned: PlannedPreconditionerSetup,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+        materialization: MaterializationPolicy,
+    ) -> SparseFactorizationPreconditioner:
+        properties = self.properties_for(setup_operator)
+        if not isinstance(setup_operator, AbstractSparseLinearOperator):
+            raise TypeError("Sparse factorization requires a sparse operator.")
+        low_dtype = jnp.dtype(compute_dtype)
+        plan = planned.construction_for(f"{setup_operator.operator_id}:{low_dtype.name}")
+        if not isinstance(plan, SparseFactorizationPlan):
+            return self.prepare_lowered(
+                setup_operator,
+                compute_dtype=compute_dtype,
+                materialization=materialization,
+                previous=None,
+            )
+        low_op = lower_operator(setup_operator, low_dtype)
+        if not isinstance(low_op, AbstractSparseLinearOperator):
+            raise TypeError("Lowered sparse factorization requires sparse storage.")
+        factorization = refresh_sparse_factorization(plan, low_op)
+        low_space = lower_space(setup_operator.source, low_dtype)
+        return SparseFactorizationPreconditioner(
+            setup_operator,
+            factorization,
+            properties=properties,
+            preconditioner_id=f"{self.builder_id}/{plan.plan_id}",
+            space=low_space,
+        )
+
+    def prepare_lowered(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+        materialization: MaterializationPolicy,
+        previous: AbstractPreconditioner | None = None,
+    ) -> SparseFactorizationPreconditioner:
+        del materialization
+        properties = self.properties_for(setup_operator)
+        if not isinstance(setup_operator, AbstractSparseLinearOperator):
+            raise TypeError("Sparse factorization requires a sparse operator.")
+        low_dtype = jnp.dtype(compute_dtype)
+        low_op = lower_operator(setup_operator, low_dtype)
+        if not isinstance(low_op, AbstractSparseLinearOperator):
+            raise TypeError("Lowered sparse factorization requires sparse storage.")
+        if previous is not None:
+            if not isinstance(previous, SparseFactorizationPreconditioner):
+                raise TypeError(
+                    "Sparse factor lowered refresh requires SparseFactorizationPreconditioner."
+                )
+            plan = previous.factorization.plan
+            if plan.value_dtype != low_dtype.name:
+                raise ValueError(
+                    "Sparse factor lowered refresh requires a previous factorization "
+                    f"with value dtype {low_dtype.name!r}; got {plan.value_dtype!r}."
+                )
+            preconditioner_id = previous.preconditioner_id
+        else:
+            plan = prepare_sparse_factorization(
+                setup_operator,
+                self.policy(),
+                value_dtype=low_dtype,
+            )
+            preconditioner_id = f"{self.builder_id}/{plan.plan_id}"
+        factorization = refresh_sparse_factorization(plan, low_op)
+        low_space = lower_space(setup_operator.source, low_dtype)
+        return SparseFactorizationPreconditioner(
+            setup_operator,
+            factorization,
+            properties=properties,
+            preconditioner_id=preconditioner_id,
+            space=low_space,
         )
 
 
@@ -530,19 +706,28 @@ def refresh_incomplete_factorization(
     """Refresh incomplete factor values while retaining the symbolic pattern."""
     if not isinstance(preconditioner, SparseFactorizationPreconditioner):
         raise TypeError("preconditioner must be SparseFactorizationPreconditioner.")
+    if not isinstance(operator, AbstractSparseLinearOperator):
+        raise TypeError("operator must be an AbstractSparseLinearOperator.")
+    plan = preconditioner.factorization.plan
     properties = _factor_preconditioner_properties(
         operator,
-        cholesky=preconditioner.factorization.plan.kind == "cholesky",
+        cholesky=plan.kind == "cholesky",
     )
-    factorization = refresh_sparse_factorization(
-        preconditioner.factorization.plan,
-        operator,
-    )
+    operator_dtype = _coordinate_dtype(operator.source)
+    if operator_dtype.name != plan.value_dtype:
+        lowered = lower_operator(operator, plan.value_dtype)
+        if not isinstance(lowered, AbstractSparseLinearOperator):
+            raise TypeError("Lowered sparse factorization requires sparse storage.")
+        refresh_operator: AbstractSparseLinearOperator = lowered
+    else:
+        refresh_operator = operator
+    factorization = refresh_sparse_factorization(plan, refresh_operator)
     return SparseFactorizationPreconditioner(
         operator,
         factorization,
         properties=properties,
         preconditioner_id=preconditioner.preconditioner_id,
+        space=preconditioner.space,
     )
 
 

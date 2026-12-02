@@ -801,3 +801,130 @@ def test_metal_unrecognized_sort_comparator_is_refused_without_single_key_fallba
     recovered = jax.jit(lambda x: x + np.int32(1))(operand)
     np.testing.assert_array_equal(np.asarray(recovered), np.asarray([-2, 0, 3], np.int32))
     record_metal_execution(record_property, recovered)
+
+
+def _float32_total_order_key(value: np.float32) -> int:
+    # Match JAX lax.sort's emitted comparator: -0.0 and +0.0 compare equal (breaking
+    # ties by secondary keys and stability index while preserving original bit patterns),
+    # and all NaN payloads order equivalently above +inf.
+    if np.isnan(value):
+        bits = 0x7FC00000
+    elif value == np.float32(0.0):
+        bits = 0x00000000
+    else:
+        bits = int(np.asarray(value, np.float32).view(np.uint32))
+    return (~bits & 0xFFFFFFFF) if (bits & 0x80000000) else (bits ^ 0x80000000)
+
+
+@pytest.mark.parametrize("size", [0, 1, 2, 3, 17, 32, 33, 128, 512, 513, 1024, 1025])
+def test_metal_fused_threadgroup_sort_sizes_and_stability(
+    device: jax.Device, record_property: RecordProperty, size: int
+) -> None:
+    rng = np.random.default_rng(20261201 + size)
+    # Mix special IEEE floats (-0.0, +0.0, -inf, +inf, NaN) and tie collisions.
+    specials = np.asarray(
+        [np.nan, -np.inf, np.inf, 0.0, -0.0, -1.5, 1.5, 0.0, -0.0], np.float32
+    )
+    if size == 0:
+        keys_f32 = np.empty((2, 0), np.float32)
+        keys_i64 = np.empty((2, 0), np.int64)
+    else:
+        raw_f32 = rng.choice([-2.0, -0.0, 0.0, 1.0, 3.5], size=(2, size)).astype(
+            np.float32
+        )
+        take = min(size, specials.size)
+        raw_f32[0, :take] = specials[:take]
+        raw_f32[1, :take] = specials[:take][::-1]
+        keys_f32 = raw_f32
+        base_i64 = np.asarray(
+            [-(2**63), -(2**63) + 1, -1, 0, 2**53, 2**53 + 1, 2**63 - 2, 2**63 - 1],
+            np.int64,
+        )
+        keys_i64 = base_i64[rng.integers(0, base_i64.size, size=(2, size))]
+
+    @jax.jit
+    def program(
+        k0: jax.Array, k1: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        idx = lax.broadcasted_iota(np.int32, k0.shape, 1)
+        asc_f32, asc_i64, asc_idx = lax.sort(
+            (k0, k1, idx), dimension=1, is_stable=True, num_keys=2
+        )
+        desc_idx = jnp.argsort(k1, axis=1, stable=True, descending=True)
+        return asc_f32, asc_i64, asc_idx, desc_idx
+
+    asc_f32, asc_i64, asc_idx, desc_idx = program(
+        _put(keys_f32, device), _put(keys_i64, device)
+    )
+    actual_f32 = np.asarray(asc_f32)
+    actual_i64 = np.asarray(asc_i64)
+    actual_idx = np.asarray(asc_idx)
+    actual_desc = np.asarray(desc_idx)
+    assert actual_f32.shape == (2, size) and actual_i64.shape == (2, size)
+    for row in range(2):
+        order = sorted(
+            range(size),
+            key=lambda j: (
+                _float32_total_order_key(keys_f32[row, j]),
+                int(keys_i64[row, j]),
+                j,
+            ),
+        )
+        desc_order = sorted(range(size), key=lambda j: (-int(keys_i64[row, j]), j))
+        np.testing.assert_array_equal(actual_idx[row], np.asarray(order, np.int32))
+        np.testing.assert_array_equal(
+            actual_f32[row].view(np.uint32), keys_f32[row, order].view(np.uint32)
+        )
+        np.testing.assert_array_equal(actual_i64[row], keys_i64[row, order])
+        np.testing.assert_array_equal(actual_desc[row], np.asarray(desc_order, np.int32))
+    record_metal_execution(record_property, asc_f32, asc_i64, asc_idx, desc_idx)
+
+
+def test_metal_fused_threadgroup_sort_three_keys_and_multi_payload(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    rng = np.random.default_rng(20261202)
+    rows, cols = 37, 5
+    k0 = rng.integers(-3, 4, size=(rows, cols), dtype=np.int32)
+    k1 = rng.choice([-0.0, 0.0, 1.0, -1.0], size=(rows, cols)).astype(np.float32)
+    k2_pool = np.asarray([0, 1, 2**53, 2**53 + 1, 2**63, 2**64 - 1], np.uint64)
+    k2 = k2_pool[rng.integers(0, k2_pool.size, size=(rows, cols))]
+    p3 = np.arange(rows * cols, dtype=np.int64).reshape(rows, cols)
+    p4 = (np.arange(rows * cols, dtype=np.int32) * 3 - 7).reshape(rows, cols)
+
+    @jax.jit
+    def program(
+        a: jax.Array, b: jax.Array, c: jax.Array, d: jax.Array, e: jax.Array
+    ) -> tuple[jax.Array, ...]:
+        # 4-operand non-trailing axis (fused payload path) + 5-operand (perm path).
+        fused4 = lax.sort((a, b, c, d), dimension=0, is_stable=True, num_keys=3)
+        perm5 = lax.sort((a, b, c, d, e), dimension=0, is_stable=True, num_keys=3)
+        return (*fused4, *perm5)
+
+    out = program(
+        _put(k0, device),
+        _put(k1, device),
+        _put(k2, device),
+        _put(p3, device),
+        _put(p4, device),
+    )
+    for col in range(cols):
+        order = sorted(
+            range(rows),
+            key=lambda r: (
+                int(k0[r, col]),
+                _float32_total_order_key(k1[r, col]),
+                int(k2[r, col]),
+                r,
+            ),
+        )
+        np.testing.assert_array_equal(np.asarray(out[0])[:, col], k0[order, col])
+        np.testing.assert_array_equal(
+            np.asarray(out[1])[:, col].view(np.uint32),
+            k1[order, col].view(np.uint32),
+        )
+        np.testing.assert_array_equal(np.asarray(out[2])[:, col], k2[order, col])
+        np.testing.assert_array_equal(np.asarray(out[3])[:, col], p3[order, col])
+        np.testing.assert_array_equal(np.asarray(out[7])[:, col], p3[order, col])
+        np.testing.assert_array_equal(np.asarray(out[8])[:, col], p4[order, col])
+    record_metal_execution(record_property, *out)

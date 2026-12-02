@@ -1,10 +1,11 @@
 This wheel contains modified JAX-MPS and MLX code. Phydrax changes the
 integration, dtype and resource refusal, integer/index and reduction semantics,
-callback/effect handling, buffer lifetime, and packaging boundaries. The wheel
-also includes MLX changes from JAX-MPS, Phydrax adaptations from upstream MLX
-for complex division, complex magnitude, and singleton real FFT, a Phydrax
-fix for MLX compiled scalar output aliases, and StableHLO and Shardy changes
-from OpenXLA. Applied patches and upstream identities are
-recorded in the wheel's phydrax_metal/build.json and the recipe's
-native/metal/sources.lock.json.
+multi-mode device-region execution, small control-flow inlining, fused
+threadgroup sorting, callback/effect handling, buffer lifetime, and packaging
+boundaries. The wheel also includes MLX changes from JAX-MPS, Phydrax
+adaptations from upstream MLX for complex division, complex magnitude, and
+singleton real FFT, a Phydrax fix for MLX compiled scalar output aliases, and
+StableHLO and Shardy changes from OpenXLA. Applied patches and upstream
+identities are recorded in the wheel's phydrax_metal/build.json and the
+recipe's native/metal/sources.lock.json.
 Upstream components retain their own copyrights and license terms.

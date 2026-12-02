@@ -17,6 +17,7 @@ from ._dtype_names import (
     ComplexPrecisionDType,
     precision_dtype_name,
     ScalarPrecisionDType,
+    strictly_narrower,
 )
 from ._fingerprint import canonical_fingerprint
 from ._strict import StrictModule
@@ -236,7 +237,7 @@ class PrecisionRequest:
         for role, format_ in requested_:
             if role in ("accumulation", "residual", "certification") and (
                 isinstance(format_, MicroscalingFormat)
-                or (isinstance(format_, str) and format_.startswith("float8_"))
+                or (isinstance(format_, str) and strictly_narrower(format_, "float32"))
             ):
                 raise ValueError(
                     f"Precision role {role!r} requires float32 or wider precision."

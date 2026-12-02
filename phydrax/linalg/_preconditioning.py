@@ -13,7 +13,9 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from .._dtype_names import strictly_narrower
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._model import register_artifact_value
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..typing import checked, parse
@@ -25,6 +27,7 @@ from ._assembly import (
     SparseAssemblyPolicy,
 )
 from ._costs import PreconditionerCostEstimate
+from ._lowering import lower_operator, lower_space
 from ._materialization import MaterializationPolicy, materialize
 from ._operators import (
     AbstractLinearOperator,
@@ -44,10 +47,12 @@ from ._preconditioner_properties import (
 )
 from ._preconditioners import (
     _CostedPreconditioner,
+    _fixed_linear_properties,
     _prepared_action_cost,
     AbstractPreconditioner,
     BlockDiagonalPreconditioner,
     DiagonalPreconditioner,
+    LinearSolvePreconditioner,
     LocalBlockPreconditioner,
     PrecisionCastPreconditioner,
 )
@@ -57,7 +62,6 @@ from ._spaces import (
     _has_diagonal_pairing,
     AbstractVectorSpace,
     ArraySpace,
-    DiagonalPairing,
     EuclideanPairing,
 )
 from ._sparse_contract import AbstractSparseLinearOperator
@@ -66,7 +70,7 @@ from ._structured_operators import LocalBlockDiagonalLinearOperator
 
 if TYPE_CHECKING:
     from ._dense_pseudoinverse import DensePseudoinverseFactors
-    from ._policies import RankPolicy
+    from ._policies import LinearSolvePolicy, RankPolicy
     from ._subspaces import LinearSubspace, NullspacePolicy
 
 
@@ -286,14 +290,40 @@ class AbstractPreconditionerBuilder(StrictModule):
     ) -> PreconditionerCostEstimate:
         """Cost of storing and applying this action in ``compute_dtype``.
 
-        Only actions that are one fixed diagonal, local-block, or triangular
-        solve admit lower precision: the outer solve owns every residual and
-        accumulation in coordinate precision and refines the lowered action.
-        Actions with inner residuals, polynomial recurrences, or nested
-        hierarchies have no such contract and refuse.
+        Builders admitting lower precision declare their storage, workspace,
+        and cast overhead honestly; builders without a lower-precision contract
+        refuse fail-closed.
         """
         del setup_operator, compute_dtype, materialization
         _refuse_lower_precision(self)
+
+    def plan_lowered_setup(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PlannedPreconditionerSetup:
+        """Cost this builder in ``compute_dtype`` and optionally cache its setup."""
+        return PlannedPreconditionerSetup(
+            self.lowered_cost(
+                setup_operator,
+                compute_dtype=compute_dtype,
+                materialization=materialization,
+            )
+        )
+
+    def properties_for_lowered(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+    ) -> PreconditionerProperties:
+        """Preconditioner properties when prepared in ``compute_dtype``."""
+        del compute_dtype
+        return self.properties_for(setup_operator)
 
     def prepare_lowered(
         self,
@@ -308,34 +338,39 @@ class AbstractPreconditionerBuilder(StrictModule):
         del setup_operator, compute_dtype, materialization, previous
         _refuse_lower_precision(self)
 
+    def prepare_lowered_planned(
+        self,
+        planned: PlannedPreconditionerSetup,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+        materialization: MaterializationPolicy,
+    ) -> AbstractPreconditioner:
+        """Prepare from ``plan_lowered_setup``'s construction when it matches."""
+        del planned
+        return self.prepare_lowered(
+            setup_operator,
+            compute_dtype=compute_dtype,
+            materialization=materialization,
+            previous=None,
+        )
+
 
 def _refuse_lower_precision(builder: AbstractPreconditionerBuilder, /) -> NoReturn:
     raise LinearCapabilityError(
         f"{type(builder).__name__} has no lower-precision accumulation/residual "
         "contract; lower-precision preconditioning supports Jacobi, block "
-        "Jacobi, and single-direction Gauss-Seidel builders."
+        "Jacobi, single-direction Gauss-Seidel, sparse factorization, and "
+        "nested linear-solve builders."
     )
 
 
-def _lowered_space(space: AbstractVectorSpace, compute_dtype: str, /) -> ArraySpace:
-    """Coordinate-identical ArraySpace in a lower compute dtype."""
-    if not isinstance(space, ArraySpace):
-        raise LinearCapabilityError(
-            "Lower-precision preconditioning requires one ArraySpace coordinate layout."
-        )
-    dtype = jnp.dtype(compute_dtype)
-    pairing = space.pairing
-    if isinstance(pairing, DiagonalPairing):
-        low_pairing: DiagonalPairing | EuclideanPairing = DiagonalPairing(
-            pairing.weights.astype(dtype)
-        )
-    elif isinstance(pairing, EuclideanPairing):
-        low_pairing = EuclideanPairing()
-    else:
-        raise LinearCapabilityError(
-            "Lower-precision preconditioning requires Euclidean or diagonal pairing."
-        )
-    return ArraySpace(space.shape, dtype=dtype, pairing=low_pairing)
+def _lowered_space(
+    space: AbstractVectorSpace, compute_dtype: str, /
+) -> AbstractVectorSpace:
+    """Coordinate-identical vector space in a lower compute dtype."""
+    return lower_space(space, compute_dtype)
 
 
 class DenseInversePreconditionerBuilder(AbstractPreconditionerBuilder):
@@ -869,11 +904,12 @@ class JacobiPreconditionerBuilder(AbstractPreconditionerBuilder):
     ) -> AbstractPreconditioner:
         del previous
         space = _lowered_space(setup_operator.source, compute_dtype)
+        lowered_dtype = _coordinate_dtype(space)
         action = self.prepare(setup_operator, materialization=materialization)
         if not isinstance(action, DiagonalPreconditioner):
             raise RuntimeError("Jacobi preparation must return a diagonal action.")
         return DiagonalPreconditioner(
-            jnp.reciprocal(action.inverse_diagonal).astype(space.dtype),
+            jnp.reciprocal(action.inverse_diagonal).astype(lowered_dtype),
             space=space,
             positive_definite=action.properties.certifies("positive_definite"),
         )
@@ -1140,6 +1176,7 @@ class BlockJacobiPreconditionerBuilder(AbstractPreconditionerBuilder):
     ) -> AbstractPreconditioner:
         del previous
         space = _lowered_space(setup_operator.source, compute_dtype)
+        lowered_dtype = _coordinate_dtype(space)
         blocks = assemble_uniform_blocks(
             setup_operator,
             self.block_size,
@@ -1149,7 +1186,7 @@ class BlockJacobiPreconditionerBuilder(AbstractPreconditionerBuilder):
         # Exact high-precision blocks are rounded once, then factored in the
         # compute dtype; singular rounded blocks are refused by the factor.
         return LocalBlockPreconditioner(
-            blocks.astype(space.dtype),
+            blocks.astype(lowered_dtype),
             space=space,
             positive_definite=properties.certifies("positive_definite"),
             relaxation=self.relaxation,
@@ -1158,7 +1195,7 @@ class BlockJacobiPreconditionerBuilder(AbstractPreconditionerBuilder):
                     "kind": "prepared-block-jacobi",
                     "builder": self.builder_id,
                     "setup_operator": setup_operator.operator_id,
-                    "compute_dtype": space.dtype.name,
+                    "compute_dtype": lowered_dtype.name,
                 }
             ),
         )
@@ -1220,7 +1257,7 @@ def _sparse_assembly_policy_payload(
     }
 
 
-PreconditionerSource: TypeAlias = AbstractPreconditioner | AbstractPreconditionerBuilder
+type PreconditionerSource = AbstractPreconditioner | AbstractPreconditionerBuilder
 
 
 def _source_cost(
@@ -1380,7 +1417,6 @@ class PreconditionerPlan(StrictModule):
         if not isinstance(materialization_, MaterializationPolicy):
             raise TypeError("materialization must be a MaterializationPolicy or None.")
         compute_dtype_ = None if compute_dtype is None else jnp.dtype(compute_dtype).name
-        properties = policy.properties_for(system_operator)
         setup = (
             system_operator
             if policy.preconditioner is not None
@@ -1391,6 +1427,15 @@ class PreconditionerPlan(StrictModule):
         )
         if source is None:
             raise RuntimeError("Invalid preconditioning policy state.")
+        if compute_dtype_ is not None and isinstance(
+            source, AbstractPreconditionerBuilder
+        ):
+            properties = source.properties_for_lowered(
+                setup,
+                compute_dtype=compute_dtype_,
+            )
+        else:
+            properties = policy.properties_for(system_operator)
         planned: PlannedPreconditionerSetup | None = None
         if compute_dtype_ is None and isinstance(source, AbstractPreconditionerBuilder):
             # The costed construction travels with the plan to preparation.
@@ -1403,11 +1448,12 @@ class PreconditionerPlan(StrictModule):
                 materialization=materialization_,
             )
         elif isinstance(source, AbstractPreconditionerBuilder):
-            cost = source.lowered_cost(
+            planned = source.plan_lowered_setup(
                 setup,
                 compute_dtype=compute_dtype_,
                 materialization=materialization_,
             )
+            cost = planned.cost
         else:
             raise LinearCapabilityError(
                 "Lower-precision preconditioning prepares its own action; supply a builder."
@@ -1535,12 +1581,20 @@ def _prepare_builder_action(
         raise LinearCapabilityError(
             "Prepared preconditioner precision does not match its plan."
         )
-    lowered = builder.prepare_lowered(
-        setup,
-        compute_dtype=plan.compute_dtype,
-        materialization=materialization,
-        previous=None if previous is None else previous.inner,
-    )
+    if previous is None and plan.setup is not None:
+        lowered = builder.prepare_lowered_planned(
+            plan.setup,
+            setup,
+            compute_dtype=plan.compute_dtype,
+            materialization=materialization,
+        )
+    else:
+        lowered = builder.prepare_lowered(
+            setup,
+            compute_dtype=plan.compute_dtype,
+            materialization=materialization,
+            previous=None if previous is None else previous.inner,
+        )
     return PrecisionCastPreconditioner(lowered, setup.source, plan.compute_dtype)
 
 
@@ -1653,11 +1707,383 @@ def _validate_prepared_action(
             )
 
 
+def _intersect_materialization(
+    inner: MaterializationPolicy,
+    outer: MaterializationPolicy | None,
+    /,
+) -> MaterializationPolicy:
+    if outer is None:
+        return inner
+    if not isinstance(outer, MaterializationPolicy):
+        raise TypeError("materialization must be a MaterializationPolicy or None.")
+    return MaterializationPolicy(
+        max_entries=min(inner.max_entries, outer.max_entries),
+        max_bytes=min(inner.max_bytes, outer.max_bytes),
+        max_workspace_bytes=min(inner.max_workspace_bytes, outer.max_workspace_bytes),
+    )
+
+
+@final
+class LinearSolvePreconditionerBuilder(AbstractPreconditionerBuilder):
+    """Refreshable, lowerable preconditioner builder backed by a native linear solve.
+
+    Stays role-neutral so trainable preconditioners nested inside ``policy``
+    remain visible to parameter partitioning. Direct non-refining inner solves
+    advertise fixed linear properties; iterative or refining inner solves
+    advertise ``linear=False, stationary=False`` so outer ``FGMRES`` is enforced.
+    """
+
+    policy: LinearSolvePolicy
+
+    def __init__(self, policy: LinearSolvePolicy | None = None, /) -> None:
+        from ._policies import LinearSolvePolicy
+
+        policy_ = LinearSolvePolicy() if policy is None else policy
+        if not isinstance(policy_, LinearSolvePolicy):
+            raise TypeError("policy must be a LinearSolvePolicy or None.")
+        self.policy = policy_
+
+    def _effective_policy(
+        self,
+        materialization: MaterializationPolicy | None,
+        /,
+    ) -> LinearSolvePolicy:
+        from ._policies import LinearSolvePolicy
+
+        effective = _intersect_materialization(
+            self.policy.materialization, materialization
+        )
+        if effective == self.policy.materialization:
+            return self.policy
+        return LinearSolvePolicy(
+            self.policy.method,
+            tolerance=self.policy.tolerance,
+            rank=self.policy.rank,
+            materialization=effective,
+            preconditioning=self.policy.preconditioning,
+            recycling=self.policy.recycling,
+            differentiation=self.policy.differentiation,
+            derivative_solve=self.policy.derivative_solve,
+            failure=self.policy.failure,
+            resources=self.policy.resources,
+            precision=self.policy.precision,
+            require_device_binding=self.policy.require_device_binding,
+        )
+
+    @property
+    def builder_id(self) -> str:
+        from ._plans import _policy_configuration
+
+        return canonical_fingerprint(
+            {
+                "kind": "linear-solve-preconditioner-builder",
+                "policy": _policy_configuration(self.policy),
+            }
+        )
+
+    @property
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
+        return "numeric"
+
+    def properties_for(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+    ) -> PreconditionerProperties:
+        from ._plans import plan as make_plan
+        from ._policies import DenseLU
+        from ._problems import LinearSystem
+
+        _validate_setup_operator(setup_operator)
+        inner_plan = make_plan(LinearSystem(setup_operator), self.policy)
+        precision = inner_plan.policy.precision
+        coord_dtype = _coordinate_dtype(setup_operator.source)
+        narrowed = precision is not None and any(
+            stage is not None and strictly_narrower(stage, coord_dtype)
+            for stage in (precision.operator_dtype, precision.factorization_dtype)
+        )
+        match inner_plan.backend:
+            case (
+                "jax-dense"
+                | "jax-structured"
+                | "jax-sparse"
+                | "host-sparse"
+                | "cudss"
+                | "cudss-mgmn"
+            ):
+                direct = not (
+                    inner_plan.backend == "jax-dense"
+                    and inner_plan.method == DenseLU().name
+                    and narrowed
+                    and precision is not None
+                    and precision.maximum_refinement_steps > 0
+                )
+            case _:
+                direct = False
+        if not direct:
+            return PreconditionerProperties(linear=False, stationary=False)
+        positive = not narrowed and setup_operator.properties.certifies(
+            "positive_definite"
+        )
+        self_adjoint = positive or (
+            not narrowed and setup_operator.properties.certifies("self_adjoint")
+        )
+        return _fixed_linear_properties(
+            self_adjoint=self_adjoint,
+            positive_definite=positive,
+            evidence="transformed",
+        )
+
+    def properties_for_lowered(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+    ) -> PreconditionerProperties:
+        _validate_setup_operator(setup_operator)
+        lowered = lower_operator(setup_operator, compute_dtype)
+        return self.properties_for(lowered)
+
+    def plan_setup(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PlannedPreconditionerSetup:
+        from ._problems import LinearSystem
+        from ._runtime import prepare_template
+
+        _validate_setup_operator(setup_operator)
+        effective_policy = self._effective_policy(materialization)
+        template = prepare_template(LinearSystem(setup_operator), effective_policy)
+        candidate = template.plan.candidates[-1]
+        storage_bytes = (
+            candidate.factorization_bytes
+            + candidate.preconditioner_storage_bytes
+            + candidate.recycling_state_bytes
+        )
+        prep_bytes = (
+            candidate.preparation_workspace_bytes
+            + candidate.preconditioner_preparation_workspace_bytes
+        )
+        apply_bytes = (
+            candidate.solve_workspace_bytes_per_rhs
+            + candidate.operator_apply_workspace_bytes_per_rhs
+            + candidate.krylov_basis_bytes_per_rhs
+            + candidate.preconditioner_apply_workspace_bytes_per_rhs
+        )
+        cost = PreconditionerCostEstimate(
+            component=self.builder_id,
+            storage_bytes=storage_bytes,
+            preparation_workspace_bytes=prep_bytes,
+            apply_workspace_bytes_per_rhs=apply_bytes,
+            setup_matvec_count=candidate.preconditioner_setup_matvec_count,
+            accepted=True,
+            reason=f"nested linear-solve builder ({template.plan.method})",
+        )
+        return PlannedPreconditionerSetup(
+            cost,
+            construction=template,
+            content_id=setup_operator.operator_id,
+        )
+
+    def cost_for(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PreconditionerCostEstimate:
+        return self.plan_setup(setup_operator, materialization=materialization).cost
+
+    def prepare_planned(
+        self,
+        planned: PlannedPreconditionerSetup,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy,
+    ) -> LinearSolvePreconditioner:
+        from ._binding import LinearSolveTemplate
+        from ._problems import LinearSystem
+        from ._runtime import bind_numeric
+
+        effective_policy = self._effective_policy(materialization)
+        template = planned.construction_for(setup_operator.operator_id)
+        if (
+            not isinstance(template, LinearSolveTemplate)
+            or template.plan.policy.materialization != effective_policy.materialization
+        ):
+            return self.prepare(setup_operator, materialization=materialization)
+        prepared = bind_numeric(template, LinearSystem(setup_operator))
+        return LinearSolvePreconditioner(
+            setup_operator,
+            effective_policy,
+            prepared=prepared,
+            preconditioner_id=f"{self.builder_id}/{prepared.plan.plan_id}",
+        )
+
+    def prepare(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy,
+    ) -> LinearSolvePreconditioner:
+        from ._problems import LinearSystem
+        from ._runtime import prepare as prepare_linear
+
+        effective_policy = self._effective_policy(materialization)
+        prepared = prepare_linear(LinearSystem(setup_operator), effective_policy)
+        return LinearSolvePreconditioner(
+            setup_operator,
+            effective_policy,
+            prepared=prepared,
+            preconditioner_id=f"{self.builder_id}/{prepared.plan.plan_id}",
+        )
+
+    def refresh(
+        self,
+        preconditioner: AbstractPreconditioner,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy,
+    ) -> LinearSolvePreconditioner:
+        from ._problems import LinearSystem
+        from ._runtime import refresh as refresh_linear
+
+        if not isinstance(preconditioner, LinearSolvePreconditioner):
+            raise TypeError(
+                "LinearSolvePreconditionerBuilder refresh requires a LinearSolvePreconditioner."
+            )
+        effective_policy = self._effective_policy(materialization)
+        if (
+            preconditioner.prepared.plan.policy.materialization
+            != effective_policy.materialization
+        ):
+            return self.prepare(setup_operator, materialization=materialization)
+        refreshed = refresh_linear(preconditioner.prepared, LinearSystem(setup_operator))
+        return LinearSolvePreconditioner(
+            setup_operator,
+            preconditioner.policy,
+            prepared=refreshed,
+            preconditioner_id=preconditioner.preconditioner_id,
+        )
+
+    def plan_lowered_setup(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PlannedPreconditionerSetup:
+        _validate_setup_operator(setup_operator)
+        low_dtype = jnp.dtype(compute_dtype)
+        low_name = low_dtype.name
+        lowered = lower_operator(setup_operator, low_name)
+        inner_planned = self.plan_setup(lowered, materialization=materialization)
+        high_itemsize = _coordinate_dtype(setup_operator.source).itemsize
+        low_itemsize = low_dtype.itemsize
+        dim = setup_operator.source.size
+        cast_workspace = dim * (high_itemsize + 2 * low_itemsize)
+        cost = PreconditionerCostEstimate(
+            component=inner_planned.cost.component,
+            storage_bytes=inner_planned.cost.storage_bytes,
+            preparation_workspace_bytes=inner_planned.cost.preparation_workspace_bytes,
+            apply_workspace_bytes_per_rhs=(
+                inner_planned.cost.apply_workspace_bytes_per_rhs + cast_workspace
+            ),
+            setup_matvec_count=inner_planned.cost.setup_matvec_count,
+            accepted=inner_planned.cost.accepted,
+            reason=f"{inner_planned.cost.reason}; lowered to {low_name}",
+        )
+        return PlannedPreconditionerSetup(
+            cost,
+            construction=inner_planned.construction_for(lowered.operator_id),
+            content_id=f"{setup_operator.operator_id}:{low_name}",
+        )
+
+    def lowered_cost(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PreconditionerCostEstimate:
+        return self.plan_lowered_setup(
+            setup_operator,
+            compute_dtype=compute_dtype,
+            materialization=materialization,
+        ).cost
+
+    def prepare_lowered_planned(
+        self,
+        planned: PlannedPreconditionerSetup,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+        materialization: MaterializationPolicy,
+    ) -> LinearSolvePreconditioner:
+        from ._binding import LinearSolveTemplate
+        from ._problems import LinearSystem
+        from ._runtime import bind_numeric
+
+        low_name = jnp.dtype(compute_dtype).name
+        effective_policy = self._effective_policy(materialization)
+        lowered = lower_operator(setup_operator, low_name)
+        template = planned.construction_for(f"{setup_operator.operator_id}:{low_name}")
+        if (
+            not isinstance(template, LinearSolveTemplate)
+            or template.plan.policy.materialization != effective_policy.materialization
+        ):
+            return self.prepare_lowered(
+                setup_operator,
+                compute_dtype=low_name,
+                materialization=materialization,
+                previous=None,
+            )
+        prepared = bind_numeric(template, LinearSystem(lowered))
+        return LinearSolvePreconditioner(
+            lowered,
+            effective_policy,
+            prepared=prepared,
+            preconditioner_id=f"{self.builder_id}/{prepared.plan.plan_id}",
+        )
+
+    def prepare_lowered(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        compute_dtype: str,
+        materialization: MaterializationPolicy,
+        previous: AbstractPreconditioner | None = None,
+    ) -> LinearSolvePreconditioner:
+        low_name = jnp.dtype(compute_dtype).name
+        lowered = lower_operator(setup_operator, low_name)
+        if previous is not None:
+            return self.refresh(previous, lowered, materialization=materialization)
+        return self.prepare(lowered, materialization=materialization)
+
+
+register_artifact_value(
+    "phydrax.linalg.preconditioning:LinearSolvePreconditionerBuilder",
+    LinearSolvePreconditionerBuilder,
+)
+
+
 __all__ = [
     "AbstractPreconditionerBuilder",
     "BlockJacobiPreconditionerBuilder",
     "DenseInversePreconditionerBuilder",
     "JacobiPreconditionerBuilder",
+    "LinearSolvePreconditionerBuilder",
     "PreconditionerPlan",
     "PreconditionerRefreshKind",
     "PreconditionerRefreshPolicy",
