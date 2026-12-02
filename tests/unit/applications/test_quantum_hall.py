@@ -61,9 +61,9 @@ def test_kane_mele_rashba_phase_has_nontrivial_time_reversal_invariant() -> None
         mesh_shape=(8, 8),
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert int(result.z2.invariant) == 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(result.z2.endpoint_kramers_residual) < 1.0e-10
     assert bool(result.successful)
 

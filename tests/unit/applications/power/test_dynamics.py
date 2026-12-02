@@ -180,19 +180,19 @@ def test_power_switching_preserves_differential_state_and_closes_consistency() -
             event.differential_jump, jnp.zeros(model.differential_size)
         )
         assert jnp.max(jnp.abs(event.residual_after)) < 1e-7
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert event.scheduled.event_count == 1
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert jnp.allclose(event.scheduled.event_times[0], event.event.time, atol=1e-12)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert jnp.array_equal(result.segments[index].solution.states[-1], event.before)
         assert jnp.allclose(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             result.segments[index + 1].solution.states[0],
             event.after,
             atol=1e-8,
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert result.segments[index + 1].solution.step_history.orders[0] == 1
     assert not trip.topology_after.branch_closed[0]
     assert reclose.topology_after.branch_closed[0]
@@ -219,7 +219,7 @@ def test_power_switching_failed_event_rolls_back_before_segment() -> None:
     assert not result.valid
     assert result.load_model == "constant_power"
     assert result.status == "event_failed"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not result.events[0].consistency.initialization.valid
     assert not result.events[0].applied
     assert result.segments[0].status == "not_run"
@@ -244,9 +244,9 @@ def test_inadmissible_restart_is_not_adopted_and_later_work_is_not_run() -> None
     assert result.status == "event_failed"
     failed, skipped = result.events
     assert not failed.applied
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not failed.consistency.admissible
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert failed.consistency.state_correction_norm > 0
     assert skipped.status == "not_run"
     assert all(segment.status == "not_run" for segment in result.segments[1:])
@@ -372,7 +372,7 @@ def test_off_grid_events_preserve_requested_samples_with_native_adaptive_default
     result = simulate_power_dynamics(initialized, requested, events=events)
     assert result.valid
     samples = np.concatenate(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         [np.asarray(segment.solution.times) for segment in result.segments]
     )
     for time in (*requested, *(event.time for event in events)):
@@ -423,20 +423,20 @@ def test_equilibrium_and_fault_satisfy_unchanged_native_constraint_certificate()
     )
     for segment in result.segments:
         solution = segment.solution
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert jnp.all(solution.valid)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert jnp.all(solution.constraint_norm <= native_acceptance.constraint_tolerance)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert jnp.all(solution.residual_norm <= native_acceptance.residual_tolerance)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         problem = initialized.model.problem(solution.states[0], topology=segment.topology)
         for time, state, rate in zip(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             solution.times,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             solution.states,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             solution.state_rates,
             strict=True,
         ):

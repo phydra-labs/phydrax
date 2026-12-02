@@ -107,20 +107,24 @@ def component_functionals(
     shapes: list[int] = []
     roots, root_weights = np.polynomial.legendre.leggauss(order)
     for axis, grid in enumerate(base):
-        greville = np.asarray(grid.greville_abscissae)
+        greville = np.asarray(grid.greville_abscissae, dtype=np.float64)
         if axis in axes:
             points, factors, routes = [], [], []
-            breaks = np.asarray(grid.breakpoints)
+            breaks = np.asarray(grid.breakpoints, dtype=np.float64)
             if partitions is not None:
-                breaks = np.unique(np.concatenate((breaks, np.asarray(partitions[axis]))))
+                breaks = np.unique(
+                    np.concatenate(
+                        (breaks, np.asarray(partitions[axis], dtype=np.float64))
+                    )
+                )
             for index, (lower, upper) in enumerate(
                 zip(greville[:-1], greville[1:], strict=True)
             ):
                 partition = np.concatenate(
                     (
-                        np.asarray([lower]),
+                        np.asarray([lower], dtype=np.float64),
                         breaks[(breaks > lower) & (breaks < upper)],
-                        np.asarray([upper]),
+                        np.asarray([upper], dtype=np.float64),
                     )
                 )
                 for left, right in zip(partition[:-1], partition[1:], strict=True):

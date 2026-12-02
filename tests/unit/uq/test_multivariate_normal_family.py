@@ -8,10 +8,10 @@ import jax.numpy as jnp
 import jax.random as jr
 import jax.scipy as jsp
 import numpy as np
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 from phydrax._symmetric_coordinates import smat, svec
 
 
@@ -94,7 +94,7 @@ def test_multivariate_normal_contracts() -> None:
     normalized = jax.nn.softmax(log_weights)
     expected_location = normalized @ observations
     centered = observations - expected_location
-    expected_covariance = oe.contract("n,ni,nj->ij", normalized, centered, centered)
+    expected_covariance = ein.contract("n,ni,nj->ij", normalized, centered, centered)
     actual_location, actual_covariance = family.location_covariance_from_natural(
         projected.law.natural
     )

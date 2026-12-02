@@ -115,7 +115,7 @@ def test_adaptive_diffrax_solve_exposes_its_frozen_schedule_contract() -> None:
         save_times=jnp.asarray([0.0, 1.0]),
         adjoint=dfx.RecursiveCheckpointAdjoint(checkpoints=8),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     contract = solution.temporal_evidence.differentiation.derivative_contract
 
     assert contract.route is DerivativeRoute.UNROLLED

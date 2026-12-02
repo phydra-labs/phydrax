@@ -15,7 +15,6 @@ the integrand.
 ```python
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import phydrax as phx
 
 geom = phx.domain.Interval1d(0.0, 1.0)
@@ -66,7 +65,7 @@ solver = phx.solver.FunctionalSolver(
 
 trained = solver.solve(
     num_iter=16,
-    optim=optax.sgd(3.0),
+    optim=phx.optim.sgd(3.0),
     seed=0,
     jit=True,
     keep_best=True,
@@ -181,7 +180,7 @@ trained = phx.solver.FunctionalSolver(
     terms=terms,
 ).solve(
     num_iter=60,
-    optim=optax.lbfgs(learning_rate=1.0),
+    optim=phx.optim.lbfgs(learning_rate=1.0),
     keep_best=False,
     log_every=0,
 )

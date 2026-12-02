@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from importlib import import_module
 from io import BytesIO
 from pathlib import Path
@@ -12,9 +13,15 @@ from typing import Any, cast, Literal
 
 import numpy as np
 
-from .._external_resource import BoundedResource, read_bounded_resource, ResourceLimits
+from .._external_resource import (
+    BoundedResource,
+    OpenedResource,
+    read_bounded_resource,
+    ResourceLimits,
+)
 from ..units import UnitDefinition
 from ._geospatial import GeospatialContract, QualifiedGeospatialGrid
+from ._netcdf_core import open_netcdf_resource
 
 
 class GeospatialFormatDependencyError(RuntimeError):
@@ -26,7 +33,8 @@ def _rasterio() -> Any:
         return cast(Any, import_module("rasterio"))
     except ImportError as error:
         raise GeospatialFormatDependencyError(
-            "GeoTIFF decoding requires the optional rasterio runtime."
+            "GeoTIFF decoding requires the optional rasterio runtime; "
+            "install phydrax[geo]."
         ) from error
 
 
@@ -35,7 +43,7 @@ def _xarray() -> Any:
         return cast(Any, import_module("xarray"))
     except ImportError as error:
         raise GeospatialFormatDependencyError(
-            "CF-NetCDF and consolidated ZIP-Zarr decoding require xarray."
+            "Consolidated ZIP-Zarr decoding requires xarray; install phydrax[geo]."
         ) from error
 
 
@@ -174,20 +182,51 @@ def read_cf_netcdf_grid(
     value_role: Literal["scalar", "vertical"] = "scalar",
 ) -> QualifiedGeospatialGrid:
     resource = read_bounded_resource(path, trusted_root=trusted_root, limits=limits)
-    xarray = _xarray()
-    with xarray.open_dataset(BytesIO(resource.data)) as dataset:
-        return _grid_from_dataset(
-            dataset,
-            resource=resource,
-            contract=contract,
-            value_unit=value_unit,
-            variable=variable,
-            x_name=x_name,
-            y_name=y_name,
-            name=name,
-            value_role=value_role,
-            limits=limits,
+    opened = OpenedResource(BytesIO(resource.data), resource.manifest)
+    selected_names = (variable, x_name, y_name)
+    with open_netcdf_resource(
+        opened,
+        max_elements=limits.max_nodes,
+        max_data_bytes=max(limits.max_bytes, limits.max_nodes * 8),
+        max_attributes=limits.max_attributes,
+    ) as dataset:
+        if any(not dataset.has_variable(item) for item in selected_names):
+            raise ValueError("Declared grid variable or coordinate is absent.")
+        decoded_nodes = sum(
+            math.prod(dataset.variable_shape(item)) for item in selected_names
         )
+        attribute_count = len(dataset.attrs) + sum(
+            len(dataset.variable_attrs(item)) for item in selected_names
+        )
+        if (
+            decoded_nodes > limits.max_nodes
+            or attribute_count > limits.max_attributes
+            or any(not dataset.variable_is_real_numeric(item) for item in selected_names)
+        ):
+            raise ValueError(
+                "Selected grid exceeds resource limits or is not real numeric."
+            )
+        if dataset.variable_dimensions(variable) != (y_name, x_name):
+            raise ValueError(
+                "Grid variable dimensions must be exactly declared (y, x) order."
+            )
+        x_values, _ = dataset.read_cf_variable(x_name, max_elements=limits.max_nodes)
+        y_values, _ = dataset.read_cf_variable(y_name, max_elements=limits.max_nodes)
+        raw_values, valid = dataset.read_cf_variable(
+            variable, max_elements=limits.max_nodes
+        )
+    data = np.where(valid, raw_values, 0.0)
+    return QualifiedGeospatialGrid(
+        x_values,
+        y_values,
+        data,
+        contract,
+        value_unit=value_unit,
+        name=name,
+        valid=valid,
+        value_role=value_role,
+        resources=(resource.manifest,),
+    )
 
 
 def read_consolidated_zip_zarr_grid(
@@ -210,7 +249,8 @@ def read_consolidated_zip_zarr_grid(
         zarr = cast(Any, import_module("zarr"))
     except ImportError as error:
         raise GeospatialFormatDependencyError(
-            "Consolidated ZIP-Zarr decoding requires the optional zarr runtime."
+            "Consolidated ZIP-Zarr decoding requires the optional zarr runtime; "
+            "install phydrax[geo]."
         ) from error
     with TemporaryDirectory(prefix="phydrax-zarr-") as temporary:
         archive = Path(temporary) / "grid.zarr.zip"

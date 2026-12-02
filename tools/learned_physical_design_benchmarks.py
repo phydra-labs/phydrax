@@ -166,7 +166,7 @@ def _reference_solve(problem: Any, density: Any, initial: Any, args: Any) -> Any
     return sm.FiniteElementReanalysisCandidate(
         point.state,
         response.adjoint,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         state_status=point.state_result.status,
         adjoint_status=response.linear_result.status,
         solver_id="independent-native-reference-fe",

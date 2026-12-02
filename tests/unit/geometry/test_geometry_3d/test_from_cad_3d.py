@@ -8,24 +8,29 @@ from typing import Any
 import jax
 import numpy as np
 import pytest
-import trimesh
 from jax import numpy as jnp
 
 import phydrax as phx
+from tests._support.mesh_primitives import (
+    box_mesh,
+    icosphere_mesh,
+    signed_volume,
+    write_ascii_stl,
+)
 
 
 @pytest.fixture
-def simple_cube_mesh() -> Any:
-    # Create a simple cube mesh using trimesh
-    return trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+def simple_cube_mesh() -> tuple[np.ndarray, np.ndarray]:
+    # Create a simple cube mesh using pure NumPy primitives
+    return box_mesh((1.0, 1.0, 1.0))
 
 
 @pytest.fixture
-def geometry_from_cube(simple_cube_mesh: Any) -> Any:
+def geometry_from_cube(simple_cube_mesh: tuple[np.ndarray, np.ndarray]) -> Any:
     # Compile the mesh source and adapt it to the domain algebra.
     return phx.domain.GeometryDomain(
         phx.geometry.mesh_region_from_source(
-            (np.asarray(simple_cube_mesh.vertices), np.asarray(simple_cube_mesh.faces)),
+            simple_cube_mesh,
             recenter=False,
         ).compile()
     )
@@ -57,26 +62,24 @@ def test_mesh_region_geometry_preserves_measure_bounds_membership_and_compiled_s
 
 
 def test_cad_region_requires_watertight_source() -> None:
-    open_mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
-    open_mesh.update_faces(np.arange(open_mesh.faces.shape[0]) != 0)
-    open_mesh.remove_unreferenced_vertices()
+    vertices, faces = box_mesh((1.0, 1.0, 1.0))
     with pytest.raises(ValueError, match="watertight"):
         phx.domain.GeometryDomain(
             phx.geometry.mesh_region_from_source(
-                (np.asarray(open_mesh.vertices), np.asarray(open_mesh.faces)),
+                (vertices, faces[1:]),
                 recenter=False,
             ).compile()
         )
 
 
 def test_cad_region_refuses_nonfinite_source_vertices() -> None:
-    nonfinite_mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
-    vertices = np.asarray(nonfinite_mesh.vertices).copy()
+    vertices, faces = box_mesh((1.0, 1.0, 1.0))
+    vertices = vertices.copy()
     vertices[0, 0] = np.nan
     with pytest.raises(ValueError, match="finite"):
         phx.domain.GeometryDomain(
             phx.geometry.mesh_region_from_source(
-                (vertices, np.asarray(nonfinite_mesh.faces)),
+                (vertices, faces),
                 recenter=False,
             ).compile()
         )
@@ -102,12 +105,7 @@ def test_boundary_factor_is_scale_covariant_with_unit_face_gradient() -> None:
     for scale in scales:
         geometry = phx.domain.GeometryDomain(
             phx.geometry.mesh_region_from_source(
-                (
-                    np.asarray(
-                        trimesh.creation.box(extents=(scale, scale, scale)).vertices
-                    ),
-                    np.asarray(trimesh.creation.box(extents=(scale, scale, scale)).faces),
-                ),
+                box_mesh((scale, scale, scale)),
                 recenter=False,
             ).compile()
         )
@@ -250,15 +248,14 @@ def test_mesh_region_sampling_respects_boundary_and_interior_support(
 
 def test_geometry_from_cad_file(tmp_path: Any) -> None:
     # Test initialization from a mesh file
-    mesh = trimesh.creation.icosphere(radius=1.0)
-    mesh_file = tmp_path / "sphere.stl"
-    mesh.export(mesh_file)
+    vertices, faces = icosphere_mesh(3, radius=1.0)
+    mesh_file = write_ascii_stl(tmp_path / "sphere.stl", vertices, faces)
 
     geom = phx.domain.GeometryDomain(
         phx.geometry.mesh_region_from_source(mesh_file).compile()
     )
     assert isinstance(geom, phx.domain.GeometryDomain)
-    assert np.isclose(float(geom.volume), mesh.volume, atol=1e-6)
+    assert np.isclose(float(geom.volume), signed_volume(vertices, faces), atol=1e-6)
 
 
 def test_boundary_normals_cover_faces_features_gradients_and_compilation(

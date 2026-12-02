@@ -91,7 +91,8 @@ time-window behavior is covered by
       numerator/support reductions are used instead of averaging local means.
     - A constitutive energy that is defined only for admissible states can use
       `IntegralFunctional(source=..., nonfinite_integrand="propagate")` with a
-      tested Optax line search such as `optax.lbfgs`. The default remains strict.
+      tested line-search optimizer such as native `phydrax.optim.lbfgs` (or
+      optional `optax.lbfgs` via `phydrax[ml]`). The default remains strict.
       Propagation does not convert adaptive-budget or measure failures into
       optimizer trials.
     - Integration refresh is represented by typed `per_step`, `fixed`, or
@@ -187,7 +188,6 @@ duplicate strong-operator work and is the recommended default.
 
 ```python
 import jax.random as jr
-import optax
 import phydrax as phx
 
 space = phx.domain.Interval1d(0.0, 1.0)
@@ -222,7 +222,7 @@ solver = phx.solver.FunctionalSolver(
 loss_before = solver.loss(key=jr.key(1))
 solver = solver.solve(
     num_iter=20,
-    optim=optax.adam(1e-3),
+    optim=phx.optim.adam(1e-3),
     seed=0,
     log_terms=True,
     train_term_sample_size=1,

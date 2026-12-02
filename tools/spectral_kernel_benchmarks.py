@@ -133,11 +133,11 @@ def run_benchmarks(
         "repeats": repeats,
         "spectrum": {
             "constructed": True,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             "exact": eigenbasis.report.exact,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             "method_id": eigenbasis.report.method_id,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             "next_eigenvalue": eigenbasis.report.next_eigenvalue,
             "preprocessing_seconds": preprocessing_seconds,
             "basis_storage_elements": int(

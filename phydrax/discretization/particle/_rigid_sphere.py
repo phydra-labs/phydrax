@@ -214,7 +214,7 @@ class PreparedRigidSphereSet(AbstractPreparedRigidContactShape):
         )
 
     @property
-    def contact_material_ids(self) -> Array:
+    def contact_material_ids(self) -> Array:  # ty: ignore[incompatible-property-override]
         return self.material_ids
 
     @property
@@ -222,19 +222,19 @@ class PreparedRigidSphereSet(AbstractPreparedRigidContactShape):
         return self.plan.shape_kind
 
     @property
-    def shape_id(self) -> str:
+    def shape_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.prepared_id
 
     @property
-    def routes_per_pair(self) -> int:
+    def routes_per_pair(self) -> int:  # ty: ignore[incompatible-property-override]
         return 1
 
     @property
-    def bounding_radii(self) -> Array:
+    def bounding_radii(self) -> Array:  # ty: ignore[incompatible-property-override]
         return self.radii
 
     @property
-    def volumes(self) -> Array:
+    def volumes(self) -> Array:  # ty: ignore[incompatible-property-override]
         return (
             jnp.pi * self.radii**2
             if self.ambient_dimension == 2

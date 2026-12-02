@@ -3,69 +3,76 @@
 #
 
 
-from typing import Any
+import json
+from pathlib import Path
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import pywt
 
-from phydrax.signal import DiscreteWaveletTransform
-
-
-_CASES = (
-    ((31,), (0,), 3, "db2", "periodization"),
-    ((2, 32, 3), (1,), 3, "db4", "symmetric"),
-    (
-        (2, 15, 16, 2),
-        (1, 2),
-        2,
-        ("db2", "haar"),
-        ("periodization", "symmetric"),
-    ),
-    (
-        (10, 11, 12, 2),
-        (0, 1, 2),
-        1,
-        ("haar", "db2", "sym4"),
-        ("zero", "periodization", "symmetric"),
-    ),
-)
+import phydrax.typing as phx_typing
+from phydrax.signal import DiscreteWaveletTransform, WaveletBoundary
 
 
-def _pywavelets_coefficients(values: Any, transform: Any) -> Any:
-    return pywt.wavedecn(
-        np.asarray(values),
-        wavelet=tuple(bank.name for bank in transform.filter_banks),
-        mode=tuple(transform.boundaries),
-        axes=transform.axes,
-        level=transform.levels,
-    )
+_FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "signal"
+_REFERENCE_METADATA_PATH = _FIXTURE_DIR / "pywavelets_reference.json"
+_REFERENCE_ARRAYS_PATH = _FIXTURE_DIR / "pywavelets_reference.npz"
 
 
 def test_discrete_wavelet_transform_contracts() -> None:
-    for shape, axes, levels, wavelet, boundary in _CASES:
-        values = np.random.default_rng(831).normal(size=shape)
-        transform = DiscreteWaveletTransform(
-            axes,
-            levels=levels,
-            wavelet=wavelet,
-            boundary=boundary,
-        )
+    metadata = json.loads(_REFERENCE_METADATA_PATH.read_text(encoding="utf-8"))
+    rtol = float(metadata["tolerances"]["rtol"])
+    atol = float(metadata["tolerances"]["atol"])
+    assert rtol == 1e-12
+    assert atol == 1e-12
 
-        actual = transform.analysis(values)
-        expected = _pywavelets_coefficients(values, transform)
+    with np.load(_REFERENCE_ARRAYS_PATH) as reference:
+        for case in metadata["cases"]:
+            case_index = int(case["index"])
+            values = reference[f"case_{case_index}_input"]
+            assert tuple(values.shape) == tuple(int(dim) for dim in case["shape"])
+            axes = tuple(int(axis) for axis in case["axes"])
+            levels = int(case["levels"])
+            wavelet = tuple(str(name) for name in case["wavelet"])
+            boundary = tuple(
+                phx_typing.parse(mode, WaveletBoundary, "boundary")
+                for mode in case["boundary"]
+            )
+            transform = DiscreteWaveletTransform(
+                axes,
+                levels=levels,
+                wavelet=wavelet,
+                boundary=boundary,
+            )
 
-        assert np.allclose(actual.scaling, expected[0], rtol=1e-12, atol=1e-12)
-        for detail_level, expected_level in zip(
-            actual.details, expected[1:], strict=True
-        ):
-            for label, band in zip(transform.detail_labels, detail_level, strict=True):
-                key = "".join("ad"[value] for value in label)
-                assert np.allclose(band, expected_level[key], rtol=1e-12, atol=1e-12)
-        assert np.allclose(transform.synthesis(actual), values, rtol=5e-12, atol=5e-12)
+            actual = transform.analysis(values)
+            expected_scaling = reference[f"case_{case_index}_scaling"]
+            assert np.allclose(actual.scaling, expected_scaling, rtol=rtol, atol=atol)
+
+            expected_detail_levels = case["detail_keys"]
+            assert len(actual.details) == len(expected_detail_levels)
+            for level_index, (detail_level, expected_keys) in enumerate(
+                zip(actual.details, expected_detail_levels, strict=True)
+            ):
+                seen_keys: list[str] = []
+                for label, band in zip(
+                    transform.detail_labels, detail_level, strict=True
+                ):
+                    key = "".join("ad"[value] for value in label)
+                    seen_keys.append(key)
+                    expected_band = reference[
+                        f"case_{case_index}_level_{level_index}_{key}"
+                    ]
+                    assert np.allclose(band, expected_band, rtol=rtol, atol=atol)
+                assert seen_keys == [str(key) for key in expected_keys]
+            assert np.allclose(
+                transform.synthesis(actual),
+                values,
+                rtol=5e-12,
+                atol=5e-12,
+            )
     transform = DiscreteWaveletTransform(
         (-2,), levels=3, wavelet="db2", boundary="periodization"
     )

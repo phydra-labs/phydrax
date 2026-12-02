@@ -3,7 +3,7 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -38,8 +38,8 @@ def _as_scalar(x: Any) -> Any:
 
 
 class AffineScalarLatent(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
     offset: jax.Array
 
     def __init__(self, offset: float = 0.0) -> None:
@@ -54,8 +54,8 @@ class AffineScalarLatent(_AbstractBaseModel):
 
 
 class DataPlusOneLatent(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
 
     def __init__(self) -> None:
         self.in_size = "scalar"
@@ -68,8 +68,8 @@ class DataPlusOneLatent(_AbstractBaseModel):
 
 
 class OnePlusTimeLatent(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
 
     def __init__(self) -> None:
         self.in_size = "scalar"

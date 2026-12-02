@@ -146,9 +146,9 @@ def test_composite_transforms_keep_every_correction_reason() -> None:
     assert result.successful
     assert result.applied
     assert jnp.array_equal(result.transformed_state, native + jnp.asarray([0.01, -0.01]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert int(result.admissibility.reason_bits) == int(Reason.CONSERVATION)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not result.admissibility.eligible
 
 
@@ -264,9 +264,9 @@ def test_port_declaring_correction_binds_in_owner_order() -> None:
         port_mapping=in_order(owner, owner),
     )
     evidence = correction.component_contract().port_binding
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.inputs == ((accepted.port_id,) * 2, (candidate.port_id,) * 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.unverified == ()
     transaction = correction.propose(
         jnp.asarray(0), jnp.asarray([1.0, 2.0]), jnp.asarray([0.9, 1.8])

@@ -13,7 +13,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -243,7 +242,7 @@ def test_adaptive_plan_uses_the_same_integral_functional_and_trains_parameter() 
     initial = solver.loss()
     trained = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.1),
+        optim=phx.optim.sgd(0.1),
         keep_best=False,
         jit=True,
         log_every=0,
@@ -331,7 +330,7 @@ def test_lbfgs_rejects_nonfinite_neo_hookean_trial() -> None:
     )
     trained = solver.solve(
         num_iter=12,
-        optim=optax.lbfgs(learning_rate=1.0),
+        optim=phx.optim.lbfgs(learning_rate=1.0),
         seed=92,
         jit=True,
         keep_best=False,
@@ -364,7 +363,7 @@ def test_deep_ritz_energy_optimizes_with_fixed_realization() -> None:
     solver = phx.solver.FunctionalSolver(functions={"u": field}, terms=(objective,))
     trained = solver.solve(
         num_iter=60,
-        optim=optax.adam(5e-2),
+        optim=phx.optim.adam(5e-2),
         seed=2,
         jit=True,
         keep_best=True,

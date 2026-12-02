@@ -6,8 +6,8 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import pytest
-from opt_einsum import contract
 
+from phydrax.ein import contract
 from phydrax.nn.operator.layers import (
     O3TensorProduct,
     O3TensorProductPath,
@@ -146,7 +146,7 @@ def test_plan_counts_identity_and_resource_rejection_are_resolved_before_layer()
     plan = O3TensorProductPlan(left, right, output)
     assert plan.path_count == 3
     assert plan.parameter_count == 90
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert O3TensorProduct(plan, key=jr.key(20)).weight.size == plan.parameter_count
     assert plan.resource_evidence["parameter_count"] == 90
     assert plan.content_id == plan.plan_id

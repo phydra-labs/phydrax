@@ -12,7 +12,8 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
@@ -34,6 +35,7 @@ from ._preconditioning import (
     AbstractPreconditionerBuilder,
     DenseInversePreconditionerBuilder,
     JacobiPreconditionerBuilder,
+    PreconditionerRefreshPolicy,
     PreconditionerSource,
 )
 from ._properties import LinearCapabilityError, OperatorProperties
@@ -926,7 +928,7 @@ class MultigridHierarchyBuilder(AbstractPreconditionerBuilder):
         return self._builder_id
 
     @property
-    def default_refresh(self) -> str:
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
         return "frozen"
 
     def properties_for(

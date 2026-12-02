@@ -11,9 +11,13 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 from jax import Array
 from jax.typing import ArrayLike
+
+from phydrax.optim._transformation import (
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+)
 
 from ..._doc import DOC_KEY0
 from ..._frozendict import frozendict
@@ -288,7 +292,7 @@ class FunctionalDecompositionResult(StrictModule):
         return self.status == "completed"
 
 
-Optimizer = optax.GradientTransformation | optax.GradientTransformationExtraArgs
+Optimizer = GradientTransformationLike | GradientTransformationExtraArgsLike
 
 _ADDRESS_NAMESPACE = "functional-decomposition"
 # Independent evidence realizations, addressed by term collection and the term's

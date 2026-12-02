@@ -5,7 +5,6 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 
@@ -171,7 +170,7 @@ def test_physics_flow_term_trains_with_conflict_free_component_gradients() -> No
     )
     trained = solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.1),
+        optim=phx.optim.sgd(0.1),
         jit=False,
         keep_best=False,
         log_every=0,
@@ -181,5 +180,5 @@ def test_physics_flow_term_trains_with_conflict_free_component_gradients() -> No
     )
 
     assert len(calls) == 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert trained.functions["velocity"].func.function.value[0] > 0.5

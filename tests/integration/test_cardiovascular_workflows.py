@@ -50,7 +50,7 @@ def _unit_cube_anatomy() -> Any:
         dtype=np.int32,
     )
     mesh = CellMesh.from_tetrahedra(coordinates, tetrahedra)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     face_points = coordinates[np.asarray(mesh.connectivity.faces)]
     role_faces = {
         "endocardium": np.flatnonzero(np.all(face_points[..., 0] == 0.0, axis=1)),

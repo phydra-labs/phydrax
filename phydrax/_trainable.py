@@ -20,7 +20,8 @@ import equinox as eqx
 import jax
 import numpy as np
 from jax.extend import core as jax_core
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ._strict import StrictModule
 

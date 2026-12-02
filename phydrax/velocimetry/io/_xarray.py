@@ -35,7 +35,8 @@ def require_xarray() -> Any:
     if not is_xarray_available():
         raise AdapterError(
             AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE,
-            "xarray conversion requires optional dependency 'xarray'.",
+            "xarray conversion requires optional dependency 'xarray'; "
+            "install phydrax[xarray].",
         )
     return importlib.import_module("xarray")
 

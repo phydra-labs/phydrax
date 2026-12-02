@@ -22,12 +22,11 @@ def _() -> Any:
     import jax.random as jr
     import marimo as mo
     import matplotlib.pyplot as plt
-    import optax
 
     import phydrax as phx
 
     plt.style.use("seaborn-v0_8-whitegrid")
-    return eqx, jax, jnp, jr, mo, optax, phx, plt, time_mod
+    return eqx, jax, jnp, jr, mo, phx, plt, time_mod
 
 
 @app.cell(hide_code=True)
@@ -334,7 +333,7 @@ def _(
     mo: Any,
     num_iter: Any,
     num_t_interior: Any,
-    optax: Any,
+    phx: Any,
     seed: Any,
     t_max: Any,
     t_min: Any,
@@ -357,7 +356,7 @@ def _(
     init_loss = float(solver.loss(key=jr.key(seed + 1)))
     trained_solver = solver.solve(
         num_iter=num_iter,
-        optim=optax.rprop(learning_rate),
+        optim=phx.optim.rprop(learning_rate),
         seed=seed,
         jit=True,
         keep_best=True,

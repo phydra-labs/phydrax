@@ -82,7 +82,7 @@ def test_implicit_modal_field_composes_basis_modulation_decay_and_reality() -> N
     assert jnp.allclose(inputs[:, 1], 0.3)
     assert jnp.allclose(state, coefficients)
     assert jnp.allclose(tangent, 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert field.hermitian_coordinates.reality_defect(coefficients) == 0.0
     assert field.query(0.3, jnp.asarray([0, 2])).shape == (2,)
     assert field.physical_values(0.3).shape == space.physical_shape

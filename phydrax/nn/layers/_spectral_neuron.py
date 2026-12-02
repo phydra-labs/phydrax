@@ -148,8 +148,8 @@ class SpectralNeuron(_AbstractBaseModel):
     free_coordinates: Array
     increasing_factor_coordinates: Array
     decreasing_factor_coordinates: Array
-    in_size: SizeLike
-    out_size: SizeLike
+    in_size: int | tuple[int, ...] | Literal["scalar"]
+    out_size: Literal["scalar"]
     matrix_size: int = eqx.field(static=True)
     eigen_index: int = eqx.field(static=True)
     monotonicity: tuple[_Monotonicity, ...] = eqx.field(static=True)

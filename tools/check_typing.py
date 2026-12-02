@@ -50,7 +50,9 @@ FIRST_PARTY = (
 )
 ANNOTATION_RULES = "ANN001,ANN002,ANN003,ANN201,ANN202,ANN204,ANN205,ANN206"
 _CHECKER_COMMENT = re.compile(r"#\s*(?:(?:type|pyright|mypy|pytype)\s*:|pyre-)")
-_UNRESOLVED_IMPORT = re.compile(r"#\s*ty:\s*ignore\[[^]]*\bunresolved-import\b")
+_UNRESOLVED_IMPORT = re.compile(
+    r"#\s*ty:\s*ignore\[[^]]*\b(?:unresolved-import|import-not-found)\b"
+)
 _SOURCE_LOCATION = re.compile(r"(\.pyi?):\d+(?::\d+)?")
 
 
@@ -103,6 +105,8 @@ def verify_pinned(root: Path, tool: str, /) -> None:
 
 
 def _symbol_spans(path: Path, /) -> tuple[tuple[int, int, str], ...]:
+    if path.suffix not in (".py", ".pyi"):
+        return ()
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     spans: list[tuple[int, int, str]] = []
 

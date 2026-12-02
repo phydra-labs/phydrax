@@ -253,7 +253,7 @@ check or cardiovascular preflight does not close these holds:
   Distributing modified Eigen also requires access to the exact covered
   source with the Windows patch applied.
 - **ROCm companions:** the
-  [ROCm ledger](../packaging/rocm/license_sources.json) still blocks
+  ROCm ledger (`packaging/rocm/license_sources.json`) still blocks
   publication. Close the exact Corresponding Source obligations, including ROCgdb,
   determine the shipped CHOLMOD module and GPL-dependent work scope, and
   resolve the remaining ledger requirements. The full notice collection,

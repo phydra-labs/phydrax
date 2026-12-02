@@ -97,7 +97,7 @@ def manufactured_case(
         ),
     ).prepare()
     exterior = np.asarray(disc.exterior_facet_domain.entity_indices)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     faces = np.asarray(mesh.connectivity.faces)[exterior]
     face_x = coordinates[faces, 0]
     patches = []

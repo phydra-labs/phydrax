@@ -517,7 +517,7 @@ class MappedTensorMetricPlan(StrictModule, NonTrainableState):
             _differentiate(coordinates, derivative, axis)
             for axis in range(self.dimension)
         )
-        determinant = sum(
+        determinant_terms = tuple(
             ein.contract(
                 "c...d,c...d->c...",
                 coordinate_derivatives[axis],
@@ -525,7 +525,11 @@ class MappedTensorMetricPlan(StrictModule, NonTrainableState):
                 backend="jax",
             )
             for axis in range(self.dimension)
-        ) / float(self.dimension)
+        )
+        determinant = determinant_terms[0]
+        for term in determinant_terms[1:]:
+            determinant = determinant + term
+        determinant = determinant / float(self.dimension)
         identity = sum(
             _differentiate(cofactors[..., axis, :], derivative, axis)
             for axis in range(self.dimension)

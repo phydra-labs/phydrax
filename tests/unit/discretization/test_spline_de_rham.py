@@ -58,8 +58,9 @@ def _independent_gram(complex_: SplineDeRhamComplex, degree: int) -> np.ndarray:
             )
         )
         rules.append((x, w))
-    points = np.stack(
-        np.meshgrid(*(rule[0] for rule in rules), indexing="ij"), axis=-1
+    points = np.asarray(
+        np.stack(np.meshgrid(*(rule[0] for rule in rules), indexing="ij"), axis=-1),
+        dtype=np.float64,
     ).reshape((-1, complex_.dimension))
     weight_mesh = np.meshgrid(*(rule[1] for rule in rules), indexing="ij")
     weights = np.prod(np.stack(weight_mesh), axis=0).reshape((-1,))

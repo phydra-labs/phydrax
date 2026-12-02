@@ -39,7 +39,6 @@ import jax
 import jax.scipy.special as jsp_special
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import phydrax as phx
 
 sigma_value = 0.7
@@ -293,7 +292,7 @@ score_solver = phx.solver.FunctionalSolver(
 )
 score_solver = score_solver.solve(
     num_iter=2000,
-    optim=optax.adam(1e-3),
+    optim=phx.optim.adam(1e-3),
     keep_best=False,
 )
 diagnostics = score_term.diagnostics(

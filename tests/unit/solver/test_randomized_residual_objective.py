@@ -4,7 +4,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -103,7 +102,7 @@ def test_signed_randomized_objective_rejects_best_sample_selection() -> None:
     )
 
     with pytest.raises(ValueError, match="keep_best=False"):
-        solver.solve(num_iter=1, optim=optax.sgd(0.1), log_every=0)
+        solver.solve(num_iter=1, optim=phx.optim.sgd(0.1), log_every=0)
 
 
 def test_vector_complex_residuals_masks_and_weights_reduce_correctly() -> None:
@@ -163,7 +162,7 @@ def test_resampled_collocation_is_materialized_once_per_optimizer_update() -> No
 
     trained = solver.solve(
         num_iter=5,
-        optim=optax.sgd(0.1),
+        optim=phx.optim.sgd(0.1),
         jit=True,
         keep_best=False,
         log_every=0,

@@ -7,7 +7,6 @@ from __future__ import annotations
 import html
 import json
 from importlib import import_module
-from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
 from typing import Any, TYPE_CHECKING
@@ -51,10 +50,6 @@ OutputDiscretization = (
 
 
 def _h5py() -> ModuleType:
-    if find_spec("h5py") is None:
-        raise ImportError(
-            "Finite-volume HDF5 output requires the optional 'h5py' package."
-        )
     return import_module("h5py")
 
 

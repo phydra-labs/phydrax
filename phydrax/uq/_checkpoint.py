@@ -13,7 +13,8 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._array_archive import (
     ArrayArchiveCorruptionError,
@@ -84,7 +85,7 @@ def read_checkpoint_archive(
         )
     if manifest.get("versions") != _runtime_versions():
         raise CheckpointCompatibilityError(
-            "Checkpoint PhydraX or BlackJAX version does not match the runtime."
+            "Checkpoint PhydraX version does not match the runtime."
         )
     actual = manifest.get("compatibility")
     if actual != dict(compatibility):
@@ -210,7 +211,6 @@ def _read_array_archive(
 def _runtime_versions() -> dict[str, str]:
     return {
         "phydrax": importlib.metadata.version("phydrax"),
-        "blackjax": importlib.metadata.version("blackjax"),
     }
 
 

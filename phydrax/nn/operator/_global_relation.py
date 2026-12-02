@@ -931,8 +931,8 @@ class BoundaryCompletedOperator(AbstractOperatorModel):
     case_conditioned_nonlinear: bool = eqx.field(static=True)
     _nonlinear_arity: int = eqx.field(static=True)
     _max_grid_index: int = eqx.field(static=True)
-    in_size: int | tuple[int, ...] | str = eqx.field(static=True)
-    out_size: int | tuple[int, ...] | str = eqx.field(static=True)
+    in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
+    out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
     operator_id: Identifier = eqx.field(static=True)
 
     @checked

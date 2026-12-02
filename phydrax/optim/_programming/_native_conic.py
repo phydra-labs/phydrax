@@ -13,6 +13,8 @@ from jax import Array
 from phydrax._strict import StrictModule
 
 from ..._bounds import Bounds
+from ...linalg import AbstractSparseLinearOperator
+from ...sparse import EdgeRelation, SparseCoordinateOperator, SparseLinearMap
 from ._barrier import cone_barrier_oracle, ConeBarrierOracle
 from ._clarabel import _audit_result
 from ._cones import NonnegativeCone, ProductCone, ZeroCone
@@ -119,6 +121,137 @@ def _augment_dense_bounds(
     return augmented, fixed, lower, upper
 
 
+def _has_bounds(program: ConicProgram, /) -> bool:
+    return bool(
+        program.fixed_bound_indices
+        or program.lower_bound_indices
+        or program.upper_bound_indices
+    )
+
+
+def _can_lower_sparse_bounds(program: ConicProgram, /) -> bool:
+    matrix = program.constraint_matrix
+    return (
+        isinstance(matrix, (SparseCoordinateOperator, SparseLinearMap))
+        and isinstance(matrix.relation, EdgeRelation)
+        and not (
+            isinstance(matrix, SparseCoordinateOperator)
+            and matrix.block_shape is not None
+        )
+    )
+
+
+def _augment_sparse_bounds(
+    program: ConicProgram,
+) -> tuple[ConicProgram, Array, Array, Array]:
+    matrix = program.constraint_matrix
+    if not isinstance(
+        matrix, (SparseCoordinateOperator, SparseLinearMap)
+    ) or not isinstance(matrix.relation, EdgeRelation):
+        raise TypeError(
+            "Sparse bound lowering requires an EdgeRelation sparse constraint matrix."
+        )
+    relation = matrix.relation
+    dtype = program.linear.dtype
+    index_dtype = relation.source_indices.dtype
+    fixed = jnp.asarray(program.fixed_bound_indices, dtype=jnp.int32)
+    lower = jnp.asarray(program.lower_bound_indices, dtype=jnp.int32)
+    upper = jnp.asarray(program.upper_bound_indices, dtype=jnp.int32)
+    original = program.num_constraints
+    n_fixed = len(program.fixed_bound_indices)
+    n_lower = len(program.lower_bound_indices)
+    n_upper = len(program.upper_bound_indices)
+    total_constraints = original + n_fixed + n_lower + n_upper
+    bound_columns = jnp.concatenate((fixed, lower, upper)).astype(index_dtype)
+    bound_rows = jnp.arange(original, total_constraints, dtype=index_dtype)
+    bound_coefficients = jnp.concatenate(
+        (
+            jnp.ones((n_fixed,), dtype=dtype),
+            -jnp.ones((n_lower,), dtype=dtype),
+            jnp.ones((n_upper,), dtype=dtype),
+        )
+    )
+    augmented_relation = EdgeRelation(
+        jnp.concatenate((relation.source_indices, bound_columns)),
+        jnp.concatenate((relation.target_indices, bound_rows)),
+        source_size=program.num_variables,
+        target_size=total_constraints,
+        valid=jnp.concatenate(
+            (relation.valid, jnp.ones((bound_columns.shape[0],), dtype=jnp.bool_))
+        ),
+    )
+    augmented_matrix = SparseLinearMap(
+        augmented_relation,
+        jnp.concatenate(
+            (matrix.coefficients.reshape(-1).astype(dtype), bound_coefficients)
+        ),
+        operator_id=f"{matrix.operator_id}:native-bound-lowering",
+    )
+    rhs = jnp.concatenate(
+        (
+            program.constraint_rhs,
+            program.lower_bounds[fixed],
+            -program.lower_bounds[lower],
+            program.upper_bounds[upper],
+        )
+    )
+    blocks = (
+        program.cone.cones if isinstance(program.cone, ProductCone) else (program.cone,)
+    )
+    if n_fixed:
+        blocks = (*blocks, ZeroCone(n_fixed))
+    if n_lower:
+        blocks = (*blocks, NonnegativeCone(n_lower))
+    if n_upper:
+        blocks = (*blocks, NonnegativeCone(n_upper))
+    augmented = ConicProgram(
+        program.quadratic,
+        program.linear,
+        augmented_matrix,
+        rhs,
+        ProductCone(blocks),
+        bounds=Bounds(),
+        problem_id=f"{program.problem_id}:native-bound-lowering",
+        convexity_evidence=program.convexity_evidence,
+    )
+    return augmented, fixed, lower, upper
+
+
+def _operator_finite(
+    operator: Array | AbstractSparseLinearOperator | None,
+    batch_shape: tuple[int, ...],
+    /,
+) -> Array:
+    if operator is None:
+        return jnp.ones(batch_shape, dtype=jnp.bool_)
+    if isinstance(operator, (SparseCoordinateOperator, SparseLinearMap)):
+        valid_values = jnp.where(
+            operator.relation.valid,
+            operator.coefficients,
+            jnp.zeros((), dtype=operator.coefficients.dtype),
+        )
+        axes = tuple(range(len(operator.batch_shape), valid_values.ndim))
+        finite = jnp.all(jnp.isfinite(valid_values), axis=axes)
+        return jnp.broadcast_to(finite, batch_shape)
+    if isinstance(operator, AbstractSparseLinearOperator):
+        values = operator.sparse_storage().values
+        axes = tuple(range(len(operator.batch_shape), values.ndim))
+        finite = jnp.all(jnp.isfinite(values), axis=axes)
+        return jnp.broadcast_to(finite, batch_shape)
+    return jnp.all(jnp.isfinite(operator), axis=(-2, -1))
+
+
+def _input_finite(program: ConicProgram, /) -> Array:
+    return (
+        _operator_finite(program.quadratic, program.batch_shape)
+        & jnp.all(jnp.isfinite(program.linear), axis=-1)
+        & _operator_finite(program.constraint_matrix, program.batch_shape)
+        & jnp.all(jnp.isfinite(program.constraint_rhs), axis=-1)
+        & ~jnp.any(jnp.isnan(program.lower_bounds), axis=-1)
+        & ~jnp.any(jnp.isnan(program.upper_bounds), axis=-1)
+    )
+
+
 class PreparedNativeConic(StrictModule):
     """Coefficient-independent native conic state for one program structure.
 
@@ -131,13 +264,10 @@ class PreparedNativeConic(StrictModule):
 
 
 def _uses_homogeneous_embedding(program: ConicProgram, /) -> bool:
-    has_bounds = bool(
-        program.fixed_bound_indices
-        or program.lower_bound_indices
-        or program.upper_bound_indices
-    )
     return not program.batch_shape and (
-        not program.constraint_is_sparse or not has_bounds
+        not program.constraint_is_sparse
+        or not _has_bounds(program)
+        or _can_lower_sparse_bounds(program)
     )
 
 
@@ -155,9 +285,16 @@ def prepare_native_conic(
     method = policy.method
     if not isinstance(method, NativeHomogeneousConic):
         raise TypeError("policy method must be NativeHomogeneousConic.")
-    sparse = program.constraint_is_sparse or program.quadratic_is_sparse
+    embedded = (
+        _augment_sparse_bounds(program)[0]
+        if program.constraint_is_sparse
+        and _has_bounds(program)
+        and _can_lower_sparse_bounds(program)
+        else program
+    )
+    sparse = embedded.constraint_is_sparse or embedded.quadratic_is_sparse
     newton = (
-        prepare_factorized_newton(program, policy)
+        prepare_factorized_newton(embedded, policy)
         if sparse
         and method.newton == "factorized"
         and _uses_homogeneous_embedding(program)
@@ -192,14 +329,15 @@ def solve_native_conic_program(
     barrier_ = cone_barrier_oracle(program.cone) if prepared is None else prepared.barrier
     if barrier_.cone.cone_id != program.cone.cone_id:
         raise ValueError("Prepared barrier oracle does not match the program cone.")
-    has_bounds = bool(
-        program.fixed_bound_indices
-        or program.lower_bound_indices
-        or program.upper_bound_indices
-    )
+    has_bounds = _has_bounds(program)
+    input_finite = _input_finite(program)
     if _uses_homogeneous_embedding(program):
         if has_bounds:
-            embedded, fixed, lower, upper = _augment_dense_bounds(program)
+            embedded, fixed, lower, upper = (
+                _augment_sparse_bounds(program)
+                if program.constraint_is_sparse
+                else _augment_dense_bounds(program)
+            )
             embedded_barrier = cone_barrier_oracle(embedded.cone)
         else:
             embedded, fixed, lower, upper = (
@@ -249,6 +387,7 @@ def solve_native_conic_program(
             policy,
             "native-jax-hsd",
             backend="phydrax",
+            input_finite=input_finite,
         )
         # An uncertified stop after a failed Newton direction is a stalled
         # method, not an exhausted budget; certificates and optimality keep
@@ -388,6 +527,7 @@ def solve_native_conic_program(
         policy,
         "native-jax",
         backend="phydrax",
+        input_finite=input_finite,
     )
 
 

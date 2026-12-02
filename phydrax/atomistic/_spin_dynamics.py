@@ -9,14 +9,13 @@ from math import isfinite
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import lineax as lx
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
-from ..linalg import prepare_real_coordinate_tree
+from ..linalg import ArraySpace, FunctionLinearOperator, prepare_real_coordinate_tree
 from ..metrix import (
     AbstractStateGeometry,
     GeodesicManifoldStateGeometry,
@@ -478,7 +477,7 @@ def _llg_problem(
 
         def coefficient(
             time: Array, directions: Array, args: object
-        ) -> lx.FunctionLinearOperator:
+        ) -> FunctionLinearOperator:
             del time, args
 
             def action(noise: Array) -> Array:
@@ -490,8 +489,13 @@ def _llg_problem(
                     plan.damping,
                 )
 
-            shape = jax.ShapeDtypeStruct((sites, 3), directions.dtype)
-            return lx.FunctionLinearOperator(action, shape, closure_convert=False)
+            space = ArraySpace((sites, 3), dtype=directions.dtype)
+            return FunctionLinearOperator(
+                action,
+                source=space,
+                target=space,
+                closure_convert=False,
+            )
 
         noise = WienerTerm(
             "thermal-magnetic-field",

@@ -11,9 +11,10 @@ and guarded information-design objectives.
 
 The same namespace also provides explicit exact and factorized posterior problems,
 deterministic finite-candidate screening, bounded stochastic and gradient-based local
-MAP optimization, BlackJAX NUTS/HMC, fixed-step SGLD/SGNHT with control variates,
-flow-assisted NUTS, Pathfinder, adaptive tempered SMC, dense and structured Laplace
-approximations, exact, sparse, and
+MAP optimization, native pure-JAX NUTS/HMC (plus extensible custom kernels and
+optional `BlackJAXKernel`/ArviZ interop via `phydrax[uq]`), fixed-step SGLD/SGNHT
+with control variates, flow-assisted NUTS, Pathfinder, adaptive tempered SMC,
+dense and structured Laplace approximations, exact, sparse, and
 correlated-output Gaussian-process model discrepancy, predictive fields, coherent
 stochastic models, likelihoods and proper scores, first-order covariance propagation,
 normalized errors-in-variables inference, conformal calibration, and uncertain-input

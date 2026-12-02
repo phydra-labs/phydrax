@@ -1,15 +1,13 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 """Train a float32 Phydrax Poisson PINN on an explicitly selected accelerator.
 
-Install phydrax[oneapi], phydrax[tpu], or phydrax[rocm10]
-on supported Linux hardware. ROCm10 includes its userspace and both GPU architectures.
+Install phydrax[tpu] or phydrax[rocm10] on supported Linux hardware.
 Pass the matching --accelerator selector and an explicit --device-id (default 0).
 TPU multi-host launcher discovery is opt-in with --tpu-autodetect; this example
 qualifies one selected local device in one process, not every visible device.
 Other devices remain visible and are not claimed as qualified. No CPU fallback.
 ROCm initializes CPU for JAX host callbacks, not for scientific array execution.
 TPU highest matmul precision uses six BF16 passes, not native IEEE FP32.
-oneAPI uses an experimental mixed JAX/JAXlib release stack.
 """
 
 from __future__ import annotations
@@ -17,14 +15,22 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Callable
-from typing import Any, get_args, Literal, NamedTuple, TYPE_CHECKING, TypeAlias
+from typing import (
+    Any,
+    assert_never,
+    get_args,
+    Literal,
+    NamedTuple,
+    TYPE_CHECKING,
+    TypeAlias,
+)
 
 
 if TYPE_CHECKING:
     from jax import Array, Device
 
 
-Accelerator: TypeAlias = Literal["oneapi", "tpu", "rocm10"]
+Accelerator: TypeAlias = Literal["tpu", "rocm10"]
 
 
 class PoissonTraining(NamedTuple):
@@ -203,20 +209,17 @@ def selected_device_record(
 
     from phydrax.backends import (
         frontend_index_patch_identity,
-        oneapi_environment,
         rocm_environment,
         tpu_environment,
     )
 
     match accelerator:
-        case "oneapi":
-            report = oneapi_environment(initialize_backend=True)
         case "tpu":
             report = tpu_environment(initialize_backend=True)
         case "rocm10":
             report = rocm_environment(initialize_backend=True)
         case _:
-            raise ValueError("Unsupported accelerator")
+            assert_never(accelerator)
     if not report.successful or not report.facts.device_probed:
         raise RuntimeError(f"Selected accelerator is unavailable: {report.issues}")
     devices = jax.local_devices(backend=runtime_platform)

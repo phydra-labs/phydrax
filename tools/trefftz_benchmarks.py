@@ -75,7 +75,7 @@ def _harmonic_record(
     )
     evaluate = eqx.filter_jit(lambda model: model(batch).data)
     compiled_evaluate, compilation = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: evaluate.lower(result.solver["u"]),
         lambda lowered: lowered.compile(),
     )

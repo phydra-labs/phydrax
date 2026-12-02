@@ -15,7 +15,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 from phydrax._trainable import partition_parameters
@@ -274,7 +273,7 @@ def _run_schwarz(
     started = time.perf_counter()
     result = phx.solver.solve_functional_decomposition(
         prepared,
-        optax.sgd(0.1),
+        phx.optim.sgd(0.1),
         seed=seed,
         jit=True,
     )

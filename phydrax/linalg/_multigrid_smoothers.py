@@ -14,7 +14,8 @@ import numpy as np
 import scipy.sparse as sp
 from jax import Array, core as jax_core
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._trainable import NonTrainableState
@@ -24,7 +25,11 @@ from ._materialization import MaterializationPolicy
 from ._operators import AbstractLinearOperator, DenseLinearOperator
 from ._preconditioner_properties import PreconditionerProperties
 from ._preconditioners import AbstractPreconditioner
-from ._preconditioning import _lowered_space, AbstractPreconditionerBuilder
+from ._preconditioning import (
+    _lowered_space,
+    AbstractPreconditionerBuilder,
+    PreconditionerRefreshPolicy,
+)
 from ._properties import LinearCapabilityError, PropertyEvidence
 from ._spaces import _coordinate_dtype
 from ._sparse_contract import AbstractSparseLinearOperator, SparseStorage
@@ -535,7 +540,7 @@ class GaussSeidelPreconditionerBuilder(AbstractPreconditionerBuilder):
         return self._builder_id
 
     @property
-    def default_refresh(self) -> str:
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
         return "numeric"
 
     @checked

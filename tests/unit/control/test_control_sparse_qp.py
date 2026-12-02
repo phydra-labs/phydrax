@@ -50,23 +50,23 @@ def test_structural_sparse_control_operators_match_dense_compilation() -> None:
     assert sparse.program.constraint_is_sparse
     # ty: ignore[no-matching-overload]
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         sparse.program.quadratic.as_dense(),
         dense.program.quadratic,
         atol=1e-12,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     constraints = sparse.program.constraint_matrix.as_dense()
     equalities = sparse.constraint_layout.num_equalities
     np.testing.assert_allclose(
         constraints[:equalities],
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         dense.program.equality_matrix,
         atol=1e-12,
     )
     np.testing.assert_allclose(
         constraints[equalities:],
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         dense.program.inequality_matrix[..., : dense.program.num_user_inequalities, :],
         atol=1e-12,
     )
@@ -80,20 +80,19 @@ def test_sparse_control_compilation_preserves_shared_case_batches() -> None:
     )
 
     quadratic = compilation.program.quadratic
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     constraints = compilation.program.constraint_matrix
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert quadratic.batch_shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert constraints.batch_shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert quadratic.sparse_storage().batch_shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert constraints.sparse_storage().batch_shape == (2,)
 
 
 def test_sparse_prepared_control_refresh_and_solution_match_dense() -> None:
-    pytest.importorskip("clarabel", reason="requires the optional Clarabel provider")
     compilation_policy = phx.control.LinearControlCompilationPolicy("sparse")
     prepared = phx.control.prepare_linear_quadratic_control(
         _problem(),
@@ -113,7 +112,6 @@ def test_sparse_prepared_control_refresh_and_solution_match_dense() -> None:
 
 
 def test_mpc_defaults_sparse_and_dense_is_explicit() -> None:
-    pytest.importorskip("clarabel")
     sparse = phx.control.RecedingHorizonMPC(
         _problem(),
         prediction_horizon=2,

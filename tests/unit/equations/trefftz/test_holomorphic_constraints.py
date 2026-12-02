@@ -157,7 +157,7 @@ def test_nonlinear_cardinal_projection_enforces_targets_after_parameter_change()
     changed_provider = eqx.tree_at(
         lambda value: value.layers[0].weight_real,
         provider,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         provider.layers[0].weight_real + 0.2,
     )
     changed = projector.project(changed_provider, jnp.asarray([0.5, -0.25]))

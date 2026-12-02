@@ -22,9 +22,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import DTypeLike
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from .._dtype_names import (
     accumulation_dtype_for,

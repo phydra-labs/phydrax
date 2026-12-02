@@ -565,7 +565,7 @@ def _finish_metric_route(
         native.lineage,
         native.stencil,
         native.transfer,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         _target_metric(request.metric, native.target.mesh, outcome.metric),
         evidence,
         None,
@@ -860,18 +860,25 @@ def _execute_polyhedral_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutc
     protected_faces = _protected_scope_rows(mesh, protected_scopes, 2)
     if protected_cells.size:
         protected_faces = np.unique(
-            np.concatenate((protected_faces, _closure_rows(mesh, 3, protected_cells, 2)))
+            np.concatenate(
+                (protected_faces, _closure_rows(mesh, 3, protected_cells, 2)),
+                dtype=np.int64,
+            )
         )
     protected_edges = _protected_scope_rows(mesh, protected_scopes, 1)
     if protected_faces.size:
         protected_edges = np.unique(
-            np.concatenate((protected_edges, _closure_rows(mesh, 2, protected_faces, 1)))
+            np.concatenate(
+                (protected_edges, _closure_rows(mesh, 2, protected_faces, 1)),
+                dtype=np.int64,
+            )
         )
     protected_vertices = _protected_scope_rows(mesh, protected_scopes, 0)
     if protected_edges.size:
         protected_vertices = np.unique(
             np.concatenate(
-                (protected_vertices, _closure_rows(mesh, 1, protected_edges, 0))
+                (protected_vertices, _closure_rows(mesh, 1, protected_edges, 0)),
+                dtype=np.int64,
             )
         )
     user_labels = (

@@ -15,7 +15,7 @@ def test_scip_contracts() -> None:
     assert capabilities.requires_explicit_release
     assert capabilities.supports("optimization.mixed-integer-linear-program")
     assert not capabilities.supports_plan_prepare_solve_refresh
-    assert availability.requirement == "install phydrax[scip]"
+    assert availability.requirement == "install phydrax[solvers]"
     with pytest.raises(ValueError, match="positive"):
         phx.backends.SCIPPlan(maximum_nodes=0)
     with pytest.raises(ValueError, match="positive"):

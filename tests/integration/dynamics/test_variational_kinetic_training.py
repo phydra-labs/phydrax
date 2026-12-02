@@ -112,7 +112,7 @@ def test_unsuccessful_score_commits_no_update_and_stops_infeasible() -> None:
     )
 
     assert result.progress.update_step == 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(result.model.weight, encoder.weight)
     assert not bool(result.valid)
     assert result.history.steps.tolist() == [0, 1]

@@ -312,7 +312,6 @@ def test_full_angular_law_not_one_random_angle_controls_microreversibility() -> 
         first.outgoing_species,
         _kernel(
             *first.incoming_species,
-            # ty: ignore[too-many-positional-arguments]
             speeds,
             1.0,
             azimuths=azimuths,
@@ -320,7 +319,6 @@ def test_full_angular_law_not_one_random_angle_controls_microreversibility() -> 
         ),
         _kernel(
             *first.outgoing_species,
-            # ty: ignore[too-many-positional-arguments]
             speeds,
             1.0 / 0.45,
             azimuths=azimuths,

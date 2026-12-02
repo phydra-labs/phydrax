@@ -19,9 +19,9 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from .._array_archive import write_array_archive
 from ..stochastic._bsde import BSDEEvaluation
@@ -222,9 +222,7 @@ def to_arviz(result: MCMCResult | FlowNUTSResult | SGMCMCResult, /) -> Inference
     try:
         import arviz as az
     except ImportError as error:
-        raise ImportError(
-            "ArviZ export requires the optional 'uq-arviz' dependency group."
-        ) from error
+        raise ImportError("ArviZ export requires arviz; install phydrax[uq].") from error
 
     posterior: dict[str, np.ndarray] = {}
     dimensions: dict[str, list[str]] = {}

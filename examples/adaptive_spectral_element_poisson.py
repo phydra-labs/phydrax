@@ -83,7 +83,7 @@ def run() -> dict[str, float | int | bool]:
     operator, right_hand_side = compiled.linear_system()
     result = phx.linalg.solve(operator, right_hand_side)
     solution = compiled.expand(result.value)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     expected = exact(epoch.discretization.dof_maps[0].dof_coordinates)
     error = float(jnp.max(jnp.abs(solution - expected)))
     successful = bool(jnp.all(result.successful))
@@ -93,7 +93,7 @@ def run() -> dict[str, float | int | bool]:
         "initial_cells": 1,
         "active_cells": refined.topology.active_count,
         "degree": 3,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "global_dofs": epoch.discretization.dof_maps[0].global_dof_count,
         "maximum_error": error,
         "successful": successful,

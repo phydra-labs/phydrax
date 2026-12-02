@@ -463,7 +463,7 @@ class AbstractGeometry(JointFactor):
             )
         return bounds
 
-    @ft.cached_property
+    @property
     def volume_proportion(self) -> Float[Scalar]:
         """Fraction of the AABB volume occupied by the geometry (defaults to 1.0)."""
         return jnp.array(1.0, dtype=jnp.float64)

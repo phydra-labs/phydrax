@@ -32,7 +32,7 @@ def test_affine_sing_support_is_hausdorff_and_constant_rank() -> None:
     assert support.rank == 1
     assert jnp.allclose(support.residual(jnp.asarray([3.0, 2.0])), 0.0)
     plan = SINGTransitionPlan(support=support)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert plan.support.support_id == "horizontal-line"
 
 

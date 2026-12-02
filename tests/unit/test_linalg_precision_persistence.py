@@ -10,7 +10,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import jax.scipy as jsp
-import optax
 import pytest
 
 import phydrax as phx
@@ -393,6 +392,24 @@ def test_mx_formats_rewrite_and_local_optimizer_compression_are_explicit() -> No
     assert compressed.diagnostics[0].payload_bytes < state["moment"].nbytes
 
     prepared_optimizer = prepare_compressed_optimizer(
+        phx.optim.adam(1e-2),
+        jnp.asarray([1.0, -1.0]),
+        OptimizerStateCompressionPolicy("float16"),
+        transformation_id="phx.optim.adam:test",
+    )
+    compressed_state = prepared_optimizer.init(jnp.asarray([1.0, -1.0]))
+    updates, compressed_state = prepared_optimizer.update(
+        jnp.asarray([0.5, -0.25]),
+        compressed_state,
+        jnp.asarray([1.0, -1.0]),
+    )
+    assert updates.shape == (2,)
+    assert compressed_state.plan_id == prepared_optimizer.plan.plan_id
+
+
+def test_optax_compressed_optimizer_interop() -> None:
+    optax = pytest.importorskip("optax")
+    prepared_optimizer = prepare_compressed_optimizer(
         optax.adam(1e-2),
         jnp.asarray([1.0, -1.0]),
         OptimizerStateCompressionPolicy("float16"),
@@ -404,7 +421,6 @@ def test_mx_formats_rewrite_and_local_optimizer_compression_are_explicit() -> No
         compressed_state,
         jnp.asarray([1.0, -1.0]),
     )
-    # ty: ignore[unresolved-attribute]
     assert updates.shape == (2,)
     assert compressed_state.plan_id == prepared_optimizer.plan.plan_id
 

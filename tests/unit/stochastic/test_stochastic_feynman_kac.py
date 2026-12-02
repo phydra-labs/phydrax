@@ -302,9 +302,9 @@ def test_stochastic_source_keys_replay_across_path_chunk_sizes() -> None:
     # ty: ignore[invalid-argument-type]
     second = query_feynman_kac_labels(problem, chunked, **kwargs)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.array_equal(first.value_targets, second.value_targets)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.array_equal(first.value_standard_errors, second.value_standard_errors)
 
 

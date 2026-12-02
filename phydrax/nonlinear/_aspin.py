@@ -9,7 +9,8 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._trainable import fixed_field
 from ..linalg import (

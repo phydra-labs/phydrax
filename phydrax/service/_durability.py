@@ -12,7 +12,7 @@ import os
 import re
 import sqlite3
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -221,7 +221,7 @@ class ServiceTransaction(Protocol):
 
 class DurableJobProvider(Protocol):
     @contextmanager
-    def transaction(self) -> Iterator[ServiceTransaction]: ...
+    def transaction(self) -> Generator[ServiceTransaction, None, None]: ...
 
     def recover_stale_attempts(self, now: int, /) -> tuple[DurableJobRecord, ...]: ...
     def jobs(self) -> tuple[DurableJobRecord, ...]: ...
@@ -235,7 +235,7 @@ class DurableAuditProvider(Protocol):
 
 class DurableOutboxProvider(Protocol):
     @contextmanager
-    def transaction(self) -> Iterator[ServiceTransaction]: ...
+    def transaction(self) -> Generator[ServiceTransaction, None, None]: ...
 
     def claim_outbox(
         self,
@@ -258,7 +258,7 @@ class DurableOutboxProvider(Protocol):
 
 class DurableServiceStore(Protocol):
     @contextmanager
-    def transaction(self) -> Iterator[ServiceTransaction]: ...
+    def transaction(self) -> Generator[ServiceTransaction, None, None]: ...
     def claim_outbox(
         self, owner: str, now: int, /, *, lease_seconds: int = 60, limit: int = 100
     ) -> tuple[OutboxMessage, ...]: ...
@@ -633,7 +633,7 @@ class SQLiteServiceStore:
             )
 
     @contextmanager
-    def transaction(self) -> Iterator[_SQLiteTransaction]:
+    def transaction(self) -> Generator[_SQLiteTransaction, None, None]:
         with self._lock:
             self._connection.execute("BEGIN IMMEDIATE")
             try:

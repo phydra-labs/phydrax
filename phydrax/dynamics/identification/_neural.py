@@ -17,12 +17,14 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
-from jaxtyping import PyTree
 
 from phydrax.optim._adam import adam
-from phydrax.typing import parse, PRNGKey
+from phydrax.optim._transformation import (
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+)
+from phydrax.typing import parse, PRNGKey, PyTree
 
 from ..._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from ..._fingerprint import (
@@ -1137,14 +1139,14 @@ def _resolve_discrete_fit_request(
     tensorboard_every: int,
     evaluation_parameters: EvaluationParametersFn | None,
     evaluation_parameters_id: str | None,
-    optimizer: optax.GradientTransformation | None,
+    optimizer: GradientTransformationLike | None,
     optimizer_id: str | None,
     learning_rate: float,
 ) -> tuple[
     str,
     AbstractDiscreteModelRolloutTransition,
     str | None,
-    optax.GradientTransformation,
+    GradientTransformationLike,
     str,
 ]:
     if not isinstance(model, AbstractArrayModel):
@@ -1468,8 +1470,8 @@ def fit_discrete_model(
     rollout_policy: DiscreteModelRolloutPolicy,
     linear_refinement: ProgressiveLinearRefinementPolicy | None = None,
     objectives: Sequence[DiscreteModelObjective] | None = None,
-    optimizer: optax.GradientTransformation
-    | optax.GradientTransformationExtraArgs
+    optimizer: GradientTransformationLike
+    | GradientTransformationExtraArgsLike
     | None = None,
     optimizer_id: str | None = None,
     evaluation_parameters: EvaluationParametersFn | None = None,

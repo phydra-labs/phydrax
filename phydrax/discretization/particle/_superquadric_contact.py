@@ -221,7 +221,7 @@ class PreparedSuperquadricSet(AbstractPreparedRigidContactShape):
         )
 
     @property
-    def contact_material_ids(self) -> Array:
+    def contact_material_ids(self) -> Array:  # ty: ignore[incompatible-property-override]
         return self.material_ids
 
     @property
@@ -229,11 +229,11 @@ class PreparedSuperquadricSet(AbstractPreparedRigidContactShape):
         return self.plan.shape_kind
 
     @property
-    def shape_id(self) -> str:
+    def shape_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.prepared_id
 
     @property
-    def routes_per_pair(self) -> int:
+    def routes_per_pair(self) -> int:  # ty: ignore[incompatible-property-override]
         return 1
 
     def evaluate_signed_field_query(
@@ -1209,7 +1209,7 @@ class PreparedPolySuperEllipsoidSet(AbstractPreparedRigidContactShape):
         )
 
     @property
-    def contact_material_ids(self) -> Array:
+    def contact_material_ids(self) -> Array:  # ty: ignore[incompatible-property-override]
         return self.material_ids
 
     @property
@@ -1217,11 +1217,11 @@ class PreparedPolySuperEllipsoidSet(AbstractPreparedRigidContactShape):
         return self.plan.shape_kind
 
     @property
-    def shape_id(self) -> str:
+    def shape_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.prepared_id
 
     @property
-    def routes_per_pair(self) -> int:
+    def routes_per_pair(self) -> int:  # ty: ignore[incompatible-property-override]
         return 1
 
     def evaluate_signed_field_query(

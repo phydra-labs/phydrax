@@ -17,7 +17,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 from jax import Array
-from jaxtyping import Key
 
 import phydrax as phx
 from benchmarks._runtime import (
@@ -33,6 +32,7 @@ from phydrax._trainable import (
     require_parameter_roles,
 )
 from phydrax.optim import adam
+from phydrax.typing import PRNGKey
 
 
 Architecture = Literal["cfc", "gru-dt", "lstm-dt", "selective"]
@@ -52,7 +52,7 @@ class EventDataset:
 
 
 def _event_dataset(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     cases: int,
@@ -153,7 +153,7 @@ def _parameter_count(model: Any, /) -> int:
     return sum(leaf.size for leaf in jax.tree.leaves(parameters))
 
 
-def _readout(width: int, /, *, key: Key[Array, ""]) -> phx.nn.models.EquinoxModel:
+def _readout(width: int, /, *, key: PRNGKey) -> phx.nn.models.EquinoxModel:
     linear = eqx.nn.Linear(width, 2, dtype=jnp.float32, key=key)
     return phx.nn.models.EquinoxModel(
         linear, in_size=width, out_size=2, layout="passthrough"
@@ -165,7 +165,7 @@ def _build_model(
     width: int,
     /,
     *,
-    key: Key[Array, ""],
+    key: PRNGKey,
 ) -> Any:
     cell_key, readout_key = jr.split(key)
     if architecture == "cfc":

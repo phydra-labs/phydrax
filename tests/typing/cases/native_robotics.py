@@ -293,7 +293,7 @@ def source_adaptation(
     assert_type(urdf_adaptation, RobotAdaptation[URDFFormatEvidence])
     assert_type(urdf_adaptation.evidence, URDFFormatEvidence)
     parse_urdf_text(urdf, root_policy="fixed_world", joint_stops="hard-stops")  # ty: ignore[invalid-argument-type]
-    urdf_adaptation.articulation  # ty: ignore[unresolved-attribute]
+    urdf_adaptation.articulation  # ty: ignore[missing-attribute]
     mujoco_adaptation = adapt_mujoco_model(
         compiled,
         contact=MujocoNativeContactTransformation(
@@ -391,14 +391,14 @@ def articulated_step(
     assert_type(result.ledger, ArticulatedContactEnergyLedger)
     assert_type(result.fixed_branch_candidate, Array)
     assert_type(result.binding, ArticulatedContactStepBinding)
-    result.derivative_admitted  # ty: ignore[unresolved-attribute]
+    result.derivative_admitted  # ty: ignore[missing-attribute]
     tangent = step.step_jvp(
         result, actuation, gravity, (None, configuration, velocity, actuation, gravity)
     )
     assert_type(tangent, ArticulatedContactStepJVP)
     assert_type(tangent.coupled_regular, Array)
     assert_type(tangent.coupled_regularity, RectangularRankCertificate | None)
-    tangent.velocity_regular  # ty: ignore[unresolved-attribute]
+    tangent.velocity_regular  # ty: ignore[missing-attribute]
     cotangent = step.step_vjp(
         result,
         actuation,
@@ -434,8 +434,8 @@ def operator_cone(
     assert_type(sensitivity.jacobian_regular, Array)
     assert_type(sensitivity.fixed_branch, ContactConeFixedBranch)
     prepare_contact_cone_sensitivity(program, result, margin_factor=2.0)  # ty: ignore[unknown-argument]
-    sensitivity.qualified  # ty: ignore[unresolved-attribute]
-    sensitivity.branch  # ty: ignore[unresolved-attribute]
+    sensitivity.qualified  # ty: ignore[missing-attribute]
+    sensitivity.branch  # ty: ignore[missing-attribute]
     fixed = fix_contact_cone_branch(program, result)
     assert_type(fixed, ContactConeFixedBranch)
     assert_type(
@@ -468,7 +468,7 @@ def operator_cone(
     frictionless: ContactConeBranch = ContactConeBranch.FRICTIONLESS_BOUNDARY
     assert_type(int(frictionless), int)
     contact_cone_solution_jvp(program, result, direction)  # ty: ignore[invalid-argument-type]
-    program.effective_mass  # ty: ignore[unresolved-attribute]
+    program.effective_mass  # ty: ignore[missing-attribute]
 
 
 def model_realizations(parameters: Array) -> SamplingMPCRealizations:
@@ -543,7 +543,7 @@ def rank_evidence(
     RigidConstraintRankAudit("forest")  # ty: ignore[invalid-argument-type]
     assert_type(diagnostics.rank, RigidConstraintRankEvidence)
     assert_type(diagnostics.rank.certificate, BlockForestRankCertificate | None)
-    diagnostics.constraint_rank  # ty: ignore[unresolved-attribute]
+    diagnostics.constraint_rank  # ty: ignore[missing-attribute]
     topology = BlockForestTopology(parents, rows, column_width=6)
     prepared = prepare_block_forest(topology, child_blocks, parent_blocks)
     assert_type(prepared, PreparedBlockForest)

@@ -33,8 +33,8 @@ if TYPE_CHECKING:
 class GeometricLocalInterpolation(dfx.AbstractLocalInterpolation):
     """One-step interpolation that evaluates through a state retraction."""
 
-    t0: Array  # ty: ignore[invalid-attribute-override]
-    t1: Array  # ty: ignore[invalid-attribute-override]
+    t0: Array  # ty: ignore[incompatible-attribute-override]
+    t1: Array  # ty: ignore[incompatible-attribute-override]
     y0: Array
     y1: Array
     local_increment: Array

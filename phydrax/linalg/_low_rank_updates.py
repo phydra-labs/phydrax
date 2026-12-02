@@ -15,9 +15,9 @@ import jax.scipy as jsp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
 
 from phydrax.ein import contract
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule

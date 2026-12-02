@@ -69,7 +69,7 @@ class _MatrixFreeOperator(la.AbstractLinearOperator):
     def adjoint_mv(self, vector: Any) -> Any:
         return jnp.conj(self.matrix.T) @ self.target.validate(vector)
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def _materialize(self) -> None:
         raise AssertionError("native Arnoldi must not materialize this operator")
 

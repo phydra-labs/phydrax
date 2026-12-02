@@ -13,7 +13,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 from jax import Array, core as jax_core
 
@@ -535,7 +534,7 @@ def test_single_pass_enforcement_across_three_residual_terms() -> None:
     # 2. FunctionalSolver.solve under Optax, GaussNewton, and GeneralizedGaussNewton:
     # 3 terms must invoke the realization the EXACT SAME number of times as 1 term (1x per eval, not 3x).
     for label, optim in (
-        ("optax", optax.sgd(1e-2, momentum=0.9)),
+        ("optax", phx.optim.sgd(1e-2, momentum=0.9)),
         ("gauss_newton", phx.optim.GaussNewton()),
         ("generalized_gauss_newton", phx.optim.GeneralizedGaussNewton()),
     ):
@@ -887,7 +886,7 @@ def test_stateful_enforcement_warm_start_persistence_and_rejection_rollback() ->
     plan = FunctionalTrainingPlan()
     trained = solver.solve(
         num_iter=3,
-        optim=optax.sgd(5e-2),
+        optim=phx.optim.sgd(5e-2),
         training=plan,
         seed=0,
         jit=False,
@@ -929,7 +928,7 @@ def test_stateful_enforcement_warm_start_persistence_and_rejection_rollback() ->
     )
     trained_rej = solver_rej.solve(
         num_iter=3,
-        optim=optax.sgd(5e-2),
+        optim=phx.optim.sgd(5e-2),
         training=FunctionalTrainingPlan(),
         seed=0,
         jit=False,
@@ -976,7 +975,7 @@ def test_stateful_enforcement_checkpoint_save_and_resume_roundtrip(
     ref_solver = _warm_start_solver(ref_obs, seed=5)
     ref_trained = ref_solver.solve(
         num_iter=4,
-        optim=optax.adam(2e-2),
+        optim=phx.optim.adam(2e-2),
         training=FunctionalTrainingPlan(),
         seed=0,
         jit=True,
@@ -994,7 +993,7 @@ def test_stateful_enforcement_checkpoint_save_and_resume_roundtrip(
     solver_part1 = _warm_start_solver(part1_obs, seed=5)
     part1 = solver_part1.solve(
         num_iter=2,
-        optim=optax.adam(2e-2),
+        optim=phx.optim.adam(2e-2),
         training=plan,
         seed=0,
         jit=True,
@@ -1015,7 +1014,7 @@ def test_stateful_enforcement_checkpoint_save_and_resume_roundtrip(
     assert fresh_solver.training_state is None
     resumed = fresh_solver.solve(
         num_iter=4,
-        optim=optax.adam(2e-2),
+        optim=phx.optim.adam(2e-2),
         training=plan,
         resume=True,
         seed=0,
@@ -1105,7 +1104,7 @@ def _multilayer_mlp_solver() -> tuple[
             marks=pytest.mark.strict_jax,
         ),
         pytest.param("bfgs_iterative", phx.optim.BFGS(), marks=pytest.mark.strict_jax),
-        ("optax_lbfgs", optax.lbfgs()),
+        ("optax_lbfgs", phx.optim.lbfgs()),
     ],
     ids=[
         "gauss_newton",
@@ -1335,7 +1334,7 @@ def test_accepted_step_enforcement_failure_fails_closed_before_commit() -> None:
     with pytest.raises(RuntimeError, match="injected accepted-step enforcement failure"):
         solver.solve(
             num_iter=2,
-            optim=optax.sgd(1e-2),
+            optim=phx.optim.sgd(1e-2),
             seed=0,
             jit=False,
             keep_best=False,
@@ -1440,7 +1439,7 @@ def test_jit_enforcement_preinit_avoids_epoch_0_to_1_recompile() -> None:
     # Without surrogate plane diagnostics, all 4 epochs share a single compiled trace!
     solver.solve(
         num_iter=4,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         training=None,
         seed=0,
         jit=True,
@@ -1453,7 +1452,7 @@ def test_jit_enforcement_preinit_avoids_epoch_0_to_1_recompile() -> None:
     trace_calls.clear()
     solver.solve(
         num_iter=1,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         training=FunctionalTrainingPlan(),
         seed=0,
         jit=True,
@@ -1464,7 +1463,7 @@ def test_jit_enforcement_preinit_avoids_epoch_0_to_1_recompile() -> None:
     trace_calls.clear()
     trained = solver.solve(
         num_iter=4,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         training=FunctionalTrainingPlan(),
         seed=0,
         jit=True,
@@ -1489,7 +1488,7 @@ def test_checkpoint_enforcement_template_preserves_restored_stamps_and_fails_clo
     solver = _warm_start_solver(observed, seed=13)
     solver.solve(
         num_iter=3,
-        optim=optax.sgd(2e-2),
+        optim=phx.optim.sgd(2e-2),
         training=plan,
         seed=0,
         jit=True,
@@ -1753,7 +1752,7 @@ def test_surrogate_transforms_forward_enforcement_state_and_key() -> None:
     observed.clear()
     trained_bal = solver.solve(
         num_iter=2,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         training=FunctionalTrainingPlan(term_balance=balance_policy),
         seed=0,
         jit=False,
@@ -1782,7 +1781,7 @@ def test_surrogate_transforms_forward_enforcement_state_and_key() -> None:
     observed.clear()
     trained_pt = solver.solve(
         num_iter=2,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         training=FunctionalTrainingPlan(pseudo_transient=(pt_policy,)),
         seed=0,
         jit=False,
@@ -1913,7 +1912,7 @@ def test_per_step_realization_source_epoch0_jit_parity() -> None:
     for num_iter in (1, 2):
         eager = _build_solver().solve(
             num_iter=num_iter,
-            optim=optax.sgd(5e-2),
+            optim=phx.optim.sgd(5e-2),
             training=FunctionalTrainingPlan(),
             seed=7,
             jit=False,
@@ -1922,7 +1921,7 @@ def test_per_step_realization_source_epoch0_jit_parity() -> None:
         )
         jitted = _build_solver().solve(
             num_iter=num_iter,
-            optim=optax.sgd(5e-2),
+            optim=phx.optim.sgd(5e-2),
             training=FunctionalTrainingPlan(),
             seed=7,
             jit=True,
@@ -2083,7 +2082,7 @@ def test_checkpoint_enforcement_template_preserves_fixed_source_stamps(
     solver = FunctionalSolver(functions=functions, terms=(term,), enforcement=program)
     solver.solve(
         num_iter=3,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         training=plan,
         seed=0,
         jit=True,
@@ -2113,7 +2112,7 @@ def test_ansatz_functions_defaults_to_committed_training_enforcement_state() -> 
     solver = _warm_start_solver(observed, seed=17)
     trained = solver.solve(
         num_iter=3,
-        optim=optax.sgd(2e-2),
+        optim=phx.optim.sgd(2e-2),
         training=FunctionalTrainingPlan(),
         seed=0,
         jit=False,

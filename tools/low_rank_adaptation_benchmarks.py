@@ -15,7 +15,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 from phydrax._trainable import (
@@ -23,7 +22,7 @@ from phydrax._trainable import (
     partition_parameters,
     require_parameter_roles,
 )
-from phydrax.optim import adam
+from phydrax.optim import adam, apply_updates
 
 
 def _array_count(tree: Any, /) -> int:
@@ -78,7 +77,7 @@ def _resource_benchmark(
 
         loss, gradient = eqx.filter_value_and_grad(objective)(parameters)
         updates, state = dense_optimizer.update(gradient, state, parameters)
-        return optax.apply_updates(parameters, updates), state, loss
+        return apply_updates(parameters, updates), state, loss
 
     def adapter_step(parameters: Any, state: Any) -> Any:
         def objective(candidate: Any) -> Any:
@@ -87,7 +86,7 @@ def _resource_benchmark(
 
         loss, gradient = eqx.filter_value_and_grad(objective)(parameters)
         updates, state = adapter_optimizer.update(gradient, state, parameters)
-        return optax.apply_updates(parameters, updates), state, loss
+        return apply_updates(parameters, updates), state, loss
 
     dense_jit = eqx.filter_jit(dense_step)
     adapter_jit = eqx.filter_jit(adapter_step)

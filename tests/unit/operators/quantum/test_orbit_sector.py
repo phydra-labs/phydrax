@@ -231,12 +231,12 @@ def test_orbit_basis_archive_round_trip_preserves_projection(tmp_path: Any) -> N
     written = write_quantum_lattice_artifact_archive(path, basis, provenance)
     restored, reopened = read_quantum_lattice_artifact_archive(path, basis, provenance)
     assert reopened.artifact_id == written.artifact_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert restored.basis_id == basis.basis_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(restored.raw_to_orbit, basis.raw_to_orbit)
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.embedding_coefficients,
         basis.embedding_coefficients,
     )

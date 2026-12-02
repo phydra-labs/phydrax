@@ -94,7 +94,7 @@ def test_barotropic_sph_compiles_and_solves_with_stormer_verlet() -> None:
     assert solution.discretization_bundle_id == compiled.discretization_bundle.bundle_id
     assert solution.state_geometry_id == "state-geometry:canonical-phase"
     assert solution.solver_id == "solver:stormer-verlet:canonical"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert len(solution.discretization_bundle.records) == 3
     assert jnp.all(jnp.isfinite(solution.states))
     assert jnp.allclose(final.linear_momentum, initial.linear_momentum, atol=2e-13)

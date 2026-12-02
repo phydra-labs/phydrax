@@ -84,11 +84,12 @@ Additional bounded adapters cover:
 - SINEX positions and RINEX observation arrays;
 - selected LAS curves tied to a qualified borehole trajectory.
 
-Use `phydrax[geophysics-io]` for GeoTIFF, miniSEED 3, SAC, StationXML, RINEX,
-and LAS well logs. The CF-NetCDF and ZIP-Zarr grid readers use xarray with
-the corresponding engines, also available in `phydrax[geophysical-data]`.
-See the [geophysical data guide](guides_geophysical_data.md) for engine selection
-in the separate `read_cf` and `write_cf` APIs.
+Use `phydrax[geo]` for executed PROJ pipelines, GeoTIFF, miniSEED 3, and
+consolidated ZIP-Zarr regular grids. SAC, StationXML, RINEX 2/3/4, CWLS LAS
+2.0/3.0 well logs, and direct CF-NetCDF grid reading (`read_cf_netcdf_grid`)
+are built in with zero optional extras. See the
+[geophysical data guide](guides_geophysical_data.md) for xarray engine selection
+and optional `phydrax[grib]` support in the separate `read_cf` and `write_cf` APIs.
 
 Optional parsers are imported only at the host boundary. Every normalized result
 retains exact source bytes, a `ResourceManifest`, format profile, assumptions,
@@ -106,7 +107,7 @@ rendered file signature and size, and returns a hashed `ResourceManifest` plus a
 `AdapterReport`.
 
 PyGMT, xarray, GMT, and Ghostscript are not numerical dependencies. Install the
-`geospatial-render` extra and a compatible GMT runtime only for this host boundary.
+`pygmt` extra (`pip install "phydrax[pygmt]"`) and a compatible GMT runtime only for this host boundary.
 Remote `@` resources, automatic reprojection of Cartesian grids, and fabricated output
 on missing dependencies are rejected.
 

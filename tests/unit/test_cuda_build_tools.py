@@ -199,7 +199,7 @@ def cuda_metadata() -> Message:
     )["project"]
     metadata = Message()
     metadata["Version"] = project["version"]
-    for extra in ("cuda13", "cutensor", "cutensornet", "cuest"):
+    for extra in ("cuda13", "cuda13-tensor"):
         metadata["Provides-Extra"] = extra
         for text in project["optional-dependencies"][extra]:
             requirement = Requirement(text)
@@ -211,14 +211,22 @@ def cuda_metadata() -> Message:
     return metadata
 
 
-def test_cuda_metadata_records_core_and_cuest_intent() -> None:
+def test_cuda_metadata_records_core_and_tensor_intent() -> None:
     metadata = cuda_metadata()
     assert extras.metadata_errors(metadata) == []
+
+    for stale in ("cudss", "cutensor", "cutensornet", "cuest", "cuda12"):
+        stale_metadata = cuda_metadata()
+        stale_metadata["Provides-Extra"] = stale
+        assert any(
+            f"Unsupported {stale} extra" in error
+            for error in extras.metadata_errors(stale_metadata)
+        )
 
     incomplete = Message()
     incomplete["Version"] = "0.2.2"
     incomplete["Provides-Extra"] = "cuda13"
-    incomplete["Provides-Extra"] = "cuest"
+    incomplete["Provides-Extra"] = "cuda13-tensor"
     incomplete["Requires-Dist"] = 'phydrax-cuda-major==13.*; extra == "cuda13"'
     requirements = metadata.get_all("Requires-Dist")
     if requirements is None:
@@ -279,9 +287,12 @@ def test_cuda13_resolution_refuses_foreign_runtime(
 
 
 @pytest.mark.parametrize("platform", ["aarch64-apple-darwin", "aarch64-pc-windows-msvc"])
-def test_unsupported_host_cuda_intent_requires_no_gpu_packages(platform: str) -> None:
+def test_unsupported_host_cuda_resolution_is_refused(platform: str) -> None:
     resolved = {"phydrax-cuda-major": "13.0"}
-    assert not extras.resolution_errors(resolved, platform, "0.2.2")
+    assert any(
+        "must refuse CUDA resolution" in error
+        for error in extras.resolution_errors(resolved, platform, "0.2.2")
+    )
     resolved["nvidia-cuda-runtime"] = "13.4.92"
     assert any(
         "Unsupported-host resolution includes" in error
@@ -335,10 +346,11 @@ def test_optional_runtime_release_must_match_its_companion(
 
 @pytest.fixture
 def windows_resolution(linux_resolution: dict[str, str]) -> dict[str, str]:
-    linux_resolution.pop("jax-cuda13-plugin")
-    linux_resolution.pop("jax-cuda13-pjrt")
+    resolved = dict(linux_resolution)
+    resolved.pop("jax-cuda13-plugin")
+    resolved.pop("jax-cuda13-pjrt")
     return {
-        **linux_resolution,
+        **resolved,
         "jax": "0.12.0",
         "jaxlib": "0.12.0",
         "phydrax-cuda13-pjrt": "0.2.2",
@@ -408,21 +420,89 @@ def test_windows_resolution_does_not_qualify_unsupported_providers(
     )
 
 
-@pytest.mark.parametrize("extra", ("cutensornet", "cuest"))
-def test_metadata_refuses_silently_erased_windows_provider(extra: str) -> None:
+def test_cuda13_tensor_resolution_matches_platform_capabilities(
+    linux_resolution: dict[str, str],
+    windows_resolution: dict[str, str],
+) -> None:
+    assert any(
+        "cutensor-cu13==2.8.1" in error
+        for error in extras.resolution_errors(
+            windows_resolution,
+            "x86_64-pc-windows-msvc",
+            "0.2.2",
+            extras="cuda13,cuda13-tensor",
+        )
+    )
+    windows_resolution["cutensor-cu13"] = "2.8.1"
+    assert (
+        extras.resolution_errors(
+            windows_resolution,
+            "x86_64-pc-windows-msvc",
+            "0.2.2",
+            extras="cuda13,cuda13-tensor",
+        )
+        == []
+    )
+    linux_resolution["cutensor-cu13"] = "2.8.1"
+    assert any(
+        "cutensornet-cu13==2.14.0" in error
+        for error in extras.resolution_errors(
+            linux_resolution,
+            "x86_64-manylinux_2_28",
+            "0.2.2",
+            extras="cuda13,cuda13-tensor",
+        )
+    )
+    linux_resolution["cutensornet-cu13"] = "2.14.0"
+    assert (
+        extras.resolution_errors(
+            linux_resolution,
+            "x86_64-manylinux_2_28",
+            "0.2.2",
+            extras="cuda13,cuda13-tensor",
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra", "distribution"),
+    (("cuda13", "phydrax-cuda13"), ("cuda13-tensor", "cutensor-cu13")),
+)
+def test_metadata_refuses_silently_erased_darwin_provider(
+    extra: str, distribution: str
+) -> None:
     metadata = cuda_metadata()
     requirements = metadata.get_all("Requires-Dist", [])
     del metadata["Requires-Dist"]
     for text in requirements:
         requirement = Requirement(text)
-        if requirement.marker is not None and f'extra == "{extra}"' in str(
+        if requirement.name == distribution and f'extra == "{extra}"' in str(
             requirement.marker
         ):
-            metadata["Requires-Dist"] = f"{text} and sys_platform == 'linux'"
+            metadata["Requires-Dist"] = f"{text} and sys_platform != 'darwin'"
         else:
             metadata["Requires-Dist"] = text
     assert any(
-        f"[{extra}]" in error and "win32" in error
+        f"[{extra}]" in error and "darwin" in error and distribution in error
+        for error in extras.metadata_errors(metadata)
+    )
+
+
+def test_metadata_refuses_cutensornet_leaking_onto_windows() -> None:
+    metadata = cuda_metadata()
+    requirements = metadata.get_all("Requires-Dist", [])
+    del metadata["Requires-Dist"]
+    for text in requirements:
+        requirement = Requirement(text)
+        if requirement.name == "cutensornet-cu13":
+            metadata["Requires-Dist"] = (
+                "cutensornet-cu13==2.14.0; extra == 'cuda13-tensor'"
+            )
+        else:
+            metadata["Requires-Dist"] = text
+    assert any(
+        "win32" in error and "cutensornet-cu13" in error
         for error in extras.metadata_errors(metadata)
     )
 

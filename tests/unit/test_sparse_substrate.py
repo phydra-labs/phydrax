@@ -9,12 +9,12 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 from jax import Array
 from jax.typing import DTypeLike
 
 import phydrax as phx
+import phydrax.ein as ein
 from phydrax.linalg import ArraySpace, DiagonalPairing
 
 
@@ -67,8 +67,8 @@ def test_batched_edge_relation_preserves_sparse_storage_and_dense_actions() -> N
     assert dense.shape == (2, 2, 3)
     assert storage.batch_shape == (2,)
     assert storage.values.shape[0] == 2
-    assert jnp.allclose(forward, oe.contract("bij,bj->bi", dense, source))
-    assert jnp.allclose(transpose, oe.contract("bji,bj->bi", dense, target))
+    assert jnp.allclose(forward, ein.contract("bij,bj->bi", dense, source))
+    assert jnp.allclose(transpose, ein.contract("bji,bj->bi", dense, target))
     assert jnp.allclose(adjoint, transpose)
 
 

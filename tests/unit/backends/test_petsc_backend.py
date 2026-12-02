@@ -75,7 +75,7 @@ class _FakeVec:
         return _FakeVec(np.zeros_like(self.array))
 
     def set(self, value: Any) -> None:
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         self.array.fill(value)
 
     def getArray(self, readonly: Any = False) -> Any:
@@ -123,7 +123,7 @@ class _FakeMat:
         pass
 
     def zeroEntries(self) -> None:
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         self.dense.fill(0)
 
     def setValuesCSR(self, indptr: Any, indices: Any, values: Any) -> None:
@@ -189,7 +189,7 @@ class _FakeKSP:
             self.preconditioner_setups += 1
 
     def solve(self, rhs: Any, value: Any) -> None:
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         value.array[:] = np.linalg.solve(self.amat.dense, rhs.array)
 
     def getIterationNumber(self) -> Any:

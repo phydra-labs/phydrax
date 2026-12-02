@@ -4,10 +4,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _constant_mode_problems() -> Any:
@@ -361,7 +361,7 @@ def test_backward_path_law_uses_correlated_nonlinear_transition_density() -> Non
             jax.nn.softmax(filtered.log_weights[0] + full_log_density)
         )
         residual = terminal_state - 0.55 * previous_particles
-        diagonal_log_density = -0.5 * oe.contract(
+        diagonal_log_density = -0.5 * ein.contract(
             "pi,ij,pj->p", residual, diagonal_inverse, residual
         )
         diagonal_probabilities.append(

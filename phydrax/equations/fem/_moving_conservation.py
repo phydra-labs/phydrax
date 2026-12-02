@@ -156,10 +156,10 @@ def finite_element_ale_metric_evidence(
         coordinate_element = discretization.coordinate_elements[block_index]
         points, _weights = _degree_aware_reference_rule(
             block.cell_kind,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             max(2, coordinate_element.degree + 2),
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         _basis, gradients = coordinate_element.tabulate(points)
         routes = discretization.coordinate_dofs[block_index]
         current_coordinates = current.coordinates[routes]

@@ -12,7 +12,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import phydrax as phx
-import optax
 ```
 
 ## 1. Transport two weighted point clouds
@@ -412,7 +411,7 @@ transport_solver = phx.transport.SemidiscreteSinkhorn(
 initial_parameters = jnp.array([-1.0, 1.0])
 quantizer = phx.transport.SemidiscreteQuantizer(
     transport_solver,
-    optax.adam(1e-2),
+    phx.optim.adam(1e-2),
     num_steps=100,
     support_transform=jax.nn.sigmoid,
 )

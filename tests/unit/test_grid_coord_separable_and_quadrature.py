@@ -33,7 +33,7 @@ def test_coord_separable_fourier_axis_spec_interval_discretization_attached() ->
     disc = batch.axis_discretization_by_axis[axis]
     assert disc.basis == "fourier"
     assert bool(disc.periodic) is True
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert disc.quad_weights.shape == (8,)
     # ty: ignore[invalid-argument-type]
     assert jnp.all(jnp.isfinite(disc.quad_weights))

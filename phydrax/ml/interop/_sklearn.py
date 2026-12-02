@@ -1300,6 +1300,7 @@ def _expand_gaussian_geometry(
         raise UnsupportedConversionError(
             f"Unsupported GaussianMixture covariance_type {covariance_type!r}."
         )
+    diagonal = np.asarray(diagonal, dtype=precision_cholesky.dtype)
     if np.any(diagonal <= 0.0):
         raise ConversionError(
             "GaussianMixture precision Cholesky diagonals must be positive."
@@ -2466,7 +2467,7 @@ def _convert_gradient_boosting_classifier(
 def from_sklearn(estimator: object, /) -> ConversionResult:
     """Convert one explicitly supported fitted sklearn estimator into frozen native state.
 
-    Install ``phydrax[sklearn-interop]`` to use this converter.
+    Install ``phydrax[ml]`` to use this converter.
 
     The dispatch is by exact public estimator class. Conversion is a one-time,
     fail-closed boundary: prediction on the returned model never calls sklearn and

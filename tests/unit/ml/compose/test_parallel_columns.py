@@ -175,7 +175,7 @@ def test_feature_union_dense_outputs_are_ordered_prefixed_and_differentiable() -
         (("left", _DenseScaleRecipe(2.0)), ("right", _DenseScaleRecipe(-1.0)))
     ).fit_batch(batch, key=jax.random.key(0))
     fitted = result.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     transformed = fitted.transform_batch(batch)
 
     assert transformed.feature_schema.names == (
@@ -211,7 +211,7 @@ def test_feature_union_dense_outputs_are_ordered_prefixed_and_differentiable() -
         result.derivative_contract.level(phx.DerivativeSurface.INPUT)
         is phx.GradientLevel.SMOOTH
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert len(fitted.fit_results) == 2
 
 
@@ -224,7 +224,7 @@ def test_feature_union_supports_all_sparse_and_rejects_mixed_joins() -> None:
         )
     ).fit_batch(batch, key=jax.random.key(1))
     fitted = sparse_result.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     transformed = fitted.transform_batch(batch)
     expected = jnp.concatenate(
         (batch.features[..., :1], 2.0 * batch.features[..., :1]),
@@ -261,14 +261,14 @@ def test_column_transformer_resolves_names_indices_and_remainder_schema() -> Non
     )
     result = recipe.fit_batch(batch, key=jax.random.key(3))
     fitted = result.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     transformed = fitted.transform_batch(batch)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert fitted.transformers[0][2] == (1,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert fitted.transformers[1][2] == (0,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert fitted.remainder_indices == (2,)
     assert transformed.feature_schema.names == (
         "named__b",

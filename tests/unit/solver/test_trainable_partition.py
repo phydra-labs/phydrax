@@ -10,7 +10,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -253,14 +252,14 @@ def test_functional_solve_rejects_undeclared_arrays_unless_explicitly_selected()
     solver = _residual_solver(_RawScale(jnp.asarray(2.0)))
 
     with pytest.raises(ValueError, match=r"(?s)FunctionalSolver\.solve.*\.func\.scale"):
-        solver.solve(num_iter=1, optim=optax.sgd(0.1), keep_best=False, jit=False)
+        solver.solve(num_iter=1, optim=phx.optim.sgd(0.1), keep_best=False, jit=False)
 
     subspace = ParameterSubspace.from_leaf_paths(
         solver.functions, ParameterSubspace.array_leaf_paths(solver.functions)
     )
     trained = solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.1),
+        optim=phx.optim.sgd(0.1),
         parameter_subspace=subspace,
         keep_best=False,
         jit=False,
@@ -274,7 +273,9 @@ def test_gradient_training_carries_model_state_but_linear_trial_space_rejects_it
 ):
     solver = _residual_solver(_StatefulScale(jnp.asarray(2.0), jnp.asarray(7)))
 
-    trained = solver.solve(num_iter=1, optim=optax.sgd(0.1), keep_best=False, jit=False)
+    trained = solver.solve(
+        num_iter=1, optim=phx.optim.sgd(0.1), keep_best=False, jit=False
+    )
 
     assert float(trained.functions["u"].func.scale) < 2.0
     assert int(trained.functions["u"].func.calls) == 7

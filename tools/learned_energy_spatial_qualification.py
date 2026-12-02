@@ -721,12 +721,12 @@ def _paired_runtime(
     oracle_jit = _compiled_rollout(runtime, None, step_count)
     learned_jit = _compiled_rollout(runtime, binding, step_count)
     oracle_compiled, oracle_compilation = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: oracle_jit.lower(initial_state),
         lambda lowered: lowered.compile(),
     )
     learned_compiled, learned_compilation = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: learned_jit.lower(initial_state),
         lambda lowered: lowered.compile(),
     )

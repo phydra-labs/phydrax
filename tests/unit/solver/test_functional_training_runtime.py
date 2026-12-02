@@ -6,7 +6,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -95,6 +94,7 @@ def _nonfinite_gradient_solver() -> Any:
 
 
 def test_optax_line_search_rejects_nonfinite_gradient_without_committing() -> None:
+    optax = pytest.importorskip("optax")
     solver = _nonfinite_gradient_solver()
     accepted_steps = []
 
@@ -160,22 +160,32 @@ def test_prepared_update_separates_equal_physical_and_untransformed_surrogate() 
     assert jnp.allclose(update.surrogate_loss(params, fixed), physical)
 
 
+def _optax_backtracking_linesearch(learning_rate: float) -> Any:
+    optax = pytest.importorskip("optax")
+    return optax.chain(
+        optax.sgd(learning_rate),
+        optax.scale_by_backtracking_linesearch(max_backtracking_steps=1),
+    )
+
+
 @pytest.mark.parametrize(
-    "optimizer",
+    "optimizer_factory",
     (
-        phx.optim.GaussNewton(line_search=phx.optim.ArmijoLineSearch(maximum_steps=2)),
-        phx.optim.NewtonKrylov(line_search=phx.optim.ArmijoLineSearch(maximum_steps=2)),
-        optax.chain(
-            optax.sgd(1.0),
-            optax.scale_by_backtracking_linesearch(max_backtracking_steps=1),
+        lambda: phx.optim.GaussNewton(
+            line_search=phx.optim.ArmijoLineSearch(maximum_steps=2)
         ),
+        lambda: phx.optim.NewtonKrylov(
+            line_search=phx.optim.ArmijoLineSearch(maximum_steps=2)
+        ),
+        lambda: _optax_backtracking_linesearch(1.0),
     ),
     ids=("least-squares", "iterative", "optax-linesearch"),
 )
 def test_rejected_optimizer_step_preserves_target_and_accepted_progress(
-    optimizer: Any,
+    optimizer_factory: Any,
     tmp_path: Any,
 ) -> None:
+    optimizer = optimizer_factory()
     solver = _rejected_update_solver()
     policy = DelayedTargetPolicy(2)
     initial_target = TargetParameterState.initialize(
@@ -252,7 +262,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
     solver = _fixed_interval_solver()
     interrupted = solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         keep_best=False,
         log_every=0,
         training=plan,
@@ -283,7 +293,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
         with pytest.raises(ValueError, match="changed during reading"):
             solver.solve(
                 num_iter=1,
-                optim=optax.sgd(0.05),
+                optim=phx.optim.sgd(0.05),
                 keep_best=False,
                 log_every=0,
                 training=plan,
@@ -293,7 +303,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
     # Republish the checkpoint whose file the replacement overwrote.
     solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         keep_best=False,
         log_every=0,
         training=plan,
@@ -301,7 +311,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
     )
     restored = solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         keep_best=False,
         log_every=0,
         training=plan,
@@ -322,7 +332,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
     with pytest.raises(ValueError, match="training-plan identity"):
         solver.solve(
             num_iter=2,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             keep_best=False,
             log_every=0,
             training=incompatible_plan,
@@ -332,7 +342,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
     with pytest.raises(ValueError, match="target-policy identity"):
         solver.solve(
             num_iter=2,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             keep_best=False,
             log_every=0,
             training=plan,
@@ -342,7 +352,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
     with pytest.raises(ValueError, match="In-memory functional training-plan"):
         interrupted.solve(
             num_iter=2,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             keep_best=False,
             log_every=0,
             training=incompatible_plan,
@@ -352,7 +362,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
     with pytest.raises(ValueError, match="target-policy identity"):
         interrupted.solve(
             num_iter=2,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             keep_best=False,
             log_every=0,
             training=plan,
@@ -362,7 +372,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
 
     disk_resumed = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         keep_best=False,
         log_every=0,
         training=plan,
@@ -372,7 +382,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
 
     resumed = interrupted.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         keep_best=False,
         log_every=0,
         training=plan,
@@ -381,7 +391,7 @@ def test_functional_checkpoint_resume_matches_uninterrupted_steps(
     )
     uninterrupted = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         keep_best=False,
         log_every=0,
         training=phx.solver.FunctionalTrainingPlan(
@@ -425,7 +435,7 @@ def test_functional_checkpoint_binding_tracks_parameters_and_fails_closed(
     def solve(name: Any, num_iter: Any, *, resume: Any = False) -> Any:
         return solver.solve(
             num_iter=num_iter,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             keep_best=False,
             log_every=0,
             training=phx.solver.FunctionalTrainingPlan(
@@ -502,7 +512,7 @@ def test_functional_checkpoint_binds_code_derived_relaxation_map(
     def solve(training: Any, num_iter: int, *, resume: bool = False) -> Any:
         return solver.solve(
             num_iter=num_iter,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             keep_best=False,
             log_every=0,
             training=training,
@@ -546,7 +556,7 @@ def test_functional_session_cursor_resumes_in_memory(tmp_path: Any) -> None:
     solver = _fixed_interval_solver()
     interrupted = solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         keep_best=False,
         log_every=0,
         training=plan,
@@ -560,7 +570,7 @@ def test_functional_session_cursor_resumes_in_memory(tmp_path: Any) -> None:
     with pytest.raises(ValueError, match="persisted iteration session"):
         interrupted.solve(
             num_iter=2,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             keep_best=False,
             log_every=0,
             training=plan,
@@ -569,7 +579,7 @@ def test_functional_session_cursor_resumes_in_memory(tmp_path: Any) -> None:
     with pytest.raises(ValueError, match="identity changed"):
         interrupted.solve(
             num_iter=2,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             keep_best=False,
             log_every=0,
             training=plan,
@@ -579,7 +589,7 @@ def test_functional_session_cursor_resumes_in_memory(tmp_path: Any) -> None:
 
     resumed = interrupted.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         keep_best=False,
         log_every=0,
         training=plan,
@@ -598,7 +608,7 @@ def test_standard_optax_gradient_accumulation_preserves_update_semantics() -> No
     solver = _fixed_interval_solver()
     standard = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         gradient_accumulation=1,
         keep_best=False,
         log_every=0,
@@ -606,7 +616,7 @@ def test_standard_optax_gradient_accumulation_preserves_update_semantics() -> No
     )
     accumulated = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         gradient_accumulation=3,
         keep_best=False,
         log_every=0,
@@ -627,23 +637,28 @@ def test_standard_optax_gradient_accumulation_preserves_update_semantics() -> No
     )
 
 
-def test_gradient_accumulation_rejects_nonstandard_functional_backends() -> None:
-    for optimizer in (
-        phx.optim.GaussNewton(),
-        phx.optim.NewtonKrylov(),
-        optax.chain(
-            optax.sgd(0.1),
-            optax.scale_by_backtracking_linesearch(max_backtracking_steps=1),
-        ),
-    ):
-        with pytest.raises(ValueError, match="only by standard Optax"):
-            _fixed_interval_solver().solve(
-                num_iter=1,
-                optim=optimizer,
-                gradient_accumulation=2,
-                keep_best=False,
-                log_every=0,
-            )
+@pytest.mark.parametrize(
+    "optimizer_factory",
+    (
+        lambda: phx.optim.GaussNewton(),
+        lambda: phx.optim.NewtonKrylov(),
+        lambda: phx.optim.lbfgs(),
+        lambda: _optax_backtracking_linesearch(0.1),
+    ),
+    ids=("gauss-newton", "newton-krylov", "native-lbfgs", "optax-linesearch"),
+)
+def test_gradient_accumulation_rejects_nonstandard_functional_backends(
+    optimizer_factory: Any,
+) -> None:
+    optimizer = optimizer_factory()
+    with pytest.raises(ValueError, match="only by standard Optax"):
+        _fixed_interval_solver().solve(
+            num_iter=1,
+            optim=optimizer,
+            gradient_accumulation=2,
+            keep_best=False,
+            log_every=0,
+        )
 
 
 def test_gradient_accumulation_rejects_stateful_functional_preparation() -> None:
@@ -653,7 +668,7 @@ def test_gradient_accumulation_rejects_stateful_functional_preparation() -> None
     with pytest.raises(ValueError, match="does not support stateful"):
         _fixed_interval_solver().solve(
             num_iter=1,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             gradient_accumulation=2,
             keep_best=False,
             log_every=0,
@@ -668,7 +683,7 @@ def test_fixed_evaluation_selection_is_recorded() -> None:
     )
     trained = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         log_every=0,
         training=plan,
     )
@@ -688,7 +703,7 @@ def test_accumulated_functional_checkpoint_resume_is_exact(tmp_path: Any) -> Non
     )
     uninterrupted = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         gradient_accumulation=2,
         keep_best=False,
         log_every=0,
@@ -697,7 +712,7 @@ def test_accumulated_functional_checkpoint_resume_is_exact(tmp_path: Any) -> Non
     )
     interrupted = solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         gradient_accumulation=2,
         keep_best=False,
         log_every=0,
@@ -706,7 +721,7 @@ def test_accumulated_functional_checkpoint_resume_is_exact(tmp_path: Any) -> Non
     )
     disk_resumed = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         gradient_accumulation=2,
         keep_best=False,
         log_every=0,
@@ -716,7 +731,7 @@ def test_accumulated_functional_checkpoint_resume_is_exact(tmp_path: Any) -> Non
     )
     memory_resumed = interrupted.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         gradient_accumulation=2,
         keep_best=False,
         log_every=0,
@@ -741,7 +756,7 @@ def test_accumulated_functional_checkpoint_resume_is_exact(tmp_path: Any) -> Non
     with pytest.raises(ValueError, match="gradient-accumulation identity"):
         interrupted.solve(
             num_iter=2,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             gradient_accumulation=1,
             keep_best=False,
             log_every=0,
@@ -779,7 +794,7 @@ def test_checkpoint_resume_replays_resampled_collocation(tmp_path: Any) -> None:
     )
     solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.01),
+        optim=phx.optim.sgd(0.01),
         keep_best=False,
         log_every=0,
         seed=21,
@@ -787,7 +802,7 @@ def test_checkpoint_resume_replays_resampled_collocation(tmp_path: Any) -> None:
     )
     resumed = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.01),
+        optim=phx.optim.sgd(0.01),
         keep_best=False,
         log_every=0,
         seed=21,
@@ -796,7 +811,7 @@ def test_checkpoint_resume_replays_resampled_collocation(tmp_path: Any) -> None:
     )
     uninterrupted = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.01),
+        optim=phx.optim.sgd(0.01),
         keep_best=False,
         log_every=0,
         seed=21,
@@ -926,7 +941,7 @@ def test_target_policy_keep_best_requires_fixed_selection_and_resumes_exactly(
     with pytest.raises(ValueError, match="fixed FunctionalSelectionPolicy"):
         solver.solve(
             num_iter=1,
-            optim=optax.sgd(0.05),
+            optim=phx.optim.sgd(0.05),
             log_every=0,
             target_policy=target_policy,
         )
@@ -940,14 +955,14 @@ def test_target_policy_keep_best_requires_fixed_selection_and_resumes_exactly(
     )
     interrupted = solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         log_every=0,
         training=plan,
         target_policy=target_policy,
     )
     disk_resumed = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         log_every=0,
         training=plan,
         target_policy=target_policy,
@@ -955,7 +970,7 @@ def test_target_policy_keep_best_requires_fixed_selection_and_resumes_exactly(
     )
     resumed = interrupted.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         log_every=0,
         training=plan,
         target_policy=target_policy,
@@ -963,7 +978,7 @@ def test_target_policy_keep_best_requires_fixed_selection_and_resumes_exactly(
     )
     uninterrupted = solver.solve(
         num_iter=2,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         log_every=0,
         training=plan,
         target_policy=target_policy,
@@ -1022,7 +1037,7 @@ def test_exact_nonlinear_correction_freezes_base_and_restores_physical_scale() -
 def test_training_policy_publishes_finite_ntk_diagnostics() -> None:
     trained = _fixed_interval_solver().solve(
         num_iter=1,
-        optim=optax.sgd(0.01),
+        optim=phx.optim.sgd(0.01),
         keep_best=False,
         log_every=0,
         training=phx.solver.FunctionalTrainingPlan(

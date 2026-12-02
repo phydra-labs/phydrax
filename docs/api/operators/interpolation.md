@@ -442,7 +442,7 @@ not an arbitrary scattered interpolant.
 `FourierBasisPlan`, `ChebyshevBasisPlan`, and `LegendreBasisPlan` axes from the
 spectral discretization owner. `fit_mixed_tensor` analyzes one axis at a time,
 and `MixedTensorInterpolant` synthesizes paired queries with sequential
-`opt_einsum` contractions rather than a query-by-full-tensor basis. Polynomial
+`phydrax.ein.contract` contractions rather than a query-by-full-tensor basis. Polynomial
 out-of-support behavior is explicit; basis choice and mode count are fixed
 preparation topology.
 

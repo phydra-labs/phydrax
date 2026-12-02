@@ -94,7 +94,7 @@ def test_quadratic_triangle_preserves_coordinate_dofs(tmp_path: Any) -> None:
     assert routes.shape == (1, 6)
     coordinate_element = imported.coordinate_spec.elements[0]
     physical_nodes = np.asarray(imported.coordinate_spec.coordinates)[routes[0]]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     reference_nodes = np.asarray(coordinate_element.reference_nodes)
     curved_index = int(np.argmin(np.sum((reference_nodes - (0.5, 0.0)) ** 2, axis=1)))
     np.testing.assert_allclose(physical_nodes[curved_index], (0.5, -0.1))
@@ -117,7 +117,7 @@ def test_quadratic_triangle_preserves_coordinate_dofs(tmp_path: Any) -> None:
         discretization,
         NodalDGConservationMethodPlan(RusanovFluxPlan()),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     quality = compiled.dynamics.geometry_quality
     assert quality.passed
     assert quality.certificate.all_certified
@@ -183,13 +183,13 @@ def test_curved_mixed_mortar_uses_both_high_order_coordinate_traces(
         discretization,
         NodalDGConservationMethodPlan(RusanovFluxPlan()),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert len(compiled.dynamics.mortar_routes) == 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     mortar = compiled.dynamics.mortar_routes[0].mortar
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert mortar.evidence.coordinates_compatible
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(jnp.max(mortar.physical_coordinates[:, 0])) > 1.05
     state = jnp.broadcast_to(
         system.primitive_to_conserved(jnp.asarray((1.0, 0.1, -0.05, 1.0))),
@@ -223,7 +223,7 @@ def test_quadratic_hybrid_cells_preserve_all_geometry_nodes(
     routes = np.asarray(imported.coordinate_spec.geometry_dofs[0])
     assert routes.shape == (1, points.shape[0])
     element = imported.coordinate_spec.elements[0]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     basis = np.asarray(element.tabulate(element.reference_nodes)[0])
     physical = basis @ np.asarray(imported.coordinate_spec.coordinates)[routes[0]]
     np.testing.assert_allclose(

@@ -93,11 +93,11 @@ def test_weighted_covariance_uses_effective_denominator_masks_and_case_axes() ->
     weights = jnp.array([1.0, 2.0, 2.0, 1.0])
     expected_mean = jnp.sum(weights[:, None] * retained, axis=0) / jnp.sum(weights)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.mean.shape == (2, 3)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.mean[0], expected_mean)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.mean[1], 2.0 * expected_mean)
     assert model(features).shape == (2, 6)
     assert result.diagnostics.effective_samples.shape == (2,)
@@ -118,16 +118,16 @@ def test_covariance_parameterizations_are_exactly_diagonal_low_rank_and_sparse()
         .as_trainable()
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(diagonal.covariance, jnp.diag(jnp.diag(diagonal.covariance)))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert factor.factor_loadings.shape == (3, 1)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     reconstructed = factor.factor_loadings @ factor.factor_loadings.T + jnp.diag(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         factor.diagonal
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     regularization_residual = factor.covariance - reconstructed
     assert jnp.allclose(
         regularization_residual,
@@ -135,7 +135,7 @@ def test_covariance_parameterizations_are_exactly_diagonal_low_rank_and_sparse()
         atol=3e-5,
     )
     assert jnp.all(jnp.diag(regularization_residual) > 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     graphical_off_diagonal = graphical.precision - jnp.diag(jnp.diag(graphical.precision))
     assert jnp.count_nonzero(jnp.abs(graphical_off_diagonal) < 1e-7) > 3
 
@@ -148,14 +148,14 @@ def test_complex_covariance_is_hermitian_and_uses_proper_complex_likelihood() ->
         .as_trainable()
     )
     point = complex_data[0]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     expected = -(model(point) + 3 * jnp.log(jnp.pi) + model.log_determinant)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.covariance, jnp.conj(model.covariance.T), atol=2e-5)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.log_density(point), expected)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.isfinite(model.whiten(complex_data)))
 
 
@@ -166,15 +166,15 @@ def test_covariance_prediction_and_declared_fit_gradients_are_finite_and_jittabl
     recipe = EmpiricalCovariance(regularization=1e-3)
     model = recipe.fit_batch(MLBatch(_DATA)).as_trainable()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     prediction_gradient = jax.grad(model.log_density)(point)
     feature_gradient = jax.grad(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda values: recipe.fit_batch(MLBatch(values)).as_trainable().log_density(point)
     )(_DATA)
     weight_gradient = jax.grad(
         lambda weights: (
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             recipe.fit_batch(MLBatch(_DATA, sample_weight=weights))
             .as_trainable()
             .log_density(point)
@@ -184,24 +184,24 @@ def test_covariance_prediction_and_declared_fit_gradients_are_finite_and_jittabl
     assert jnp.all(jnp.isfinite(prediction_gradient))
     assert jnp.all(jnp.isfinite(feature_gradient))
     assert jnp.all(jnp.isfinite(weight_gradient))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.jit(model.log_density)(point).shape == ()
 
     parameter_gradient = jax.grad(
         lambda mean: CovarianceModel(
             mean,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             model.covariance,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             model.precision,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             model.log_determinant,
             method="gradient-probe",
         ).log_density(point)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
     )(model.mean)
     assert jnp.all(jnp.isfinite(parameter_gradient))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jax.vmap(model.log_density)(_DATA).shape == (6,)
 
 
@@ -300,7 +300,7 @@ def test_covariance_reports_nonfinite_underfull_and_constant_degeneracy() -> Non
     assert robust_nonconverged.status == ML_NONCONVERGED
     assert graphical_nonconverged.status == ML_NONCONVERGED
     assert constant.diagnostics.rank < 3
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.linalg.eigvalsh(constant.as_trainable().covariance) > 0.0)
 
 
@@ -321,9 +321,9 @@ def test_streaming_gaussian_moments_update_merge_and_model_match_batch_fit() -> 
     assert empty.mass == 0.0
     assert first.mass == 6.0
     assert merged.updates == 2
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(merged.mean, batch.mean, atol=2e-6)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(streamed.covariance, batch.covariance, atol=3e-5)
     assert jnp.allclose(
         first.mean,
@@ -340,20 +340,20 @@ def test_covariance_preserves_real_precision_and_is_key_deterministic(dtype: Any
     first = recipe.fit_batch(MLBatch(features), key=jax.random.key(1)).as_trainable()
     second = recipe.fit_batch(MLBatch(features), key=jax.random.key(2)).as_trainable()
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert first.mean.dtype == features.dtype
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert first.covariance.dtype == features.dtype
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(first.mean, second.mean)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(first.covariance, second.covariance)
 
 
 def test_covariance_fit_is_jittable_and_vmappable_over_independent_datasets() -> None:
     recipe = EmpiricalCovariance(regularization=1e-3)
     covariance = lambda values: (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         recipe.fit_batch(MLBatch(values)).as_trainable().covariance
     )
     cases = jnp.stack((_DATA, 2.0 * _DATA))

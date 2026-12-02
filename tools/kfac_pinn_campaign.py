@@ -17,7 +17,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 from jax.flatten_util import ravel_pytree
 
 import phydrax as phx
@@ -417,7 +416,7 @@ def _run_one(args: Any) -> None:
     elif args.optimizer == "lbfgs":
         trained = solver.solve(
             num_iter=args.steps,
-            optim=optax.lbfgs(),
+            optim=phx.optim.lbfgs(),
             seed=args.seed,
             log_every=0,
             keep_best=False,

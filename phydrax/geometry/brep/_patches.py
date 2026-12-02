@@ -109,10 +109,16 @@ def _analytic_surface_bounds(
         negative_u = zero
     else:
         sin_u = interval_sin((box[0, 0], box[1, 0]))
-        negative_u = (-np.asarray(sin_u[1]), -np.asarray(sin_u[0]))
+        negative_u = (
+            -np.asarray(sin_u[1], dtype=np.float64),
+            -np.asarray(sin_u[0], dtype=np.float64),
+        )
     if kind in ("sphere", "torus"):
         sin_v = interval_sin((box[0, 1], box[1, 1]))
-        negative_v = (-np.asarray(sin_v[1]), -np.asarray(sin_v[0]))
+        negative_v = (
+            -np.asarray(sin_v[1], dtype=np.float64),
+            -np.asarray(sin_v[0], dtype=np.float64),
+        )
     else:
         negative_v = zero
     # Negating endpoints is exact; a traced neg primitive would widen them.
@@ -2888,7 +2894,10 @@ class RevolutionSurface(AbstractSurfacePatch):
                     relative_center,
                     cosine_coefficients,
                     sine_coefficients,
-                    (-np.asarray(angle_sine[1]), -np.asarray(angle_sine[0])),
+                    (
+                        -np.asarray(angle_sine[1], dtype=np.float64),
+                        -np.asarray(angle_sine[0], dtype=np.float64),
+                    ),
                 )
                 lower, upper = program.evaluate(*inputs)
                 return lower[0], upper[0]
@@ -3067,7 +3076,10 @@ class RevolutionSurface(AbstractSurfacePatch):
                     *zip(tangent_lower, tangent_upper, strict=True),
                     axial_tangent,
                     *((0.0, 0.0),) * 3,
-                    (-np.asarray(angle_sine[1]), -np.asarray(angle_sine[0])),
+                    (
+                        -np.asarray(angle_sine[1], dtype=np.float64),
+                        -np.asarray(angle_sine[0], dtype=np.float64),
+                    ),
                 )
                 lower, upper = program.evaluate(
                     np.asarray([[value[0] for value in inputs]]),
@@ -5381,7 +5393,11 @@ class ConePatch(AbstractSurfacePatch):
         )
         tangent = interval_add(
             interval_multiply(
-                (-np.asarray(sine[1]), -np.asarray(sine[0])), (first_axis, first_axis)
+                (
+                    -np.asarray(sine[1], dtype=np.float64),
+                    -np.asarray(sine[0], dtype=np.float64),
+                ),
+                (first_axis, first_axis),
             ),
             interval_multiply(cosine, (second_axis, second_axis)),
         )
@@ -5492,12 +5508,22 @@ class SpherePatch(AbstractSurfacePatch):
         )
         tangent_u = interval_add(
             interval_multiply(
-                (-np.asarray(sin_u[1]), -np.asarray(sin_u[0])), (first_axis, first_axis)
+                (
+                    -np.asarray(sin_u[1], dtype=np.float64),
+                    -np.asarray(sin_u[0], dtype=np.float64),
+                ),
+                (first_axis, first_axis),
             ),
             interval_multiply(cos_u, (second_axis, second_axis)),
         )
         tangent_v = interval_add(
-            interval_multiply((-np.asarray(sin_v[1]), -np.asarray(sin_v[0])), radial),
+            interval_multiply(
+                (
+                    -np.asarray(sin_v[1], dtype=np.float64),
+                    -np.asarray(sin_v[0], dtype=np.float64),
+                ),
+                radial,
+            ),
             interval_multiply(cos_v, (axis, axis)),
         )
         radius = np.float64(np.asarray(self.radius))
@@ -5726,7 +5752,13 @@ class TorusPatch(AbstractSurfacePatch):
             interval_multiply(sin_u, second_axis),
         )
         tangent_u = interval_add(
-            interval_multiply((-np.asarray(sin_u[1]), -np.asarray(sin_u[0])), first_axis),
+            interval_multiply(
+                (
+                    -np.asarray(sin_u[1], dtype=np.float64),
+                    -np.asarray(sin_u[0], dtype=np.float64),
+                ),
+                first_axis,
+            ),
             interval_multiply(cos_u, second_axis),
         )
         major = exact_interval(self.major_radius_exact)
@@ -5734,7 +5766,13 @@ class TorusPatch(AbstractSurfacePatch):
         ring_radius = interval_add(major, interval_multiply(minor, cos_v))
         du = interval_multiply(ring_radius, tangent_u)
         tube_tangent = interval_add(
-            interval_multiply((-np.asarray(sin_v[1]), -np.asarray(sin_v[0])), radial),
+            interval_multiply(
+                (
+                    -np.asarray(sin_v[1], dtype=np.float64),
+                    -np.asarray(sin_v[0], dtype=np.float64),
+                ),
+                radial,
+            ),
             interval_multiply(cos_v, axis),
         )
         dv = interval_multiply(minor, tube_tangent)

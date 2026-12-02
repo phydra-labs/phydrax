@@ -10,10 +10,10 @@ import numpy as np
 import pytest
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax as phx
 from phydrax.linalg._svd_evidence import gaussian_range_bound, version_failure_probability
+from phydrax.typing import PyTree
 
 
 la = phx.linalg

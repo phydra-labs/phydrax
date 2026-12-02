@@ -7,10 +7,10 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _space(points: Any, cells: Any, *, component_shape: Any = ()) -> Any:
@@ -29,7 +29,7 @@ def test_condensed_basis_certifies_partition_affine_reproduction_and_rank() -> N
     block = space.default_runtime.bases[0]
     evidence = block.evidence
     geometry = space.default_runtime.geometries[0]
-    gradients = oe.contract(
+    gradients = ein.contract(
         "cqnr,cqrd->cqnd", block.reference_gradients, block.inverse_jacobians
     )
 
@@ -37,7 +37,7 @@ def test_condensed_basis_certifies_partition_affine_reproduction_and_rank() -> N
     assert jnp.allclose(jnp.sum(block.basis_values, axis=-1), 1.0, atol=1e-11)
     assert jnp.allclose(jnp.sum(gradients, axis=2), 0.0, atol=1e-11)
     assert jnp.allclose(
-        oe.contract("cqn,cnd->cqd", block.basis_values, geometry.vertices),
+        ein.contract("cqn,cnd->cqd", block.basis_values, geometry.vertices),
         block.physical_points,
         atol=1e-11,
     )

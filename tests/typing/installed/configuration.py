@@ -36,7 +36,7 @@ def consumer_contract() -> None:
         FieldOrigin("count", "environment", ("COUNT",)).environment_keys, tuple[str, ...]
     )
     FieldOrigin("count", "environment", "COUNT")  # ty: ignore[invalid-argument-type]
-    FieldOrigin("count", "value").environment_key  # ty: ignore[unresolved-attribute]
+    FieldOrigin("count", "value").environment_key  # ty: ignore[missing-attribute]
     assert_type(ResolvedConfig.from_record(MyConfig, {}), ResolvedConfig[MyConfig])
     assert_type(snapshot(), ConfigurationSnapshot)
     assert_type(environment(RuntimeConfig(enable_x64=True), base={}), dict[str, str])

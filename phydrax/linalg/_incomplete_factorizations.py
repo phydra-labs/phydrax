@@ -12,7 +12,8 @@ import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._trainable import NonTrainableState
@@ -23,7 +24,11 @@ from ._materialization import MaterializationPolicy
 from ._operators import AbstractLinearOperator
 from ._preconditioner_properties import PreconditionerProperties
 from ._preconditioners import AbstractPreconditioner
-from ._preconditioning import AbstractPreconditionerBuilder, PlannedPreconditionerSetup
+from ._preconditioning import (
+    AbstractPreconditionerBuilder,
+    PlannedPreconditionerSetup,
+    PreconditionerRefreshPolicy,
+)
 from ._properties import LinearCapabilityError
 from ._spaces import _coordinate_dtype, AbstractVectorSpace
 from ._sparse_contract import AbstractSparseLinearOperator
@@ -197,7 +202,7 @@ class _AbstractSparseFactorizationBuilder(AbstractPreconditionerBuilder):
         )
 
     @property
-    def default_refresh(self) -> str:
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
         return "numeric"
 
     @checked

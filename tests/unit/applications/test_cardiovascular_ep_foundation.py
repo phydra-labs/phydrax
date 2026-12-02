@@ -320,7 +320,7 @@ def test_tetra_slab_propagates_and_checkpoint_restart_replays_identically(
     assert resumed.state_id == uninterrupted.state_id
     assert monodomain_state_identity(runtime, restored) == prefix.state_id
     np.testing.assert_array_equal(resumed.state.values, uninterrupted.state.values)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert archive.manifest.checkpoint_id
     child = write_monodomain_checkpoint(
         runtime,
@@ -328,9 +328,9 @@ def test_tetra_slab_propagates_and_checkpoint_restart_replays_identically(
         tmp_path / "monodomain-child.phx",
         parent=archive,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert child.manifest.parent_checkpoint_id == archive.manifest.checkpoint_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert child.manifest.parent_manifest_id == archive.manifest.manifest_id
     child_state = read_monodomain_checkpoint(
         runtime,

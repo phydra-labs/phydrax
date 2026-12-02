@@ -401,19 +401,19 @@ class StructuredCochainBridge(AbstractCellDeRhamComplex, NonTrainableState):
         )
 
     @property
-    def dimension(self) -> int:
+    def dimension(self) -> int:  # ty: ignore[incompatible-property-override]
         return len(self.grid.shape)
 
     @property
-    def topology(self) -> CellComplexTopology:
+    def topology(self) -> CellComplexTopology:  # ty: ignore[incompatible-property-override]
         return self.cochain.topology
 
     @property
-    def boundary_masks(self) -> tuple[Array, ...]:
+    def boundary_masks(self) -> tuple[Array, ...]:  # ty: ignore[incompatible-property-override]
         return self.cochain.boundary_masks
 
     @property
-    def realization_id(self) -> str:
+    def realization_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.bridge_id
 
     @property

@@ -79,7 +79,7 @@ def _measure_phase(
     repeats: int,
 ) -> _PhaseMeasurement[_T, _R]:
     # Equinox erases the documented lowering interface from its annotation.
-    lowering = _COMPILED_INVOKE.lower  # ty: ignore[unresolved-attribute]
+    lowering = _COMPILED_INVOKE.lower  # ty: ignore[missing-attribute]
     executable, compilation = measure_lower_and_compile(
         lambda: lowering(operation, argument), lambda lowered: lowered.compile()
     )

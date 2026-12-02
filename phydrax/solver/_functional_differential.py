@@ -11,16 +11,50 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optimistix as optx
 from jax import Array
 from jax.typing import ArrayLike
 
 import phydrax.ein as ein
 
+from .._custom_root import custom_root
 from .._frozendict import frozendict
 from .._interpolation import barycentric_interpolate, linear_interpolate
 from .._polynomial._chebyshev import chebyshev_lobatto_data
 from .._strict import StrictModule
+from ..linalg import (
+    ArraySpace,
+    DifferentiationPolicy,
+    FunctionLinearOperator,
+    GeneralizedLSMR,
+    GMRES,
+    LinearSolvePolicy,
+    LinearSystem,
+    MINRES,
+    OperatorProperties,
+    PyTreeSpace,
+    solve as solve_linear,
+    TolerancePolicy,
+)
+from ..nonlinear import (
+    AbstractNonlinearMethod,
+    implicit_root_result,
+    ImplicitRootDerivativePolicy,
+    nonlinear_status_message,
+    NonlinearResult,
+    NonlinearStatus,
+    NonlinearSystemProblem,
+    NonlinearTermination,
+)
+from ..optim import (
+    AbstractLeastSquaresMethod,
+    least_squares,
+    LeastSquaresResult,
+    LevenbergMarquardt,
+    NonlinearLeastSquaresProblem,
+    optimization_status_message,
+    OptimizationStatus,
+    OptimizationTermination,
+)
 from ..typing import parse
 
 
@@ -226,9 +260,9 @@ class FunctionalCollocationPlan(StrictModule):
     barycentric_weights: Array
     differentiation_matrix: Array
     quadrature_weights: Array
-    root_finder: Any
-    least_squares_solver: Any
-    adjoint: Any
+    root_finder: AbstractNonlinearMethod | AbstractLeastSquaresMethod
+    least_squares_solver: AbstractLeastSquaresMethod
+    adjoint: ImplicitRootDerivativePolicy
     degree: int = eqx.field(static=True)
     method: FunctionalCollocationMethod = eqx.field(static=True)
     rtol: float = eqx.field(static=True)
@@ -246,9 +280,9 @@ class FunctionalCollocationPlan(StrictModule):
         atol: float = 1e-9,
         max_steps: int = 256,
         throw: bool = True,
-        root_finder: Any = None,
-        least_squares_solver: Any = None,
-        adjoint: Any = None,
+        root_finder: AbstractNonlinearMethod | AbstractLeastSquaresMethod | None = None,
+        least_squares_solver: AbstractLeastSquaresMethod | None = None,
+        adjoint: ImplicitRootDerivativePolicy | None = None,
     ) -> None:
         if isinstance(degree, bool) or int(degree) != degree:
             raise TypeError("degree must be an integer.")
@@ -283,22 +317,63 @@ class FunctionalCollocationPlan(StrictModule):
 
         rtol_ = float(rtol)
         atol_ = float(atol)
+        linear_rtol = 1e-11 if rtol_ == 0.0 else min(rtol_ * 1e-3, 1e-11)
+        linear_atol = 1e-13 if atol_ == 0.0 else min(atol_ * 1e-3, 1e-13)
+        default_lm = LevenbergMarquardt(
+            linear_policy=LinearSolvePolicy(
+                GeneralizedLSMR(),
+                tolerance=TolerancePolicy(
+                    relative=linear_rtol,
+                    absolute=linear_atol,
+                    max_steps=2048,
+                ),
+            ),
+            initial_damping=1e-4,
+        )
+        if root_finder is None:
+            resolved_root_finder: AbstractNonlinearMethod | AbstractLeastSquaresMethod = (
+                default_lm
+            )
+        elif isinstance(
+            root_finder, (AbstractNonlinearMethod, AbstractLeastSquaresMethod)
+        ):
+            resolved_root_finder = root_finder
+        else:
+            raise TypeError(
+                "root_finder must be an AbstractNonlinearMethod, "
+                "AbstractLeastSquaresMethod, or None."
+            )
+        if least_squares_solver is None:
+            resolved_least_squares: AbstractLeastSquaresMethod = default_lm
+        elif isinstance(least_squares_solver, AbstractLeastSquaresMethod):
+            resolved_least_squares = least_squares_solver
+        else:
+            raise TypeError(
+                "least_squares_solver must be an AbstractLeastSquaresMethod or None."
+            )
+        if adjoint is None:
+            resolved_adjoint = ImplicitRootDerivativePolicy(
+                tangent_linear_policy=LinearSolvePolicy(
+                    GMRES(restart=128),
+                    tolerance=TolerancePolicy(
+                        relative=linear_rtol,
+                        absolute=linear_atol,
+                        max_steps=1024,
+                    ),
+                )
+            )
+        elif isinstance(adjoint, ImplicitRootDerivativePolicy):
+            resolved_adjoint = adjoint
+        else:
+            raise TypeError("adjoint must be an ImplicitRootDerivativePolicy or None.")
         self.mesh = mesh_
         self.reference_nodes = reference.nodes
         self.barycentric_weights = reference.barycentric_weights
         self.differentiation_matrix = reference.differentiation_matrix(1)
         self.quadrature_weights = reference.quadrature_weights
-        self.root_finder = (
-            optx.LevenbergMarquardt(rtol=rtol_, atol=atol_, norm=optx.rms_norm)
-            if root_finder is None
-            else root_finder
-        )
-        self.least_squares_solver = (
-            optx.LevenbergMarquardt(rtol=rtol_, atol=atol_, norm=optx.rms_norm)
-            if least_squares_solver is None
-            else least_squares_solver
-        )
-        self.adjoint = optx.ImplicitAdjoint() if adjoint is None else adjoint
+        self.root_finder = resolved_root_finder
+        self.least_squares_solver = resolved_least_squares
+        self.adjoint = resolved_adjoint
         self.degree = degree_
         self.method = method
         self.rtol = rtol_
@@ -545,7 +620,13 @@ class FunctionalDifferentialSolution(StrictModule):
             finite = finite & jnp.all(jnp.isfinite(unknowns.parameters))
         if unknowns.period is not None:
             finite = finite & jnp.isfinite(unknowns.period)
-        converged = backend_result.result == optx.RESULTS.successful
+        expected_status = (
+            int(NonlinearStatus.SUCCESS)
+            if isinstance(backend_result, NonlinearResult)
+            else int(OptimizationStatus.SUCCESS)
+        )
+        status_code = jnp.asarray(backend_result.status, dtype=jnp.int32)
+        converged = status_code == expected_status
         self.times = times
         self.states = states
         self.collocation_times = interpolation.physical_times(plan.collocation_times)
@@ -562,12 +643,17 @@ class FunctionalDifferentialSolution(StrictModule):
         self.observation_residual = blocks.observations
         self.observation_constraint_residual = blocks.observation_constraint
         self.valid = converged & finite
-        self.result = backend_result.result
+        self.result = status_code
         self.backend_result = backend_result
-        self.stats = frozendict(backend_result.stats)
+        self.stats = frozendict(
+            {
+                "num_steps": backend_result.diagnostics.iterations,
+                "max_steps": plan.max_steps,
+            }
+        )
         self.metadata = frozendict(
             {
-                "backend": "optimistix",
+                "backend": "phydrax",
                 "causal": False,
                 "problem_kind": "functional-differential-boundary",
                 "trajectory_representation": "piecewise-barycentric-polynomial",
@@ -596,7 +682,12 @@ class FunctionalDifferentialSolution(StrictModule):
 
     @property
     def converged(self) -> Array:
-        return self.result == optx.RESULTS.successful
+        expected_status = (
+            int(NonlinearStatus.SUCCESS)
+            if isinstance(self.backend_result, NonlinearResult)
+            else int(OptimizationStatus.SUCCESS)
+        )
+        return jnp.asarray(self.result, dtype=jnp.int32) == expected_status
 
     @property
     def successful(self) -> Array:
@@ -604,7 +695,9 @@ class FunctionalDifferentialSolution(StrictModule):
 
     @property
     def status_message(self) -> str:
-        return optx.RESULTS[self.result]
+        if isinstance(self.backend_result, NonlinearResult):
+            return nonlinear_status_message(int(self.result))
+        return optimization_status_message(int(self.result))
 
     @property
     def max_residual(self) -> Array:
@@ -899,6 +992,296 @@ def _initial_log_period(
     return jnp.log(period)
 
 
+def _stop_gradient_tree(tree: Any, /) -> Any:
+    return jax.tree.map(
+        lambda leaf: jax.lax.stop_gradient(leaf) if eqx.is_inexact_array(leaf) else leaf,
+        tree,
+    )
+
+
+def _guard_unknowns_converged(
+    unknowns: _FunctionalUnknowns,
+    failed: Array,
+    message: str,
+    /,
+) -> _FunctionalUnknowns:
+    return jax.tree.map(
+        lambda leaf: eqx.error_if(leaf, failed, message),
+        unknowns,
+    )
+
+
+def _solve_root_collocation(
+    initial_unknowns: _FunctionalUnknowns,
+    packed_args: tuple[
+        FunctionalDifferentialBoundaryProblem, FunctionalCollocationPlan, Any
+    ],
+    plan: FunctionalCollocationPlan,
+    /,
+) -> tuple[_FunctionalUnknowns, NonlinearResult | LeastSquaresResult]:
+    if isinstance(plan.root_finder, AbstractNonlinearMethod):
+        termination = NonlinearTermination(
+            absolute_residual=plan.atol,
+            relative_residual=plan.rtol,
+            absolute_step=0.0,
+            relative_step=0.0,
+            maximum_steps=plan.max_steps,
+        )
+        nl_problem = NonlinearSystemProblem(
+            _assembled_residual,
+            problem_id="functional-collocation-root",
+        )
+        nl_result = implicit_root_result(
+            nl_problem,
+            initial_unknowns,
+            method=plan.root_finder,
+            termination=termination,
+            derivative_policy=plan.adjoint,
+            args=packed_args,
+        )
+        solved_unknowns = cast(_FunctionalUnknowns, nl_result.state)
+        if plan.throw:
+            failed = nl_result.status != int(NonlinearStatus.SUCCESS)
+            solved_unknowns = _guard_unknowns_converged(
+                solved_unknowns,
+                failed,
+                "Functional collocation root solve failed to converge.",
+            )
+        return solved_unknowns, nl_result
+
+    ls_termination = OptimizationTermination(
+        absolute_optimality=plan.atol,
+        relative_optimality=(0.0 if plan.rtol == 0.0 else min(plan.rtol * 1e-2, 1e-9)),
+        absolute_step=0.0,
+        relative_step=0.0,
+        maximum_steps=plan.max_steps,
+    )
+    ls_problem = NonlinearLeastSquaresProblem(
+        _assembled_residual,
+        problem_id="functional-collocation-root",
+    )
+    source = PyTreeSpace(initial_unknowns)
+    raw_coordinates = source.flatten(initial_unknowns)
+    initial_coordinates = jnp.asarray(raw_coordinates, dtype=raw_coordinates.dtype)
+    coord_space = ArraySpace(initial_coordinates.shape, dtype=initial_coordinates.dtype)
+    primal_result = cast(
+        LeastSquaresResult,
+        _stop_gradient_tree(
+            least_squares(
+                ls_problem,
+                _stop_gradient_tree(initial_unknowns),
+                method=plan.root_finder,
+                termination=ls_termination,
+                args=_stop_gradient_tree(packed_args),
+            )
+        ),
+    )
+
+    def coordinate_residual(coordinates: Array) -> Array:
+        return jnp.asarray(
+            _assembled_residual(source.unflatten(coordinates), packed_args),
+            dtype=coord_space.dtype,
+        )
+
+    def primal_solve(_: Callable[[Array], Array], coordinates: Array) -> Array:
+        del coordinates
+        return jnp.asarray(
+            source.flatten(primal_result.parameters), dtype=coord_space.dtype
+        )
+
+    linear_rtol = 1e-11 if plan.rtol == 0.0 else min(plan.rtol * 1e-3, 1e-11)
+    linear_atol = 1e-13 if plan.atol == 0.0 else min(plan.atol * 1e-3, 1e-13)
+    default_policy = LinearSolvePolicy(
+        GMRES(restart=128),
+        tolerance=TolerancePolicy(
+            relative=linear_rtol,
+            absolute=linear_atol,
+            max_steps=max(256, 4 * initial_coordinates.size),
+        ),
+        differentiation=DifferentiationPolicy("none"),
+    )
+    tangent_policy = (
+        default_policy
+        if plan.adjoint.tangent_linear_policy is None
+        else eqx.tree_at(
+            lambda policy: policy.differentiation,
+            plan.adjoint.tangent_linear_policy,
+            DifferentiationPolicy("none"),
+        )
+    )
+    adjoint_policy = (
+        tangent_policy
+        if plan.adjoint.adjoint_linear_policy is None
+        else eqx.tree_at(
+            lambda policy: policy.differentiation,
+            plan.adjoint.adjoint_linear_policy,
+            DifferentiationPolicy("none"),
+        )
+    )
+
+    def _linear_action(
+        policy: LinearSolvePolicy,
+    ) -> Callable[[Callable[[Array], Array], Array], Array]:
+        def solve_action(action: Callable[[Array], Array], rhs: Array) -> Array:
+            def typed_action(vector: Array) -> Array:
+                return jnp.asarray(action(vector), dtype=coord_space.dtype)
+
+            operator = FunctionLinearOperator(
+                typed_action,
+                source=coord_space,
+                target=coord_space,
+                operator_id="functional-collocation-root-jacobian",
+                closure_convert=False,
+            )
+            solved = solve_linear(
+                LinearSystem(operator),
+                jnp.asarray(rhs, dtype=coord_space.dtype),
+                policy=policy,
+            )
+            return jnp.asarray(solved.value, dtype=rhs.dtype)
+
+        return solve_action
+
+    def tangent_solve(
+        linearized: Callable[[Array], Array], right_hand_side: Array
+    ) -> Array:
+        return jax.lax.custom_linear_solve(
+            linearized,
+            right_hand_side,
+            solve=_linear_action(tangent_policy),
+            transpose_solve=_linear_action(adjoint_policy),
+        )
+
+    solved_coordinates = custom_root(
+        coordinate_residual,
+        initial_coordinates,
+        primal_solve,
+        tangent_solve,
+    )
+    solved_unknowns = cast(_FunctionalUnknowns, source.unflatten(solved_coordinates))
+    if plan.throw:
+        failed = primal_result.status != int(OptimizationStatus.SUCCESS)
+        solved_unknowns = _guard_unknowns_converged(
+            solved_unknowns,
+            failed,
+            "Functional collocation root solve failed to converge.",
+        )
+    return solved_unknowns, primal_result
+
+
+def _solve_least_squares_collocation(
+    initial_unknowns: _FunctionalUnknowns,
+    packed_args: tuple[
+        FunctionalDifferentialBoundaryProblem, FunctionalCollocationPlan, Any
+    ],
+    plan: FunctionalCollocationPlan,
+    /,
+) -> tuple[_FunctionalUnknowns, LeastSquaresResult]:
+    termination = OptimizationTermination(
+        absolute_optimality=plan.atol,
+        relative_optimality=(0.0 if plan.rtol == 0.0 else min(plan.rtol * 1e-2, 1e-9)),
+        absolute_step=0.0,
+        relative_step=0.0,
+        maximum_steps=plan.max_steps,
+    )
+    ls_problem = NonlinearLeastSquaresProblem(
+        _assembled_residual,
+        problem_id="functional-collocation-least-squares",
+    )
+    source = PyTreeSpace(initial_unknowns)
+    raw_coordinates = source.flatten(initial_unknowns)
+    initial_coordinates = jnp.asarray(raw_coordinates, dtype=raw_coordinates.dtype)
+    coord_space = ArraySpace(initial_coordinates.shape, dtype=initial_coordinates.dtype)
+    primal_result = cast(
+        LeastSquaresResult,
+        _stop_gradient_tree(
+            least_squares(
+                ls_problem,
+                _stop_gradient_tree(initial_unknowns),
+                method=plan.least_squares_solver,
+                termination=termination,
+                args=_stop_gradient_tree(packed_args),
+            )
+        ),
+    )
+
+    def coordinate_stationarity(coordinates: Array) -> Array:
+        def half_squared_norm(flat: Array) -> Array:
+            residual = _assembled_residual(source.unflatten(flat), packed_args)
+            return 0.5 * jnp.sum(residual * residual)
+
+        return jnp.asarray(
+            jax.grad(half_squared_norm)(coordinates), dtype=coord_space.dtype
+        )
+
+    def primal_solve(_: Callable[[Array], Array], coordinates: Array) -> Array:
+        del coordinates
+        return jnp.asarray(
+            source.flatten(primal_result.parameters), dtype=coord_space.dtype
+        )
+
+    linear_rtol = 1e-11 if plan.rtol == 0.0 else min(plan.rtol * 1e-3, 1e-11)
+    linear_atol = 1e-13 if plan.atol == 0.0 else min(plan.atol * 1e-3, 1e-13)
+    derivative_policy = LinearSolvePolicy(
+        MINRES(),
+        tolerance=TolerancePolicy(
+            relative=linear_rtol,
+            absolute=linear_atol,
+            max_steps=max(256, 4 * initial_coordinates.size),
+        ),
+        differentiation=DifferentiationPolicy("none"),
+    )
+
+    def tangent_solve(
+        linearized: Callable[[Array], Array], right_hand_side: Array
+    ) -> Array:
+        def solve_action(action: Callable[[Array], Array], rhs: Array) -> Array:
+            def typed_action(vector: Array) -> Array:
+                return jnp.asarray(action(vector), dtype=coord_space.dtype)
+
+            operator = FunctionLinearOperator(
+                typed_action,
+                source=coord_space,
+                target=coord_space,
+                transpose_action=typed_action,
+                properties=OperatorProperties(
+                    self_adjoint=True,
+                    evidence={"self_adjoint": "asserted"},
+                ),
+                operator_id="functional-collocation-ls-hessian",
+                closure_convert=False,
+            )
+            solved = solve_linear(
+                LinearSystem(operator),
+                jnp.asarray(rhs, dtype=coord_space.dtype),
+                policy=derivative_policy,
+            )
+            return jnp.asarray(solved.value, dtype=rhs.dtype)
+
+        return jax.lax.custom_linear_solve(
+            linearized,
+            right_hand_side,
+            solve=solve_action,
+            symmetric=True,
+        )
+
+    solved_coordinates = custom_root(
+        coordinate_stationarity,
+        initial_coordinates,
+        primal_solve,
+        tangent_solve,
+    )
+    solved_unknowns = cast(_FunctionalUnknowns, source.unflatten(solved_coordinates))
+    if plan.throw:
+        failed = primal_result.status != int(OptimizationStatus.SUCCESS)
+        solved_unknowns = _guard_unknowns_converged(
+            solved_unknowns,
+            failed,
+            "Functional collocation least-squares solve failed to converge.",
+        )
+    return solved_unknowns, primal_result
+
+
 def solve_functional_differential(
     problem: FunctionalDifferentialBoundaryProblem,
     plan: FunctionalCollocationPlan,
@@ -914,7 +1297,7 @@ def solve_functional_differential(
     This is a global nonlinear collocation solve, not a causal delay-IVP method.
     ``method='auto'`` uses root finding for a square residual and least squares for
     an overdetermined residual. Underdetermined systems and non-square explicit
-    root requests fail before entering Optimistix.
+    root requests fail before entering the nonlinear solver.
 
     ``initial_guess`` may be ``initial_guess(time, callback_args)``, one constant
     state-shaped value, one value per mesh point, or the complete
@@ -970,34 +1353,23 @@ def solve_functional_differential(
         else "least-squares"
     )
 
+    backend_result: NonlinearResult | LeastSquaresResult
     if resolved_method == "root":
-        backend_result = optx.root_find(
-            _assembled_residual,
-            plan.root_finder,
-            initial_unknowns,
-            args=packed_args,
-            max_steps=plan.max_steps,
-            adjoint=plan.adjoint,
-            throw=plan.throw,
+        solved_unknowns, backend_result = _solve_root_collocation(
+            initial_unknowns, packed_args, plan
         )
         nonlinear_solver = type(plan.root_finder).__name__
     else:
-        backend_result = optx.least_squares(
-            _assembled_residual,
-            plan.least_squares_solver,
-            initial_unknowns,
-            args=packed_args,
-            max_steps=plan.max_steps,
-            adjoint=plan.adjoint,
-            throw=plan.throw,
+        solved_unknowns, backend_result = _solve_least_squares_collocation(
+            initial_unknowns, packed_args, plan
         )
         nonlinear_solver = type(plan.least_squares_solver).__name__
 
-    final_blocks = _residual_blocks(backend_result.value, packed_args)
+    final_blocks = _residual_blocks(solved_unknowns, packed_args)
     return FunctionalDifferentialSolution(
         plan=plan,
         problem=problem,
-        unknowns=backend_result.value,
+        unknowns=solved_unknowns,
         blocks=final_blocks,
         backend_result=backend_result,
         resolved_method=resolved_method,

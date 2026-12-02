@@ -32,7 +32,8 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._differentiation import DerivativeRoute, ObjectiveKind, RegularityPolicy
 from .._fingerprint import canonical_fingerprint

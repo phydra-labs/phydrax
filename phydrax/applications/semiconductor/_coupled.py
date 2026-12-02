@@ -233,13 +233,41 @@ class ClassicalPhysics(StrictModule):
     __strict_abstract__ = True
 
     plan: eqx.AbstractVar[DevicePlan]
-    num_nodes: eqx.AbstractVar[int]
-    num_terminals: eqx.AbstractVar[int]
-    count_scale: eqx.AbstractVar[Array]
-    charge_scale: eqx.AbstractVar[Array]
-    edge_capacitance: eqx.AbstractVar[Array]
-    time_scale: eqx.AbstractVar[Array]
-    differential_mask: eqx.AbstractVar[Array]
+
+    @property
+    @abstractmethod
+    def num_nodes(self) -> int:
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def num_terminals(self) -> int:
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def count_scale(self) -> Array:
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def charge_scale(self) -> Array:
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def edge_capacitance(self) -> Array:
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def time_scale(self) -> Array:
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def differential_mask(self) -> Array:
+        raise NotImplementedError
 
     @abstractmethod
     def _coordinates(self, coordinates: ArrayLike) -> Array:

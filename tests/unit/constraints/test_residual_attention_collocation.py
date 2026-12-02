@@ -7,7 +7,6 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -172,7 +171,7 @@ def test_functional_solver_persists_attention_population_and_diagnostics() -> No
     solver = phx.solver.FunctionalSolver(functions=functions, terms=(term,))
     trained = solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-3),
+        optim=phx.optim.adam(1e-3),
         seed=8,
         jit=True,
         keep_best=False,

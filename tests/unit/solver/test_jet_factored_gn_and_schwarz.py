@@ -15,7 +15,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 from jax import Array
 
@@ -638,7 +637,7 @@ def test_jet_factored_resource_cap_and_contract_refusals() -> None:
     with pytest.raises(ValueError, match="least-squares"):
         solver.solve(
             num_iter=1,
-            optim=optax.sgd(1e-2),
+            optim=phx.optim.sgd(1e-2),
             residual_linearization_policy=JetFactoredLinearizationPolicy(),
             log_every=0,
         )

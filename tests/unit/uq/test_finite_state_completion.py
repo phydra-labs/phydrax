@@ -455,18 +455,18 @@ def test_factor_graph_chain_matches_exact_finite_state_completion() -> None:
         max_plan,
         phx.pgm.initialize_belief_propagation(max_plan),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     probabilities = jnp.exp(sum_result.variable_log_probabilities.values).reshape(
         (steps + 1, 2)
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert sum_result.marginals_exact
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert sum_result.log_normalizer == pytest.approx(likelihood.total_log_likelihood)
     assert jnp.allclose(probabilities[0], smoother.initial_probabilities)
     assert jnp.allclose(probabilities[1:], smoother.smoothed_probabilities)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert int(max_result.map_assignment[0]) == int(viterbi.initial_state_indices)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.array_equal(max_result.map_assignment[1:], viterbi.state_indices)

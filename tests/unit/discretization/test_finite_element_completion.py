@@ -136,7 +136,7 @@ def test_component_and_mixed_block_spaces_solve_through_native_linalg() -> None:
     assert jnp.all(result.successful)
     assert displacement.shape == (5, 2)
     assert pressure.shape == (5,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert compiled.state_space.names == ("u", "p")
 
 

@@ -2,10 +2,10 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _driver(*, dimension: Any = 2, scale: Any = 0.2, drift: Any = 0.0) -> Any:
@@ -170,7 +170,7 @@ def test_gaussian_small_jump_closure_uses_reserved_global_wiener_path() -> None:
         jnp.asarray([0.0]),
         jnp.asarray([0.25]),
     )[:, 0]
-    expected_closure = oe.contract("ij,...j->...i", factor, brownian)
+    expected_closure = ein.contract("ij,...j->...i", factor, brownian)
 
     assert jnp.array_equal(gaussian.states, replay.states)
     assert jnp.allclose(

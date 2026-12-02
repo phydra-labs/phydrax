@@ -6,17 +6,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from math import isfinite
-from typing import Any, cast, Literal, TypeAlias
+from typing import Any, assert_never, cast, Literal, TypeAlias
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
-from typing_extensions import assert_never
 
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from .._exponential_family import (
     AbstractExponentialFamily,

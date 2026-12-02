@@ -6,12 +6,11 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 from jax import Array
 from jax.typing import DTypeLike
 
-from phydrax.optim import adam
+from phydrax.optim import adam, AdamState, EmptyState
 
 
 pytestmark = [pytest.mark.strict_jax, pytest.mark.filterwarnings("error")]
@@ -94,9 +93,9 @@ def test_adam_default_decays_preserve_precise_history(
         if not isinstance(state, tuple) or len(state) != 2:
             raise AssertionError("Adam must preserve its two-transform chain state.")
         moments, scale_state = state
-        if not isinstance(moments, optax.ScaleByAdamState):
+        if not isinstance(moments, AdamState):
             raise AssertionError("Adam must retain the owning moment state.")
-        assert isinstance(scale_state, optax.EmptyState)
+        assert isinstance(scale_state, EmptyState)
         assert moments.count.dtype == jnp.int32
         assert moments.count.shape == ()
         assert int(moments.count) == count
@@ -164,9 +163,7 @@ def test_adam_complex_history_uses_real_squared_norm(
             raise AssertionError("A complex array gradient must return an array update.")
         assert updates.dtype == parameter.dtype
         np.testing.assert_allclose(updates, expected_update, rtol=tolerance, atol=0.0)
-        if not isinstance(state, tuple) or not isinstance(
-            state[0], optax.ScaleByAdamState
-        ):
+        if not isinstance(state, tuple) or not isinstance(state[0], AdamState):
             raise AssertionError("Adam must retain its owning moment state.")
         moments = state[0]
         assert moments.mu.dtype == parameter.dtype

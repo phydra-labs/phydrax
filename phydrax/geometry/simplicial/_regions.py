@@ -170,7 +170,7 @@ class PlanarMeshRegion(GeometrySource):
     def __init__(
         self,
         vertices: ArrayLike,
-        loops: Sequence[Sequence[int]],
+        loops: Sequence[Sequence[int] | ArrayLike],
         *,
         feature_id: str | None = None,
     ) -> None:
@@ -449,7 +449,7 @@ class MeshRegion(GeometrySource):
     feature_id: str = eqx.field(static=True)
 
     def __init__(
-        self, vertices: Array, faces: Array, *, feature_id: str | None = None
+        self, vertices: ArrayLike, faces: ArrayLike, *, feature_id: str | None = None
     ) -> None:
         mesh = TriangleMesh(vertices, faces)
         if not mesh.topology.watertight:

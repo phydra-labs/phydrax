@@ -170,8 +170,10 @@ def test_same_model_simulation_holdout_and_train_only_normalization() -> None:
         jit=False,
     )
     assert fit.completed_steps == 2
-    # ty: ignore[unresolved-attribute]
-    normalized = fit.normalization.normalize_batch(experiment.split.train.batch)
+    normalization = fit.normalization
+    if normalization is None:
+        raise AssertionError("expected fitted normalization policy")
+    normalized = normalization.normalize_batch(experiment.split.train.batch)
     values = normalized.function_input("state").values
     weights = normalized.function_input("state").quadrature(
         case_shape=normalized.case_shape
@@ -184,9 +186,8 @@ def test_same_model_simulation_holdout_and_train_only_normalization() -> None:
     )
     # Holding out cases cannot pull the training normalization toward their mean.
     heldout = experiment.split.test.batch
-    # ty: ignore[unresolved-attribute]
     normalized_test = (
-        fit.normalization.normalize_batch(heldout).function_input("state").values
+        normalization.normalize_batch(heldout).function_input("state").values
     )
     train_physical = experiment.split.train.batch.function_input("state").values
     # ty: ignore[unsupported-operator]
@@ -334,7 +335,7 @@ def test_masked_weighted_metrics_keep_lead_members_and_physical_error_units() ->
     )
     np.testing.assert_allclose(field.crps.value, [2.5, 4.5])
     np.testing.assert_allclose(field.bias.value, [[2.0, 4.0], [4.5, 4.5]])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(field.drift_per_second.value, [2.5 / 60.0, 0.5 / 60.0])
     assert field.error_unit == phx.units.KELVIN
     assert np.all(np.asarray(field.rmse.valid))
@@ -391,11 +392,11 @@ def test_anomaly_provenance_and_explicit_multivariate_scaling() -> None:
         **kwargs,
     )
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.fields[0].anomaly_correlation.value,
         [[1 / np.sqrt(2)]],
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(result.scaled_energy_score.value, [0.5])
     assert result.climatology_id == climatology.climatology_id
 

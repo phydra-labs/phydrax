@@ -223,7 +223,7 @@ def test_contact_contracts() -> None:
         contact_action_factor=1.0e-3,
     )
     assert bool(result.successful)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert accepted.plan.contact.plan_id != accepted.plan.plan_id
     np.testing.assert_allclose(
         result.diagnostics.contact_dealiasing_defect, 0.0, atol=1.0e-14

@@ -119,7 +119,7 @@ def test_actual_resistor_heat_allocation_and_internal_edge_cancellation() -> Non
     # the resistor's actual 5 V * (5 V / 2 ohm), not that unrelated guess.
     state = jnp.asarray((5.0, 310.0, 290.0, -100.0))
     rate = jnp.zeros_like(state)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     terms = system.residual.graph_terms(jnp.asarray(0.0), state, rate, parameters)
     np.testing.assert_allclose(terms.resistor_heat_w, (12.5,))
     np.testing.assert_allclose(terms.allocated_heat_w, (3.125, 9.375))

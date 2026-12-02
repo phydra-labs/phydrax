@@ -215,7 +215,8 @@ def _runtime() -> tuple[Any, str, str, Path]:
         pyproj = cast(Any, import_module("pyproj"))
     except ImportError as error:
         raise GeodeticDependencyError(
-            "Pinned coordinate transformation requires the optional pyproj runtime."
+            "Pinned coordinate transformation requires the optional pyproj runtime; "
+            "install phydrax[geo]."
         ) from error
     pyproj.network.set_network_enabled(active=False)
     if pyproj.network.is_network_enabled():

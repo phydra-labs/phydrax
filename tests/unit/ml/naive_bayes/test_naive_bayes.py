@@ -191,7 +191,7 @@ def test_gaussian_nb_preserves_case_masks_product_weights_and_string_vocabulary(
     assert result.diagnostics.class_mass.shape == (2, 2)
     assert jnp.allclose(result.diagnostics.class_mass[0], expected_mass)
     assert model(features).shape == (2, 8, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.target_schema.class_labels == _SCHEMA.class_labels
 
 

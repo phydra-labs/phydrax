@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import io
 import json
+import logging
 import os
 import stat
 from collections.abc import Iterator
@@ -14,7 +16,6 @@ from pathlib import Path
 
 import jax.numpy as jnp
 import pytest
-from loguru import logger
 
 from phydrax import config as pxconfig, logging as pxlogging
 from phydrax._training import (
@@ -135,14 +136,19 @@ def test_async_tasks_keep_independent_context() -> None:
 def test_sink_removal_does_not_remove_application_handler() -> None:
     phydrax_buffer = io.StringIO()
     application_buffer = io.StringIO()
-    application_handler = logger.add(application_buffer, format="{message}")
+    app_logger = logging.getLogger("phydrax.test.application_isolation")
+    app_logger.setLevel(logging.INFO)
+    app_logger.propagate = False
+    application_handler = logging.StreamHandler(application_buffer)
+    application_handler.setFormatter(logging.Formatter("%(message)s"))
+    app_logger.addHandler(application_handler)
     phydrax_handler = pxlogging.add_json_sink(phydrax_buffer)
     pxconfig.configure(pxconfig.LoggingConfig(enabled=True))
     try:
         pxlogging.remove_sink(phydrax_handler)
-        logger.info("application remains")
+        app_logger.info("application remains")
     finally:
-        logger.remove(application_handler)
+        app_logger.removeHandler(application_handler)
     assert application_buffer.getvalue() == "application remains\n"
     assert phydrax_buffer.getvalue() == ""
 
@@ -266,3 +272,155 @@ def test_training_selection_rejects_nonfinite_metrics_without_mutation() -> None
     with pytest.raises(ValueError, match="selection value must be finite"):
         controller.select(float("inf"), object(), step=0)
     assert controller.progress == original
+
+
+def test_trace_and_success_levels_and_caller_resolution() -> None:
+    json_buffer = io.StringIO()
+    text_buffer = io.StringIO()
+    info_buffer = io.StringIO()
+    trace_handler = pxlogging.add_json_sink(json_buffer, level="TRACE")
+    text_handler = pxlogging.add_text_sink(text_buffer, level="trace")
+    info_handler = pxlogging.add_json_sink(info_buffer, level="INFO")
+    pxconfig.configure(pxconfig.LoggingConfig(enabled=True))
+    try:
+        pxlogging.emit("trace", "runtime.trace.event", "Trace detail", step=1)
+        pxlogging.emit("SUCCESS", "runtime.success.event", "Succeeded", step=2)
+    finally:
+        pxlogging.remove_sink(trace_handler)
+        pxlogging.remove_sink(text_handler)
+        pxlogging.remove_sink(info_handler)
+
+    events = _read_events(json_buffer)
+    assert [event["level"] for event in events] == ["TRACE", "SUCCESS"]
+    assert events[0]["component"] == __name__
+    # ty: ignore[not-subscriptable]
+    assert events[0]["source"]["function"] == (
+        "test_trace_and_success_levels_and_caller_resolution"
+    )
+    # ty: ignore[not-subscriptable]
+    assert events[0]["source"]["module"] == "test_logging"
+    # ty: ignore[unsupported-operator]
+    assert "path" not in events[0]["source"]
+    assert "| TRACE    | runtime.trace.event |" in text_buffer.getvalue()
+    assert "| SUCCESS  | runtime.success.event |" in text_buffer.getvalue()
+    assert [event["level"] for event in _read_events(info_buffer)] == ["SUCCESS"]
+
+
+def test_enqueued_sink_drains_cleanly_on_remove() -> None:
+    buffer = io.StringIO()
+    handler_id = pxlogging.add_json_sink(buffer, level="TRACE", enqueue=True)
+    pxconfig.configure(pxconfig.LoggingConfig(enabled=True))
+    try:
+        with pxlogging.context(run_id="queued-run"):
+            for index in range(12):
+                pxlogging.emit(
+                    "INFO",
+                    "runtime.queue.item",
+                    "Queued event",
+                    index=index,
+                )
+    finally:
+        pxlogging.remove_sink(handler_id)
+
+    events = _read_events(buffer)
+    assert len(events) == 12
+    # ty: ignore[not-subscriptable]
+    assert [event["fields"]["index"] for event in events] == list(range(12))
+    assert all(event["context"] == {"run_id": "queued-run"} for event in events)
+
+
+def test_file_sink_rotation_gzip_compression_and_owner_only(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    handler_id = pxlogging.add_json_sink(
+        path,
+        rotation=350,
+        retention=2,
+        compression="gz",
+    )
+    pxconfig.configure(pxconfig.LoggingConfig(enabled=True))
+    try:
+        for index in range(8):
+            pxlogging.emit(
+                "INFO",
+                "runtime.rotation.entry",
+                "Rotating payload",
+                index=index,
+                payload="x" * 160,
+            )
+    finally:
+        pxlogging.remove_sink(handler_id)
+
+    rotated_first = tmp_path / "events.jsonl.1.gz"
+    rotated_second = tmp_path / "events.jsonl.2.gz"
+    rotated_third = tmp_path / "events.jsonl.3.gz"
+    assert path.exists()
+    assert rotated_first.exists()
+    assert rotated_second.exists()
+    assert not rotated_third.exists()
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(rotated_first.stat().st_mode) == 0o600
+        assert stat.S_IMODE(rotated_second.stat().st_mode) == 0o600
+    decompressed = gzip.decompress(rotated_first.read_bytes()).decode("utf-8")
+    rotated_events = _read_events(io.StringIO(decompressed))
+    assert rotated_events
+    assert all(event["event"] == "runtime.rotation.entry" for event in rotated_events)
+
+    for rotation_spec in ("10 KB", "10 MB", "1 GB", "1 day", "1 hour", "00:00"):
+        spec_handler = pxlogging.add_json_sink(
+            tmp_path / f"spec-{rotation_spec.replace(' ', '_').replace(':', '_')}.jsonl",
+            rotation=rotation_spec,
+            retention=1,
+        )
+        pxlogging.remove_sink(spec_handler)
+
+    with pytest.raises(ValueError, match="Unsupported rotation"):
+        pxlogging.add_json_sink(tmp_path / "bad.jsonl", rotation="invalid-spec")
+    with pytest.raises(ValueError, match="Unsupported compression"):
+        pxlogging.add_json_sink(tmp_path / "bad.jsonl", rotation=1024, compression="rar")
+    with pytest.raises(ValueError, match="Retention"):
+        pxlogging.add_json_sink(tmp_path / "bad.jsonl", rotation=1024, retention=-1)
+
+
+def test_non_filesystem_sink_rejects_rotation_retention_and_compression() -> None:
+    buffer = io.StringIO()
+    with pytest.raises(
+        ValueError,
+        match="Rotation, retention, and compression require a filesystem sink.",
+    ):
+        pxlogging.add_json_sink(buffer, rotation=1024)
+    with pytest.raises(
+        ValueError,
+        match="Rotation, retention, and compression require a filesystem sink.",
+    ):
+        pxlogging.add_text_sink(buffer, retention=2)
+    with pytest.raises(
+        ValueError,
+        match="Rotation, retention, and compression require a filesystem sink.",
+    ):
+        pxlogging.add_json_sink(buffer, compression="gz")
+
+
+def test_sink_write_exception_is_isolated() -> None:
+    def failing_sink(_: str) -> None:
+        raise RuntimeError("sink failure")
+
+    closed_buffer = io.StringIO()
+    closed_buffer.close()
+    healthy_lines: list[str] = []
+
+    bad_callable = pxlogging.add_json_sink(failing_sink)
+    bad_stream = pxlogging.add_json_sink(closed_buffer)
+    healthy = pxlogging.add_json_sink(healthy_lines.append)
+    pxconfig.configure(pxconfig.LoggingConfig(enabled=True))
+    try:
+        pxlogging.emit("INFO", "runtime.isolation.checked", "Still delivered", ok=True)
+    finally:
+        pxlogging.remove_sink(bad_callable)
+        pxlogging.remove_sink(bad_stream)
+        pxlogging.remove_sink(healthy)
+
+    assert len(healthy_lines) == 1
+    event = json.loads(healthy_lines[0])
+    assert event["event"] == "runtime.isolation.checked"
+    assert event["fields"] == {"ok": True}

@@ -599,7 +599,7 @@ def run_pinn_model_benchmark(
         "train_step_arguments": logical_array_bytes((parameters, optimizer_state)),
     }
     compiled, timing = measure_lower_and_compile(
-        lambda: train_step.lower(parameters, optimizer_state),  # ty: ignore[unresolved-attribute]
+        lambda: train_step.lower(parameters, optimizer_state),  # ty: ignore[missing-attribute]
         lambda lowered: lowered.compile(),
     )
     cost_analysis = memory_analysis = None

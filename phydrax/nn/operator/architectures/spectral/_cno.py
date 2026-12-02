@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from math import prod
-from typing import Literal, TypeAlias
+from typing import ClassVar, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -621,7 +621,7 @@ class _CNOBlock(StrictModule):
 class CNO(AbstractOperatorModel):
     """Boundary-declared anti-aliased Convolutional Neural Operator."""
 
-    operator_architecture = "CNO"
+    operator_architecture: ClassVar[str] = "CNO"
     _operator_contract_builder = staticmethod(_convolution_contract)
 
     in_size: int | Literal["scalar"]
@@ -845,7 +845,7 @@ class CNO(AbstractOperatorModel):
 class UNO(AbstractOperatorModel):
     """Boundary-declared U-shaped operator with measure-aware resampling."""
 
-    operator_architecture = "UNO"
+    operator_architecture: ClassVar[str] = "UNO"
     _operator_contract_builder = staticmethod(_convolution_contract)
 
     in_size: int | Literal["scalar"]

@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import jax
 import numpy as np
-import polars as pl
 
 from benchmarks._io import atomic_write, write_json_atomic
 from benchmarks._runtime import capture_environment, RuntimeEnvironment
@@ -435,8 +435,26 @@ def assert_benchmark_thresholds(
         raise OperatorBenchmarkRegressionError("; ".join(violations))
 
 
-def _aggregate_rows(matrix: OperatorBenchmarkMatrixResult) -> Any:
+def _aggregate_rows(matrix: OperatorBenchmarkMatrixResult) -> list[dict[str, Any]]:
     return [asdict(row) for row in matrix.aggregates]
+
+
+def _write_jsonl_atomic(
+    destination: str | Path,
+    rows: Sequence[Mapping[str, Any]],
+    /,
+) -> Path:
+    """Write canonical sorted JSON Lines atomically, creating an empty file if empty."""
+    lines = [
+        json.dumps(row, allow_nan=False, ensure_ascii=True, sort_keys=True)
+        for row in rows
+    ]
+    payload = "\n".join(lines) + ("\n" if lines else "")
+
+    def _write(temporary: Path) -> None:
+        temporary.write_text(payload, encoding="utf-8")
+
+    return atomic_write(destination, _write)
 
 
 def save_benchmark_artifacts(
@@ -444,17 +462,14 @@ def save_benchmark_artifacts(
     matrix: OperatorBenchmarkMatrixResult,
     /,
 ) -> tuple[Path, Path]:
-    """Write canonical JSON metadata/results and a columnar aggregate table."""
+    """Write canonical JSON metadata/results and a JSONL aggregate table."""
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
     json_path = root / "operator_benchmarks.json"
-    parquet_path = root / "operator_benchmarks.parquet"
-    atomic_write(
-        parquet_path,
-        lambda temporary: pl.DataFrame(_aggregate_rows(matrix)).write_parquet(temporary),
-    )
+    table_path = root / "operator_benchmarks.jsonl"
+    _write_jsonl_atomic(table_path, _aggregate_rows(matrix))
     write_json_atomic(json_path, matrix.to_dict())
-    return json_path, parquet_path
+    return json_path, table_path
 
 
 __all__ = [

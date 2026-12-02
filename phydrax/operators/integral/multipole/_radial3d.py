@@ -411,7 +411,7 @@ class _AbstractPreparedRadialMultipole3D(AbstractPreparedLaplaceMultipole3D):
             relative, radial="irregular", conjugate_angular=True
         )
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def _evaluate_basis(
         self,
         coefficients: Array,
@@ -592,11 +592,11 @@ class _AbstractPreparedRadialMultipole3D(AbstractPreparedLaplaceMultipole3D):
             p2m_count=evaluation.p2m_count,
             m2m_count=evaluation.m2m_count,
             m2l_count=evaluation.m2l_count,
-            # ty: ignore[invalid-key]
+            # ty: ignore[unknown-typed-dict-constructor-key]
             p2l_count=evaluation.p2l_count,
             l2l_count=evaluation.l2l_count,
             l2p_count=evaluation.l2p_count,
-            # ty: ignore[invalid-key]
+            # ty: ignore[unknown-typed-dict-constructor-key]
             m2p_count=evaluation.m2p_count,
             p2p_count=evaluation.p2p_count,
             expansion_order=evaluation.expansion_order,

@@ -15,7 +15,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 from jax.flatten_util import ravel_pytree
 
@@ -119,15 +118,15 @@ def test_g1_fitted_closure_keeps_ports_and_binds_frozen_into_a_pde() -> None:
             result.model
         )
         evidence = kappa.port_binding
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert evidence.inputs == ((x_port.port_id, x_port.port_id),)
         # The coordinate's semantic axis is declared on both sides and verified; the
         # domain declares no coordinate units, so dimensions stay unverified.
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert ("input", x_port.port_id, "axes") not in evidence.unverified
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert ("input", x_port.port_id, "dimensions") in evidence.unverified
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert not evidence.dimensions_verified
 
         network = phx.nn.models.MLP(
@@ -144,7 +143,7 @@ def test_g1_fitted_closure_keeps_ports_and_binds_frozen_into_a_pde() -> None:
         assert _array_leaves(parameters["kappa"]) == []
         assert _array_leaves(parameters["u"])
 
-        trained = solver.solve(num_iter=5, optim=optax.adam(1e-2), seed=0)
+        trained = solver.solve(num_iter=5, optim=phx.optim.adam(1e-2), seed=0)
 
         for before, after in zip(
             _array_leaves(fixed["kappa"]),
@@ -194,7 +193,7 @@ def test_g1_explicit_parameter_subspace_trains_a_coefficient_subset() -> None:
     loss_before = solver.loss(key=jr.key(1))
     trained = solver.solve(
         num_iter=200,
-        optim=optax.adam(2e-2),
+        optim=phx.optim.adam(2e-2),
         parameter_subspace=subspace,
         seed=0,
     )
@@ -234,7 +233,7 @@ def test_g1_mismatched_port_mapping_is_rejected_before_execution() -> None:
     with pytest.raises(ValueError, match="never repacked"):
         space_time.Model("t", "x", port_mapping=in_order)(result.model)
     bound = space_time.Model("x", "t", port_mapping=in_order)(result.model)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bound.port_binding.inputs == (
         (x_port.port_id, x_port.port_id),
         (t_port.port_id, t_port.port_id),
@@ -586,7 +585,7 @@ class _PlanningOnly(phx.AbstractArrayModel):
         self.in_size = network.in_size
         self.out_size = network.out_size
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def __call__(self, x: Any, /, *, key: Any = None) -> None:
         raise AssertionError("The model was evaluated during planning.")
 
@@ -643,7 +642,7 @@ def test_g11_relu_tanh_composite_needs_almost_everywhere_acknowledgment() -> Non
     assert request.admission.levels == (phx.GradientLevel.ALMOST_EVERYWHERE,)
     assert request.admission.conditions == ("singular-part-ignored",)
 
-    trained = solver.solve(num_iter=3, optim=optax.adam(1e-3), seed=0)
+    trained = solver.solve(num_iter=3, optim=phx.optim.adam(1e-3), seed=0)
     assert bool(jnp.isfinite(trained.loss()))
 
 
@@ -1060,13 +1059,13 @@ def test_g8_plan_embedded_closure_trains_inside_prepared_dynamics() -> None:
         model = phx.combine_parameters(parameters, model_state, fixed)
         return jnp.sum((rollout(model) - target) ** 2)
 
-    optimizer = optax.adam(3e-2)
+    optimizer = phx.optim.adam(3e-2)
 
     @jax.jit
     def step(parameters: Any, optimizer_state: Any) -> Any:
         value, gradient = jax.value_and_grad(loss)(parameters)
         updates, optimizer_state = optimizer.update(gradient, optimizer_state)
-        return optax.apply_updates(parameters, updates), optimizer_state, value
+        return phx.optim.apply_updates(parameters, updates), optimizer_state, value
 
     optimizer_state = optimizer.init(parameters)
     trained = parameters
@@ -1357,7 +1356,7 @@ def test_g18_ale_closure_receives_exact_geometry_and_cartesian_parity() -> None:
         jnp.broadcast_to(jnp.asarray((1.0, 0.2, -0.1, 1.0)), (4, 4))
     )
     initial = runtime.initialize_state(uniform, 0.0, 2e-2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     stage = runtime.advance(initial).ale.geometry.stage_1
     recorder.contexts.clear()
     dynamics.evaluate_stage(initial.content_state, stage)
@@ -1549,7 +1548,7 @@ def _assert_bitwise(actual: Any, expected: Any) -> None:
 def test_g12_physical_rejection_restores_every_training_quantity_exactly() -> None:
     for policy in list(phx.lifecycle.CoupledTrainingPolicy):
         setup = _drift_setup(
-            OptaxUpdateRule(optax.adam(0.1), rule_id="adam"),
+            OptaxUpdateRule(phx.optim.adam(0.1), rule_id="adam"),
             target_policy=ExponentialMovingAverageTargetPolicy(decay=0.5),
         )
         _, _, plant_state, _, kernel_state = setup
@@ -1691,7 +1690,7 @@ def test_g8_closure_trains_through_a_rollout_objective_bound_into_fixed_dynamics
     )
 
     result = phx.solver.train_components(
-        closure, (objective,), optimizer=optax.adam(3e-2), steps=25, key=jr.key(8)
+        closure, (objective,), optimizer=phx.optim.adam(3e-2), steps=25, key=jr.key(8)
     )
     after = objective.evaluate(result.tree)
     assert float(after.value) < 0.5 * float(before.value)
@@ -1844,7 +1843,7 @@ def test_g10_solution_map_only_accelerator_is_refused_before_tracing() -> None:
         phx.solver.train_components(
             preconditioner,
             (refused,),
-            optimizer=optax.adam(1e-2),
+            optimizer=phx.optim.adam(1e-2),
             steps=1,
             key=jr.key(0),
         )
@@ -1867,7 +1866,7 @@ def test_g3_learned_preconditioner_reduces_fixed_krylov_work_without_changing_an
     objective = _krylov_work_objective(diagonal)
 
     result = phx.solver.train_components(
-        untrained, (objective,), optimizer=optax.adam(3e-2), steps=80, key=jr.key(5)
+        untrained, (objective,), optimizer=phx.optim.adam(3e-2), steps=80, key=jr.key(5)
     )
     trained = result.tree
     before = objective.evaluate(untrained)
@@ -1920,10 +1919,10 @@ def test_g20_closure_gets_rollout_signal_and_preconditioner_gets_fixed_work_sign
 
     with pytest.raises(ValueError, match="no admissible training signal for accelerator"):
         phx.solver.train_components(
-            tree, (rollout,), optimizer=optax.adam(3e-2), steps=1, key=jr.key(6)
+            tree, (rollout,), optimizer=phx.optim.adam(3e-2), steps=1, key=jr.key(6)
         )
     result = phx.solver.train_components(
-        tree, (rollout, work), optimizer=optax.adam(3e-2), steps=12, key=jr.key(6)
+        tree, (rollout, work), optimizer=phx.optim.adam(3e-2), steps=12, key=jr.key(6)
     )
 
     closure_paths, preconditioner_paths = result.selection
@@ -2004,7 +2003,7 @@ def test_g5_operator_proposals_stay_inspectable_beside_native_corrections() -> N
 
     before = objective.evaluate(operator)
     result = phx.solver.train_components(
-        operator, (objective,), optimizer=optax.adam(2e-2), steps=60, key=jr.key(7)
+        operator, (objective,), optimizer=phx.optim.adam(2e-2), steps=60, key=jr.key(7)
     )
     after = objective.evaluate(result.tree)
 
@@ -2533,7 +2532,7 @@ def test_g4_neural_feedback_policy_gradient_is_valid_and_trains_through_the_roll
         assert jnp.allclose(gradient @ direction, difference, rtol=1e-6)
 
     result = phx.solver.train_components(
-        policy, (objective,), optimizer=optax.adam(5e-2), steps=40, key=jr.key(4)
+        policy, (objective,), optimizer=phx.optim.adam(5e-2), steps=40, key=jr.key(4)
     )
     after = objective.evaluate(result.tree)
     assert result.accepted_updates == 40
@@ -2721,7 +2720,7 @@ def test_g22_dynamic_weight_update_changes_numeric_revision_not_executable_ident
             ),
         ),
         TrainingKernelSpec(
-            OptaxUpdateRule(optax.sgd(0.1), rule_id="sgd"),
+            OptaxUpdateRule(phx.optim.sgd(0.1), rule_id="sgd"),
             context="G22 identity",
             rejection_budget=1,
         ),
@@ -2946,7 +2945,7 @@ def test_g7_stateful_model_state_commits_only_with_accepted_updates() -> None:
     assert int(rejected.attempt_cursor) == 1 and int(rejected.accepted_cursor) == 0
 
     # An accepted update commits both lanes together.
-    kernel, state = _stateful_kernel(OptaxUpdateRule(optax.sgd(0.01), rule_id="sgd"))
+    kernel, state = _stateful_kernel(OptaxUpdateRule(phx.optim.sgd(0.01), rule_id="sgd"))
     accepted, evidence = run_training_attempt(kernel, state, _G7_PAYLOAD)
     assert int(evidence.outcome) == TrainingAttemptOutcome.ACCEPTED
     model = kernel.tree(accepted)

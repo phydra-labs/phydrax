@@ -145,7 +145,7 @@ plan = phx.solver.FunctionalDecompositionPlan(
 prepared = phx.solver.prepare_functional_decomposition(problem, plan)
 result = phx.solver.solve_functional_decomposition(
     prepared,
-    optax.adam(1.0e-3),
+    phx.optim.adam(1.0e-3),
 )
 ```
 
@@ -196,8 +196,8 @@ not claim continuity.
 ## Block and Schwarz training
 
 `BlockDecompositionTraining` minimizes incident patch, pair, and global terms while
-updating one exact local parameter subtree. Every patch owns an independent Optax
-state.
+updating one exact local parameter subtree. Every patch owns an independent
+optimizer state.
 
 - Jacobi reads one immutable sweep snapshot and merges disjoint local updates.
 - Gauss–Seidel lets later patches observe earlier updates from the same sweep.
@@ -228,10 +228,11 @@ plan = phx.solver.FunctionalDecompositionPlan(
 
 Each local patch update is one attempt of Phydrax's training kernel over the patch's
 exact parameter subspace, preserving one kernel state per local parameter block: the
-Optax state, a patch-addressed random root, and the accepted-update cursor. An
+optimizer state, a patch-addressed random root, and the accepted-update cursor. An
 update is accepted only when the objective, gradient, candidate parameters,
 candidate optimizer state, and candidate objective are all finite; any rejected local
-update raises `FloatingPointError`. Standard Optax transformations are supported;
+update raises `FloatingPointError`. Standard gradient transformations (native
+`phydrax.optim` or optional Optax via `phydrax[ml]`) are supported;
 transformations requiring update-time line-search arguments remain a separate
 backend route.
 
@@ -275,7 +276,7 @@ correction = phx.solver.FunctionalCoarseCorrection(
 )
 trained = correction.training_solver.solve(
     num_iter=1000,
-    optim=optax.adam(1.0e-3),
+    optim=phx.optim.adam(1.0e-3),
 )
 physical_solver = correction.finalize(trained)
 ```

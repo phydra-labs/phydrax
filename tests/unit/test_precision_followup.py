@@ -317,14 +317,14 @@ def test_finite_volume_precision_controls_runtime_reductions_and_restart(
 
     assert advanced.runtime_state.cell_average().dtype == jnp.float32
     assert advanced.accepted_flux_integrals.blocks[0].flux_integral.dtype == jnp.float64
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert diagnostics.conservation_defect.dtype == jnp.float64
     assert advanced.precision_evidence.evidence_id == precision.evidence().evidence_id
     assert dict(advanced.precision_evidence.observed)["accumulation"] == "float64"
     assert dict(advanced.precision_evidence.children)["reconstruction"].domain == (
         "finite-volume-reconstruction"
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert restored.runtime_state.cell_average().dtype == jnp.float32
     assert restored.precision_evidence.evidence_id == precision.evidence().evidence_id
 
@@ -394,7 +394,7 @@ def test_optimization_models_certificates_and_sensitivities_retain_precision() -
         "certificate",
         "interpolation-model",
     }
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.optimality_certificate.precision_evidence is not None
     assert sensitivity.linear_plan_id
     assert sensitivity.precision_evidence is not None

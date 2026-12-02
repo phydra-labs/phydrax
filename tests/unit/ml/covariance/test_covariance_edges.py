@@ -24,9 +24,9 @@ def test_covariance_distinguishes_empty_and_singleton_batches() -> None:
     assert singleton.status == ML_RANK_DEFICIENT
     assert singleton.valid
     assert singleton.diagnostics.effective_samples == 1.0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(singleton.as_trainable().mean, features[0])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(jnp.linalg.eigvalsh(singleton.as_trainable().covariance) > 0.0)
     assert corrected_singleton.status == ML_INSUFFICIENT_DATA
     assert not corrected_singleton.valid

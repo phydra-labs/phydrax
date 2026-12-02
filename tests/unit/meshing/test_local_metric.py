@@ -82,7 +82,7 @@ def _source(count: Any = 4, /, *, perturbation: Any = 0.0, organized: Any = Fals
     centroids = np.concatenate(
         [coordinates[np.asarray(block.vertices)].mean(axis=1) for block in mesh.blocks]
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     edges = np.asarray(mesh.connectivity.edges)
     bottom = np.all(coordinates[edges][:, :, 1] == 0.0, axis=1)
     zones = (

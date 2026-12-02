@@ -231,7 +231,7 @@ def mjx_availability() -> BackendAvailability:
     availability = probe_backend(
         MJX_JAX_BACKEND_CAPABILITIES,
         module="mujoco.mjx",
-        requirement="install matching mujoco and mujoco-mjx 3.12.x providers",
+        requirement="install phydrax[robotics] (matching mujoco and mujoco-mjx 3.12.x providers)",
         distributions=("mujoco", "mujoco-mjx"),
     )
     if not availability.available:

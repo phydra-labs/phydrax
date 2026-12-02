@@ -150,7 +150,7 @@ def test_p_multigrid_selects_direct_or_galerkin_coarse_operators() -> None:
 
     assert isinstance(direct.hierarchy_builder, MultigridHierarchyBuilder)
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         direct.hierarchy_builder.levels[-1].operator.matrix,
         direct_matrix,
     )
@@ -160,7 +160,7 @@ def test_p_multigrid_selects_direct_or_galerkin_coarse_operators() -> None:
         materialization=MaterializationPolicy(),
     )
     coarse = materialize(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         prepared.hierarchy.levels[-1].operator,
         MaterializationPolicy(),
     )

@@ -339,7 +339,7 @@ def _resolve_constraints(
             else np.zeros((edge_count,), dtype=np.int64)
         ),
         metric_values=(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             _metric_rows(mesh, request.metric)
             if metric_route
             else np.zeros((0, mesh.ambient_dimension, mesh.ambient_dimension))

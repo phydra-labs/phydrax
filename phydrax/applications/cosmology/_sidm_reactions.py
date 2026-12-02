@@ -18,9 +18,9 @@ import jax.random as jr
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.ein as ein
+from phydrax.typing import PyTree
 
 from ..._array_archive import (
     pack_array_tree,

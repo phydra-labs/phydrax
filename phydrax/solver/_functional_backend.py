@@ -7,8 +7,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol, TYPE_CHECKING
 
-import optax
-
 from ..optim._evolution_strategy import AbstractDistributionEvolutionMethod
 from ..optim._iterative import (
     AbstractCompositeLeastSquaresMethod,
@@ -18,6 +16,7 @@ from ..optim._iterative import (
 from ..optim._kfac._config import KFAC
 from ..optim._mirror_descent import AbstractMirrorOptimizer
 from ..optim._riemannian import AbstractRiemannianOptimizer
+from ..optim._transformation import is_gradient_transformation
 from ._functional_evolution import _solve_distribution_evolution
 from ._functional_gradient import solve_gradient
 from ._functional_run import FunctionalSolveConfig
@@ -184,10 +183,8 @@ def _resolve_backend(
             AbstractScalarIterativeMethod,
             AbstractRiemannianOptimizer,
             AbstractMirrorOptimizer,
-            optax.GradientTransformationExtraArgs,
-            optax.GradientTransformation,
         ),
-    ):
+    ) or is_gradient_transformation(optimizer):
         return _GradientBackend(optimizer)
     raise TypeError(
         "optim must be a Phydrax iterative, mirror, Riemannian, or distribution "
@@ -202,10 +199,7 @@ def solve(
     config: FunctionalSolveConfig,
 ) -> "FunctionalSolver":
     """Dispatch one functional run through the common backend interface."""
-    if config.precision is not None and not isinstance(
-        optim,
-        optax.GradientTransformation,
-    ):
+    if config.precision is not None and not is_gradient_transformation(optim):
         raise ValueError(
             "Functional precision currently supports standard Optax transforms only."
         )

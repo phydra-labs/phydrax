@@ -9,7 +9,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 from phydrax.discretization import NestedDyadicAxisSpec, TensorGridPlan
@@ -161,7 +160,7 @@ def test_solver_trains_with_separable_population() -> None:
     solver = FunctionalSolver(functions=functions, terms=[term])
     trained = solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-3),
+        optim=phx.optim.adam(1e-3),
         seed=9,
         jit=True,
         log_every=0,

@@ -32,7 +32,8 @@ _ANGSTROM_PER_PICOSECOND = derived_unit("angstrom/ps", ((ANGSTROM, 1), (PICOSECO
 def _mdanalysis() -> ModuleType:
     if find_spec("MDAnalysis") is None:
         raise ImportError(
-            "MDAnalysis interoperability requires the optional MDAnalysis package."
+            "MDAnalysis interoperability requires the optional MDAnalysis package; "
+            "install phydrax[atomistic]."
         )
     return import_module("MDAnalysis")
 

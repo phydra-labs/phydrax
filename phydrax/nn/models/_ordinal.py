@@ -46,11 +46,13 @@ class OrdinalCumulativeLinkHead(AbstractArrayModel):
         self._out_size = cutpoints.class_count - 1
 
     @property
-    def in_size(self) -> int | tuple[int, ...] | Literal["scalar"]:
+    def in_size(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> int | tuple[int, ...] | Literal["scalar"]:
         return self._in_size
 
     @property
-    def out_size(self) -> int:
+    def out_size(self) -> int:  # ty: ignore[incompatible-property-override]
         return self._out_size
 
     @property

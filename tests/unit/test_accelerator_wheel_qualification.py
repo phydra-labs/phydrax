@@ -416,16 +416,6 @@ def test_cpu_another_gpu_and_absent_runtime_are_refused(accelerator: Accelerator
     assert runtime_errors({**_runtime(accelerator), "x64_enabled": False}, accelerator)
 
 
-def test_oneapi_generic_gpu_requires_upstream_oneapi_identity() -> None:
-    assert not runtime_errors(
-        {**_runtime(Accelerator.ONEAPI), "platform": "gpu"}, Accelerator.ONEAPI
-    )
-    assert runtime_errors(
-        {**_runtime(Accelerator.ONEAPI), "platform": "gpu", "client_platform": "cuda"},
-        Accelerator.ONEAPI,
-    )
-
-
 def test_tpu_highest_is_explicit_and_not_inferred_from_x64() -> None:
     assert runtime_errors({**_runtime(), "matmul_precision": "default"}, Accelerator.TPU)
 
@@ -513,6 +503,7 @@ def test_qualification_records_every_selected_device_without_first_device_infere
         work_dir=tmp_path / "work",
         device_id=[0, 1, 2, 3],
         tpu_autodetect=False,
+        rocm_runtime_bundle=False,
         uv="uv",
         python=Path(sys.executable),
         timeout=10,
@@ -524,11 +515,13 @@ def test_qualification_records_every_selected_device_without_first_device_infere
     assert report["devices"] == per_device
     assert [call.args[-1] for call in execute.call_args_list] == [0, 1, 2, 3]
     assert report["hardware_qualified"] is False
-    assert report["static_architecture_coverage"] == ["gfx1250", "gfx942", "gfx950"]
+    assert report["rocm_runtime_bundle"] is False
+    assert report["static_architecture_coverage"] == []
     assert report["static_assets_are_hardware_qualification"] is False
     assert report["errors"] == ["Device 2: actual refusal"]
     install = run_command.call_args_list[1]
     command = install.args[0]
+    assert "phydrax-rocm-runtime==10.1.0" not in command
     assert command[command.index("--find-links") + 1] == str(tmp_path / "wheelhouse")
     assert "--no-config" in command
     assert "--refresh" in command
@@ -536,10 +529,61 @@ def test_qualification_records_every_selected_device_without_first_device_infere
     assert not any("INDEX" in key for key in install.kwargs["environment"])
 
 
+@pytest.mark.parametrize("trigger", ("flag", "wheelhouse"))
+def test_rocm_runtime_bundle_is_opt_in_via_flag_or_wheelhouse(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    trigger: str,
+) -> None:
+    wheel = tmp_path / "core.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("phydrax/__init__.py", "qualification fixture")
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    if trigger == "wheelhouse":
+        (
+            wheelhouse / "phydrax_rocm_runtime-10.1.0-py3-none-manylinux_2_28_x86_64.whl"
+        ).write_bytes(b"fixture")
+    monkeypatch.setattr(qualification.platform, "system", Mock(return_value="Linux"))
+    monkeypatch.setattr(qualification.platform, "machine", Mock(return_value="x86_64"))
+    monkeypatch.setattr(qualification, "wheel_metadata", Mock(return_value=Message()))
+    monkeypatch.setattr(qualification, "metadata_errors", Mock(return_value=[]))
+    monkeypatch.setattr(qualification, "_copy_harness", Mock())
+    monkeypatch.setattr(qualification, "test_requirements", Mock(return_value=[]))
+    run_command = Mock(return_value={"returncode": 0, "timed_out": False})
+    monkeypatch.setattr(qualification, "run", run_command)
+    execute = Mock(
+        return_value={
+            "selected_device_id": 0,
+            "errors": [],
+            "hardware_qualified": True,
+            "installed": {"parser_input": "not-hardware-evidence"},
+        }
+    )
+    monkeypatch.setattr(qualification, "_qualify_device", execute)
+    args = argparse.Namespace(
+        accelerator="rocm10",
+        phydrax_wheel=wheel,
+        work_dir=tmp_path / f"work-{trigger}",
+        device_id=[0],
+        tpu_autodetect=False,
+        rocm_runtime_bundle=trigger == "flag",
+        uv="uv",
+        python=Path(sys.executable),
+        timeout=10,
+        find_links=[wheelhouse],
+    )
+    report = qualification.qualify(args)
+    assert report["successful"] is True
+    assert report["rocm_runtime_bundle"] is True
+    assert report["static_architecture_coverage"] == ["gfx1250", "gfx942", "gfx950"]
+    assert "phydrax-rocm-runtime==10.1.0" in run_command.call_args_list[1].args[0]
+    assert execute.call_args.kwargs["use_rocm_bundle"] is True
+
+
 @pytest.mark.parametrize(
     "accelerator,platforms",
     (
-        (Accelerator.ONEAPI, "oneapi"),
         (Accelerator.TPU, "tpu"),
         (Accelerator.ROCM10, "rocm,cpu"),
     ),
@@ -608,10 +652,15 @@ def test_failed_child_or_non_json_never_yields_runtime() -> None:
 
 
 def _probe_payload(
-    accelerator: Accelerator = Accelerator.TPU, *, tpu_version: str | None = None
+    accelerator: Accelerator = Accelerator.TPU,
+    *,
+    tpu_version: str | None = None,
+    with_rocm_bundle: bool = True,
 ) -> dict[str, object]:
     distributions: dict[str, object] = {}
     versions = {"phydrax": "0.2.2", **accelerator.distributions}
+    if accelerator is Accelerator.ROCM10 and with_rocm_bundle:
+        versions.update(accelerator.runtime_distributions)
     tpu_library_digest = hashlib.sha256(b"parser-input-tpu-library").hexdigest()
     if accelerator is Accelerator.TPU and tpu_version is not None:
         versions["libtpu"] = tpu_version
@@ -650,6 +699,17 @@ def _probe_payload(
             library_sha256=tpu_library_digest,
             runtime_version=runtime["platform_version"],
         )
+    if accelerator is Accelerator.ROCM10 and not with_rocm_bundle:
+        facts.update(
+            userspace_root="/opt/rocm",
+            userspace_version="10.1.0",
+            bundle_manifest=None,
+            bundle_version=None,
+            bundle_architectures=[],
+            bundle_components=[],
+            bundle_error=None,
+            bundle_loaded=False,
+        )
     payload = {
         "provenance": {
             "package": "/parser-input/venv/phydrax/__init__.py",
@@ -664,7 +724,7 @@ def _probe_payload(
             "issues": [],
         },
     }
-    if accelerator is Accelerator.ROCM10:
+    if accelerator is Accelerator.ROCM10 and with_rocm_bundle:
         _add_bundle_fixture(payload)
     return payload
 
@@ -926,6 +986,21 @@ def test_rocm_manifest_content_is_validated_beyond_record_hash(
         json.dumps(distribution["files"], sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     path = tmp_path / "probe.json"
+    write_json_evidence(path, payload)
+    assert probe_record(path, Accelerator.ROCM10) is None
+
+
+def test_rocm_system_sdk_probe_is_admitted_when_bundle_is_not_required(
+    tmp_path: Path,
+) -> None:
+    payload = _probe_payload(Accelerator.ROCM10, with_rocm_bundle=False)
+    path = tmp_path / "probe.json"
+    write_json_evidence(path, payload)
+    assert probe_record(path, Accelerator.ROCM10) == payload
+    assert probe_record(path, Accelerator.ROCM10, require_rocm_bundle=True) is None
+    diagnostics = payload["diagnostics"]
+    assert isinstance(diagnostics, dict)
+    diagnostics["facts"]["bundle_error"] = "corrupt bundle"
     write_json_evidence(path, payload)
     assert probe_record(path, Accelerator.ROCM10) is None
 

@@ -19,6 +19,7 @@ from jax.typing import ArrayLike
 from ..._fingerprint import canonical_fingerprint
 from ..._probability import AbstractProbabilityLaw
 from ..._strict import StrictModule
+from ...domain._measure import MeasureKind
 from ...dynamics._evolution import (
     EVOLUTION_BACKEND_FAILED,
     EVOLUTION_NONFINITE,
@@ -457,7 +458,7 @@ class ContinuousFlowLaw(AbstractProbabilityLaw):
         return ()
 
     @property
-    def density_measure_kind(self) -> str:
+    def density_measure_kind(self) -> MeasureKind:
         return "lebesgue"
 
     def sample_with_diagnostics(

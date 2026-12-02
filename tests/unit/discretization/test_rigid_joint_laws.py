@@ -278,7 +278,7 @@ def test_hinge_effort_has_consistent_sign_work_and_unwrapped_state() -> None:
         _moved(reference, body=3, angle=3.2), command, near_branch.accepted_state
     )
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         crossed.candidate_state.unwrapped_coordinate,
         jnp.asarray([[3.2]]),
         atol=1.0e-6,
@@ -292,7 +292,7 @@ def test_hinge_effort_has_consistent_sign_work_and_unwrapped_state() -> None:
     )
     assert jnp.array_equal(
         rolled_back.unwrapped_coordinate,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         near_branch.accepted_state.unwrapped_coordinate,
     )
 
@@ -334,12 +334,12 @@ def test_chart_and_nonfinite_failures_are_explicit_and_rollback_state() -> None:
     assert chart_failure.chart_margin[0] <= motor.plan.chart_tolerance
     assert not chart_failure.evidence.chart_valid
     assert not chart_failure.successful
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not chart_failure.candidate_state.chart_valid[0]
     assert jnp.array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         chart_failure.accepted_state.unwrapped_coordinate,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         motor_state.unwrapped_coordinate,
     )
 
@@ -352,9 +352,9 @@ def test_chart_and_nonfinite_failures_are_explicit_and_rollback_state() -> None:
     actuator_failure = motor.evaluate(nonfinite_actuator, unit_command, motor_state)
     assert not actuator_failure.evidence.finite
     assert jnp.array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         actuator_failure.accepted_state.unwrapped_coordinate,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         motor_state.unwrapped_coordinate,
     )
 

@@ -199,5 +199,5 @@ def test_normalize_mesh_metric_clamps_size_anisotropy_and_gradation() -> None:
     assert evidence.minimum_size_clamped_count == 1
     assert evidence.maximum_size_clamped_count == 1
     assert evidence.anisotropy_clamped_count == 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.passed and evidence.gradation.maximum_violation <= 1.0e-12

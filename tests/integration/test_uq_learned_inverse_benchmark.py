@@ -15,7 +15,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -53,7 +52,7 @@ class _StagedTrainer:
             raise TypeError(f"Unexpected staged-solver arguments: {tuple(kwargs)!r}.")
         first = self.solver.solve(
             num_iter=self.first_iterations,
-            optim=optax.adam(3e-2),
+            optim=phx.optim.adam(3e-2),
             seed=seed,
             jit=True,
             keep_best=True,
@@ -61,7 +60,7 @@ class _StagedTrainer:
         )
         return first.solve(
             num_iter=self.second_iterations,
-            optim=optax.adam(1.5e-2),
+            optim=phx.optim.adam(1.5e-2),
             seed=seed + 1,
             jit=True,
             keep_best=True,

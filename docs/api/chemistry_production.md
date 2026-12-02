@@ -110,9 +110,10 @@ stationary checks. It does not admit arbitrary AD, basis derivatives, analytic
 Hessians, CPHF/CPKS, orbital-Hessian stability, or correlation/response by
 substituting exact integrals. The bound API is host-only, not a JIT-SCF promise.
 
-Install optional runtime dependencies with
-`pip install 'phydrax[cuda13,cuest]'` and follow
-[installation](../installation.md) for native-extension/runtime-wheel details.
+Optional cuEST execution pairs `pip install 'phydrax[cuda13]'` with a locally
+built `phydrax-cuest` wheelhouse runtime (parked from public PyPI extras);
+follow [installation](../installation.md#optional-numerical-cuda-libraries) for
+native-extension and local runtime-wheel details.
 See [the guide](../guides_computational_chemistry.md) and
 [typed cookbook](../cookbook/production_computational_chemistry.md).
 These are candidate contracts, not GPU-performance or release qualification.

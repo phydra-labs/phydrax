@@ -104,7 +104,7 @@ def _advance(*, chemistry: Any = False) -> Any:
     result = balance.advance_prescribed(
         balance.initialize_state(runtime_state), 0.0, 1.0e-3
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     after = result.runtime_state.transport_state.cell_average().reshape(state.shape)
     return system, state, result, after
 

@@ -8,12 +8,11 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
-from blackjax.sgmcmc import diffusions
-from blackjax.sgmcmc.sgnht import init as init_sgnht
 
 import phydrax as phx
 import phydrax.axes as cx
 import phydrax.uq._sgmcmc as sgmcmc_module
+from phydrax.uq._sgmcmc import init_sgnht, overdamped_langevin, sgnht
 from tests._support.assertions import assert_tree_equal
 
 
@@ -49,7 +48,7 @@ def _transition_keys(chain_keys: Any, update: Any) -> Any:
     return jax.vmap(lambda key: jr.fold_in(jr.fold_in(key, 1), update))(chain_keys)
 
 
-def test_sgld_first_update_matches_blackjax_diffusion_convention() -> None:
+def test_sgld_first_update_matches_native_diffusion_convention() -> None:
     problem, source = _regression_problem()
     initial = jnp.asarray([[-0.3, 0.2], [0.4, -0.1]])
     step_size = 2.0e-4
@@ -71,7 +70,7 @@ def test_sgld_first_update_matches_blackjax_diffusion_convention() -> None:
         lambda position: jax.grad(problem.log_density_estimate)(position, batch)
     )(initial)
     keys = _transition_keys(result.chain_keys, 0)
-    integrator = diffusions.overdamped_langevin()
+    integrator = overdamped_langevin()
     expected = jax.vmap(
         lambda key, position, gradient: integrator(
             key, position, gradient, step_size, 1.0
@@ -86,7 +85,7 @@ def test_sgld_first_update_matches_blackjax_diffusion_convention() -> None:
     )
 
 
-def test_sgnht_first_update_matches_blackjax_diffusion_convention() -> None:
+def test_sgnht_first_update_matches_native_diffusion_convention() -> None:
     problem, source = _regression_problem()
     initial = jnp.asarray([[-0.2, 0.3], [0.25, -0.15]])
     step_size = 1.0e-4
@@ -113,7 +112,7 @@ def test_sgnht_first_update_matches_blackjax_diffusion_convention() -> None:
         lambda position: jax.grad(problem.log_density_estimate)(position, batch)
     )(states.position)
     keys = _transition_keys(result.chain_keys, 0)
-    integrator = diffusions.sgnht(diffusion, 0.0)
+    integrator = sgnht(diffusion, 0.0)
     position, momentum, xi = jax.vmap(
         lambda key, state_position, state_momentum, state_xi, gradient: integrator(
             key,

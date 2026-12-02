@@ -4,28 +4,34 @@
 
 from __future__ import annotations
 
-from importlib.metadata import version
 from math import prod
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import s2fft
 from jax import Array
 from jax.typing import ArrayLike
-from s2fft.precompute_transforms import (
-    construct as s2fft_construct,
-    wigner as s2fft_precomputed,
-)
-from s2fft.sampling import s2_samples, so3_samples
-from s2fft.transforms import wigner as s2fft_wigner
-from s2fft.utils import quadrature as s2fft_quadrature
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..typing import parse
-from ._spherical import SphericalExecution, SphericalSampling
+from ._spherical import SphericalExecution
+from ._spherical_kernels import (
+    flmn_shape,
+    generate_wigner_precomputes,
+    ntheta,
+    phis_equiang,
+    precomputed_wigner_forward,
+    precomputed_wigner_inverse,
+    quad_weights,
+    recursive_wigner_forward,
+    recursive_wigner_inverse,
+    so3_f_shape,
+    SphericalSampling,
+    thetas,
+    wigner_kernel,
+)
 
 
 _DEFAULT_PRECOMPUTE_BYTES = 512 * 1024**2
@@ -66,27 +72,19 @@ class _RecursiveWignerExecution(StrictModule, NonTrainableState):
     ) -> None:
         estimate = 512 * directional_bandlimit * bandlimit**2
         limit = _validate_limit(max_precompute_bytes, estimate, "recursive")
-        forward = tuple(
-            s2fft.generate_precomputes_wigner_jax(
-                bandlimit,
-                directional_bandlimit,
-                sampling,
-                None,
-                True,
-                False,
-                lower_bandlimit,
-            )
+        forward = generate_wigner_precomputes(
+            bandlimit,
+            directional_bandlimit,
+            sampling,
+            forward=True,
+            lower_bandlimit=lower_bandlimit,
         )
-        inverse = tuple(
-            s2fft.generate_precomputes_wigner_jax(
-                bandlimit,
-                directional_bandlimit,
-                sampling,
-                None,
-                False,
-                False,
-                lower_bandlimit,
-            )
+        inverse = generate_wigner_precomputes(
+            bandlimit,
+            directional_bandlimit,
+            sampling,
+            forward=False,
+            lower_bandlimit=lower_bandlimit,
         )
         actual = _array_bytes((forward, inverse))
         if actual > limit:
@@ -106,13 +104,11 @@ class _RecursiveWignerExecution(StrictModule, NonTrainableState):
         sampling: SphericalSampling,
         lower_bandlimit: int,
     ) -> Array:
-        return s2fft_wigner.forward_jax(
+        return recursive_wigner_forward(
             values,
             bandlimit,
             directional_bandlimit,
-            None,
             sampling,
-            False,
             self.forward_precomputes,
             lower_bandlimit,
         )
@@ -127,13 +123,11 @@ class _RecursiveWignerExecution(StrictModule, NonTrainableState):
         sampling: SphericalSampling,
         lower_bandlimit: int,
     ) -> Array:
-        return s2fft_wigner.inverse_jax(
+        return recursive_wigner_inverse(
             coefficients,
             bandlimit,
             directional_bandlimit,
-            None,
             sampling,
-            False,
             self.inverse_precomputes,
             lower_bandlimit,
         )
@@ -152,11 +146,11 @@ class _PrecomputedWignerExecution(StrictModule, NonTrainableState):
         max_precompute_bytes: int,
     ) -> None:
         forward_theta = (
-            s2_samples.ntheta(2 * bandlimit, "mwss")
+            ntheta(2 * bandlimit, "mwss")
             if sampling in ("mw", "mwss")
-            else s2_samples.ntheta(bandlimit, sampling)
+            else ntheta(bandlimit, sampling)
         )
-        inverse_theta = s2_samples.ntheta(bandlimit, sampling)
+        inverse_theta = ntheta(bandlimit, sampling)
         estimate = (
             (2 * directional_bandlimit - 1)
             * (forward_theta + inverse_theta)
@@ -166,19 +160,17 @@ class _PrecomputedWignerExecution(StrictModule, NonTrainableState):
         )
         limit = _validate_limit(max_precompute_bytes, estimate, "precomputed")
         forward = jnp.asarray(
-            s2fft_construct.wigner_kernel(
+            wigner_kernel(
                 bandlimit,
                 directional_bandlimit,
-                reality=False,
                 sampling=sampling,
                 forward=True,
             )
         )
         inverse = jnp.asarray(
-            s2fft_construct.wigner_kernel(
+            wigner_kernel(
                 bandlimit,
                 directional_bandlimit,
-                reality=False,
                 sampling=sampling,
                 forward=False,
             )
@@ -201,14 +193,12 @@ class _PrecomputedWignerExecution(StrictModule, NonTrainableState):
         sampling: SphericalSampling,
         lower_bandlimit: int,
     ) -> Array:
-        coefficients = s2fft_precomputed.forward_transform_jax(
+        coefficients = precomputed_wigner_forward(
             values,
             self.forward_kernel,
             bandlimit,
             directional_bandlimit,
             sampling,
-            False,
-            None,
         )
         if lower_bandlimit == 0:
             return coefficients
@@ -228,14 +218,12 @@ class _PrecomputedWignerExecution(StrictModule, NonTrainableState):
         if lower_bandlimit:
             degree = jnp.arange(bandlimit)[None, :, None]
             coefficients = jnp.where(degree >= lower_bandlimit, coefficients, 0.0)
-        return s2fft_precomputed.inverse_transform_jax(
+        return precomputed_wigner_inverse(
             coefficients,
             self.inverse_kernel,
             bandlimit,
             directional_bandlimit,
             sampling,
-            False,
-            None,
         )
 
 
@@ -297,19 +285,17 @@ class WignerTransformPlan(StrictModule, NonTrainableState):
         execution_value = selected_execution
 
         alpha = np.asarray(
-            s2_samples.phis_equiang(selected_bandlimit, sampling_value), dtype=np.float64
+            phis_equiang(selected_bandlimit, sampling_value), dtype=np.float64
         )
-        beta = np.asarray(
-            s2_samples.thetas(selected_bandlimit, sampling_value), dtype=np.float64
-        )
+        beta = np.asarray(thetas(selected_bandlimit, sampling_value), dtype=np.float64)
         gamma = (
             2.0
             * np.pi
-            * np.arange(2 * selected_directional - 1)
+            * np.arange(2 * selected_directional - 1, dtype=np.float64)
             / (2 * selected_directional - 1)
         )
         pixel_weights = np.asarray(
-            s2fft_quadrature.quad_weights(
+            quad_weights(
                 selected_bandlimit,
                 sampling_value,
                 spin=0,
@@ -336,21 +322,15 @@ class WignerTransformPlan(StrictModule, NonTrainableState):
                 max_precompute_bytes=max_precompute_bytes,
             )
 
-        sample_shape = tuple(
-            so3_samples.f_shape(
-                selected_bandlimit,
-                selected_directional,
-                sampling_value,
-            )
+        sample_shape = so3_f_shape(
+            selected_bandlimit,
+            selected_directional,
+            sampling_value,
         )
-        coefficient_shape = tuple(
-            so3_samples.flmn_shape(
-                selected_bandlimit,
-                selected_directional,
-            )
+        coefficient_shape = flmn_shape(
+            selected_bandlimit,
+            selected_directional,
         )
-        if len(sample_shape) != 3 or len(coefficient_shape) != 3:
-            raise RuntimeError("S2FFT returned an invalid rank-three Wigner shape.")
         order_n = np.arange(
             -(selected_directional - 1), selected_directional, dtype=np.int32
         )[:, None, None]
@@ -381,12 +361,8 @@ class WignerTransformPlan(StrictModule, NonTrainableState):
         self.lower_bandlimit = selected_lower
         self.sampling = sampling_value
         self.execution = execution_value
-        self.sample_shape = (sample_shape[0], sample_shape[1], sample_shape[2])
-        self.coefficient_shape = (
-            coefficient_shape[0],
-            coefficient_shape[1],
-            coefficient_shape[2],
-        )
+        self.sample_shape = sample_shape
+        self.coefficient_shape = coefficient_shape
         self.normalization = _WIGNER_NORMALIZATION
         self.layout_id = canonical_fingerprint(
             {
@@ -401,7 +377,7 @@ class WignerTransformPlan(StrictModule, NonTrainableState):
         self.fingerprint = canonical_fingerprint(
             {
                 "kind": "wigner-transform-plan",
-                "s2fft": version("s2fft"),
+                "backend": "native",
                 "bandlimit": selected_bandlimit,
                 "directional_bandlimit": selected_directional,
                 "lower_bandlimit": selected_lower,

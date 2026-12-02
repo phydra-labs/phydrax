@@ -12,7 +12,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._iteration import IterationPlan
@@ -299,9 +300,9 @@ def _anderson_candidate(
         )
     linear_policy = precision.bind_linear(policy.linear)
     linear_plan = plan_linear(linear_problem, linear_policy)
-    if maximum_linear_iterations is not None and linear_plan.backend in (
-        "lineax",
-        "native-block-krylov",
+    if (
+        maximum_linear_iterations is not None
+        and linear_plan.backend == "native-block-krylov"
     ):
         raise ValueError(
             "The selected Anderson coefficient backend cannot enforce the aggregate maximum_linear_iterations budget."

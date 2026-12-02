@@ -138,7 +138,7 @@ def _case(dimension: Any, resolution: Any) -> Any:
         particle_count=count,
         dense_pair_capacity=dense.dynamics.neighborhood.pair_capacity,
         cell_pair_capacity=cell.dynamics.neighborhood.pair_capacity,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         cell_candidate_slots=cell.dynamics.neighborhood.candidate_slot_count,
         dense_relation_bytes=_relation_bytes(dense_state),
         cell_relation_bytes=_relation_bytes(cell_state),

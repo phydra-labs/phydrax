@@ -230,7 +230,6 @@ def mesh_region_from_source(
     if recenter:
         vertices = vertices - 0.5 * (np.min(vertices, axis=0) + np.max(vertices, axis=0))
     feature_id_ = feature_id or _canonical_feature_id("mesh-region", vertices, faces)
-    # ty: ignore[invalid-argument-type]
     return MeshRegion(vertices, faces, feature_id=feature_id_)
 
 
@@ -289,7 +288,6 @@ def planar_region_from_triangles(
         compact_vertices,
         loop_offsets,
     )
-    # ty: ignore[invalid-argument-type]
     return PlanarMeshRegion(compact_vertices, loops, feature_id=feature_id_)
 
 

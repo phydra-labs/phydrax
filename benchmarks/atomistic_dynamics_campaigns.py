@@ -781,7 +781,7 @@ def _dynamics_compile(state: campaign.AtomisticCampaignState, /) -> dict[str, An
             jnp.asarray(bank.consumed),
         )
         # Equinox's annotation erases its documented compiled .lower interface.
-        lowering = campaign._ADVANCE.lower  # ty: ignore[unresolved-attribute]
+        lowering = campaign._ADVANCE.lower  # ty: ignore[missing-attribute]
         executable, phases = measure_lower_and_compile(
             partial(lowering, *arguments), methodcaller("compile")
         )
@@ -1085,7 +1085,7 @@ def _measure_path(
     # restarts from the same initialized state and runs until no group iterates.
     arguments = (runtime, state, maximum_evaluations)
     # Equinox's annotation erases its documented compiled .lower interface.
-    lowering = reaction_path._RUN_BAND_ROUNDS.lower  # ty: ignore[unresolved-attribute]
+    lowering = reaction_path._RUN_BAND_ROUNDS.lower  # ty: ignore[missing-attribute]
     executable, compilation = measure_lower_and_compile(
         partial(lowering, *arguments), methodcaller("compile")
     )

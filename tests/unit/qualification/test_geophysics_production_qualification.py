@@ -247,7 +247,7 @@ def test_fwi_rtm_source_projection_and_anisotropic_equilibrium_are_exact() -> No
     projection = geo.AcousticSourceProjectionPlan(
         inversion, 0, source[None, ...], jnp.asarray(1.5)
     ).evaluate()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     np.testing.assert_allclose(projection.parameters, [1.0], atol=1e-10)
 
     # ty: ignore[invalid-argument-type]

@@ -215,9 +215,7 @@ class PrivacyGuarantee:
 
 def _dp_accounting() -> Any:
     if importlib.util.find_spec("dp_accounting") is None:
-        raise ImportError(
-            "Differential-privacy accounting requires phydrax[privacy-jax]."
-        )
+        raise ImportError("Differential-privacy accounting requires phydrax[privacy].")
     return importlib.import_module("dp_accounting")
 
 

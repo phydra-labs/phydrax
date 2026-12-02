@@ -177,7 +177,7 @@ stand in for a claimed scientific provider result.
 For the real scikit-learn conversion tests, select the provider extra explicitly:
 
 ```bash
-uv run --extra tests --extra sklearn-interop pytest tests/unit/ml/interop/test_sklearn.py
+uv run --extra tests --extra ml pytest tests/unit/ml/interop/test_sklearn.py
 ```
 
 Ordinary tests use the natural device topology. Multi-device tests run in a fresh

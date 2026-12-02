@@ -72,7 +72,7 @@ def test_result_archive_and_born_oppenheimer_adapter_roundtrip(tmp_path: Any) ->
 
     assert restored.result_id == result.result_id
     np.testing.assert_allclose(restored.energy, result.energy)
-    # ty: ignore[no-matching-overload, unresolved-attribute]
+    # ty: ignore[no-matching-overload, missing-union-attribute]
     np.testing.assert_allclose(restored.forces, result.forces)
 
     lifecycle = phx.chemistry.chemistry_lifecycle(
@@ -137,7 +137,7 @@ def test_real_contracts() -> None:
 
     assert bool(result.successful)
     assert np.isfinite(float(result.energy))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert np.all(np.isfinite(np.asarray(result.forces)))
     pytest.importorskip("pyscf")
     units = phx.atomistic.AtomisticUnitSystem.electronvolt_angstrom_dalton_femtosecond()
@@ -175,9 +175,9 @@ def test_real_contracts() -> None:
     assert bool(result.successful)
     np.testing.assert_array_equal(result.header.stable_particle_ids, [31, 37])
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         np.asarray(result.forces)[0],
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         -np.asarray(result.forces)[1],
         rtol=1.0e-10,
         atol=1.0e-10,

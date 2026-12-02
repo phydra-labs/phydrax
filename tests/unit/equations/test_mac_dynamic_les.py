@@ -340,12 +340,12 @@ def test_mac_compiler_consumes_dynamic_stage_and_rate() -> None:
         components.dynamic_les_stage.physical_rate[0],
         atol=0.0,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert dynamics.dynamic_les.prepared_id == components.dynamic_les_stage.prepared_id
     assert restriction.sgs_supported
     assert restriction.combined > 0.0
     assert bool(diagnostics.dynamic_les_available)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert diagnostics.dynamic_les_id == dynamics.dynamic_les.prepared_id
     assert bool(diagnostics.dynamic_evidence_finite)
 
@@ -371,7 +371,7 @@ def test_mac_dynamic_explicit_method_commits_only_successful_outer_step() -> Non
     velocity = dynamics.project_state(_velocity(discretization))
     faces = dynamics.physical_state(0.0, velocity)
     boundary = dynamics.boundary_stage(0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     continuation = dynamics.dynamic_les.initial_state(faces, boundary)
     state = MACDynamicLESProductionState(velocity, continuation)
     method = PreparedMACDynamicExplicitMethod(dynamics)

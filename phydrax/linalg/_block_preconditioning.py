@@ -10,7 +10,8 @@ import equinox as eqx
 import jax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._trainable import fixed_field
@@ -641,7 +642,7 @@ class BlockFactorizationPreconditionerBuilder(AbstractPreconditionerBuilder):
         return self._builder_id
 
     @property
-    def default_refresh(self) -> str:
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
         return "numeric"
 
     def _planning_schur_setup(

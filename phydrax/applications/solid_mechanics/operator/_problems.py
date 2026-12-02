@@ -379,6 +379,7 @@ class _MechanicsOperatorProblem:
         )
 
 
+@dataclass(frozen=True)
 class _MechanicsProblemView:
     _problem: _MechanicsOperatorProblem
 

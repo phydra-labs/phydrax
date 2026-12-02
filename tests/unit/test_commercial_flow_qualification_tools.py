@@ -205,7 +205,7 @@ def test_flow_qualification_candidate_binds_evidence_and_status() -> None:
     assert tuple(artifact["gates"]) == GATE_CATEGORIES
     # ty: ignore[invalid-argument-type]
     assert tuple(artifact["qualification_evidence"]) == GATE_CATEGORIES
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert {criterion["kind"] for criterion in artifact["criteria"].values()} == {
         "commercial-route-criterion"
     }

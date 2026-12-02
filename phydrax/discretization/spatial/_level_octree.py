@@ -18,12 +18,12 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from phydrax._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from phydrax._strict import StrictModule
 from phydrax._trainable import NonTrainableState
 from phydrax.sparse import EdgeRelation, RelationExecutionPlan, RelationExecutionState
+from phydrax.typing import PyTree
 
 from ...typing import checked
 from ._morton import morton_encode_integer, MortonAddressPlan

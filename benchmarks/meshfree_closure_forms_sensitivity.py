@@ -1410,7 +1410,9 @@ def _metric_lattice(
     """Full Cartesian lattice; boundary nodes are Dirichlet; tensor control volumes."""
     width = max(3, round(capacity ** (1.0 / dimension)))
     integers = np.stack(
-        np.meshgrid(*(np.arange(width) for _ in range(dimension)), indexing="ij"), axis=-1
+        np.meshgrid(*(np.arange(width) for _ in range(dimension)), indexing="ij"),
+        axis=-1,
+        dtype=np.int64,
     ).reshape((-1, dimension))
     spacing = 1.0 / (width - 1)
     edge = (integers == 0) | (integers == width - 1)

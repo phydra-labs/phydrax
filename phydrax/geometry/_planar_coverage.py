@@ -544,20 +544,27 @@ class PlcSourcePointWitness(StrictModule, NonTrainableState):
             "domain_face_rows",
             scope=scope,
         )
-        arrays = tuple(
-            np.array(value, copy=True)
-            for value in (
-                ids,
-                kinds,
-                entities,
-                parameters,
-                segment_rows,
-                face_rows,
-                groups,
-                planes,
-                tolerances,
-                domain_rows,
-            )
+        ids_copy = np.array(ids, copy=True)
+        kinds_copy = np.array(kinds, copy=True)
+        entities_copy = np.array(entities, copy=True)
+        parameters_copy = np.array(parameters, copy=True)
+        segment_rows_copy = np.array(segment_rows, copy=True)
+        face_rows_copy = np.array(face_rows, copy=True)
+        groups_copy = np.array(groups, copy=True)
+        planes_copy = np.array(planes, copy=True)
+        tolerances_copy = np.array(tolerances, copy=True)
+        domain_rows_copy = np.array(domain_rows, copy=True)
+        arrays = (
+            ids_copy,
+            kinds_copy,
+            entities_copy,
+            parameters_copy,
+            segment_rows_copy,
+            face_rows_copy,
+            groups_copy,
+            planes_copy,
+            tolerances_copy,
+            domain_rows_copy,
         )
         _require_witness_tables(*arrays)
         deviations = None
@@ -573,7 +580,7 @@ class PlcSourcePointWitness(StrictModule, NonTrainableState):
             )
             if not np.all(np.isfinite(deviations)) or np.any(deviations < 0.0):
                 raise ValueError("vertex_deviations must be finite and nonnegative.")
-            pointed = arrays[1] >= 0
+            pointed = kinds_copy >= 0
             if np.any(deviations[~pointed] != 0.0) or np.any(deviations[pointed] <= 0.0):
                 raise ValueError(
                     "vertex_deviations must bound every source point positively "
@@ -583,18 +590,16 @@ class PlcSourcePointWitness(StrictModule, NonTrainableState):
         identity = canonical_identifier(domain_id, "domain_id")
         for array in arrays:
             array.setflags(write=False)
-        (
-            self.vertex_global_ids,
-            self.vertex_kinds,
-            self.vertex_entities,
-            self.vertex_parameters,
-            self.segments,
-            self.faces,
-            self.face_groups,
-            self.face_planes,
-            self.face_plane_tolerances,
-            self.domain_face_rows,
-        ) = arrays
+        self.vertex_global_ids = ids_copy
+        self.vertex_kinds = kinds_copy
+        self.vertex_entities = entities_copy
+        self.vertex_parameters = parameters_copy
+        self.segments = segment_rows_copy
+        self.faces = face_rows_copy
+        self.face_groups = groups_copy
+        self.face_planes = planes_copy
+        self.face_plane_tolerances = tolerances_copy
+        self.domain_face_rows = domain_rows_copy
         self.vertex_deviations = deviations
         self.domain_id = identity
         # The correctly rounded state keeps its identity payload unchanged.

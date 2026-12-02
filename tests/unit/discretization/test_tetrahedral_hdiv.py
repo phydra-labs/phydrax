@@ -266,7 +266,7 @@ def test_hdiv_normal_flow_rejects_an_interior_face() -> None:
     )
     interior = int(
         np.asarray(mesh.entity_set(2).entity_ids)[
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             np.flatnonzero(~np.asarray(mesh.connectivity.boundary_faces))[0]
         ]
     )

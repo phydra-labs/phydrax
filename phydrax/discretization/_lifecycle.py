@@ -34,7 +34,7 @@ class AbstractPreparedDiscretization(StrictModule, NonTrainableState):
     """Prepared finite support, spaces, measures, and method-specific state."""
 
     key: eqx.AbstractVar[DiscretizationKey]
-    support: eqx.AbstractVar[DiscreteSupport]
+    support: eqx.AbstractVar[DiscreteSupport | None]
     field_spaces: eqx.AbstractVar[tuple[DiscreteFieldSpace, ...]]
     measures: eqx.AbstractVar[tuple[DiscreteMeasure, ...]]
     capabilities: eqx.AbstractVar[tuple[DiscretizationCapability, ...]]

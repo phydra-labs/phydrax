@@ -126,13 +126,13 @@ def test_mixed_form_declares_exact_and_finite_bulk_block_dependencies_without_pe
         "u", "p", MixedHyperelasticModel(_law(bulk_modulus=100.0))
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert exact.actions[0].input_fields == ("u", "p")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert exact.actions[1].input_fields == ("u",)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert finite.actions[0].input_fields == ("u", "p")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert finite.actions[1].input_fields == ("u", "p")
 
 

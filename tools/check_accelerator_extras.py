@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from email.message import Message
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_never
 
 from packaging.markers import default_environment
 from packaging.requirements import Requirement
@@ -35,7 +35,6 @@ _LIBTPU_FAMILY = Specifier("==0.0.50.*")
 class Accelerator(StrEnum):
     """Closed install selector for supported accelerator stacks."""
 
-    ONEAPI = "oneapi"
     TPU = "tpu"
     ROCM10 = "rocm10"
 
@@ -53,9 +52,9 @@ class Accelerator(StrEnum):
         match self:
             case Accelerator.ROCM10:
                 return 10
-            case Accelerator.ONEAPI | Accelerator.TPU:
+            case Accelerator.TPU:
                 return None
-        raise ValueError(f"Unsupported accelerator {self!r}")
+        assert_never(self)
 
     @property
     def sdk_version(self) -> str | None:
@@ -80,15 +79,8 @@ class Accelerator(StrEnum):
 
     @property
     def distributions(self) -> dict[str, str]:
-        """Concrete reference releases; inspect installed versions separately."""
+        """Concrete published reference releases; inspect installed versions separately."""
         match self:
-            case Accelerator.ONEAPI:
-                return {
-                    "jax": "0.12.0",
-                    "jaxlib": "0.11.2",
-                    "jax-oneapi-plugin": "0.11.2",
-                    "jax-oneapi-pjrt": "0.11.2",
-                }
             case Accelerator.TPU:
                 return {"jax": "0.12.0", "jaxlib": "0.12.0", "libtpu": "0.0.50"}
             case Accelerator.ROCM10:
@@ -97,9 +89,8 @@ class Accelerator(StrEnum):
                     "jaxlib": "0.12.0",
                     f"jax-{self.value}-plugin": "0.12.0",
                     f"jax-{self.value}-pjrt": "0.12.0",
-                    **self.runtime_distributions,
                 }
-        raise ValueError(f"Unsupported accelerator {self!r}")
+        assert_never(self)
 
     def accepts_distribution_version(self, name: str, version: str, /) -> bool:
         """Admit the JAX TPU release family without relaxing other pins."""
@@ -109,19 +100,17 @@ class Accelerator(StrEnum):
             except ValueError:
                 return False
             return _LIBTPU_FAMILY.contains(parsed, prereleases=False)
-        reference = self.distributions.get(name)
+        reference = self.distributions.get(name) or self.runtime_distributions.get(name)
         return reference is not None and version == reference
 
     @property
     def requirement(self) -> str:
         match self:
-            case Accelerator.ONEAPI:
-                return "jax-oneapi-plugin[with-oneapi]==0.11.2"
             case Accelerator.TPU:
                 return "jax[tpu]==0.12.0"
             case Accelerator.ROCM10:
                 return f"jax-{self.value}-plugin==0.12.0"
-        raise ValueError(f"Unsupported accelerator {self!r}")
+        assert_never(self)
 
     def matches_rocm_runtime(self, platform: str, client: str, runtime: str) -> bool:
         """Recognize ROCm; installation family is bound by distribution provenance."""
@@ -178,27 +167,6 @@ def resolution_matrix() -> tuple[ResolutionCase, ...]:
             "tpu-old-glibc", "x86_64-manylinux_2_28", "3.13", Accelerator.TPU, False
         )
     )
-    for other in ("tpu", "cuda13"):
-        cases.append(
-            ResolutionCase(
-                f"oneapi-conflicts-{other}",
-                "x86_64-manylinux_2_31",
-                "3.13",
-                Accelerator.ONEAPI,
-                False,
-                other,
-            )
-        )
-    cases.append(
-        ResolutionCase(
-            "oneapi-conflicts-jaxlib-0.12.0",
-            "x86_64-manylinux_2_31",
-            "3.13",
-            Accelerator.ONEAPI,
-            False,
-            constraint="jaxlib==0.12.0",
-        )
-    )
     for accelerator in (Accelerator.ROCM10,):
         for package in (
             "jax",
@@ -216,16 +184,6 @@ def resolution_matrix() -> tuple[ResolutionCase, ...]:
                     constraint=f"{package}==0.11.2",
                 )
             )
-    cases.append(
-        ResolutionCase(
-            "rocm10-conflicts-runtime-version",
-            "x86_64-manylinux_2_31",
-            "3.13",
-            Accelerator.ROCM10,
-            False,
-            constraint="phydrax-rocm-runtime==99.0.0",
-        )
-    )
     return tuple(cases)
 
 
@@ -233,12 +191,20 @@ def metadata_errors(metadata: Message) -> list[str]:
     """Require provider intent on every host, including unsupported hosts."""
     errors: list[str] = []
     extras = set(metadata.get_all("Provides-Extra", []))
+    if "oneapi" in extras:
+        errors.append("Parked oneapi extra must not be published")
     requirements = [
         Requirement(str(text)) for text in metadata.get_all("Requires-Dist", [])
     ]
     if any(canonicalize_name(req.name) == "libtpu" for req in requirements):
         errors.append(
             "tpu: libtpu must be provided by jax[tpu], not a direct requirement"
+        )
+    if any(
+        canonicalize_name(req.name).startswith("phydrax-rocm-") for req in requirements
+    ):
+        errors.append(
+            "rocm10: unpublished phydrax-rocm-* wheelhouse bundles must not be published metadata requirements"
         )
     for accelerator in Accelerator:
         if accelerator.value not in extras:
@@ -294,7 +260,6 @@ def metadata_errors(metadata: Message) -> list[str]:
                 if accelerator.rocm_major is not None and name in {
                     "jax",
                     "jaxlib",
-                    "phydrax-rocm-runtime",
                 }:
                     if not any(str(req.specifier) == f"=={version}" for req in direct):
                         errors.append(
@@ -485,37 +450,7 @@ def refusal_errors(
             return []
         return ["Explicit constraint does not establish the selected-stack contradiction"]
     if case.conflict is not None:
-        if case.extra is not Accelerator.ONEAPI or case.conflict not in {"tpu", "cuda13"}:
-            return ["No supported cross-extra contradiction is declared"]
-        environment = {
-            **default_environment(),
-            "extra": case.conflict,
-            "sys_platform": "linux",
-            "platform_system": "Linux",
-            "platform_machine": "x86_64",
-            "python_version": "3.13",
-            "python_full_version": "3.13.0",
-        }
-        requirements = [
-            Requirement(str(value)) for value in metadata.get_all("Requires-Dist", [])
-        ]
-        # Both upstream JAX0.12 extras pin JAXlib0.12, unlike oneAPI0.11.2.
-        linked = any(
-            canonicalize_name(requirement.name) == "jax"
-            and case.conflict in requirement.extras
-            and requirement.specifier.contains("0.12.0")
-            and (requirement.marker is None or requirement.marker.evaluate(environment))
-            for requirement in requirements
-        )
-        if (
-            linked
-            and baseline["jaxlib"] != "0.12.0"
-            and all(name in text for name in ("oneapi", case.conflict, "jaxlib"))
-        ):
-            return []
-        return [
-            "Wheel requirements do not establish the selected extras' JAXlib contradiction"
-        ]
+        return ["No supported cross-extra contradiction is declared"]
     platform_tags = {
         "aarch64-manylinux_2_31": r"manylinux_2_31_aarch64",
         "aarch64-apple-darwin": r"macosx_\d+_\d+_arm64",
@@ -523,26 +458,22 @@ def refusal_errors(
         "x86_64-manylinux_2_28": r"manylinux_2_28_x86_64",
     }
     target_tag = platform_tags.get(case.platform)
-    if case.extra is Accelerator.TPU:
-        if target_tag and _tpu_wheel_tag_refusal(
-            text, target_tag, baseline["libtpu"], str(metadata["Version"]).lower()
-        ):
-            return []
-        return [f"Missing libtpu{_LIBTPU_FAMILY} wheel-tag refusal for {case.platform}"]
     match case.extra:
-        case Accelerator.ONEAPI:
-            provider, version = "jax-oneapi-plugin", "0.11.2"
+        case Accelerator.TPU:
+            if target_tag and _tpu_wheel_tag_refusal(
+                text, target_tag, baseline["libtpu"], str(metadata["Version"]).lower()
+            ):
+                return []
+            return [
+                f"Missing libtpu{_LIBTPU_FAMILY} wheel-tag refusal for {case.platform}"
+            ]
         case Accelerator.ROCM10:
             provider, version = f"jax-{case.extra}-plugin", "0.12.0"
-    providers = {provider: version}
-    if case.extra is Accelerator.ROCM10:
-        providers.update(case.extra.runtime_distributions)
-    if target_tag and any(
-        re.search(
-            rf"\bbecause {re.escape(name)}(?:\[[^\]]+\])?=={re.escape(release)} has no wheels with a matching platform tag \(e\.g\., `?{target_tag}`?\)",
-            text,
-        )
-        for name, release in providers.items()
+        case _:
+            assert_never(case.extra)
+    if target_tag and re.search(
+        rf"\bbecause {re.escape(provider)}(?:\[[^\]]+\])?=={re.escape(version)} has no wheels with a matching platform tag \(e\.g\., `?{target_tag}`?\)",
+        text,
     ):
         return []
     return [f"Missing {provider}=={version} wheel-tag refusal for {case.platform}"]

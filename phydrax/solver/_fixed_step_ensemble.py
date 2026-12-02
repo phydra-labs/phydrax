@@ -13,7 +13,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
@@ -273,7 +274,7 @@ class PreparedFixedStepEnsemble(StrictModule, NonTrainableState):
         ) * plan.member_chunk_size
         # Equinox's decorator typing preserves the function signature but omits
         # its runtime lowering interface, verified by the compiled smoke route.
-        executable = _solve_members.lower(  # ty: ignore[unresolved-attribute]
+        executable = _solve_members.lower(  # ty: ignore[missing-attribute]
             plan.problem,
             plan.initial_states,
             plan.member_count,

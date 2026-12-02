@@ -11,7 +11,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
@@ -28,6 +29,7 @@ from ...linalg import (
     MaterializationPolicy,
     PreconditionerCostEstimate,
     PreconditionerProperties,
+    PreconditionerRefreshPolicy,
     PreconditionerSource,
     SubspaceCorrectionTerm,
 )
@@ -535,7 +537,7 @@ class TrainedOperatorPreconditionerBuilder(AbstractPreconditionerBuilder):
         return self._builder_id
 
     @property
-    def default_refresh(self) -> str:
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
         return "rebuild"
 
     def properties_for(

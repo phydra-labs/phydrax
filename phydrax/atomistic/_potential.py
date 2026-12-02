@@ -304,8 +304,9 @@ class AbstractAtomisticPotential(AbstractAtomisticModel):
             ),
             _ENERGY_REQUEST,
         )
+        energy = graph.require_success(result.energy)
         return eqx.error_if(
-            result.energy,
+            energy,
             ~jnp.all(result.successful),
             "Atomistic model evaluation failed; energies are not valid.",
         )

@@ -8,7 +8,7 @@ from abc import abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
 from math import prod
-from typing import final, Literal, TypeAlias
+from typing import ClassVar, final, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -893,7 +893,7 @@ class DeepONet(AbstractOperatorModel):
     available without creating separate paper-specific model stacks.
     """
 
-    operator_architecture = "DeepONet"
+    operator_architecture: ClassVar[str] = "DeepONet"
     _operator_contract_builder = staticmethod(_deeponet_contract)
 
     branch: AbstractArrayModel | None

@@ -2,7 +2,7 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import equinox as eqx
 import jax
@@ -293,8 +293,8 @@ def test_dynamic_weak_loss_selects_physical_integration_measure() -> None:
 
 
 class _NonlinearPointwiseOperator(AbstractOperatorModel):
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self) -> None:
         self.in_size = "scalar"
@@ -315,8 +315,8 @@ class _NonlinearPointwiseOperator(AbstractOperatorModel):
 
 
 class _ComplexPointwiseOperator(AbstractOperatorModel):
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self) -> None:
         self.in_size = "scalar"
@@ -618,8 +618,8 @@ def _predict_split_fields(model: Any, batch: Any, key: Any) -> Any:
 
 class _SplitQueryOperator(AbstractOperatorModel):
     _operator_prediction_builder: ClassVar = staticmethod(_predict_split_fields)
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self) -> None:
         self.in_size = "scalar"
@@ -836,9 +836,9 @@ def test_trained_operator_context_selects_query_and_field_through_ports() -> Non
     points = jnp.asarray([[0.3], [0.6]])
 
     assert jnp.allclose(context(points), 10.0 * points[:, 0] ** 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert context.port_binding.outputs == ((right.port_id, right.port_id),)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert context.port_binding.inputs == ((query.port_id, query.port_id),)
     with pytest.raises(ValueError, match="explicit port_mapping"):
         phx.nn.operator.adapters.bind_operator_context(trained, _split_batch())

@@ -147,9 +147,9 @@ def test_affinity_propagation_has_a_deterministic_fallback_exemplar() -> None:
     model = result.as_trainable()
 
     assert result.status == ML_SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.sum(model.active_clusters) >= 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.active_clusters[0]
     assert jnp.allclose(jnp.sum(model(features), axis=-1), 1.0)
     assert result.derivative_contract.route is DerivativeRoute.UNROLLED
@@ -186,7 +186,7 @@ def test_agglomerative_clustering_uses_lexicographic_merge_ties() -> None:
     model = result.as_trainable()
 
     assert result.status == ML_SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.centers, jnp.array([[1.0], [4.0]]))
     assert jnp.array_equal(model(features), jnp.array([0, 1, 0]))
     assert result.derivative_contract.route is DerivativeRoute.STOPPED

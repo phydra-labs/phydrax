@@ -4,24 +4,28 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, NamedTuple, TypeAlias
 
-import blackjax
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from blackjax.smc.tempered import TemperedSMCState
 import jax.random as jr
-from blackjax.smc import adaptive_tempered, resampling
 from jax import Array
-from jaxtyping import PyTree
+from jax.scipy.special import logsumexp
+
+from phydrax.typing import PRNGKey, PyTree
 
 from .._fingerprint import array_tree_fingerprint
 from .._frozendict import frozendict
+from .._sampling._hamiltonian_primitives import (
+    build_hmc_kernel,
+    hmc_init,
+    HMCInfo,
+)
 from .._strict import StrictModule
 from ..integration import WeightedSampleTarget
 from ..typing import parse
@@ -33,6 +37,7 @@ from ._checkpoint import (
     unpack_array_tree,
     write_checkpoint_archive,
 )
+from ._particle import resample_indices
 from ._posterior import PosteriorProblem
 from ._posterior_predictive import (
     predict_from_position_samples,
@@ -42,6 +47,237 @@ from ._predictive import PredictiveField
 
 
 ResamplingMethod: TypeAlias = Literal["systematic", "stratified"]
+
+
+class TemperedSMCState(NamedTuple):
+    """Canonical particle ensemble, normalized weights, and temperature."""
+
+    particles: PyTree[Array]
+    weights: Array
+    tempering_param: Array
+
+
+class SMCInfo(NamedTuple):
+    """Transition diagnostics for one adaptive tempered SMC stage."""
+
+    ancestors: Array
+    log_likelihood_increment: Array
+    update_info: HMCInfo
+
+
+def _init_tempered_smc(particles: PyTree[Array]) -> TemperedSMCState:
+    first_leaf = jnp.asarray(jax.tree_util.tree_leaves(particles)[0])
+    num_particles = first_leaf.shape[0]
+    dtype = (
+        first_leaf.dtype
+        if jnp.issubdtype(first_leaf.dtype, jnp.floating)
+        else jnp.dtype(jnp.float64)
+    )
+    weights = jnp.full((num_particles,), 1.0 / num_particles, dtype=dtype)
+    return TemperedSMCState(
+        particles=particles,
+        weights=weights,
+        tempering_param=jnp.asarray(0.0, dtype=dtype),
+    )
+
+
+def _resample_weights(
+    key: PRNGKey,
+    weights: Array,
+    method: ResamplingMethod,
+) -> Array:
+    log_weights = jnp.where(
+        weights > 0.0,
+        jnp.log(jnp.maximum(weights, jnp.finfo(weights.dtype).tiny)),
+        jnp.asarray(-jnp.inf, dtype=weights.dtype),
+    )
+    indices = resample_indices(
+        key,
+        log_weights,
+        method=method,
+        decision_dtype=weights.dtype,
+    )
+    return jnp.clip(indices, 0, weights.shape[0] - 1)
+
+
+def _log_ess(log_weights: Array) -> Array:
+    return 2.0 * logsumexp(log_weights) - logsumexp(2.0 * log_weights)
+
+
+def _dichotomy_solver(
+    objective: Callable[[Array], Array],
+    min_delta: Array,
+    max_delta: Array,
+    *,
+    eps: float = 1e-4,
+    max_iter: int = 100,
+) -> Array:
+    dtype = max_delta.dtype
+    eps_arr = jnp.asarray(eps, dtype=dtype)
+    half = jnp.asarray(0.5, dtype=dtype)
+    f_min = objective(min_delta)
+    f_max = objective(max_delta)
+
+    def cond(carry: tuple[Array, Array, Array, Array, Array]) -> Array:
+        iteration, _, _, f_a, f_b = carry
+        return (iteration < max_iter) & ((f_a - f_b) > eps_arr)
+
+    def body(
+        carry: tuple[Array, Array, Array, Array, Array],
+    ) -> tuple[Array, Array, Array, Array, Array]:
+        iteration, a, b, f_a, f_b = carry
+        mid = half * (a + b)
+        f_mid = objective(mid)
+        next_a, next_b, next_f_a, next_f_b = jax.lax.cond(
+            f_mid < 0.0,
+            lambda _: (a, mid, f_a, f_mid),
+            lambda _: (mid, b, f_mid, f_b),
+            operand=None,
+        )
+        return (
+            iteration + jnp.asarray(1, dtype=jnp.int32),
+            next_a,
+            next_b,
+            next_f_a,
+            next_f_b,
+        )
+
+    def solve_interior(_unused: None) -> Array:
+        _, root_a, _, _, _ = jax.lax.while_loop(
+            cond,
+            body,
+            (jnp.asarray(0, dtype=jnp.int32), min_delta, max_delta, f_min, f_max),
+        )
+        return root_a
+
+    return jax.lax.cond(
+        f_max > 0.0,
+        lambda _: max_delta,
+        lambda _: jax.lax.cond(
+            f_min > 0.0,
+            solve_interior,
+            lambda _: jnp.asarray(jnp.nan, dtype=dtype),
+            operand=None,
+        ),
+        operand=None,
+    )
+
+
+def _map_particles(fn: Callable[[Any], Any], batch_size: int) -> Callable[[Any], Any]:
+    if batch_size > 0:
+        return lambda xs: jax.lax.map(fn, xs, batch_size=batch_size)
+    return jax.vmap(fn)
+
+
+def _map_particle_pair(
+    fn: Callable[[PRNGKey, PyTree[Array]], Any], batch_size: int
+) -> Callable[[Array, PyTree[Array]], Any]:
+    if batch_size > 0:
+        return lambda keys, particles: jax.lax.map(
+            lambda pair: fn(pair[0], pair[1]),
+            (keys, particles),
+            batch_size=batch_size,
+        )
+    return jax.vmap(fn)
+
+
+def _build_adaptive_tempered_smc_kernel(
+    logprior_fn: Callable[[PyTree[Any]], Array],
+    loglikelihood_fn: Callable[[PyTree[Any]], Array],
+    *,
+    resampling_method: ResamplingMethod,
+    target_ess: float,
+    num_mcmc_steps: int,
+    step_size: Array,
+    inverse_mass_matrix: Array,
+    num_integration_steps: int,
+    batch_size: int,
+) -> Callable[[PRNGKey, TemperedSMCState], tuple[TemperedSMCState, SMCInfo]]:
+    hmc_step = build_hmc_kernel()
+    batched_loglikelihood = _map_particles(loglikelihood_fn, batch_size)
+    target_ess_fraction = float(target_ess)
+    mcmc_steps = int(num_mcmc_steps)
+    integration_steps = int(num_integration_steps)
+
+    def kernel(
+        step_key: PRNGKey,
+        state: TemperedSMCState,
+    ) -> tuple[TemperedSMCState, SMCInfo]:
+        dtype = state.tempering_param.dtype
+        zero = jnp.asarray(0.0, dtype=dtype)
+        one = jnp.asarray(1.0, dtype=dtype)
+        max_delta = one - state.tempering_param
+
+        current_loglik = batched_loglikelihood(state.particles)
+        num_particles = current_loglik.shape[0]
+        target_log_ess = jnp.log(
+            jnp.asarray(num_particles * target_ess_fraction, dtype=dtype)
+        )
+
+        def ess_gap(delta_candidate: Array) -> Array:
+            log_w = jnp.nan_to_num(delta_candidate * current_loglik)
+            return _log_ess(log_w) - target_log_ess
+
+        delta = jnp.clip(
+            _dichotomy_solver(ess_gap, zero, max_delta),
+            zero,
+            max_delta,
+        )
+
+        updating_key, resampling_key = jr.split(step_key, 2)
+        ancestors = _resample_weights(resampling_key, state.weights, resampling_method)
+        resampled_particles = jax.tree_util.tree_map(
+            lambda leaf: leaf[ancestors],
+            state.particles,
+        )
+
+        def tempered_logposterior(position: PyTree[Any]) -> Array:
+            return logprior_fn(position) + state.tempering_param * loglikelihood_fn(
+                position
+            )
+
+        def rejuvenate_one(
+            particle_key: PRNGKey, position: PyTree[Array]
+        ) -> tuple[PyTree[Array], HMCInfo]:
+            hmc_state = hmc_init(position, tempered_logposterior)
+            step_keys = jr.split(particle_key, mcmc_steps)
+
+            def body(carry: Any, transition_key: PRNGKey) -> tuple[Any, HMCInfo]:
+                return hmc_step(
+                    transition_key,
+                    carry,
+                    tempered_logposterior,
+                    step_size,
+                    inverse_mass_matrix,
+                    integration_steps,
+                )
+
+            final_state, info = jax.lax.scan(body, hmc_state, step_keys)
+            return final_state.position, info
+
+        particle_keys = jr.split(updating_key, num_particles)
+        rejuvenated_particles, update_info = _map_particle_pair(
+            rejuvenate_one, batch_size
+        )(particle_keys, resampled_particles)
+
+        next_log_weights = delta * batched_loglikelihood(rejuvenated_particles)
+        logsum_weights = logsumexp(next_log_weights)
+        log_evidence_increment = logsum_weights - jnp.log(
+            jnp.asarray(num_particles, dtype=logsum_weights.dtype)
+        )
+        next_weights = jnp.exp(next_log_weights - logsum_weights)
+        next_state = TemperedSMCState(
+            particles=rejuvenated_particles,
+            weights=next_weights.astype(state.weights.dtype),
+            tempering_param=state.tempering_param + delta,
+        )
+        return next_state, SMCInfo(
+            ancestors=ancestors,
+            log_likelihood_increment=log_evidence_increment,
+            update_info=update_info,
+        )
+
+    return jax.jit(kernel)
 
 
 class TemperedSMCResult(StrictModule):
@@ -225,7 +461,7 @@ def sample_tempered_smc(
         for leaf in jax.tree_util.tree_leaves(problem.initial_position)
     )
     if inverse_mass_matrix is None:
-        mass_matrix = jnp.ones(dimension)
+        mass_matrix = jnp.ones(dimension, dtype=jnp.float64)
     else:
         mass_matrix = jnp.asarray(inverse_mass_matrix, dtype=jnp.float64)
         if mass_matrix.shape not in ((dimension,), (dimension, dimension)):
@@ -258,36 +494,19 @@ def sample_tempered_smc(
         if destination is not None
         else None
     )
-    resampler = (
-        resampling.systematic
-        if resampling_method == "systematic"
-        else resampling.stratified
-    )
-    hmc_step = blackjax.hmc.build_kernel()
-    uncompiled_kernel = adaptive_tempered.build_kernel(
+    kernel = _build_adaptive_tempered_smc_kernel(
         problem.parameter_space.unconstrained_log_prior,
         lambda position: problem.log_likelihood(
             problem.parameter_space.constrain(position)
         ),
-        hmc_step,
-        blackjax.hmc.init,
-        resampler,
-        float(target_ess),
+        resampling_method=resampling_method,
+        target_ess=float(target_ess),
+        num_mcmc_steps=mcmc_steps,
+        step_size=jnp.asarray(step_size, dtype=jnp.float64),
+        inverse_mass_matrix=mass_matrix,
+        num_integration_steps=integration_steps,
         batch_size=sequential_batch,
     )
-    kernel = jax.jit(
-        lambda step_key, current_state, parameters: uncompiled_kernel(
-            step_key,
-            current_state,
-            mcmc_steps,
-            parameters,
-        )
-    )
-    mcmc_parameters = {
-        "step_size": jnp.asarray([step_size], dtype=jnp.float64),
-        "inverse_mass_matrix": mass_matrix[None, ...],
-        "num_integration_steps": jnp.asarray([integration_steps]),
-    }
     started = time.perf_counter()
 
     progress = _prepare_tempered_smc_run(
@@ -304,7 +523,6 @@ def sample_tempered_smc(
     _advance_tempering(
         progress,
         kernel,
-        mcmc_parameters,
         transition_key,
         tempering_steps,
         destination,
@@ -316,10 +534,10 @@ def sample_tempered_smc(
         raise RuntimeError(
             f"Tempered SMC did not reach unit temperature within {tempering_steps} steps."
         )
-    final_indices = resampler(
+    final_indices = _resample_weights(
         final_resampling_key,
         progress.state.weights,
-        particles_count,
+        resampling_method,
     )
     unconstrained_samples = jax.tree_util.tree_map(
         lambda value: value[final_indices],
@@ -380,14 +598,16 @@ def _prepare_tempered_smc_run(
         else:
             initial_particles = prior_position_sampler(prior_key, particles_count)
         _validate_particles(problem, initial_particles, particles_count)
-        state = adaptive_tempered.init(initial_particles)
+        state = _init_tempered_smc(initial_particles)
         completed = 0
-        temperatures = jnp.zeros((1,))
-        effective_sample_sizes = jnp.asarray([float(particles_count)])
-        acceptance_rates = jnp.empty((0,))
-        divergence_rates = jnp.empty((0,))
-        log_evidence_terms = jnp.empty((0,))
-        lineage = jnp.arange(particles_count)
+        temperatures = jnp.zeros((1,), dtype=state.tempering_param.dtype)
+        effective_sample_sizes = jnp.asarray(
+            [float(particles_count)], dtype=state.weights.dtype
+        )
+        acceptance_rates = jnp.empty((0,), dtype=state.weights.dtype)
+        divergence_rates = jnp.empty((0,), dtype=state.weights.dtype)
+        log_evidence_terms = jnp.empty((0,), dtype=state.weights.dtype)
+        lineage = jnp.arange(particles_count, dtype=jnp.int32)
         previous_duration = 0.0
         progress = _TemperedSMCRunState(
             completed=completed,
@@ -441,10 +661,7 @@ def _publish_tempered_smc_checkpoint(
 
 def _advance_tempering(
     progress: _TemperedSMCRunState,
-    kernel: Callable[
-        [Array, TemperedSMCState, dict[str, Array]], tuple[TemperedSMCState, Any]
-    ],
-    mcmc_parameters: dict[str, Array],
+    kernel: Callable[[PRNGKey, TemperedSMCState], tuple[TemperedSMCState, SMCInfo]],
     transition_key: Array,
     tempering_steps: int,
     destination: Path | None,
@@ -455,7 +672,7 @@ def _advance_tempering(
         if float(progress.state.tempering_param) >= 1.0 - 1e-7:
             break
         step_key = jr.fold_in(transition_key, step)
-        progress.state, info = kernel(step_key, progress.state, mcmc_parameters)
+        progress.state, info = kernel(step_key, progress.state)
         jax.block_until_ready(progress.state.tempering_param)
         progress.temperatures = jnp.concatenate(
             (
@@ -478,7 +695,9 @@ def _advance_tempering(
         progress.divergence_rates = jnp.concatenate(
             (
                 progress.divergence_rates,
-                jnp.mean(info.update_info.is_divergent).reshape(1),
+                jnp.mean(
+                    info.update_info.is_divergent.astype(progress.state.weights.dtype)
+                ).reshape(1),
             )
         )
         progress.log_evidence_terms = jnp.concatenate(
@@ -550,7 +769,7 @@ def _read_smc_checkpoint(
         ),
         problem.initial_position,
     )
-    state_template = adaptive_tempered.init(particle_template)
+    state_template = _init_tempered_smc(particle_template)
     state = unpack_array_tree(
         checkpoint_state["tempered_state_tree"],
         arrays,
@@ -626,4 +845,9 @@ def _tree_nbytes(tree: PyTree[Any], /) -> int:
     )
 
 
-__all__ = ["TemperedSMCResult", "sample_tempered_smc"]
+__all__ = [
+    "SMCInfo",
+    "TemperedSMCResult",
+    "TemperedSMCState",
+    "sample_tempered_smc",
+]

@@ -274,7 +274,7 @@ def _case(
     state = sampler.vacant(lanes)
     everything = jnp.ones((lanes,), dtype=jnp.bool_)
     compiled, compile_timing = measure_lower_and_compile(
-        lambda: _admit.lower(sampler, state, everything, keys, ordinals),  # ty: ignore[unresolved-attribute]
+        lambda: _admit.lower(sampler, state, everything, keys, ordinals),  # ty: ignore[missing-attribute]
         lambda lowered: lowered.compile(),
     )
     cost = compiled.compiled.cost_analysis()

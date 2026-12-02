@@ -29,7 +29,7 @@ from phydrax.discretization.spectral._spherical_vector import (
 
 def _measure(function: Any, arguments: Any, repeats: Any) -> Any:
     started = time.perf_counter()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     lowered = eqx.filter_jit(function).lower(*arguments)
     trace_ms = 1e3 * (time.perf_counter() - started)
     started = time.perf_counter()

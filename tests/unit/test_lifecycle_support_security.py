@@ -177,9 +177,9 @@ def test_revision_lineage_round_trips_canonical_revision_ids(tmp_path: Path) -> 
     child_lineage = RevisionLineage(
         child_revision,
         label="child",
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         parent_revision_id=parent.manifest.revision_id,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         parent_lineage_id=parent.manifest.lineage_id,
         metadata={"round": "2"},
     )
@@ -192,11 +192,11 @@ def test_revision_lineage_round_trips_canonical_revision_ids(tmp_path: Path) -> 
 
     reopened = open_lifecycle_archive(child.path, parent=parent)
     assert reopened.manifest == child_lineage
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert reopened.manifest.revision_id == child_revision.revision_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert reopened.manifest.semantic_id == _SEMANTIC.semantic_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert reopened.manifest.parent_revision_id == parent_revision.revision_id
     # The archive payload is the canonical numeric content of the revision.
     assert (
@@ -245,7 +245,7 @@ def test_parented_revision_lineage_requires_exact_parent_archive(tmp_path: Path)
         arrays=child_values,
         parent=parent,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert child.manifest.parent_lineage_id == parent_lineage.lineage_id
     with pytest.raises(ValueError, match="parent archive"):
         open_lifecycle_archive(child.path)
@@ -309,9 +309,9 @@ def test_model_manifest_binding_identity_round_trips(tmp_path: Path) -> None:
         tmp_path / "model.zip", manifest=manifest, arrays={"weights": values}
     )
     reopened = open_lifecycle_archive(archive.path)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert reopened.manifest.binding == binding
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert reopened.manifest.manifest_id == manifest.manifest_id
     with pytest.raises(ValueError, match="manifest numeric revision"):
         ModelManifest(

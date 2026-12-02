@@ -394,7 +394,7 @@ class _Geometry(NamedTuple):
     widths: np.ndarray | None
 
     @property
-    def count(self) -> int:
+    def site_count(self) -> int:
         return self.positions.shape[0]
 
     @property
@@ -548,7 +548,7 @@ def _real_pairs(
     geometry: _Geometry, level: _Level, maximum_shells: int, /
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int] | None]:
     """Ordered pair-image terms ``(i, j, R)`` without the co-centered term."""
-    count = geometry.count
+    count = geometry.site_count
     x = geometry.positions
     if level.method == "finite":
         left, right = np.nonzero(~np.eye(count, dtype=np.bool_))
@@ -637,7 +637,7 @@ def _smooth_self_beta(geometry: _Geometry, alpha: float | None, /) -> np.ndarray
     """Co-centered ``beta`` of the reciprocal kernel (``alpha=None``: physical)."""
     if geometry.widths is None:
         assert alpha is not None
-        return np.full(geometry.count, alpha)
+        return np.full(geometry.site_count, alpha)
     split = 0.0 if alpha is None else 1.0 / alpha**2
     return 1.0 / np.sqrt(4.0 * geometry.widths**2 + split)
 
@@ -658,7 +658,7 @@ def _bilinear(
     mode_chunk: int,
 ) -> tuple[float, np.ndarray, np.ndarray, _Stats]:
     """``B(L, R)/k`` with ``dB/dr`` and ``dB/de`` (analytic)."""
-    count = geometry.count
+    count = geometry.site_count
     index = np.arange(count)
     value = 0.0
     gradient = np.zeros((count, 3))
@@ -765,7 +765,7 @@ def _reciprocal_bilinear(
     /,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     assert geometry.volume is not None
-    count = geometry.count
+    count = geometry.site_count
     x = geometry.positions
     variance = np.zeros(count) if geometry.widths is None else geometry.widths**2
     value = 0.0
@@ -825,7 +825,7 @@ def _polarization_system(
     mode_chunk: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Dense ``G`` (3N, 3N) with ``B(u, u) = u.G.u`` and ``c = dB(u, M)/du``, over ``k``."""
-    count = geometry.count
+    count = geometry.site_count
     index = np.arange(count)
     pair_blocks = np.zeros((count * count, 3, 3))
     c = np.zeros((count, 3))
@@ -880,7 +880,7 @@ def _polarization_system(
 
 def _ewald_alpha(geometry: _Geometry, factor: float, /) -> float:
     assert geometry.volume is not None
-    return factor * (geometry.count / geometry.volume**2) ** (1.0 / 6.0)
+    return factor * (geometry.site_count / geometry.volume**2) ** (1.0 / 6.0)
 
 
 def _level(geometry: _Geometry, method: str, x: float, alpha: float | None, /) -> _Level:
@@ -1282,7 +1282,7 @@ def _polarization(
         mode_chunk=mode_chunk,
         maximum_atoms=maximum_atoms,
     )
-    count = geometry.count
+    count = geometry.site_count
     polarizability = _float_array(polarizabilities, "polarizabilities", (count,))
     if np.any(polarizability <= 0.0):
         raise ReferenceUnsupportedError(

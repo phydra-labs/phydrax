@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Final
@@ -342,7 +342,7 @@ def configure(settings: RuntimeConfig | LoggingConfig | ProviderConfig, /) -> No
 
 
 @contextmanager
-def context(settings: NumericsConfig, /) -> Iterator[None]:
+def context(settings: NumericsConfig, /) -> Generator[None, None, None]:
     """Enter thread-local numerical settings and restore the previous values."""
     if not isinstance(settings, NumericsConfig):
         raise TypeError("context requires a NumericsConfig.")

@@ -602,7 +602,7 @@ def _compile[T](
     """Lower and compile separately; opaque custom calls void XLA cost totals."""
     jitted = eqx.filter_jit(function)
     (lowered, executable), timing = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: jitted.lower(*arguments),
         lambda value: (value, value.compile()),
     )

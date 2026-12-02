@@ -57,16 +57,17 @@ to execute float64 arithmetic.
 
 ::: phydrax.backends.assess_metal_environment
 
-## Upstream oneAPI and TPU environments
+## Upstream TPU and oneAPI environments
 
-`phydrax[oneapi]` and `phydrax[tpu]` use upstream JAX runtimes, not Phydrax-owned
-native companions. The experimental oneAPI stack uses JAX 0.12.0 with JAXlib
-0.11.2 and `jax-oneapi-plugin[with-oneapi]` 0.11.2. This mixed frontend/runtime
-pair is **not Intel's documented matched release**. Intel's compute GPU driver
-is an external prerequisite. The TPU stack uses JAX/JAXlib 0.12.0 and upstream
-stable `libtpu` releases matching `0.0.50.*`; Cloud TPU provisioning is outside the package's scope.
-Both installation envelopes require native Linux x86_64, not macOS, Windows,
-or ARM. TPU's selected wheel requires glibc 2.31 or newer.
+`phydrax[tpu]` uses the upstream JAX TPU runtime (JAX/JAXlib 0.12.0 and
+upstream stable `libtpu` releases matching `0.0.50.*`, requiring native Linux
+x86_64 and glibc 2.31 or newer), not a Phydrax-owned native companion; Cloud
+TPU provisioning is outside the package's scope. The public Intel oneAPI extra
+is currently parked from `pyproject.toml` until upstream ships a matched
+JAX/JAXlib 0.12.0 release; the `oneapi_environment` diagnostic helpers remain
+available for inspecting existing user-managed Intel oneAPI environments (whose
+historical mixed stack paired JAX 0.12.0 with JAXlib/plugin 0.11.2 and an
+external Intel compute GPU driver).
 
 `collect_oneapi_environment()` and `collect_tpu_environment()` collect host
 facts without calling `jax.devices()` or loading a provider client.
@@ -126,11 +127,13 @@ profiles do not qualify distributed execution.
 
 ## AMD ROCm runtime
 
-`phydrax[rocm10]` selects the matched JAX/JAXlib/AMD plugin/PJRT stack and
-packaged ROCm 10.1.0 userspace, including `gfx942`, `gfx950`, and `gfx1250`
-device payloads for MI300/MI350 and published MI400/CDNA 5 targets. Model names
-are not an admission allowlist; MI400 coverage remains provisional and untested
-on MI400 hardware. The bundle loader selects native libraries and compiler resources
+`phydrax[rocm10]` selects the matched JAX/JAXlib/AMD plugin (`jax-rocm10-plugin==0.12.0`)
+stack from PyPI and admits a compatible system/external ROCm 10.1 runtime
+directly, or an optional locally built ROCm 10.1.0 wheelhouse bundle with
+`gfx942`, `gfx950`, and `gfx1250` device payloads for MI300/MI350 and published
+MI400/CDNA 5 targets. Model names are not an admission allowlist; MI400 coverage
+remains provisional and untested on MI400 hardware. When the optional wheelhouse
+bundle is installed, its loader selects native libraries and compiler resources
 without manual library-path setup. A compatible AMD kernel driver and device
 permissions remain external prerequisites.
 
@@ -379,7 +382,8 @@ for a hardware support claim.
 [Startup coordination](execution.md#bootstrap-before-device-initialization)
 automatically handles `srun`/`mpirun` launches; MPI is only a launcher or optional
 interop route. `Mpi4JaxCollectiveProvider` is an explicit rank-local MPI route
-installed with `phydrax[mpi]`. Its communicator is caller-owned, and
+requiring site-matched `mpi4py` and `mpi4jax` built against the site MPI
+runtime (Phydrax does not publish a universal `mpi` extra). Its communicator is caller-owned, and
 automatic differentiation and batching remain operation-specific. Host
 `mpi4py` traffic must not be interleaved on the same communicator with deferred
 device MPI operations. mpi4jax selects GPU transport once per process from
@@ -539,7 +543,7 @@ and version evidence.
 ## Clarabel conic programming
 
 Clarabel is an optional host interior-point backend for LP, QP, and the public
-Phydrax cone product. Install `phydrax[clarabel]` and select
+Phydrax cone product. Install `phydrax[solvers]` and select
 `ClarabelInteriorPoint` explicitly. The initial qualification targeted
 Clarabel 0.11.1; the extra allows `clarabel>=0.11.1,<0.12`. The provider retains
 settings and version evidence; the optimization adapter maps cone and bound
@@ -574,9 +578,9 @@ it is not Clarabel code running on an accelerator.
 
 ## SCIP mixed-integer programming
 
-SCIP is an optional host MILP provider installed with `phydrax[scip]`.
+SCIP is an optional host MILP provider installed with `phydrax[solvers]`.
 The adapter was introduced against PySCIPOpt 6.2.1; the extra allows
-`pyscipopt>=6.2.1,<7`. Provider evidence records the version actually used.
+`pyscipopt>=6.3.0,<7`. Provider evidence records the version actually used.
 
 `SCIPMixedInteger` consumes canonical `LinearProgram` data through PySCIPOpt;
 the canonical program remains the source of truth and every returned incumbent
@@ -634,10 +638,11 @@ constraint-dual values with their canonical signs.
 
 ## Optional prepared tensor CUDA execution
 
-`phydrax[cuda13,cutensor]` and `phydrax[cuda13,cutensornet]` add explicitly
-selected implementations beneath `phydrax.tensor_network`. Neither intercepts
-ordinary `ein.contract`, matrix multiplication, or native symmetry-sector
-execution. See the [prepared tensor contract](tensor_network.md).
+`phydrax[cuda13,cuda13-tensor]` adds explicitly selected cuTENSOR
+(Linux/Windows) and cuTensorNet (Linux) implementations beneath
+`phydrax.tensor_network`. Neither intercepts ordinary `ein.contract`, matrix
+multiplication, or native symmetry-sector execution. See the
+[prepared tensor contract](tensor_network.md).
 
 `ContractionExecutionPolicy` selects the executor independently of an imported
 path or `ContractionPathPlanner`. The latter performs bounded, shape-only
@@ -658,8 +663,9 @@ are not hardware or release qualification.
 
 ## Optional cuEST molecular integrals
 
-`phydrax[cuda13,cuest]` supplies a small companion wrapper and the separate
-optional `phydrax-cuest` C-runtime wheel. Native Gaussian, molecular SCF,
+Optional cuEST molecular integrals pair `phydrax[cuda13]` (which carries the
+small companion wrapper) with a separately built local wheelhouse
+`phydrax-cuest` C-runtime wheel (parked from public PyPI extras). Native Gaussian, molecular SCF,
 convergence, units, result evidence, and PES owners remain authoritative.
 The selected profile is nonperiodic all-electron real-FP64 integer DF-RHF with
 analytic first nuclear forces—not exact ERIs, a vendor SCF engine, arbitrary

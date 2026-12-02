@@ -7,7 +7,6 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 import pytest
 
 import phydrax as phx
@@ -31,7 +30,7 @@ def test_riemannian_sgd_reduces_exactly_to_optax_sgd_in_euclidean_space() -> Non
     state = optimizer.init(parameters)
     actual, state = optimizer.update(gradients, state, parameters)
 
-    transformation = optax.sgd(0.2)
+    transformation = phx.optim.sgd(0.2)
     optax_state = transformation.init(parameters)
     updates, optax_state = transformation.update(gradients, optax_state, parameters)
     expected = eqx.apply_updates(parameters, updates)

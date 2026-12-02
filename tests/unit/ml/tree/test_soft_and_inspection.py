@@ -350,15 +350,15 @@ def test_soft_classification_objectives_labels_and_failure_status_are_observable
         depth=1, iterations=4, objective="logistic", num_classes=2
     ).fit_batch(binary_batch, key=jax.random.key(2))
     logistic_model = logistic.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert logistic_model.objective_transform == "sigmoid"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert logistic_model.predict_labels(binary_batch.features).shape == (8,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert logistic_model.predict(binary_batch.features).shape == (8,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert logistic_model.predict_proba(binary_batch.features).shape == (8, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert logistic_model.decision_function(binary_batch.features).shape == (8,)
 
     multiclass_batch = MLBatch(
@@ -373,17 +373,17 @@ def test_soft_classification_objectives_labels_and_failure_status_are_observable
     probabilities = softmax_model(multiclass_batch.features)
     assert probabilities.shape == (9, 3)
     assert jnp.allclose(jnp.sum(probabilities, axis=-1), 1.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert softmax_model.predict_labels(multiclass_batch.features).shape == (9,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert softmax_model.predict(multiclass_batch.features).shape == (9,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert softmax_model.predict_proba(multiclass_batch.features).shape == (9, 3)
 
     empty = SoftDecisionTreeRecipe(depth=1, iterations=2).fit_batch(
         MLBatch(
             binary_batch.features,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             binary_batch.targets.astype("float64"),
             sample_weight=jnp.zeros((8,)),
         ),

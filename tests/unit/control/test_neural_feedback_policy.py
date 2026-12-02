@@ -118,11 +118,11 @@ def test_port_declaring_policy_binds_only_to_declared_owner_ports() -> None:
         port_mapping=in_order(owner, owner),
     )
     evidence = policy.component_contract().port_binding
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.inputs == tuple((port.port_id,) * 2 for port in owner.inputs)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.outputs == ((owner.outputs[0].port_id,) * 2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.unverified == ()
     value = policy.evaluate(jnp.asarray(0.0), 0.5, state=jnp.asarray([1.0, 1.0]))
     np.testing.assert_allclose(value, [1.0 - 2.0 + 0.25])

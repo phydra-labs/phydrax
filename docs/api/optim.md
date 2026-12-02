@@ -865,9 +865,9 @@ training/evaluation values and data/adaptive metrics as the standard solver path
 ### Benchmark campaign
 
 `tools/kfac_pinn_campaign.py` provides matched Poisson, heat, Burgers,
-high-dimensional, coupled-field, and inverse-problem cases for Adam, upstream
-`optax.lbfgs()` with its zoom line search, KFAC-expand, KFAC-reduce, and an explicit
-exact-GGN oracle limited to tiny models.
+high-dimensional, coupled-field, and inverse-problem cases for Adam,
+native `phydrax.optim.lbfgs()` (and optional `optax.lbfgs()` via `phydrax[ml]`),
+KFAC-expand, KFAC-reduce, and an explicit exact-GGN oracle limited to tiny models.
 
 ```bash
 python tools/kfac_pinn_campaign.py \
@@ -934,14 +934,7 @@ explicit small-system method. `NonlinearConjugateGradient`
 supports Fletcher--Reeves, Polak--Ribière+, Hestenes--Stiefel+, and Dai--Yuan beta
 rules, with periodic, orthogonality, and lost-descent restarts. Its
 `StrongWolfeLineSearch` reports the Armijo and curvature inequalities independently.
-
-`OptimistixMethod` is the explicit interoperability boundary for an upstream
-Optimistix minimizer; it preserves backend ownership of tolerance tests while
-normalizing the public result and provenance. Neither unconstrained route silently
-drops bounds or nonlinear constraints. Optimistix does not expose portable
-objective-evaluation counts. Adapter diagnostics therefore set
-`counts_complete=False`, and `maximum_evaluations` is rejected rather than silently
-approximated.
+No unconstrained route silently drops bounds or nonlinear constraints.
 
 `least_squares` accepts `GaussNewton`, `LevenbergMarquardt`,
 `FiniteDifferenceGaussNewton`, `BoundedGaussNewton`, and
@@ -1797,10 +1790,6 @@ single-process measurements, not backend-independent performance claims.
 
 ---
 
-::: phydrax.optim.OptimistixMethod
-
----
-
 ::: phydrax.optim.GaussNewton
 
 ---
@@ -2565,43 +2554,72 @@ threshold with uncertainty over raw samples. Performance profiles are formed
 per family and compatible work unit. Global rows certify a known global target
 gap rather than relabeling local stationarity as global evidence.
 
-## External optimizer compatibility
+## Gradient transformations and external optimizer compatibility
 
 | Object | Standalone nonlinear API | `FunctionalSolver` | `fit_operator` | Geometry/UQ search |
 |---|---:|---:|---:|---:|
-| Optax transformations | No | Yes | Yes | No |
+| Native `phydrax.optim` transformations (`sgd`, `adam`, `adamw`, `rprop`, `lbfgs`, `chain`) | No | Yes | Yes | No |
+| Optional Optax transformations (`phydrax[ml]`) | No | Yes | Yes | No |
 | `phydrax.optim.soap` | No | Yes | Yes | No |
 | `phydrax.optim.kfac` | No | Yes | No | No |
 | Phydrax scalar, least-squares, and composite methods | Yes | Yes | No | No |
 | Phydrax constrained/state-design/stochastic methods | Yes | No | No | No |
 | Phydrax Riemannian optimizers | No | Yes | No | No |
 | `DifferentialEvolutionSearch` | No | No | No | Yes, through semantic adapters |
-| `OptimistixMethod` | Yes | No | No | No |
 | `SciPyMinimize` | Yes, host-only | No | No | No |
 | `NLoptMinimize` | Yes when NLopt is installed | No | No | No |
-| `IpoptMinimize` | Yes when cyipopt is installed | No | No | No |
+| `IpoptMinimize` | Yes when cyipopt is installed (`phydrax[ipopt]`) | No | No | No |
 | `ceres_least_squares` | Explicit callback boundary | No | No | No |
 
-`FunctionalSolver.solve` accepts standard and extra-argument Optax
-transformations, native SOAP, Phydrax KFAC and Riemannian optimizers, and native
-scalar, least-squares, and composite iterative methods. Operator fitting
-accepts supplied Optax-compatible transformations, including SOAP.
-Resumable `fit_operator` runs require a stable `optimizer_id` whenever the transformation
-is supplied externally so checkpoint identity does not depend on an opaque Python object.
+`FunctionalSolver.solve` accepts native `phydrax.optim` gradient
+transformations (`sgd`, `adam`, `adamw`, `rprop`, `lbfgs`, `chain`,
+`clip_by_global_norm`, `scale`, `identity`, `apply_updates`), optional
+user-supplied Optax transformations (via `phydrax[ml]`, with passive interop
+that never imports `optax` unless already loaded), native SOAP, Phydrax KFAC
+and Riemannian optimizers, and native scalar, least-squares, and composite
+iterative methods. Operator fitting accepts native and Optax-compatible
+transformations, including SOAP. Resumable `fit_operator` runs require a stable
+`optimizer_id` whenever the transformation is supplied externally so checkpoint
+identity does not depend on an opaque Python object.
 
 `phydrax.optim.adam(learning_rate, /, *, b1=0.9, b2=0.999, eps=1e-8)`
 is the canonical strict-dtype Adam transformation used by native defaults and
-`StochasticAdam`. It retains the ordinary Adam equations, Optax-compatible chain
-state and int32 update count while explicitly converting count to moment dtype
-for bias correction. This avoids implicit integer/floating promotion under strict
-JAX without changing optimizer semantics.
+`StochasticAdam`. It retains the ordinary Adam equations, native `AdamState`
+chain layout, and int32 update count while explicitly converting count to moment
+dtype for bias correction. This avoids implicit integer/floating promotion under
+strict JAX without changing optimizer semantics.
 
 ::: phydrax.optim.adam
+
+---
+
+::: phydrax.optim.adamw
+
+---
+
+::: phydrax.optim.sgd
+
+---
+
+::: phydrax.optim.rprop
+
+---
+
+::: phydrax.optim.lbfgs
+
+---
+
+::: phydrax.optim.chain
+
+---
+
+::: phydrax.optim.apply_updates
 
 
 An explicit `ParameterSubspace` may be supplied to `FunctionalSolver.solve` or
 `fit_operator`. In the initial contract this restriction is supported only by
-standard and extra-argument Optax transformations. KFAC, distribution evolution,
+standard and extra-argument gradient transformations (native `phydrax.optim` or
+optional Optax). KFAC, distribution evolution,
 mirror, Riemannian, scalar, least-squares, and composite backends reject it
 rather than silently optimizing the complete ambient PyTree.
 
@@ -2613,7 +2631,6 @@ mean value, or method state, commits nothing and is retried with a fresh
 population; more than 64 consecutive rejected generations raise
 `TrainingRejectionBudgetError`. Population methods requiring an explicit finite
 search-space contract remain owned by `DesignConstraintSystem.search(...)`.
-Optimistix interoperation remains explicit through `OptimistixMethod`.
 
 ## Metric-aware density transforms
 

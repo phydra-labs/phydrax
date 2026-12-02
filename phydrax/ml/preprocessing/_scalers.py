@@ -65,7 +65,7 @@ class _AbstractAffineTransform(AbstractFittedModel):
     output_schema: FeatureSchema = eqx.field(static=True)
     case_shape: tuple[int, ...] = eqx.field(static=True)
     clip_bounds: tuple[float, float] | None = eqx.field(static=True)
-    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[invalid-attribute-override]
+    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[incompatible-attribute-override]
 
     def _prediction_contract(self) -> DerivativeContract:
         # An affine map, clipped to a box when clip bounds are set.

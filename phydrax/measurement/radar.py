@@ -6,13 +6,11 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from importlib import import_module, util
 from numbers import Integral
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Any
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -24,6 +22,7 @@ from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._physical import SpatialCoordinateContract
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
+from ..interchange._netcdf_core import NetCDFReader, open_netcdf_resource
 from ..qualification import open_reference_artifact, ReferenceArtifactManifest
 from ..typing import checked
 from ..units import (
@@ -387,9 +386,11 @@ _CF_UNIT_ALIASES = {
 }
 
 
-def _require_cf_unit(variable: Any, expected: UnitDefinition, name: str, /) -> None:
-    raw = variable.attrs.get("units")
-    if not isinstance(raw, str):
+def _require_cf_unit(
+    dataset: NetCDFReader, expected: UnitDefinition, name: str, /
+) -> None:
+    raw = dataset.text_attr("units", variable=name, required=False)
+    if raw is None:
         raise ValueError(f"CF/Radial variable {name!r} lacks a units attribute.")
     normalized = raw.strip().lower()
     alias = _CF_UNIT_ALIASES.get(normalized)
@@ -399,6 +400,118 @@ def _require_cf_unit(variable: Any, expected: UnitDefinition, name: str, /) -> N
         raise ValueError(
             f"CF/Radial source unit for {name!r} disagrees with the declared unit."
         )
+
+
+def _read_cfradial_assets(
+    dataset: NetCDFReader,
+    reference: ReferenceArtifactManifest,
+    *,
+    campaign_id: str,
+    quantity_units: Mapping[str, UnitDefinition],
+    angle_unit: UnitDefinition,
+    range_unit: UnitDefinition,
+    frame_id: str,
+    maximum_gates: int,
+) -> list[MeasurementAsset]:
+    coord_frame = dataset.text_attr("coordinate_frame", required=False)
+    if coord_frame != frame_id:
+        raise ValueError(
+            "CF/Radial coordinate_frame must exactly match the declared frame_id."
+        )
+    for coord_name in ("azimuth", "elevation", "range"):
+        if not dataset.has_variable(coord_name):
+            raise ValueError(f"CF/Radial coordinate {coord_name!r} is absent.")
+    _require_cf_unit(dataset, angle_unit, "azimuth")
+    _require_cf_unit(dataset, angle_unit, "elevation")
+    _require_cf_unit(dataset, range_unit, "range")
+    az_shape = dataset.variable_shape("azimuth")
+    el_shape = dataset.variable_shape("elevation")
+    rg_shape = dataset.variable_shape("range")
+    if (
+        len(az_shape) != 1
+        or len(rg_shape) != 1
+        or el_shape != az_shape
+        or az_shape[0] < 1
+        or rg_shape[0] < 1
+    ):
+        raise ValueError(
+            "Polar support requires ray azimuth/elevation and increasing ranges."
+        )
+    if az_shape[0] * rg_shape[0] > maximum_gates:
+        raise MemoryError("CF/Radial volume exceeds maximum_gates.")
+    azimuth, _ = dataset.read_cf_variable("azimuth", max_elements=maximum_gates)
+    elevation, _ = dataset.read_cf_variable("elevation", max_elements=maximum_gates)
+    ranges, _ = dataset.read_cf_variable("range", max_elements=maximum_gates)
+    support = PolarVolumeSupport(
+        azimuth,
+        elevation,
+        ranges,
+        frame_id,
+        angle_unit,
+        range_unit,
+    )
+    gate_count = support.sample_shape[0] * support.sample_shape[1]
+    if gate_count > maximum_gates:
+        raise MemoryError("CF/Radial volume exceeds maximum_gates.")
+    known = (
+        "reflectivity",
+        "velocity",
+        "spectrum_width",
+        "differential_reflectivity",
+        "cross_correlation_ratio",
+        "differential_phase",
+    )
+    assets: list[MeasurementAsset] = []
+    for name in known:
+        if not dataset.has_variable(name):
+            continue
+        if name not in quantity_units:
+            raise ValueError(f"Missing physical unit for CF/Radial field {name!r}.")
+        unit = quantity_units[name]
+        if not isinstance(unit, UnitDefinition):
+            raise TypeError(
+                f"Physical unit for CF/Radial field {name!r} must be UnitDefinition."
+            )
+        _require_cf_unit(dataset, unit, name)
+        field_shape = dataset.variable_shape(name)
+        field_elements = math.prod(field_shape) if field_shape else 1
+        if field_elements > maximum_gates:
+            raise MemoryError("CF/Radial volume exceeds maximum_gates.")
+        if field_elements != gate_count:
+            raise ValueError(
+                f"CF/Radial field {name!r} shape {field_shape} disagrees with polar support {support.sample_shape}."
+            )
+        unpacked, valid = dataset.read_cf_variable(name, max_elements=maximum_gates)
+        values = unpacked.reshape(support.sample_shape)
+        valid_mask = valid.reshape(support.sample_shape)
+        field = QuantityField(
+            f"{campaign_id}.{name}",
+            QuantitySpec(
+                "radar",
+                name.replace("_", "-"),
+                name.replace("_", "-"),
+                unit,
+                f"radar.{name}",
+            ),
+            ValueLayout.scalar(),
+            support,
+            SamplingSemantics(SpatialSamplingKind.DETECTOR_BIN),
+            values,
+            valid_mask,
+        )
+        assets.append(
+            MeasurementAsset.from_single_reference(
+                f"{campaign_id}.{name}",
+                field,
+                reference,
+                DerivationRecord(
+                    DataOrigin.EXTERNAL,
+                    DataStage.CALIBRATED,
+                    transformation_id=f"{campaign_id}:cfradial",
+                ),
+            )
+        )
+    return assets
 
 
 class CfRadialProvider:
@@ -415,10 +528,6 @@ class CfRadialProvider:
         frame_id: str,
         maximum_gates: int = 100_000_000,
     ) -> MeasurementCollection:
-        if util.find_spec("xarray") is None:
-            raise ImportError(
-                "CF/Radial admission requires the optional radar-cfradial extra."
-            )
         if (
             not isinstance(angle_unit, UnitDefinition)
             or angle_unit.dimension != ANGLE
@@ -436,88 +545,25 @@ class CfRadialProvider:
             raise ValueError("maximum_gates must be positive.")
         reference.require_rights()
         source = Path(path).expanduser().absolute()
-        backend = import_module("xarray")
+        max_gates = int(maximum_gates)
         with (
-            TemporaryDirectory(prefix="phydrax-cfradial-read-") as temporary,
             open_reference_artifact(source, reference) as resource,
+            open_netcdf_resource(
+                resource,
+                max_elements=max(max_gates, 100_000_000),
+                max_data_bytes=max(max_gates * 16, 1_600_000_000),
+            ) as dataset,
         ):
-            staged = Path(temporary) / source.name
-            with staged.open("wb") as output:
-                while chunk := resource.stream.read(1024 * 1024):
-                    output.write(chunk)
-            with backend.open_dataset(staged) as dataset:
-                azimuth = np.asarray(dataset["azimuth"].values)
-                elevation = np.asarray(dataset["elevation"].values)
-                ranges = np.asarray(dataset["range"].values)
-                if dataset.attrs.get("coordinate_frame") != frame_id:
-                    raise ValueError(
-                        "CF/Radial coordinate_frame must exactly match the declared frame_id."
-                    )
-                _require_cf_unit(dataset["azimuth"], angle_unit, "azimuth")
-                _require_cf_unit(dataset["elevation"], angle_unit, "elevation")
-                _require_cf_unit(dataset["range"], range_unit, "range")
-                support = PolarVolumeSupport(
-                    azimuth,
-                    elevation,
-                    ranges,
-                    frame_id,
-                    angle_unit,
-                    range_unit,
-                )
-                if int(np.prod(support.sample_shape)) > maximum_gates:
-                    raise MemoryError("CF/Radial volume exceeds maximum_gates.")
-                known = (
-                    "reflectivity",
-                    "velocity",
-                    "spectrum_width",
-                    "differential_reflectivity",
-                    "cross_correlation_ratio",
-                    "differential_phase",
-                )
-                assets = []
-                for name in known:
-                    if name not in dataset:
-                        continue
-                    if name not in quantity_units:
-                        raise ValueError(
-                            f"Missing physical unit for CF/Radial field {name!r}."
-                        )
-                    unit = quantity_units[name]
-                    if not isinstance(unit, UnitDefinition):
-                        raise TypeError(
-                            f"Physical unit for CF/Radial field {name!r} must be UnitDefinition."
-                        )
-                    _require_cf_unit(dataset[name], unit, name)
-                    values = np.asarray(dataset[name].values).reshape(
-                        support.sample_shape
-                    )
-                    field = QuantityField(
-                        f"{campaign_id}.{name}",
-                        QuantitySpec(
-                            "radar",
-                            name.replace("_", "-"),
-                            name.replace("_", "-"),
-                            unit,
-                            f"radar.{name}",
-                        ),
-                        ValueLayout.scalar(),
-                        support,
-                        SamplingSemantics(SpatialSamplingKind.DETECTOR_BIN),
-                        values,
-                        np.isfinite(values),
-                    )
-                    assets.append(
-                        MeasurementAsset.from_single_reference(
-                            f"{campaign_id}.{name}",
-                            field,
-                            reference,
-                            DerivationRecord(
-                                DataOrigin.EXTERNAL,
-                                DataStage.CALIBRATED,
-                                transformation_id=f"{campaign_id}:cfradial",
-                            ),
-                        )
-                    )
+            assets = _read_cfradial_assets(
+                dataset,
+                reference,
+                campaign_id=campaign_id,
+                quantity_units=quantity_units,
+                angle_unit=angle_unit,
+                range_unit=range_unit,
+                frame_id=frame_id,
+                maximum_gates=max_gates,
+            )
         if not assets:
             raise ValueError("CF/Radial file contains no supported fields.")
         return MeasurementCollection(

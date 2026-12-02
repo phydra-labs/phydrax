@@ -17,9 +17,9 @@ import jax.random as jr
 import numpy as np
 from jax import Array, core as jax_core
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from phydrax._strict import StrictModule
+from phydrax.typing import PyTree
 
 from .._frozendict import frozendict
 from ..linalg import AbstractRealCoordinateMap
@@ -139,24 +139,24 @@ if TYPE_CHECKING:
 class _RollingRetardedSolver(dfx.AbstractWrappedSolver):
     """Diffrax wrapper retaining only the declared live lag window."""
 
-    solver: dfx.AbstractSolver  # ty: ignore[invalid-attribute-override]
+    solver: dfx.AbstractSolver  # ty: ignore[incompatible-attribute-override]
     history_capacity: int = eqx.field(static=True)
     maximum_lag: Array
 
     @property
-    def term_structure(  # ty: ignore[invalid-attribute-override]
+    def term_structure(  # ty: ignore[incompatible-property-override]
         self,
     ) -> PyTree[type[dfx.AbstractTerm]]:
         return self.solver.term_structure
 
     @property
-    def interpolation_cls(  # ty: ignore[invalid-attribute-override]
+    def interpolation_cls(  # ty: ignore[incompatible-property-override]
         self,
     ) -> Callable[..., dfx.AbstractLocalInterpolation]:
         return self.solver.interpolation_cls
 
     @property
-    def term_compatible_contr_kwargs(  # ty: ignore[invalid-attribute-override]
+    def term_compatible_contr_kwargs(  # ty: ignore[incompatible-property-override]
         self,
     ) -> PyTree[dict[str, Any]]:
         return self.solver.term_compatible_contr_kwargs
@@ -278,7 +278,7 @@ class _RollingNeutralRetardedSolver(_RollingRetardedSolver):
     initial_transformed_state: Array
 
     @property
-    def interpolation_cls(  # ty: ignore[invalid-attribute-override]
+    def interpolation_cls(
         self,
     ) -> type[dfx.LocalLinearInterpolation]:
         return dfx.LocalLinearInterpolation
@@ -379,7 +379,7 @@ class _RollingStochasticRetardedSolver(_RollingRetardedSolver):
     geometry: Any
 
     @property
-    def interpolation_cls(  # ty: ignore[invalid-attribute-override]
+    def interpolation_cls(
         self,
     ) -> _PathConsistentInterpolationFactory:
         return _PathConsistentInterpolationFactory(
@@ -532,15 +532,17 @@ class _RestartableAdaptiveController(dfx.AbstractAdaptiveStepSizeController):
         self.controller = controller
 
     @property
-    def rtol(self) -> RealScalarLike:
+    def rtol(self) -> RealScalarLike:  # ty: ignore[incompatible-property-override]
         return self.controller.rtol
 
     @property
-    def atol(self) -> RealScalarLike:
+    def atol(self) -> RealScalarLike:  # ty: ignore[incompatible-property-override]
         return self.controller.atol
 
     @property
-    def norm(self) -> Callable[[PyTree], RealScalarLike]:
+    def norm(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> Callable[[PyTree], RealScalarLike]:
         return self.controller.norm
 
     def wrap(self, direction: IntScalarLike) -> _RestartableAdaptiveController:

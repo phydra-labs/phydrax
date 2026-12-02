@@ -135,7 +135,7 @@ def test_split_differential_problem_unlocks_kencarp_and_gradients() -> None:
 
     assert solution.successful
     assert solution.solver_name == "KenCarp4"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert solution.temporal_evidence.equation_form == "additive-ode"
     assert jnp.allclose(solution.states[-1, 0], jnp.exp(-9.0), rtol=2e-4)
 

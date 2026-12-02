@@ -2102,7 +2102,7 @@ def _assemble_gmsh_mesh_and_zones(
         corner_chunks.append(mapped[:, : desc.corner_count].reshape((-1,)))
 
     corner_points = (
-        np.unique(np.concatenate(corner_chunks))
+        np.asarray(np.unique(np.concatenate(corner_chunks)), dtype=np.int64)
         if is_high_order
         else np.arange(parsed.node_coords.shape[0], dtype=np.int64)
     )
@@ -4099,7 +4099,9 @@ def _build_native_gmsh_element_blocks(
 
     entities: list[GmshEntityClassification] = []
     for (dim, etag), ptags in sorted(entity_ptags.items()):
-        used_idx = np.unique(np.concatenate(entity_pts[(dim, etag)]))
+        used_idx = np.asarray(
+            np.unique(np.concatenate(entity_pts[(dim, etag)])), dtype=np.int64
+        )
         pts_used = coords3[used_idx]
         bmin = tuple(float(v) for v in np.min(pts_used, axis=0))
         bmax = tuple(float(v) for v in np.max(pts_used, axis=0))

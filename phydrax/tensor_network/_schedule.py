@@ -10,11 +10,11 @@ from math import prod
 from numbers import Integral
 
 import equinox as eqx
-import opt_einsum as oe
 
 from .._fingerprint import canonical_fingerprint
 from .._precision import precision_itemsize
 from .._strict import StrictModule
+from ..ein import get_symbol
 from ._topology import ContractionStructure
 
 
@@ -83,7 +83,7 @@ def planner_search_state_bound(operand_count: int, optimizer: str, /) -> int:
 
 
 def _symbols(structure: ContractionStructure) -> dict[str, str]:
-    return {label: oe.get_symbol(index) for index, label in enumerate(structure.labels)}
+    return {label: get_symbol(index) for index, label in enumerate(structure.labels)}
 
 
 def _elements(labels: Sequence[str], dimensions: dict[str, int], /) -> int:

@@ -474,7 +474,7 @@ class TreeEnsemble(AbstractFittedModel):
     max_steps: int = eqx.field(static=True)
     capacity_exhausted: Array
 
-    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[invalid-attribute-override]
+    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[incompatible-attribute-override]
 
     def output_ports(self) -> tuple[ValuePort, ...]:
         return self.target_output_ports()

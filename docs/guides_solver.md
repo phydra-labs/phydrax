@@ -463,14 +463,16 @@ bounds, and selection semantics remain owned by
 
 ### Optimizer evaluation parameters
 
-Some Optax transformations update raw training parameters but prescribe a different
-parameter view for validation and model selection. Pass that transformation as
-`evaluation_parameters(state, training_parameters)`. Gradients and optimizer updates
-continue to use the raw parameters; diagnostics, best-state selection, and returned
-functions use the transformed view. The transform must preserve the parameter PyTree,
-leaf shapes, and dtypes.
+Some gradient transformations (native `phydrax.optim` or optional Optax
+transforms via `phydrax[ml]`) update raw training parameters but prescribe a
+different parameter view for validation and model selection. Pass that
+transformation as `evaluation_parameters(state, training_parameters)`. Gradients
+and optimizer updates continue to use the raw parameters; diagnostics, best-state
+selection, and returned functions use the transformed view. The transform must
+preserve the parameter PyTree, leaf shapes, and dtypes.
 
 ```py
+# Requires optional phydrax[ml] for optax.contrib.schedule_free
 import optax
 
 optimizer = optax.contrib.schedule_free(optax.sgd(1e-3), 1e-3)
@@ -481,7 +483,7 @@ solver = solver.solve(
 )
 ```
 
-This contract is available for Optax optimizers, not distribution evolution.
+This contract is available for gradient-transformation optimizers, not distribution evolution.
 
 ### Iteration counter (`iter_`)
 
@@ -688,14 +690,14 @@ because synchronization changes execution timing.
   (Line-search optimizers are not JIT-wrapped.)
 - If `keep_best=True`, the returned solver uses the best parameter set observed over all epochs
   (by objective value); otherwise it returns the final parameters.
-- `train_term_sample_size=k` samples `k` training terms per Optax step and
+- `train_term_sample_size=k` samples `k` training terms per gradient-optimizer step and
   rescales their losses to estimate the complete term sum. This is useful when
   terms have different static shapes, because JIT can compile smaller per-subset
   steps instead of one large graph containing every term.
 
 ### Logging and TensorBoard
 
-`solve(...)` emits structured Loguru events and can independently write TensorBoard
+`solve(...)` emits structured logging events and can independently write TensorBoard
 metrics. PhydraX logging is disabled by default; configure a process-level sink and
 enable it before training.
 
@@ -761,7 +763,7 @@ scalars under `train/terms/...`, and evaluation-only term scalars under
 ```python
 solver = solver.solve(
     num_iter=200,
-    optim=optax.adam(1e-3),
+    optim=phx.optim.adam(1e-3),
     seed=0,
     log_every=10,
     tensorboard_log_dir="runs/example",
@@ -822,7 +824,6 @@ row, so all observations from a held-out trajectory remain held out.
 ```python
 import equinox as eqx
 import jax.random as jr
-import optax
 import phydrax as phx
 
 geom = phx.domain.Interval1d(0.0, 1.0)
@@ -850,7 +851,7 @@ term = phx.terms.ResidualPenalty(condition, source)
 
 solver = phx.solver.FunctionalSolver(functions={"u": u}, terms=[term])
 loss0 = solver.loss(key=eqx.internal.doc_repr(jr.key(0), "jr.key(0)"))
-solver = solver.solve(num_iter=20, optim=optax.adam(1e-3), seed=0)
+solver = solver.solve(num_iter=20, optim=phx.optim.adam(1e-3), seed=0)
 loss1 = solver.loss(key=jr.key(1))
 print(loss0, loss1)
 ```

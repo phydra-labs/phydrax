@@ -30,8 +30,13 @@ def _open_grid(degree: Any, interior: Any) -> Any:
 
 def _span_quadrature(*grids: Any, order: Any = 8) -> Any:
     reference_points, reference_weights = np.polynomial.legendre.leggauss(order)
-    breakpoints = np.unique(
-        np.concatenate(tuple(np.asarray(grid.breakpoints) for grid in grids))
+    breakpoints = np.asarray(
+        np.unique(
+            np.concatenate(
+                tuple(np.asarray(grid.breakpoints, dtype=np.float64) for grid in grids)
+            )
+        ),
+        dtype=np.float64,
     )
     points = []
     weights = []

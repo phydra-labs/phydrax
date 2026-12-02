@@ -110,7 +110,7 @@ def test_bspline_grid_is_excluded_from_trainable_partition() -> None:
     assert fixed.layers[0].edge_basis.grid is not None
     assert np.array_equal(
         np.asarray(fixed.layers[0].edge_basis.grid.knots),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         np.asarray(model.layers[0].edge_basis.grid.knots),
     )
 
@@ -188,7 +188,7 @@ def test_per_input_grid_specification_preserves_scan_execution() -> None:
     inputs = jnp.asarray([0.12, -0.34, 0.56])
 
     assert all(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         layer.edge_basis.grid.num_grids == layer.in_size
         for layer in scanned.layers
     )

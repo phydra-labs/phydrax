@@ -9,9 +9,9 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PRNGKeyArray
 
 from phydrax._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from phydrax.typing import PRNGKey
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +41,7 @@ def _dataset(
 
 
 def linearly_separable(
-    key: PRNGKeyArray,
+    key: PRNGKey,
     sample_count: int,
     feature_count: int,
     /,
@@ -73,7 +73,7 @@ def linearly_separable(
 
 
 def two_curves(
-    key: PRNGKeyArray,
+    key: PRNGKey,
     sample_count: int,
     /,
     *,
@@ -121,7 +121,7 @@ def two_curves(
 
 
 def hyperplane_parity(
-    key: PRNGKeyArray,
+    key: PRNGKey,
     sample_count: int,
     feature_count: int,
     /,
@@ -147,7 +147,7 @@ def hyperplane_parity(
 
 
 def hidden_manifold(
-    key: PRNGKeyArray,
+    key: PRNGKey,
     sample_count: int,
     ambient_dimension: int,
     /,

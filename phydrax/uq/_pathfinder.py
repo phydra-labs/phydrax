@@ -2,27 +2,400 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
+"""Native JAX Pathfinder variational inference (Zhang et al. 2022)."""
+
 from __future__ import annotations
 
 import time
-from typing import Any, Literal
+from collections.abc import Callable
+from typing import Any, Literal, NamedTuple
 
-import blackjax
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
+import jax.scipy as jsp
 from jax import Array
-from jaxtyping import PyTree
+from jax.flatten_util import ravel_pytree
+
+from phydrax.typing import PRNGKey, PyTree
 
 from .._frozendict import frozendict
 from .._strict import StrictModule
+from ..optim._group_layout import OptimizerGroupLayout
+from ..optim._iterative._globalization import (
+    strong_wolfe_line_search,
+    StrongWolfeLineSearch,
+)
+from ..optim._lbfgs_kernel import (
+    admit_lbfgs_pair,
+    append_lbfgs_pair,
+    initial_lbfgs_history,
+    lbfgs_direction,
+    lbfgs_pair_curvature,
+    LBFGSHistory,
+    reset_lbfgs_history,
+)
 from ._posterior import PosteriorProblem
 from ._posterior_predictive import (
     predict_from_position_samples,
     sample_observations_from_position_samples,
 )
 from ._predictive import PredictiveField
+
+
+_SINGLE_GROUP = OptimizerGroupLayout()
+
+
+class PathfinderState(NamedTuple):
+    """Gaussian approximation along a Pathfinder L-BFGS trajectory."""
+
+    elbo: Array
+    position: PyTree[Array]
+    grad_position: PyTree[Array]
+    alpha: Array
+    beta: Array
+    gamma: Array
+
+
+class PathfinderInfo(NamedTuple):
+    """Full trajectory of candidate approximations explored by Pathfinder."""
+
+    path: PathfinderState
+
+
+class _LBFGSPathRecord(NamedTuple):
+    x: Array
+    f: Array
+    g: Array
+    alpha: Array
+    update_mask: Array
+
+
+def _lbfgs_recover_alpha(
+    alpha_prev: Array, s_l: Array, z_l: Array, /, *, epsilon: float = 1e-12
+) -> tuple[Array, Array]:
+    """Zhang et al. (2022) Algorithm 3 diagonal inverse-Hessian update."""
+
+    def compute_next() -> Array:
+        a = jnp.sum(alpha_prev * z_l * z_l)
+        b = jnp.dot(z_l, s_l)
+        c = jnp.sum((s_l * s_l) / alpha_prev)
+        inv_alpha = (
+            a / (b * alpha_prev)
+            + (z_l * z_l) / b
+            - (a * s_l * s_l) / (b * c * alpha_prev * alpha_prev)
+        )
+        return jnp.asarray(1.0, dtype=alpha_prev.dtype) / inv_alpha
+
+    pred = jnp.dot(s_l, z_l) > (
+        jnp.asarray(epsilon, dtype=alpha_prev.dtype) * jnp.linalg.norm(z_l)
+    )
+    candidate = jax.lax.cond(pred, compute_next, lambda: alpha_prev)
+    valid = pred & jnp.all(jnp.isfinite(candidate)) & jnp.all(candidate > 0.0)
+    alpha_next = jnp.where(valid, candidate, alpha_prev)
+    mask = jnp.broadcast_to(valid, alpha_prev.shape)
+    return alpha_next, mask
+
+
+def _lbfgs_inverse_hessian_factors(
+    s_mat: Array, z_mat: Array, alpha: Array
+) -> tuple[Array, Array]:
+    """Zhang et al. (2022) Formula II.2 factored inverse Hessian without matrix inversion."""
+    dtype = alpha.dtype
+    history_width = s_mat.shape[-1]
+    s_t_z = s_mat.T @ z_mat
+    eta = jnp.diag(s_t_z)
+    eps = jnp.asarray(jnp.finfo(dtype).eps, dtype=dtype)
+    # Inactive padded zero columns receive unit diagonal in R so triangular solves stay well-conditioned.
+    diag_shift = jnp.where(eta > 0.0, eps, jnp.asarray(1.0, dtype=dtype))
+    r_mat = jnp.triu(s_t_z) + jnp.diag(diag_shift)
+
+    beta = jnp.hstack((alpha[:, None] * z_mat, s_mat))
+    eye_m = jnp.eye(history_width, dtype=dtype)
+    minv_r = -jsp.linalg.solve_triangular(r_mat, eye_m, lower=False)
+    sqrt_alpha_z = jnp.sqrt(alpha)[:, None] * z_mat
+    block_dd = minv_r.T @ (sqrt_alpha_z.T @ sqrt_alpha_z + jnp.diag(eta)) @ minv_r
+    zeros_m = jnp.zeros((history_width, history_width), dtype=dtype)
+    gamma = jnp.block([[zeros_m, minv_r], [minv_r.T, block_dd]])
+    return beta, gamma
+
+
+def _bfgs_sample(
+    rng_key: PRNGKey,
+    num_samples: int,
+    position: Array,
+    grad_position: Array,
+    alpha: Array,
+    beta: Array,
+    gamma: Array,
+) -> tuple[Array, Array]:
+    """Zhang et al. (2022) Algorithm 4 low-rank multivariate normal sampling."""
+    dtype = alpha.dtype
+    param_dims = beta.shape[0]
+    sqrt_alpha = jnp.sqrt(alpha)
+    q_mat, r_mat = jnp.linalg.qr(beta / sqrt_alpha[:, None], mode="reduced")
+    rank = r_mat.shape[0]
+    eye_r = jnp.eye(rank, dtype=dtype)
+    inner = eye_r + r_mat @ gamma @ r_mat.T
+    inner = jnp.asarray(0.5, dtype=dtype) * (inner + inner.T)
+    chol = jsp.linalg.cholesky(inner, lower=True)
+
+    logdet = jnp.sum(jnp.log(alpha)) + jnp.asarray(2.0, dtype=dtype) * jnp.sum(
+        jnp.log(jnp.diag(chol))
+    )
+    mu = position + alpha * grad_position + beta @ (gamma @ (beta.T @ grad_position))
+
+    u = jr.normal(rng_key, (num_samples, param_dims), dtype=dtype)
+    transform = ((u @ q_mat) @ (chol - eye_r).T) @ q_mat.T + u
+    phi = mu[None, :] + transform * sqrt_alpha[None, :]
+
+    squared_norm = jnp.sum(u * u, axis=-1)
+    log_two_pi = jnp.log(jnp.asarray(2.0 * jnp.pi, dtype=dtype))
+    log_q = jnp.asarray(-0.5, dtype=dtype) * (
+        logdet + squared_norm + jnp.asarray(param_dims, dtype=dtype) * log_two_pi
+    )
+    return phi, log_q
+
+
+def _trace_lbfgs_path(
+    objective_fn: Callable[[Array], Array],
+    x0: Array,
+    *,
+    maxiter: int,
+    maxcor: int,
+    gtol: float,
+    ftol: float,
+    maxls: int,
+) -> tuple[Array, _LBFGSPathRecord]:
+    """Run native L-BFGS with strong-Wolfe globalization and record the full path."""
+    dtype = x0.dtype
+    value_and_grad = jax.value_and_grad(objective_fn)
+    val0, grad0 = value_and_grad(x0)
+    history0 = initial_lbfgs_history(x0, maxcor, _SINGLE_GROUP, dtype)
+    policy = StrongWolfeLineSearch(maximum_steps=maxls)
+
+    initial_record = _LBFGSPathRecord(
+        x=x0,
+        f=val0,
+        g=grad0,
+        alpha=jnp.ones_like(x0),
+        update_mask=jnp.zeros_like(x0, dtype=jnp.bool_),
+    )
+    initial_active = jnp.linalg.norm(grad0) > jnp.asarray(gtol, dtype=dtype)
+
+    def active_step(
+        carry: tuple[Array, Array, Array, LBFGSHistory, _LBFGSPathRecord, Array, Array],
+    ) -> tuple[Array, Array, Array, LBFGSHistory, _LBFGSPathRecord, Array, Array]:
+        x, val, grad, history, prev_record, iter_num, _ = carry
+        raw_direction = lbfgs_direction(grad, history, _SINGLE_GROUP)
+        directional = jnp.dot(grad, raw_direction)
+        valid_dir = (
+            jnp.all(jnp.isfinite(raw_direction))
+            & jnp.isfinite(directional)
+            & (directional < 0.0)
+        )
+        direction = jnp.where(valid_dir, raw_direction, -grad)
+        history = reset_lbfgs_history(history, jnp.asarray([~valid_dir], dtype=jnp.bool_))
+        search = strong_wolfe_line_search(
+            value_and_grad,
+            x,
+            val,
+            grad,
+            direction,
+            step=lambda p, d, rate: p + rate * d,
+            contains=lambda p: jnp.all(jnp.isfinite(p)),
+            policy=policy,
+        )
+        accepted = search.accepted
+        x_next = jnp.where(accepted, search.parameters, x)
+        val_next = jnp.where(accepted, search.value, val)
+        grad_next = jnp.where(accepted, search.gradient, grad)
+        s_l = x_next - x
+        z_l = grad_next - grad
+
+        curv, s_sq, z_sq = lbfgs_pair_curvature(s_l, z_l, _SINGLE_GROUP)
+        admitted = jnp.broadcast_to(accepted, (1,)) & admit_lbfgs_pair(
+            curv, s_sq, z_sq, 1e-12
+        )
+        next_history = append_lbfgs_pair(
+            history, s_l, z_l, curv, z_sq, admitted, _SINGLE_GROUP
+        )
+        alpha_next, mask_next = _lbfgs_recover_alpha(prev_record.alpha, s_l, z_l)
+        alpha_next = jnp.where(accepted, alpha_next, prev_record.alpha)
+        mask_next = jnp.where(
+            accepted, mask_next, jnp.zeros_like(prev_record.update_mask)
+        )
+        next_record = _LBFGSPathRecord(
+            x=x_next,
+            f=val_next,
+            g=grad_next,
+            alpha=alpha_next,
+            update_mask=mask_next,
+        )
+        next_iter = iter_num + accepted.astype(jnp.int32)
+        scale = jnp.maximum(
+            jnp.maximum(jnp.abs(val), jnp.abs(val_next)),
+            jnp.asarray(1.0, dtype=dtype),
+        )
+        f_delta = jnp.abs(val - val_next) / scale
+        still_active = (
+            accepted
+            & (jnp.linalg.norm(grad_next) > jnp.asarray(gtol, dtype=dtype))
+            & (f_delta > jnp.asarray(ftol, dtype=dtype))
+        )
+        return (
+            x_next,
+            val_next,
+            grad_next,
+            next_history,
+            next_record,
+            next_iter,
+            still_active,
+        )
+
+    def scan_body(
+        carry: tuple[Array, Array, Array, LBFGSHistory, _LBFGSPathRecord, Array, Array],
+        _: None,
+    ) -> tuple[
+        tuple[Array, Array, Array, LBFGSHistory, _LBFGSPathRecord, Array, Array],
+        _LBFGSPathRecord,
+    ]:
+        next_carry = jax.lax.cond(
+            carry[6],
+            active_step,
+            lambda state: state,
+            carry,
+        )
+        return next_carry, next_carry[4]
+
+    final_carry, tail_records = jax.lax.scan(
+        scan_body,
+        (
+            x0,
+            val0,
+            grad0,
+            history0,
+            initial_record,
+            jnp.asarray(0, dtype=jnp.int32),
+            initial_active,
+        ),
+        None,
+        length=maxiter,
+    )
+    full_path = jax.tree_util.tree_map(
+        lambda first, rest: jnp.concatenate((first[None, ...], rest), axis=0),
+        initial_record,
+        tail_records,
+    )
+    return final_carry[5], full_path
+
+
+def _pathfinder_approximate(
+    rng_key: PRNGKey,
+    logdensity_fn: Callable[[PyTree[Any]], Array],
+    initial_position: PyTree[Array],
+    *,
+    num_samples: int,
+    maxiter: int,
+    maxcor: int,
+    maxls: int,
+    gtol: float,
+    ftol: float,
+) -> tuple[PathfinderState, PathfinderInfo]:
+    """Zhang et al. (2022) Algorithm 1 path-ELBO optimization and Gaussian selection."""
+    x0, unravel_fn = ravel_pytree(initial_position)
+
+    def objective_fn(flat_x: Array) -> Array:
+        return -jnp.asarray(logdensity_fn(unravel_fn(flat_x)))
+
+    iter_num, history = _trace_lbfgs_path(
+        objective_fn,
+        x0,
+        maxiter=maxiter,
+        maxcor=maxcor,
+        gtol=gtol,
+        ftol=ftol,
+        maxls=maxls,
+    )
+    positions = history.x
+    # Store target log-density gradient (negated objective gradient) per Algorithm 4.
+    logdensity_grads = -history.g
+    alphas = history.alpha
+    update_mask = history.update_mask[1:]
+    s_diffs = jnp.diff(positions, axis=0)
+    z_diffs = jnp.diff(history.g, axis=0)
+    s_masked = jnp.where(update_mask, s_diffs, jnp.zeros_like(s_diffs))
+    z_masked = jnp.where(update_mask, z_diffs, jnp.zeros_like(z_diffs))
+    s_padded = jnp.pad(s_masked, ((maxcor, 0), (0, 0)), mode="constant")
+    z_padded = jnp.pad(z_masked, ((maxcor, 0), (0, 0)), mode="constant")
+
+    def evaluate_path_point(
+        index: Array, point_key: PRNGKey
+    ) -> tuple[Array, Array, Array]:
+        window_idx = index + jnp.arange(maxcor, dtype=jnp.int32)
+        s_win = s_padded[window_idx]
+        z_win = z_padded[window_idx]
+        theta = positions[index]
+        theta_grad = logdensity_grads[index]
+        alpha_l = alphas[index]
+
+        beta, gamma = _lbfgs_inverse_hessian_factors(s_win.T, z_win.T, alpha_l)
+        phi, log_q = _bfgs_sample(
+            point_key,
+            num_samples,
+            theta,
+            theta_grad,
+            alpha_l,
+            beta,
+            gamma,
+        )
+        log_p = -jax.vmap(objective_fn)(phi)
+        elbo = jnp.mean(log_p - log_q)
+        return elbo, beta, gamma
+
+    path_size = maxiter + 1
+    point_keys = jr.split(rng_key, path_size)
+    path_indices = jnp.arange(path_size, dtype=jnp.int32)
+    elbos, betas, gammas = jax.vmap(evaluate_path_point)(path_indices, point_keys)
+    valid_mask = (path_indices <= iter_num) & jnp.isfinite(elbos)
+    masked_elbos = jnp.where(
+        valid_mask,
+        elbos,
+        jnp.asarray(-jnp.inf, dtype=elbos.dtype),
+    )
+
+    unravel_mapped = jax.vmap(unravel_fn)
+    path_state = PathfinderState(
+        elbo=masked_elbos,
+        position=unravel_mapped(positions),
+        grad_position=unravel_mapped(logdensity_grads),
+        alpha=alphas,
+        beta=betas,
+        gamma=gammas,
+    )
+    best_index = jnp.argmax(masked_elbos)
+    best_state = jax.tree_util.tree_map(lambda leaf: leaf[best_index], path_state)
+    return best_state, PathfinderInfo(path=path_state)
+
+
+def _pathfinder_sample(
+    rng_key: PRNGKey,
+    state: PathfinderState,
+    num_samples: int,
+) -> tuple[PyTree[Array], Array]:
+    flat_position, unravel_fn = ravel_pytree(state.position)
+    flat_grad, _ = ravel_pytree(state.grad_position)
+    phi, log_q = _bfgs_sample(
+        rng_key,
+        num_samples,
+        flat_position,
+        flat_grad,
+        state.alpha,
+        state.beta,
+        state.gamma,
+    )
+    return jax.vmap(unravel_fn)(phi), log_q
 
 
 class PathfinderResult(StrictModule):
@@ -101,7 +474,7 @@ class PathfinderResult(StrictModule):
         count = int(num_samples)
         if count <= 0:
             raise ValueError("num_samples must be positive.")
-        positions, _ = blackjax.pathfinder.sample(key, self.state, count)
+        positions, _ = _pathfinder_sample(key, self.state, count)
         if constrained:
             return self.problem.parameter_space.constrain(positions)
         return positions
@@ -166,7 +539,7 @@ def fit_pathfinder(
     gradient_tolerance: float = 1e-8,
     relative_objective_tolerance: float = 1e-5,
 ) -> PathfinderResult:
-    """Fit BlackJAX Pathfinder and draw from its best local approximation."""
+    """Fit native Pathfinder and draw from its best local Gaussian approximation."""
     if not isinstance(problem, PosteriorProblem):
         raise TypeError("problem must be a PosteriorProblem.")
     draws = int(num_samples)
@@ -200,28 +573,28 @@ def fit_pathfinder(
 
     approximation_key, sample_key = jr.split(key)
     started = time.perf_counter()
-    state, info = blackjax.pathfinder.approximate(
-        approximation_key,
-        problem.log_density,
-        position,
-        num_samples=elbo_draws,
-        maxiter=steps,
-        maxcor=history,
-        maxls=line_search_steps,
-        gtol=float(gradient_tolerance),
-        ftol=float(relative_objective_tolerance),
-    )
+    state, info = jax.jit(
+        lambda approx_key, init_pos: _pathfinder_approximate(
+            approx_key,
+            problem.log_density,
+            init_pos,
+            num_samples=elbo_draws,
+            maxiter=steps,
+            maxcor=history,
+            maxls=line_search_steps,
+            gtol=float(gradient_tolerance),
+            ftol=float(relative_objective_tolerance),
+        )
+    )(approximation_key, position)
     jax.block_until_ready(state.elbo)
     approximation_duration = time.perf_counter() - started
     if not bool(jnp.isfinite(state.elbo)):
         raise FloatingPointError("Pathfinder did not produce a finite ELBO.")
 
     sampling_started = time.perf_counter()
-    unconstrained_samples, log_q = blackjax.pathfinder.sample(
-        sample_key,
-        state,
-        draws,
-    )
+    unconstrained_samples, log_q = jax.jit(
+        lambda draw_key, current_state: _pathfinder_sample(draw_key, current_state, draws)
+    )(sample_key, state)
     log_density = jax.vmap(problem.log_density)(unconstrained_samples)
     samples = problem.parameter_space.constrain(unconstrained_samples)
     jax.block_until_ready(log_density)
@@ -255,4 +628,9 @@ def _tree_nbytes(tree: PyTree[Any], /) -> int:
     )
 
 
-__all__ = ["PathfinderResult", "fit_pathfinder"]
+__all__ = [
+    "PathfinderInfo",
+    "PathfinderResult",
+    "PathfinderState",
+    "fit_pathfinder",
+]

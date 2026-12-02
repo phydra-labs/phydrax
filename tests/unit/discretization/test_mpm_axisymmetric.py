@@ -175,10 +175,16 @@ def _axis_integrals(
     knots = nodes[:, None] + spacing * (
         np.arange(degree + 2, dtype=np.float64) - (degree + 1) / 2.0
     )
-    breaks = np.unique(
-        np.concatenate(
-            (np.asarray((lower, upper)), knots[(knots > lower) & (knots < upper)])
-        )
+    breaks = np.asarray(
+        np.unique(
+            np.concatenate(
+                (
+                    np.asarray((lower, upper), dtype=np.float64),
+                    knots[(knots > lower) & (knots < upper)],
+                )
+            )
+        ),
+        dtype=np.float64,
     )
     abscissa, weight = np.polynomial.legendre.leggauss(5)
     basis_integral = np.zeros_like(nodes)

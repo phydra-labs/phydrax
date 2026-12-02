@@ -30,7 +30,7 @@ _CORE_SPECIFICATIONS = (
         "core.sparse-ein",
         {
             "sparse_routes": "masked-fixed-capacity",
-            "contraction": "opt-einsum-jax",
+            "contraction": "native-ein-jax",
             "precision": "float64",
         },
         ("forward", "transpose-adjoint", "masked-nonfinite", "jit-derivative"),

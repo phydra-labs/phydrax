@@ -225,7 +225,7 @@ def test_ml_artifact_round_trip_preserves_contract_and_identity(tmp_path: Any) -
     semantic, numeric, signature = executable_identity(executable)
 
     assert manifest.derivative_contract == result.derivative_contract
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert manifest.derivative_contract.contract_id == (
         result.derivative_contract.contract_id
     )
@@ -234,7 +234,7 @@ def test_ml_artifact_round_trip_preserves_contract_and_identity(tmp_path: Any) -
     assert manifest.executable_signature.signature_id == signature.signature_id
     assert manifest.feature_schema == feature_schema
     assert manifest.target_schema == target_schema
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert manifest.ports.ports_id == result.model_ports().ports_id
     # ty: ignore[not-subscriptable]
     assert manifest.fit["method"] == result.method

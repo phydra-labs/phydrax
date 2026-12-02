@@ -142,7 +142,7 @@ def test_scheduled_rosenbrock_replays_differentiates_and_refreshes_explicitly() 
     assert not replayed.temporal_mesh.adaptive
     assert scheduled.temporal_mesh.interval_count == int(source.stats["accepted_steps"])
     assert jnp.allclose(replayed.states, source.states, rtol=2e-6, atol=2e-8)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert replayed.temporal_evidence.differentiation.checkpointing == "chunked-replay"
 
     def terminal(rate: Any) -> Any:

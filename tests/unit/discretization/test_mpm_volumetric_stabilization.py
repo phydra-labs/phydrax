@@ -561,13 +561,16 @@ def _q1_weights(
     position: NDArray[np.float64], points: tuple[int, int], bounds: NDArray[np.float64]
 ) -> NDArray[np.float64]:
     """Independent host shape functions on a Cartesian Q1 mesh (bounded oracle)."""
-    nodes = np.stack(
-        np.meshgrid(
-            np.linspace(bounds[0, 0], bounds[1, 0], points[0]),
-            np.linspace(bounds[0, 1], bounds[1, 1], points[1]),
-            indexing="ij",
+    nodes = np.asarray(
+        np.stack(
+            np.meshgrid(
+                np.linspace(bounds[0, 0], bounds[1, 0], points[0]),
+                np.linspace(bounds[0, 1], bounds[1, 1], points[1]),
+                indexing="ij",
+            ),
+            axis=-1,
         ),
-        axis=-1,
+        dtype=np.float64,
     ).reshape(-1, 2)
     spacing = (bounds[1] - bounds[0]) / (np.asarray(points, dtype=np.float64) - 1.0)
     tent = np.maximum(

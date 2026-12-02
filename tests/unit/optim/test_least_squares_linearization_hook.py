@@ -14,7 +14,6 @@ import jax.random as jr
 import numpy as np
 import pytest
 from jax import Array
-from jaxtyping import PyTree
 
 import phydrax as phx
 from phydrax._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
@@ -50,6 +49,7 @@ from phydrax.optim import (
     POUNDERS,
 )
 from phydrax.optim._kernel_rules import LeastSquaresUpdateRule
+from phydrax.typing import PyTree
 
 
 def _nonlinear_residual_formula(parameters: Array, target: Array, scale: Array) -> Array:
@@ -941,7 +941,7 @@ def test_invalid_prepared_linearization_artifacts_fail_closed(
 ) -> None:
     def provider(point: Array, _args: None) -> PreparedLinearization:
         if failure == "kind":
-            return point  # ty: ignore[invalid-return-type]
+            return point  # ty: ignore[invalid-explicit-return]
         if failure == "source-id":
             source = PyTreeSpace(point, space_id="unrelated-space")
             return phx.linalg.prepare_linearization(

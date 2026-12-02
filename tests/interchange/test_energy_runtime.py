@@ -73,13 +73,13 @@ def test_timeout_retains_partial_diagnostics_and_cleans_directory(
             timeout=1,
         )
     result = caught.value.result
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.timed_out
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.returncode != 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.artifact.status == "failed"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not Path(result.stdout.decode().strip()).exists()
 
 
@@ -92,9 +92,9 @@ def test_nonzero_exit_and_missing_output_do_not_report_success(
             ("-c", "import sys; sys.stderr.write('invalid physical model'); sys.exit(7)"),
             inputs={},
         )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert caught.value.result.returncode == 7
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert caught.value.result.stderr == b"invalid physical model"
     with pytest.raises(ExternalRuntimeError) as caught:
         run_pinned_command(
@@ -103,7 +103,7 @@ def test_nonzero_exit_and_missing_output_do_not_report_success(
             inputs={},
             outputs=("required.csv",),
         )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert caught.value.result.artifact.status == "failed"
 
 
@@ -128,7 +128,7 @@ def test_untrusted_paths_symlinks_and_pin_mismatch_fail_closed(
             inputs={},
             outputs=("result",),
         )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert caught.value.result.outputs == ()
     wrong_pin = PinnedExecutable(
         python_executable.path,
@@ -138,7 +138,7 @@ def test_untrusted_paths_symlinks_and_pin_mismatch_fail_closed(
     )
     with pytest.raises(ExternalRuntimeError) as caught:
         run_pinned_command(wrong_pin, ("-c", "sum(range(10))"), inputs={})
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert caught.value.result.returncode is None
 
 
@@ -240,9 +240,9 @@ def test_collected_output_bound_is_enforced(python_executable: Any) -> None:
             outputs=("result",),
             max_output_bytes=1024,
         )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert caught.value.result.artifact.status == "failed"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert caught.value.result.outputs == ()
 
 

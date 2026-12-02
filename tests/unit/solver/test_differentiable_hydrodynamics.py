@@ -250,14 +250,14 @@ def test_balance_contracts() -> None:
         ):
             np.testing.assert_array_equal(after, before)
         np.testing.assert_array_equal(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             result.transport.state.cell_average(),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             initial.transport_state.cell_average(),
         )
         np.testing.assert_array_equal(
             result.transport.accepted_integrals.scatter_content_integral(),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             jnp.zeros_like(initial.transport_state.cell_average()),
         )
     _, system, _, runtime = _periodic_euler_runtime((4,))
@@ -288,13 +288,13 @@ def test_balance_contracts() -> None:
         initial, 0.0, step, {"rate": rate, "growth": growth}
     )
     assert result.accepted
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     incoming_energy = initial.transport_state.cell_average()[..., -1]
     expected = (incoming_energy + rate * step / 2.0) * (
         1.0 + growth * step / 6.0
     ) ** 6 + rate * step / 2.0
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.runtime_state.transport_state.cell_average()[..., -1],
         expected,
         atol=1e-12,
@@ -473,9 +473,9 @@ def test_adaptive_balance_law_records_rolls_back_replays_and_checkpoints(
         replayed = scheduled.rollout(initial, {"rate": jnp.asarray(0.2)})
         replay_results.append(replayed)
         np.testing.assert_allclose(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             replayed.final_state.transport_state.cell_average(),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             realized.final_state.transport_state.cell_average(),
         )
         assert bool(jnp.all(replayed.accepted))
@@ -492,7 +492,7 @@ def test_adaptive_balance_law_records_rolls_back_replays_and_checkpoints(
             replay=replay_policy,
         )
         replayed = scheduled.rollout(initial, {"rate": rate})
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         return jnp.sum(replayed.final_state.transport_state.cell_average()[..., -1])
 
     def gradient(replay_policy: Any) -> Any:
@@ -519,9 +519,9 @@ def test_adaptive_balance_law_records_rolls_back_replays_and_checkpoints(
     restored = phx.solver.read_balance_law_checkpoint(path, checkpoint_plan)
     assert restored.payload_id == written.payload_id
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.transport_state.content_state.conservative_content,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         realized.final_state.transport_state.content_state.conservative_content,
     )
     for saved, loaded in zip(
@@ -709,9 +709,9 @@ def test_gravity_balance_runtime_preserves_kick_internal_energy_and_checkpoints(
     restored = phx.solver.read_balance_law_checkpoint(path, plan)
     assert written.payload_id == restored.payload_id
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.transport_state.content_state.conservative_content,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         advanced.runtime_state.transport_state.content_state.conservative_content,
     )
 
@@ -852,15 +852,15 @@ def test_unified_mhd_balance_replays_and_checkpoints_cooling(tmp_path: Any) -> N
     assert bool(realized.completed)
     assert bool(jnp.all(replayed.accepted))
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         replayed.final_state.transport_state.cell_state,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         realized.final_state.transport_state.cell_state,
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         replayed.final_state.transport_state.magnetic_flux,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         realized.final_state.transport_state.magnetic_flux,
     )
     np.testing.assert_array_equal(
@@ -889,15 +889,15 @@ def test_unified_mhd_balance_replays_and_checkpoints_cooling(tmp_path: Any) -> N
     restored = phx.solver.read_balance_law_checkpoint(path, checkpoint_plan)
     assert restored.payload_id == written.payload_id
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.transport_state.cell_state,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         realized.final_state.transport_state.cell_state,
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.transport_state.magnetic_flux,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         realized.final_state.transport_state.magnetic_flux,
     )
 
@@ -922,12 +922,12 @@ def test_mhd_balance_contracts() -> None:
     assert not bool(result.accepted)
     assert int(result.status) == 3
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.runtime_state.transport_state.cell_state,
         state.cell_state,
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.runtime_state.transport_state.magnetic_flux,
         state.magnetic_flux,
     )
@@ -996,7 +996,7 @@ def test_mhd_balance_contracts() -> None:
     assert len(result.process_diagnostics) == 6
     constraint_before = integrator.spatial.magnetic_constraint(magnetic_flux)
     constraint_after = integrator.spatial.magnetic_constraint(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.runtime_state.transport_state.magnetic_flux
     )
     np.testing.assert_allclose(constraint_after, constraint_before, atol=1e-12)

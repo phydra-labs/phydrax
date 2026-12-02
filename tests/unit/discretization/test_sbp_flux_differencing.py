@@ -95,12 +95,12 @@ def test_sbp_contracts() -> None:
 
     np.testing.assert_allclose(constant_rate, 0.0, atol=2e-12)
     np.testing.assert_allclose(conservation_rate, 0.0, atol=2e-12)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert compiled.dynamics.report.sparse
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         compiled.dynamics.report.pair_counts[0]
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         < compiled.dynamics.report.dense_pair_count
     )
     assert jnp.isfinite(compiled.stable_step(smooth))
@@ -165,16 +165,16 @@ def test_sbp_contracts() -> None:
             for index in range(balance_terms.shape[1])
         ]
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(diagnostics.conservation_rate, expected_rate)
     # ty: ignore[invalid-argument-type, invalid-assignment]
     _, pushforward, pullback = compiled.linearize(0.0, state)
     tangent = jnp.ones_like(state) * 1e-3
 
     assert diagnostics is not None
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert diagnostics.admissible
-    # ty: ignore[invalid-argument-type, unresolved-attribute]
+    # ty: ignore[invalid-argument-type, missing-union-attribute]
     assert jnp.abs(diagnostics.convective_entropy_rate) < 2e-10
     assert jnp.all(jnp.isfinite(pushforward(tangent)))
     assert jnp.all(jnp.isfinite(pullback(tangent)[0]))

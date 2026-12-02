@@ -4134,11 +4134,8 @@ class AtomisticOnPolicyDistillationPlan(StrictModule, ExplicitFreeze):
         fields_ = (
             AtomisticTrainingFields(
                 species_kind=student.capabilities.species_kind,
-                **(
-                    {"cell": "cell", "periodic": "periodic"}
-                    if system.cell is not None
-                    else {}
-                ),
+                cell="cell" if system.cell is not None else None,
+                periodic="periodic" if system.cell is not None else None,
             )
             if fields is None
             else fields

@@ -8,7 +8,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -141,7 +140,7 @@ def test_accelerator_under_a_solution_map_is_refused_before_tracing() -> None:
         phx.solver.train_components(
             _Relaxation(0.5),
             (refused,),
-            optimizer=optax.adam(1e-2),
+            optimizer=phx.optim.adam(1e-2),
             steps=1,
             key=jr.key(0),
         )
@@ -392,7 +391,7 @@ def test_fixed_work_objective_fails_cases_that_exit_early() -> None:
         cases=jnp.asarray([[1.0, 2.0]]),
     )
     evaluation = objective.evaluate(_Relaxation(0.5))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evaluation.work.tolist() == [3]
     assert not bool(evaluation.accepted[0])
     assert jnp.isnan(evaluation.value)

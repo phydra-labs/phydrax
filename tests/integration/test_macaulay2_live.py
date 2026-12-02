@@ -72,9 +72,9 @@ def test_live_macaulay2_groebner_and_discriminant() -> None:
     )
     basis_result = execute_exact_symbolic(basis)
     assert basis_result.status is ExactSymbolicStatus.SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert basis_result.output.domain.domain_id == QQ.domain_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert basis_result.output.variable_count == 1
 
     discriminant = prepare_exact_symbolic(
@@ -87,5 +87,5 @@ def test_live_macaulay2_groebner_and_discriminant() -> None:
     )
     discriminant_result = execute_exact_symbolic(discriminant)
     assert discriminant_result.status is ExactSymbolicStatus.SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert discriminant_result.output.coefficient_values() == (4,)

@@ -85,7 +85,7 @@ def benchmark_case(
     # callable. It does not include the host realization/evidence construction.
     restriction = RetainedBandRestrictionPlan(prepared.discretization, target).prepare()
     # Equinox's decorator stubs omit its documented lowering method.
-    executable = _apply_restriction.lower(  # ty: ignore[unresolved-attribute]
+    executable = _apply_restriction.lower(  # ty: ignore[missing-attribute]
         restriction, warm_sample.coefficients
     ).compile()
     restriction_evidence = compiler_evidence(

@@ -112,14 +112,14 @@ def test_every_contract_field_belongs_to_an_opted_in_module() -> None:
     undeclared = [
         f"{cls.__module__}.{cls.__qualname__}: {fields}"
         for cls in _strict_dataclasses()
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         if not cls._strict_contract_ and (fields := _contract_fields(cls))
     ]
     assert undeclared == []
 
 
 def test_every_opted_in_module_compiles() -> None:
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     opted = [cls for cls in _strict_dataclasses() if cls._strict_contract_]
     assert opted
     for cls in opted:

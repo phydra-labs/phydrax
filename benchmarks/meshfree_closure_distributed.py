@@ -1120,10 +1120,10 @@ def measure_distributed_smoother_periodic(
         vector = values.astype(np.float64)
         match mode:
             case "apply":
-                return signed @ vector
+                return np.asarray(signed @ vector, dtype=np.float64)
             case "transpose" | "adjoint":
                 # Neighbor-row operators carry the Euclidean pairing.
-                return signed.T @ vector
+                return np.asarray(signed.T @ vector, dtype=np.float64)
             case _:
                 raise ValueError(f"Unknown reference mode {mode!r}.")
 

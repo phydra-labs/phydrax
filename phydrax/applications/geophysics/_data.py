@@ -148,10 +148,21 @@ def _fail(
     raise AdapterError(status, message)
 
 
+_GEOPHYSICAL_EXTRA_FOR_MODULE: dict[str, str] = {
+    "cfgrib": "grib",
+    "eccodes": "grib",
+    "h5netcdf": "geo",
+    "xarray": "geo",
+    "zarr": "geo",
+}
+
+
 def _require(module: str) -> ModuleType:
     if importlib.util.find_spec(module) is None:
+        extra = _GEOPHYSICAL_EXTRA_FOR_MODULE.get(module)
+        hint = f" Install phydrax[{extra}]." if extra is not None else ""
         _fail(
-            f"Geophysical interchange requires optional dependency '{module}'.",
+            f"Geophysical interchange requires optional dependency '{module}'.{hint}",
             AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE,
         )
     return importlib.import_module(module)
@@ -1411,9 +1422,8 @@ def read_cf(
     """Snapshot bounded local NetCDF, Zarr, or GRIB resources before decoding.
 
     NetCDF defaults to ``scipy`` for NetCDF3. For NetCDF4, use ``h5netcdf``
-    from the ``geophysical-data`` extra, or install ``netCDF4`` separately
-    and select ``engine="netcdf4"``.
-    GRIB uses real cfgrib/ecCodes, with sidecar index writes disabled.
+    from ``phydrax[geo]``.
+    GRIB uses real cfgrib/ecCodes from ``phydrax[grib]``, with sidecar index writes disabled.
     """
     xr = _require("xarray")
     source = Path(path)
@@ -1487,9 +1497,9 @@ def read_cf(
                 )
             else:
                 selected_engine = "scipy" if engine is None else engine
-                if selected_engine not in {"scipy", "h5netcdf", "netcdf4"}:
-                    raise ValueError("NetCDF engine must be scipy, h5netcdf, or netcdf4.")
-                _require("netCDF4" if selected_engine == "netcdf4" else selected_engine)
+                if selected_engine not in {"scipy", "h5netcdf"}:
+                    raise ValueError("NetCDF engine must be scipy or h5netcdf.")
+                _require(selected_engine)
                 dataset = xr.open_dataset(
                     snapshot, engine=selected_engine, decode_cf=False, chunks=None
                 )
@@ -1517,15 +1527,14 @@ def write_cf(
 ) -> Path:
     """Write actual NetCDF or Zarr via optional host dependencies; GRIB is decode-only.
 
-    For NetCDF4 output, select ``h5netcdf`` from the ``geophysical-data`` extra,
-    or install ``netCDF4`` separately and select ``engine="netcdf4"``.
+    For NetCDF4 output, select ``h5netcdf`` from ``phydrax[geo]``.
     """
     dataset, _ = to_cf_dataset(data)
     destination = Path(path)
     if format == "netcdf":
-        if engine not in {"scipy", "h5netcdf", "netcdf4"}:
-            raise ValueError("NetCDF engine must be scipy, h5netcdf, or netcdf4.")
-        _require("netCDF4" if engine == "netcdf4" else engine)
+        if engine not in {"scipy", "h5netcdf"}:
+            raise ValueError("NetCDF engine must be scipy or h5netcdf.")
+        _require(engine)
         dataset.to_netcdf(destination, engine=engine)
     elif format == "zarr":
         _require("zarr")

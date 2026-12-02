@@ -727,7 +727,7 @@ def test_scheduler_builds_certified_remap_before_committing_event() -> None:
         transfer=transfer,
     )
     assert result.committed
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.automatic_remap.status is phx.geometry.CommonRefinementStatus.SUCCESS
     assert result.result_epoch == successor
     assert isinstance(result.content_state, FiniteVolumeConservativeContentState)
@@ -812,10 +812,10 @@ def test_scheduler_builds_certified_remap_before_committing_event() -> None:
     )
     assert not failed.committed
     assert failed.failure is TopologyEventStatus.FAILED_COVERAGE
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert failed.automatic_remap.plan is None
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         failed.automatic_remap.status is phx.geometry.CommonRefinementStatus.COVERAGE_GAP
     )
     assert failed.journal.current_epoch_id == initial.epoch_id

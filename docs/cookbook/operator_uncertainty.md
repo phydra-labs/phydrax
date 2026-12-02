@@ -484,8 +484,8 @@ python -m tools.operator_benchmarks --uq --quick \
   --output artifacts/operator-uq-reference
 ```
 
-JSON and Parquet artifacts are separate from deterministic architecture-ranking
+JSON and JSONL artifacts are separate from deterministic architecture-ranking
 artifacts. The checked-in reference is
-`tools/operator_benchmarks/reference/converged/operator_uq_benchmarks.{json,parquet}`.
+`tools/operator_benchmarks/reference/converged/operator_uq_benchmarks.{json,jsonl}`.
 Shifted coverage is diagnostic; only held-out in-distribution simultaneous coverage
 is compared with nominal coverage through a binomial confidence interval.

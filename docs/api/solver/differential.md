@@ -40,8 +40,9 @@ The default `representation="dense"` requires a coefficient with shape
 `state_shape + noise_shape`. `coefficient_matrix(time, state, args)` validates that
 contract and returns the canonical `(state_size, noise_size)` view.
 `representation="diagonal"` requires matching state and noise shapes and stores only
-the state-shaped diagonal. `representation="operator"` requires an explicit Lineax
-operator whose input and output structures match the declared noise and complete state.
+the state-shaped diagonal. `representation="operator"` requires an explicit
+`phydrax.linalg.AbstractLinearOperator` whose source and target `ArraySpace`
+shapes match the declared noise and complete state.
 
 `WienerNoiseLayout` records every named scalar or tensor Brownian block and its stable
 flattened slice. The canonical Diffrax backend combines arbitrary dense, diagonal, and

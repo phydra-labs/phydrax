@@ -9,10 +9,10 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _cell_grid(shape: Any, *, periodic: Any = None) -> Any:
@@ -352,7 +352,7 @@ def test_einfeldt_ale_normal_bounds_shift_union_of_endpoint_and_roe_extrema(
 def test_einfeldt_normal_fallback_update_is_admissible_for_strong_rarefaction() -> None:
     system, _, _, left, right, normal = _rotated_strong_rarefaction((0.6, 0.8))
     fallback = phx.discretization.FluxPositivityPlan().fallback_flux
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     result = fallback.normal_face_flux(system, left, right, normal)
     timestep = 0.9 / result.max_speed
     left_physical_flux = system.physical_normal_flux(left, normal)
@@ -687,10 +687,10 @@ def test_euler_roe_eigensystem_roundtrips_state_jump_in_two_dimensions() -> None
     right = system.primitive_to_conserved(jnp.asarray([[0.8, -0.1, 0.2, 0.7]]))
     left_matrix, right_matrix, eigenvalues = system.eigensystem(left, right, 0)
     jump = right - left
-    recovered = oe.contract(
+    recovered = ein.contract(
         "...ij,...j->...i",
         right_matrix,
-        oe.contract("...ij,...j->...i", left_matrix, jump),
+        ein.contract("...ij,...j->...i", left_matrix, jump),
     )
 
     np.testing.assert_allclose(recovered, jump, rtol=2e-11, atol=2e-11)
@@ -706,10 +706,10 @@ def test_euler_normal_eigensystem_roundtrips_oblique_state_jump() -> None:
         left, right, normal
     )
     jump = right - left
-    recovered = oe.contract(
+    recovered = ein.contract(
         "...ij,...j->...i",
         right_matrix,
-        oe.contract("...ij,...j->...i", left_matrix, jump),
+        ein.contract("...ij,...j->...i", left_matrix, jump),
     )
     np.testing.assert_allclose(recovered, jump, rtol=3e-11, atol=3e-11)
     assert eigenvalues.shape == jump.shape

@@ -8,7 +8,6 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 import pytest
 
 import phydrax as phx
@@ -350,7 +349,7 @@ def test_hard_cochain_boundary_remains_exact_during_solver_optimization() -> Non
     initial_loss = solver.loss()
     trained = solver.solve(
         num_iter=40,
-        optim=optax.adam(0.1),
+        optim=phx.optim.adam(0.1),
         seed=3,
         keep_best=True,
         log_every=0,

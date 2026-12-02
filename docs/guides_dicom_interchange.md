@@ -2,7 +2,7 @@
 
 `phydrax.imaging.interchange` is a bounded, read-only admission layer for a small set of explicitly named DICOM profiles. It does not expose a generic DICOM object model, discover files, contact a DICOM service, de-identify data, write DICOM, rasterize contours, register images, or execute a treatment plan.
 
-Install the optional parser with the `imaging-dicom` extra. The parser remains lazy: importing `phydrax.imaging` does not import `pydicom`.
+Install the optional parser with the `imaging` extra (`pip install "phydrax[imaging]"`). The parser remains lazy: importing `phydrax.imaging` does not import `pydicom`.
 
 ## Admission boundary
 

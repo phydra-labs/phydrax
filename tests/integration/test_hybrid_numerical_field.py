@@ -28,7 +28,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 
 import phydrax as phx
@@ -362,7 +361,7 @@ def test_implicit_solver_objective_refuses_to_train_the_surrogate() -> None:
         objective.evaluate(binding)
     with pytest.raises(ValueError, match=message):
         phx.solver.train_components(
-            binding, (objective,), optimizer=optax.adam(1e-3), steps=1, key=jr.key(2)
+            binding, (objective,), optimizer=phx.optim.adam(1e-3), steps=1, key=jr.key(2)
         )
 
 

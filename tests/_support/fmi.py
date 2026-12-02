@@ -4,16 +4,14 @@
 
 """Real FMI2 Co-Simulation specimens compiled from original Phydrax C sources.
 
-The specimen sources live in `tests/interchange/data`. A missing FMPy runtime,
-unsupported host platform, or missing C compiler skips the caller: that is
-inconclusive evidence, never a pass.
+The specimen sources live in `tests/interchange/data`. An unsupported host
+platform or missing C compiler skips the caller: that is inconclusive evidence,
+never a pass.
 """
 
 from __future__ import annotations
 
 import hashlib
-import importlib
-import importlib.util
 import shutil
 import subprocess
 import sys
@@ -22,14 +20,14 @@ from pathlib import Path
 
 import pytest
 
+from phydrax.interchange.fmi._ctypes_loader import fmi_host_platform
+
 
 SPECIMENS = Path(__file__).resolve().parents[1] / "interchange" / "data"
 
 
 def require_fmu_toolchain() -> str:
     """Return the C compiler, or skip when a real FMU cannot be built and loaded."""
-    if importlib.util.find_spec("fmpy") is None:
-        pytest.skip("inconclusive: requires optional FMPy and a native C compiler")
     if sys.platform not in ("darwin", "linux"):
         pytest.skip("inconclusive: specimen compilation supports POSIX macOS/Linux")
     compiler = shutil.which("cc")
@@ -64,14 +62,20 @@ def compile_specimen(root: Path, stem: str, /) -> Path:
 
 
 def package_fmu(
-    root: Path, library: Path, description: str, name: str, /
+    root: Path,
+    library: Path,
+    description: str,
+    name: str,
+    /,
+    *,
+    platform: str | None = None,
 ) -> tuple[Path, str]:
     """Package one compiled library with its model description; return path and pin."""
-    platform = importlib.import_module("fmpy").platform
+    target_platform = fmi_host_platform() if platform is None else platform
     archive = root / name
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
         output.writestr("modelDescription.xml", description)
-        output.write(library, f"binaries/{platform}/{library.name}")
+        output.write(library, f"binaries/{target_platform}/{library.name}")
     return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
 

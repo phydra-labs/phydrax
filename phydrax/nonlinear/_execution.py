@@ -12,7 +12,8 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
 from .._tree_math import tree_allfinite, tree_where

@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -711,7 +712,6 @@ def test_h5md_extended_xyz_and_rerun_reporting(tmp_path: Path) -> None:
                 momenta=frame.momenta,
                 forces=frame.forces,
                 energy=frame.energy,
-                # ty: ignore[invalid-argument-type]
                 auxiliary=frame.auxiliary,
                 system_id=frame.system_id,
                 topology_id=frame.topology_id,
@@ -768,7 +768,6 @@ def test_h5md_extended_xyz_and_rerun_reporting(tmp_path: Path) -> None:
     assert reported[0].auxiliary["rerun_state_energies"].shape == (1,)
     assert reported[0].source_id.startswith(frame.source_id)
     assert reported[0].auxiliary["rerun_force_group_energies"].shape == (1, 1)
-    h5py = pytest.importorskip("h5py")
     with h5py.File(h5md.path, "a") as handle:
         group = handle["particles/phydrax"]
         assert "unit_system_descriptor" in group.attrs

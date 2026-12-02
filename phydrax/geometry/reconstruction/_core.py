@@ -1316,7 +1316,6 @@ def _surface_source(
             "Surface reconstruction did not produce a watertight consistently wound solid.",
             report,
         )
-    # ty: ignore[invalid-argument-type]
     source = MeshRegion(vertices_clean, faces_clean, feature_id=feature_id)
     return ReconstructedGeometrySource(source, report)
 

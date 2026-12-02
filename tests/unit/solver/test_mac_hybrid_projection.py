@@ -83,9 +83,9 @@ def test_pressure_hybrid_stretched_periodic_channel_and_global_mode_evidence() -
         maximum_resource_bytes=2_000_000,
     )
     prepared = plan.hybrid_plan
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     factors = prepared.factors
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     global_mode = prepared.solve(jnp.ones(operators.discretization.cell_shape))
 
     assert plan.constant_route == "hybrid"
@@ -93,7 +93,7 @@ def test_pressure_hybrid_stretched_periodic_channel_and_global_mode_evidence() -
     assert factors.pin_row == 0
     assert factors.right_null is not None
     assert factors.left_null is not None
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert factors.nullspace_policy_id == prepared.plan.nullspace.policy_id
     assert global_mode.converged
     np.testing.assert_allclose(global_mode.compatible_rhs, 0.0, atol=1e-12)
@@ -233,13 +233,13 @@ def test_pressure_hybrid_rhs_jvp_and_vjp_obey_the_adjoint_identity() -> None:
     cotangent = jnp.sin(0.07 * jnp.arange(count) + 0.3).reshape(shape)
 
     def solve_value(value: Any) -> Any:
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         return prepared.solve(value).value
 
     value, jvp = jax.jvp(solve_value, (rhs,), (tangent,))
     _, pullback = jax.vjp(solve_value, rhs)
     vjp = pullback(cotangent)[0]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     solved = prepared.solve(rhs)
 
     assert jnp.all(jnp.isfinite(value))
@@ -247,7 +247,7 @@ def test_pressure_hybrid_rhs_jvp_and_vjp_obey_the_adjoint_identity() -> None:
     assert jnp.all(jnp.isfinite(vjp))
     np.testing.assert_allclose(
         solved.residual,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         prepared.plan.representation.apply(solved.candidate) - solved.compatible_rhs,
         rtol=2e-11,
         atol=2e-11,

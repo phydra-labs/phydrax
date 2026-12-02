@@ -346,7 +346,7 @@ def test_native_hvac_optimization_replays_bounded_controls() -> None:
     )
     np.testing.assert_allclose(replay.temperature, result.replay.temperature, atol=1e-8)
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.optimization.trajectory.states + result.state_reference_temperature,
         result.replay.temperature,
         atol=1e-5,

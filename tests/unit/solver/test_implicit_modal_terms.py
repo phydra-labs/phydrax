@@ -3,7 +3,6 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -137,7 +136,7 @@ def test_functional_solver_updates_implicit_modal_parameters() -> None:
 
     trained = solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.1),
+        optim=phx.optim.sgd(0.1),
         seed=4,
         jit=False,
         keep_best=False,
@@ -146,5 +145,5 @@ def test_functional_solver_updates_implicit_modal_parameters() -> None:
     final = trained.loss(key=jr.key(3))
 
     assert final < initial
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert trained.functions["u_hat"].func.model.scale > 0.0

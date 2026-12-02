@@ -257,7 +257,7 @@ def run_particle_sph_benchmark(count: int = 32, /) -> ParticleSPHBenchmarkRecord
         energy_error=float(jnp.abs(cell_energy - dense_energy)),
         jvp_error=float(jnp.max(jnp.abs(cell_jvp - dense_jvp))),
         trajectory_error=float(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             jnp.max(jnp.abs(cell_solution.states - dense_solution.states))
         ),
     )

@@ -38,8 +38,8 @@ from ._intersection_curve import (
     _OrthogonalCylinderFamily,
     _SingularOrthogonalCylinderFamily,
     IntersectionCurve,
-    OrthogonalCylinderSeamCrossing,
     orthogonal_cylinder_family,
+    OrthogonalCylinderSeamCrossing,
     SurfacePairSystem,
     SurfaceRegion,
 )

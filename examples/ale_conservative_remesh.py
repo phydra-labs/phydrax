@@ -236,7 +236,7 @@ for step in range(STEPS):
         np.max(
             np.abs(
                 coordinates[boundary]
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-attribute]
                 - np.asarray(plan.boundary_provider.rotated(jnp.asarray(angle)))
             )
         )
@@ -274,46 +274,46 @@ for step in range(STEPS):
             phx.meshing.MeshMotionDecision.RELOCATE
             | phx.meshing.MeshMotionDecision.REMESH
         ):
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             record["relocation"] = advance.relocation.status.value
             if advance.adaptation is not None:
                 evidence = advance.adaptation.evidence
                 record["adaptation"] = {
                     "status": advance.adaptation.status.value,
-                    # ty: ignore[unresolved-attribute]
+                    # ty: ignore[missing-union-attribute]
                     "passes": evidence.passes,
-                    # ty: ignore[unresolved-attribute]
+                    # ty: ignore[missing-union-attribute]
                     "splits": evidence.splits,
-                    # ty: ignore[unresolved-attribute]
+                    # ty: ignore[missing-union-attribute]
                     "collapses": evidence.collapses,
-                    # ty: ignore[unresolved-attribute]
+                    # ty: ignore[missing-union-attribute]
                     "flips": evidence.flips,
-                    # ty: ignore[unresolved-attribute]
+                    # ty: ignore[missing-union-attribute]
                     "unit_fraction": evidence.unit_fraction,
                 }
             # Relocated and remeshed meshes cover the moved domain exactly.
             density, record["remap"] = remap(
                 moved,
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 advance.result.mesh,
                 lagrangian,
                 f"{advance.decision}-{step}",
             )
             carried = np.asarray(
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 phx.meshing.evaluate_cell_quality(advance.result.mesh).measures
             )
         case decision:
             raise RuntimeError(f"Step {step}: unexpected decision {decision!r}.")
     result = advance.result
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     quality = result.quality
     record["mesh"] = {
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "cells": result.mesh.blocks[0].cell_count,
         "minimum_scaled_jacobian": quality.minimum_scaled_jacobian,
         "minimum_mean_ratio": quality.minimum_mean_ratio,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "certified": result.audit.passed,
     }
     masses = carried * np.asarray(density)
@@ -325,9 +325,9 @@ for step in range(STEPS):
     steps.append(record)
     if advance.decision is not phx.meshing.MeshMotionDecision.ACCEPT_MOTION:
         reference = result
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         monitor = phx.meshing.MeshMotionMonitor(reference.mesh, policy=monitor_policy)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         plan = motion_plan(reference.mesh)
         angle = 0.0
 remeshes = sum(record["decision"] == "remesh" for record in steps)
@@ -339,7 +339,7 @@ print(
             "route": "linear_elasticity",
             "steps": steps,
             "remeshes": remeshes,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             "final_cells": reference.mesh.blocks[0].cell_count,
             "total_mass": total_mass,
         },

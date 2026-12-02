@@ -731,7 +731,7 @@ never reprepared from nothing or zero-filled. See
 `InProcessReferenceService` is a synchronous reference implementation, not a network
 server. Durable storage, Slurm/Kubernetes scheduling, JWKS retrieval, KMS, and
 certificate validation are explicit injected providers. Ed25519, asymmetric JWT, and
-X.509 operations require optional cryptography support; no provider fallback is hidden.
+X.509 operations use the core `cryptography` dependency; no provider fallback is hidden.
 
 ::: phydrax.service.InProcessReferenceService
 

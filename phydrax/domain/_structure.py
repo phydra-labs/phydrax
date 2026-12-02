@@ -9,9 +9,9 @@ from typing import Any, TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from .._frozendict import frozendict
 from .._sampling import DesignLike, resolve_design, UnitDesign
@@ -282,7 +282,7 @@ class GridSampling(StrictModule):
 SamplingPlan: TypeAlias = PointSampling | GridSampling
 
 
-class PointBatch(StrictModule, Mapping[str, PyTree[cx.AxisArray]]):  # ty: ignore[invalid-method-override]
+class PointBatch(StrictModule, Mapping[str, PyTree[cx.AxisArray]]):  # ty: ignore[incompatible-method-override]
     r"""A labeled batch of sampled points with explicit axis semantics.
 
     A `PointBatch` is a mapping `{label: phydrax.axes.AxisArray}` paired with a canonicalized
@@ -324,7 +324,7 @@ class PointBatch(StrictModule, Mapping[str, PyTree[cx.AxisArray]]):  # ty: ignor
         return len(self.points)
 
 
-class GridBatch(StrictModule, Mapping[str, PyTree[cx.AxisArray]]):  # ty: ignore[invalid-method-override]
+class GridBatch(StrictModule, Mapping[str, PyTree[cx.AxisArray]]):  # ty: ignore[incompatible-method-override]
     r"""A batch that separates coordinate axes for selected geometry labels.
 
     For some geometries it is efficient to sample each coordinate axis independently,

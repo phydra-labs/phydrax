@@ -158,7 +158,7 @@ def test_bq_preserves_integration_precision_stages(dtype: Any) -> None:
     )
 
     assert estimate.value.data.dtype == dtype
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert estimate.error_estimate.dtype == dtype
     assert estimate.diagnostics.posterior_variance.dtype == dtype
     assert (

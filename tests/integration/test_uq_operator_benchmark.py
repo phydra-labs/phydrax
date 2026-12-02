@@ -11,8 +11,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import polars as pl
-
 from phydrax import config as pxconfig
 
 
@@ -65,7 +63,13 @@ def test_operator_uq_cli_runs_end_to_end_and_writes_artifacts(tmp_path: Any) -> 
     persisted = json.loads(
         (tmp_path / "operator_uq_benchmarks.json").read_text(encoding="utf-8")
     )
-    table = pl.read_parquet(tmp_path / "operator_uq_benchmarks.parquet")
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "operator_uq_benchmarks.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
     assert printed == persisted
     assert persisted["metadata"]["commit_identity"] == "integration-test"
     assert [result["architecture"] for result in persisted["results"]] == [
@@ -99,5 +103,5 @@ def test_operator_uq_cli_runs_end_to_end_and_writes_artifacts(tmp_path: Any) -> 
             )
     assert persisted["results"][0]["laplace"]["posterior_sample_count"] == 4
     assert persisted["results"][0]["laplace"]["geometry_preserved"]
-    assert "long_rollout" in set(table["name"])
-    assert set(table["architecture"]) == {"fno", "deeponet"}
+    assert "long_rollout" in {row["name"] for row in rows}
+    assert {row["architecture"] for row in rows} == {"fno", "deeponet"}

@@ -436,12 +436,12 @@ def test_empty_residual_preserves_declared_accumulation_through_placement(
 def test_unique_native_paths_do_not_launch_search_workers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from phydrax.tensor_network import _contraction
+    import multiprocessing
 
-    def unexpected_worker(_method: str) -> NoReturn:
-        raise AssertionError("A unique native contraction path launched a search worker.")
+    def unexpected_worker(_method: str | None = None) -> NoReturn:
+        raise AssertionError("Native contraction planning launched a search worker.")
 
-    monkeypatch.setattr(_contraction, "get_context", unexpected_worker)
+    monkeypatch.setattr(multiprocessing, "get_context", unexpected_worker)
     unary = _structure(("ii",), "", {"i": 3})
     binary = _structure(("ij", "jk"), "ki", {"i": 2, "j": 3, "k": 4})
     for optimizer in ("greedy", "optimal"):

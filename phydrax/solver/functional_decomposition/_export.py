@@ -11,7 +11,11 @@ from typing import Literal
 import equinox as eqx
 import jax
 import numpy as np
-import optax
+
+from phydrax.optim._transformation import (
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+)
 
 from ..._fingerprint import array_bytes_digest, canonical_fingerprint
 from ..._frozendict import frozendict
@@ -69,7 +73,7 @@ class FunctionalPatchParticipant(StrictModule):
         self,
         *,
         num_iter: int,
-        optim: optax.GradientTransformation | optax.GradientTransformationExtraArgs,
+        optim: GradientTransformationLike | GradientTransformationExtraArgsLike,
         seed: int = 0,
         jit: bool = True,
     ) -> FunctionalPatchParticipant:

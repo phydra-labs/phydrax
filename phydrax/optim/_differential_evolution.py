@@ -14,7 +14,8 @@ import jax.random as jr
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._execution_array import shard_array_axis
 from .._execution_runtime import ExecutionGroup

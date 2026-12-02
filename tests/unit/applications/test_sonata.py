@@ -107,9 +107,9 @@ def test_group_type_precedence_population_keys_multiedges_and_semantic_roundtrip
     np.testing.assert_array_equal(execution.status, np.zeros(40, dtype=np.int32))
     assert int(np.sum(np.asarray(execution.delivered_messages))) == 4
     lookup = {node.key: node for node in circuit.nodes}
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(lookup["cells", 7].model.threshold_mV) == -48.0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(lookup["cells", 2**63 + 7].model.threshold_mV) == -45.0
     assert dict(lookup["cells", 7].properties)["label"] == "first"
     assert lookup["input", 7].model is None

@@ -302,9 +302,9 @@ def test_import_precision_policy_rejects_narrowing_by_default() -> None:
         (
             source.weight_real.astype(jnp.float64),
             source.weight_imag.astype(jnp.float64),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             source.bias_real.astype(jnp.float64),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             source.bias_imag.astype(jnp.float64),
         ),
     )
@@ -321,9 +321,9 @@ def test_import_precision_policy_rejects_narrowing_by_default() -> None:
         (
             target.weight_real.astype(jnp.float32),
             target.weight_imag.astype(jnp.float32),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             target.bias_real.astype(jnp.float32),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             target.bias_imag.astype(jnp.float32),
         ),
     )

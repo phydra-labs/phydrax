@@ -271,7 +271,7 @@ def test_contact_cone_impact_and_rolling_resistance_are_dissipative() -> None:
         cone_derivative.impulse_tangent, ((-0.1, 0.0),), atol=1.0e-10
     )
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         cone_derivative.evidence.numeric_revision.solver_id
         == differentiable_result.evidence.numeric_revision.solver_id
     )

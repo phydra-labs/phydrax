@@ -140,7 +140,6 @@ def test_symmetric_elasticity_block_executes_and_solves_manufactured_state(
     )
     prepared = prepare_elasticity_fem_bem_3d(
         *blocks[:3],
-        # ty: ignore[too-many-positional-arguments]
         elasticity_bem,
         blocks[3],
         linear=linear,
@@ -172,7 +171,6 @@ def test_symmetric_elasticity_block_preserves_exact_transpose(
     elasticity_bem: Any,
 ) -> None:
     blocks = _qualified_blocks(elasticity_bem)
-    # ty: ignore[too-many-positional-arguments]
     prepared = prepare_elasticity_fem_bem_3d(*blocks[:3], elasticity_bem, blocks[3])
     vector = (
         jnp.linspace(-0.3, 0.4, prepared.interior_operator.source.size),
@@ -232,7 +230,6 @@ def test_elasticity_coupling_rejects_orientation_mismatch(elasticity_bem: Any) -
     blocks = _qualified_blocks(elasticity_bem, orientation="outward-from-bem-exterior")
 
     with pytest.raises(ValueError, match="orientation"):
-        # ty: ignore[too-many-positional-arguments]
         prepare_elasticity_fem_bem_3d(*blocks[:3], elasticity_bem, blocks[3])
 
 
@@ -297,7 +294,6 @@ def _prepare(elasticity_bem: Any, linear: LinearSolvePolicy) -> Any:
     blocks = _qualified_blocks(elasticity_bem)
     return prepare_elasticity_fem_bem_3d(
         *blocks[:3],
-        # ty: ignore[too-many-positional-arguments]
         elasticity_bem,
         blocks[3],
         linear=linear,

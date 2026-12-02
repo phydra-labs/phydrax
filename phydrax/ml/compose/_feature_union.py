@@ -45,7 +45,7 @@ class FittedFeatureUnion(AbstractFittedModel):
     derivative_contract: DerivativeContract
     in_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
     out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
-    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[invalid-attribute-override]
+    _input_binding: ModelBinding = eqx.field(static=True)  # ty: ignore[incompatible-attribute-override]
 
     def output_ports(self) -> tuple[ValuePort, ...]:
         return self.output_schema.value_ports()
@@ -97,7 +97,7 @@ class FittedFeatureUnion(AbstractFittedModel):
         )
 
     # Sparse inputs pass through as SparseFeatures; the base model contract declares Array.
-    def __call__(  # ty: ignore[invalid-method-override]
+    def __call__(  # ty: ignore[incompatible-method-override]
         self, x: Any, /, *, key: Any = None
     ) -> FeatureArray:
         keys = _split_key(key, len(self.transformer_list))

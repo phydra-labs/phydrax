@@ -1114,9 +1114,9 @@ def test_adjacent_zone_patch_is_audited_against_exact_face_incidence() -> None:
         region_role=phx.meshing.RegionRole.SOLID,
     )
     face_ids = np.asarray(mesh.entity_set(2).entity_ids)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     internal = face_ids[~np.asarray(mesh.connectivity.boundary_faces)]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     exterior = face_ids[np.asarray(mesh.connectivity.boundary_faces)]
     interface = phx.meshing.MeshPatch(
         "fluid-solid",

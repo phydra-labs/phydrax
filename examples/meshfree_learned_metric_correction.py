@@ -27,7 +27,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
 
 import phydrax as phx
@@ -314,7 +313,7 @@ def train(
     coefficients: Array,
     /,
     *,
-    optimizer: optax.GradientTransformation,
+    optimizer: phx.optim.GradientTransformationLike,
     steps: int,
     seed: int = 0,
     rejection_budget: int = 0,
@@ -359,7 +358,7 @@ def run_training(*, size: int = 6, seed: int = 0, steps: int = 6) -> TrainingRep
         initial = jnp.zeros((2,), dtype=jnp.float64)
         before = float(training_loss(training, target, initial))
         trained, coefficients = train(
-            training, target, initial, optimizer=optax.lbfgs(), steps=steps, seed=seed
+            training, target, initial, optimizer=phx.optim.lbfgs(), steps=steps, seed=seed
         )
         after = float(training_loss(training, target, coefficients))
         candidate = training.model(coefficients)(0.0)
@@ -381,7 +380,7 @@ def run_training(*, size: int = 6, seed: int = 0, steps: int = 6) -> TrainingRep
             training,
             target,
             failing,
-            optimizer=optax.sgd(1e-3),
+            optimizer=phx.optim.sgd(1e-3),
             steps=1,
             seed=seed,
             rejection_budget=1,

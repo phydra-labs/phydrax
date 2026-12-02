@@ -138,7 +138,7 @@ def test_block_graph_preconditioner_data_and_auxiliary_validity() -> None:
     assert evaluated.valid
     # ty: ignore[invalid-argument-type]
     assert jnp.allclose(evaluated.trial_state, 1.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert data.diagonal.shape == (4,)
 
 

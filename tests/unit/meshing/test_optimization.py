@@ -126,14 +126,14 @@ def test_target_matrix_optimization_recovers_center_across_objectives_and_method
     assert result.accepted_steps > 0
     assert result.final_objective < result.initial_objective
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.result.mesh.coordinates[:4],
         np.asarray(mesh.coordinates)[:4],
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(result.result.mesh.coordinates[4], (0.5, 0.5), atol=1e-6)
     initial = meshing.evaluate_cell_quality(mesh).mean_ratios
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert np.min(result.result.quality.evaluation.mean_ratios) > np.min(initial)
 
 
@@ -187,14 +187,14 @@ def test_optimization_untangles_folded_mesh_before_smoothing() -> None:
     result = meshing.optimize_cell_mesh(plan, phx.SpatialCoordinateContract.si())
 
     assert result.status is meshing.MeshOptimizationStatus.OPTIMIZED
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.untangling.succeeded
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.untangling.initial_inverted_count > 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.untangling.final_inverted_count == 0
     assert np.isinf(result.initial_objective)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert np.all(np.asarray(result.result.quality.evaluation.sampled_valid))
 
 
@@ -212,11 +212,11 @@ def test_optimization_fails_untangling_when_audit_policy_is_unattainable() -> No
     result = meshing.optimize_cell_mesh(plan, phx.SpatialCoordinateContract.si())
 
     assert result.status is meshing.MeshOptimizationStatus.UNTANGLING_FAILED
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.untangling.final_inverted_count == 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not result.untangling.audit_passed
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert len(result.untangling.minimizations) == 2
 
 
@@ -246,7 +246,7 @@ def test_optimization_reports_untangling_failure_when_bounds_trap_inversion() ->
     failed = meshing.optimize_cell_mesh(plan, phx.SpatialCoordinateContract.si())
     assert failed.status is meshing.MeshOptimizationStatus.UNTANGLING_FAILED
     assert failed.result is None and failed.inverted_count > 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not failed.untangling.succeeded
     np.testing.assert_array_equal(failed.coordinates, trapped.coordinates)
 
@@ -435,6 +435,6 @@ def test_prism_pyramid_and_polyhedral_optimization_improves_quality(
     optimized = np.asarray(result.coordinates)
     np.testing.assert_array_equal(optimized[fixed], np.asarray(mesh.coordinates)[fixed])
     np.testing.assert_allclose(optimized[free], target[free], atol=1e-5)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     final = np.min(np.asarray(result.result.quality.evaluation.mean_ratios))
     assert final > initial

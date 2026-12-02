@@ -11,7 +11,8 @@ import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
 from .._tree_math import (
@@ -270,7 +271,7 @@ class _MultipointStateSolver(AbstractStateSolver):
         self.cases = tuple(cases)
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "multipoint-independent-state"
 
     def solve(

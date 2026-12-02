@@ -11,7 +11,6 @@ from __future__ import annotations
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
 
 from phydrax.discretization import (
@@ -20,7 +19,7 @@ from phydrax.discretization import (
     cubical_cell_complex,
     DiagonalHodge,
 )
-from phydrax.optim import adam
+from phydrax.optim import adam, OptState
 
 
 def darcy_flux(
@@ -56,8 +55,8 @@ def train(steps: int = 200) -> tuple[Array, Array, Array]:
         return jnp.mean(jnp.square(predicted - observed))
 
     def step(
-        carry: tuple[Array, optax.OptState], _: None
-    ) -> tuple[tuple[Array, optax.OptState], Array]:
+        carry: tuple[Array, OptState], _: None
+    ) -> tuple[tuple[Array, OptState], Array]:
         weights, optimizer_state = carry
         loss, gradient = jax.value_and_grad(objective)(weights)
         updates, optimizer_state = optimizer.update(gradient, optimizer_state, weights)

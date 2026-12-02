@@ -419,7 +419,7 @@ def test_helmholtz_directional_terms_match_order_three_ad_oracle() -> None:
                     target,
                     source,
                     normal,
-                    # ty: ignore[unresolved-attribute]
+                    # ty: ignore[missing-union-attribute]
                 ) - 1j * potential.eta * potential.kernel.value(target, source)
         elif field_kind == "single":
 

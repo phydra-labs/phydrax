@@ -3,7 +3,6 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 from phydrax.solver._deep_picard import (
@@ -114,7 +113,7 @@ def test_semilinear_deep_picard_trains_global_time_field_and_removes_temporary_s
         sampling_plan=plan,
         num_picard_steps=2,
         inner_num_iter=100,
-        optim=optax.adam(0.05),
+        optim=phx.optim.adam(0.05),
         query_times=times,
         query_states=states,
         seed=2,
@@ -166,7 +165,7 @@ def test_deep_picard_martingale_targets_train_explicit_control() -> None:
         sampling_plan=plan,
         num_picard_steps=1,
         inner_num_iter=100,
-        optim=optax.adam(0.05),
+        optim=phx.optim.adam(0.05),
         query_times=times,
         query_states=states,
         value_weight=0.0,
@@ -226,7 +225,7 @@ def test_structured_source_context_uses_factor_hvps_and_trains_quadratic_case() 
         sampling_plan=plan,
         num_picard_steps=1,
         inner_num_iter=150,
-        optim=optax.adam(0.04),
+        optim=phx.optim.adam(0.04),
         query_times=times,
         query_states=states,
         source_builder=source_builder,

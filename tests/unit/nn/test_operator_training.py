@@ -11,7 +11,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -434,7 +433,7 @@ def _assert_trees_equal(left: Any, right: Any) -> None:
 
 def test_checkpoint_restores_exact_optimizer_rng_and_policies(tmp_path: Any) -> None:
     model = _linear_model()
-    optimizer = optax.adam(1e-2)
+    optimizer = phx.optim.adam(1e-2)
     state = optimizer.init(eqx.filter(model, eqx.is_array))
     key = jr.key(9)
     model, state, key = _stochastic_step(model, state, optimizer, key)
@@ -541,7 +540,7 @@ class _StaticScale(phx.StrictModule):
 
 def test_checkpoint_binding_separates_dynamic_and_static_weights(tmp_path: Any) -> None:
     model = _linear_model()
-    optimizer_state = optax.adam(1e-2).init(eqx.filter(model, eqx.is_array))
+    optimizer_state = phx.optim.adam(1e-2).init(eqx.filter(model, eqx.is_array))
     scale = _StaticScale(jnp.asarray(2.0))
 
     def save(name: Any, current: Any, static_scale: Any) -> Any:
@@ -629,7 +628,7 @@ def test_checkpoint_binding_tracks_nested_code_of_plain_static_callable(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model = _linear_model()
-    optimizer_state = optax.adam(1e-2).init(eqx.filter(model, eqx.is_array))
+    optimizer_state = phx.optim.adam(1e-2).init(eqx.filter(model, eqx.is_array))
     path = phx.nn.operator.training.save_operator_training_checkpoint(
         tmp_path / "checkpoint",
         model,
@@ -823,7 +822,7 @@ def test_weighted_masked_accumulation_matches_one_logical_batch() -> None:
         "epochs": 1,
         "steps": 1,
         "shuffle": False,
-        "optimizer": optax.sgd(1e-2),
+        "optimizer": phx.optim.sgd(1e-2),
         "optimizer_id": "tests.sgd.weighted",
         "include_model_losses": False,
     }
@@ -903,7 +902,7 @@ def test_extreme_log_weights_and_uneven_tail_are_partition_invariant() -> None:
         "epochs": 1,
         "steps": 1,
         "shuffle": False,
-        "optimizer": optax.sgd(1e-2),
+        "optimizer": phx.optim.sgd(1e-2),
         "optimizer_id": "tests.sgd.extreme-measure",
         "include_model_losses": False,
     }

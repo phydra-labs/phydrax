@@ -126,7 +126,7 @@ def test_categorical_gp_branch_covers_declared_fit_and_prediction_gradients() ->
     gradients = jax.grad(fit_loss, argnums=(0, 1, 2, 3, 4, 5))(
         features,
         weights,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         base.recipe.state.kernel.length_scale,
         base.recipe.state.noise_scale,
         base.recipe.state.jitter,

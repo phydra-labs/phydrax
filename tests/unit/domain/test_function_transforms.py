@@ -148,9 +148,9 @@ def test_derived_views_reuse_one_model_without_new_trainable_leaves() -> None:
     # ty: ignore[invalid-argument-type]
     expected_value = expectation_field(probabilities, [-1.0, 0.0, 2.0])
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert probabilities.func.func is logits.func
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert expected_value.func.func is probabilities.func
     assert len(_trainable_arrays(logits)) == 1
     assert len(_trainable_arrays(probabilities)) == 1
@@ -158,7 +158,7 @@ def test_derived_views_reuse_one_model_without_new_trainable_leaves() -> None:
 
     solver = FunctionalSolver(functions={"logits": logits}, terms=())
     assert tuple(solver.functions) == ("logits",)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert solver.functions["logits"].func.raw_model is model
     assert len(_trainable_arrays(solver.functions)) == 1
 

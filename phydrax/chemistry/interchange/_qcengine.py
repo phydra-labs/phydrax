@@ -42,7 +42,8 @@ def is_qcengine_available() -> bool:
 def require_qcengine() -> Any:
     if not is_qcengine_available():
         raise ImportError(
-            "QCEngine execution requires optional dependencies 'qcengine' and 'qcelemental'."
+            "QCEngine execution requires optional dependencies 'qcengine' and "
+            "'qcelemental'; install phydrax[chemistry]."
         )
     return importlib.import_module("qcengine")
 
@@ -180,7 +181,8 @@ class QCEngineProvider(AbstractElectronicProvider):
     ) -> PreparedQCEngineCalculation:
         if not is_qcengine_available():
             raise ImportError(
-                "QCEngine execution requires optional dependencies 'qcengine' and 'qcelemental'."
+                "QCEngine execution requires optional dependencies 'qcengine' and "
+                "'qcelemental'; install phydrax[chemistry]."
             )
         self.capabilities.require(calculation)
         if calculation.model_chemistry.model_chemistry_id != self.model_chemistry_id:

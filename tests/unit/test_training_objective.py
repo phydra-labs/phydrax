@@ -30,5 +30,5 @@ def test_objective_accumulator_ignores_zero_support_when_selecting_scale() -> No
     accumulator = accumulator.add(_ObjectiveContribution(6.0, 2.0, -1.0e4))
 
     assert float(accumulator.value) == pytest.approx(3.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(accumulator.contribution.log_scale) == pytest.approx(-1.0e4)

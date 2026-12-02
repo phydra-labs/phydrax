@@ -64,14 +64,20 @@ _RUNTIME_VERSIONS = (
     ("umf", "0.10.0"),
     ("tcmlib", "1.3.0"),
 )
-_CONFLICTING_PLUGINS = (
-    "jax-cuda12-plugin",
-    "jax-cuda12-pjrt",
-    "jax-cuda13-plugin",
-    "jax-cuda13-pjrt",
-    "phydrax-metal",
-    "libtpu",
-    "intel-extension-for-openxla",
+_OWN_PLUGIN_DISTRIBUTIONS = frozenset({"jax-oneapi-plugin", "jax-oneapi-pjrt"})
+_OWN_ENTRY_POINTS = frozenset({"oneapi", "xla_oneapi", "sycl"})
+_CONFLICTING_DISTRIBUTION_PREFIXES = (
+    "jax-cuda",
+    "jax-rocm",
+    "phydrax-cuda",
+    "phydrax-rocm",
+)
+_CONFLICTING_DISTRIBUTION_NAMES = frozenset(
+    {
+        "phydrax-metal",
+        "libtpu",
+        "intel-extension-for-openxla",
+    }
 )
 _OVERRIDE_KEYS = (
     "LD_LIBRARY_PATH",
@@ -173,6 +179,7 @@ class OneapiEnvironmentFacts:
     host_release: str = ""
     wsl: bool = False
     versions: tuple[tuple[str, str], ...] = ()
+    competing_plugins: tuple[str, ...] = ()
     selected_platforms: tuple[str, ...] | None = None
     environment_overrides: tuple[tuple[str, str], ...] = ()
     provider_libraries: tuple[tuple[str, str], ...] = ()
@@ -214,6 +221,13 @@ class OneapiEnvironmentFacts:
         ):
             raise TypeError("python_free_threaded must be a boolean or None.")
         object.__setattr__(self, "versions", _pairs(self.versions, "versions"))
+        if not isinstance(self.competing_plugins, tuple):
+            raise TypeError("competing_plugins must be a tuple.")
+        for name in self.competing_plugins:
+            canonical_identifier(name, "competing plugin")
+        object.__setattr__(
+            self, "competing_plugins", tuple(sorted(set(self.competing_plugins)))
+        )
         object.__setattr__(
             self,
             "environment_overrides",
@@ -280,6 +294,40 @@ class OneapiEnvironmentReport:
     def successful(self) -> bool:
         """Whether assessed checks succeeded, not whether hardware is qualified."""
         return not any(issue.severity == "error" for issue in self.issues)
+
+
+def _normalize_distribution_name(name: str, /) -> str:
+    return name.lower().replace("_", "-")
+
+
+def _is_conflicting_distribution(name: str, /) -> bool:
+    normalized = _normalize_distribution_name(name)
+    if normalized in _OWN_PLUGIN_DISTRIBUTIONS:
+        return False
+    return normalized in _CONFLICTING_DISTRIBUTION_NAMES or normalized.startswith(
+        _CONFLICTING_DISTRIBUTION_PREFIXES
+    )
+
+
+def _competing_plugins() -> tuple[str, ...]:
+    names: set[str] = set()
+    for entry in metadata.entry_points(group="jax_plugins"):
+        distribution = entry.dist
+        if distribution is None:
+            if entry.name.lower() not in _OWN_ENTRY_POINTS:
+                names.add(f"unattributed:{entry.name}")
+            continue
+        normalized = _normalize_distribution_name(distribution.name)
+        if normalized not in _OWN_PLUGIN_DISTRIBUTIONS:
+            names.add(normalized)
+    for distribution in metadata.distributions():
+        raw_name = distribution.metadata.get("Name")
+        if not raw_name:
+            continue
+        normalized = _normalize_distribution_name(raw_name)
+        if _is_conflicting_distribution(normalized):
+            names.add(normalized)
+    return tuple(sorted(names))
 
 
 def _oneapi_device(device: OneapiDeviceFacts, /) -> bool:
@@ -361,14 +409,24 @@ def assess_oneapi_environment(
             )
         else:
             code = "jax-version-mismatch"
-        add(code, f"phydrax[oneapi] requires {name}=={required}; found {found!r}.")
+        add(
+            code,
+            f"The oneAPI runtime stack requires {name}=={required}; found {found!r}.",
+        )
     for name, required in _RUNTIME_VERSIONS:
         if versions.get(name) != required:
             add(
                 "runtime-dependency-mismatch",
                 f"The with-oneapi runtime requires {name}=={required}; found {versions.get(name)!r}.",
             )
-    conflicts = tuple(name for name in _CONFLICTING_PLUGINS if name in versions)
+    conflicts = tuple(
+        sorted(
+            {
+                *facts.competing_plugins,
+                *(name for name in versions if _is_conflicting_distribution(name)),
+            }
+        )
+    )
     if conflicts:
         add(
             "conflicting-plugins",
@@ -415,20 +473,23 @@ def assess_oneapi_environment(
 
 def collect_oneapi_environment() -> OneapiEnvironmentFacts:
     """Collect metadata and host facts; never import a provider or enumerate devices."""
-    versions: list[tuple[str, str]] = []
+    versions: dict[str, str] = {}
     libraries: list[tuple[str, str]] = []
+    competing = _competing_plugins()
     names = (
         "phydrax",
         *(name for name, _ in _REQUIRED_VERSIONS),
         *(name for name, _ in _RUNTIME_VERSIONS),
-        *_CONFLICTING_PLUGINS,
+        *(name for name in competing if not name.startswith("unattributed:")),
     )
     for name in names:
+        if name in versions:
+            continue
         try:
             distribution = metadata.distribution(name)
         except metadata.PackageNotFoundError:
             continue
-        versions.append((name, distribution.version))
+        versions[name] = distribution.version
         if name in ("jax-oneapi-plugin", "jax-oneapi-pjrt"):
             for file in distribution.files or ():
                 if ".so" in file.name:
@@ -453,7 +514,8 @@ def collect_oneapi_environment() -> OneapiEnvironmentFacts:
         wsl="microsoft" in release.lower()
         or "WSL_INTEROP" in os.environ
         or "WSL_DISTRO_NAME" in os.environ,
-        versions=tuple(versions),
+        versions=tuple(versions.items()),
+        competing_plugins=competing,
         selected_platforms=_jax_config.platforms(),
         environment_overrides=tuple(
             (name, os.environ[name]) for name in _OVERRIDE_KEYS if os.environ.get(name)

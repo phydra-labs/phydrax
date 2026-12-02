@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import equinox as eqx
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -1906,7 +1907,7 @@ def test_conforming_cad_box_splits_declared_patch_planes_with_exact_chart_witnes
             local = 0 if not np.any(reference) else int(np.argmax(reference)) + 1
             point = coordinates[cells[cell_rows[int(cell_id)], local]]
             np.testing.assert_allclose(
-                np.asarray(patch.evaluate(np.asarray(uv))), point, rtol=0.0, atol=1e-12
+                np.asarray(patch.evaluate(jnp.asarray(uv))), point, rtol=0.0, atol=1e-12
             )
             if (
                 tuple(point.tolist()) not in surface_points

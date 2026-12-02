@@ -105,9 +105,9 @@ def test_fourier_modal_contracts() -> None:
         ("h0:te",),
         ("h0:te",),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(component.ports[0].references[0].reference_plane) == -1.0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert float(component.ports[1].references[0].reference_plane) == 3.0
     with pytest.raises(ValueError, match="nongrazing"):
         fourier_modal_scattering_component(
@@ -123,5 +123,5 @@ def test_fourier_modal_contracts() -> None:
         left_modes=("h0:te",),
         right_modes=("h0:te",),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert first.ports[0].references[0].basis_id != second.ports[0].references[0].basis_id

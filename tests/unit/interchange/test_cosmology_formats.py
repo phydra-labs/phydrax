@@ -211,7 +211,7 @@ def test_pinocchio_catalog_lightcone_and_lineage_stay_approximation_tagged(
         box_size=(100.0, 100.0, 100.0),
     )
     assert catalog.report.status == AdapterStatus.DECLARED_LOSS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert "approximation" in catalog.sidecar.approximation_tag.lower()
 
     light_path = tmp_path / "pinocchio.plc.out"
@@ -226,9 +226,9 @@ def test_pinocchio_catalog_lightcone_and_lineage_stay_approximation_tagged(
         source_mass_unit="Msun/h",
         source_velocity_unit="km/s",
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bool(light.light_cone.phase_space_known[0])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert "approximation" in light.light_cone.approximation_tag.lower()
 
     history_path = tmp_path / "pinocchio.histories.out"

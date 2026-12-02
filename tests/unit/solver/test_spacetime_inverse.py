@@ -8,7 +8,6 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 
 import phydrax as phx
 
@@ -132,7 +131,7 @@ def test_functional_solver_recovers_one_signature_safe_spacetime_from_shared_obs
 
     trained = solver.solve(
         num_iter=80,
-        optim=optax.adam(0.04),
+        optim=phx.optim.adam(0.04),
         keep_best=True,
         jit=True,
         log_every=0,

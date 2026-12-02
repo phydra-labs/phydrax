@@ -5,10 +5,10 @@
 
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 la = phx.linalg
@@ -310,7 +310,7 @@ def test_local_contracts() -> None:
     )
     operator = la.LocalBlockDiagonalLinearOperator(blocks)
     values = jnp.arange(2 * 3 * 2 * 3, dtype=jnp.float64).reshape((2, 3, 2, 3))
-    expected = oe.contract("boi,bijk->bojk", blocks, values)
+    expected = ein.contract("boi,bijk->bojk", blocks, values)
 
     assert operator.batch_shape == ()
     assert operator.source.shape == (2, 3)
@@ -318,7 +318,7 @@ def test_local_contracts() -> None:
     assert jnp.allclose(jax.jit(lambda value: operator.mv(value))(values), expected)
     assert jnp.allclose(
         operator.transpose_mv(expected),
-        oe.contract("boi,bojk->bijk", blocks, expected),
+        ein.contract("boi,bojk->bijk", blocks, expected),
     )
     assert jnp.allclose(
         operator._materialize(), jnp.kron(jnp.eye(2), blocks[0]).at[2:, 3:].set(blocks[1])
@@ -383,7 +383,7 @@ def test_local_contracts() -> None:
         ]
     )
     solution = jnp.asarray([[1.0, -2.0], [3.0, 4.0]])
-    residual = oe.contract("bij,bj->bi", blocks, solution)
+    residual = ein.contract("bij,bj->bi", blocks, solution)
     preconditioner = la.LocalBlockPreconditioner(blocks, relaxation=0.25)
 
     assert jnp.allclose(
@@ -412,7 +412,7 @@ def test_local_contracts() -> None:
         positive_definite=True,
     )
     solution = jnp.asarray([[1.0, 2.0], [-3.0, 4.0]])
-    residual = oe.contract("bij,bj->bi", blocks, solution)
+    residual = ein.contract("bij,bj->bi", blocks, solution)
 
     assert preconditioner.properties.certifies("positive_definite")
     assert jnp.allclose(preconditioner.apply(residual), solution)

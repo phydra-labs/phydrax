@@ -124,7 +124,7 @@ def main() -> None:
     rows: list[dict[str, Any]] = []
     for plan in prepared:
         compiled, timing = measure_lower_and_compile(
-            lambda: _evaluate.lower(plan, inputs),  # ty: ignore[unresolved-attribute]
+            lambda: _evaluate.lower(plan, inputs),  # ty: ignore[missing-attribute]
             lambda lowered: lowered.compile(),
         )
         cold, cold_seconds = measure_synchronized(lambda: compiled(plan, inputs))

@@ -89,10 +89,10 @@ def main() -> None:
 
     print("exact log normalizer:", float(exact.log_normalizer))
     print("elimination log normalizer:", float(eliminated.log_normalizer))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     print("sum-product log normalizer:", float(sum_result.log_normalizer))
     print("exact MAP:", exact.map_assignment)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     print("max-product MAP:", max_result.map_assignment)
     print("exact spin means:", jnp.asarray(exact_means))
     print("sampled spin means:", jnp.asarray(sampled_means))

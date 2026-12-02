@@ -117,10 +117,15 @@ The catalog is introspection only. It is deliberately not a plugin registry or a
 `load(path)` dispatcher. Ambiguous formats require an explicit profile. In particular,
 `.msh`, `.xml`, `.h5`, and `.json` do not identify one scientific contract.
 
-The dependency hint names the primary provider; a particular codec or engine
-can need a separate install. For example, compressed [LAZ](guides_lidar.md#las-boundary)
-needs a decoder beyond the `lidar-las` extra, and the alternate
-[`netcdf4` engine](guides_geophysical_data.md#optional-dependencies) needs `netCDF4`.
+A `dependency` of `None` indicates a built-in native codec with zero optional
+extras (including FMI 2.0, CfRadial, SAC, StationXML, RINEX, CWLS LAS well logs,
+uncompressed LAS 1.0–1.4 lidar, ASTM E57, Triton XTF, and NIfTI/MGH/MGZ). When
+non-`None`, the dependency hint names the canonical optional extra (such as
+`geo`, `grib`, `imaging`, `layout`, `pygmt`, `root`, `rosbag`, `iree`, or
+`onnx-export`); system-library bridges such as `grib` (`libeccodes`) or `pygmt`
+(GMT and Ghostscript) additionally require their host system runtime. Compressed
+[LAZ](guides_lidar.md#las-boundary) must be decompressed to LAS 1.0–1.4 before
+admission.
 
 ## Mesh and visualization files
 

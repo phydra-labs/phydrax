@@ -206,11 +206,11 @@ def test_multicontact_correction_is_nonlocal_convergent_and_optional() -> None:
         jnp.asarray(0.0), state, jnp.asarray(1.0e-4), None
     )
     assert evaluation.successful
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evaluation.multicontact.successful
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.max(evaluation.multicontact.gap_correction) > 0.0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evaluation.multicontact.residual < 1.0e-4
 
 

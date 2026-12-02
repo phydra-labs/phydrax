@@ -65,7 +65,7 @@ def test_smooth_modal_tail_selects_p_and_reproduces_tensor_polynomial() -> None:
     assert tuple(np.asarray(decision.target_degrees)[0]) == (3, 2)
     assert not bool(np.asarray(decision.refine)[0])
     epoch = prepare_finite_element_hp_epoch(topology, geometry, "u")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert epoch.discretization.dof_maps[0].global_dof_count > 0
 
 

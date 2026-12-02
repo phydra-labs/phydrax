@@ -3,7 +3,7 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -187,7 +187,7 @@ class _StatefulModel(AbstractArrayModel):
     weight: Array
     running_mean: Array = model_state_field()
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self) -> None:
         self.weight = jnp.ones(2)

@@ -389,7 +389,7 @@ def run_structured_flow_benchmark(
     sbp_finite = bool(
         jnp.all(jnp.isfinite(sbp_rate))
         & jnp.isfinite(conservation)
-        # ty: ignore[invalid-argument-type, unresolved-attribute]
+        # ty: ignore[invalid-argument-type, missing-union-attribute]
         & jnp.isfinite(sbp_diagnostics.convective_entropy_rate)
     )
     finite = (
@@ -423,9 +423,9 @@ def run_structured_flow_benchmark(
             "compilation_id": compiled.compilation_id,
             "raw_invariants": {
                 "conservation_defect": float(conservation),
-                # ty: ignore[invalid-argument-type, unresolved-attribute]
+                # ty: ignore[invalid-argument-type, missing-union-attribute]
                 "entropy_defect": float(jnp.abs(sbp_diagnostics.convective_entropy_rate)),
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-union-attribute]
                 "pair_count": int(compiled.dynamics.report.pair_counts[0]),
                 "finite": sbp_finite,
             },

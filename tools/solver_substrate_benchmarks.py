@@ -315,7 +315,7 @@ def _industrial_extensions(points: Any, repeats: Any) -> Any:
         # ty: ignore[invalid-argument-type]
         phx.solver.UnsplitFiniteVolumeSSPRK3Plan(euler_dynamics).advance
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     dt = 0.3 * euler_dynamics.stable_step(euler_state)
     jax.block_until_ready(euler_step(jnp.asarray(0.0), euler_state, dt))
     euler_result, euler_seconds = _timed(

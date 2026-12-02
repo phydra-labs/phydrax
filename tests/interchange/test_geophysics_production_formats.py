@@ -5,11 +5,14 @@
 
 import hashlib
 import struct
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import h5py
 import numpy as np
 import pytest
+from scipy.io import netcdf_file
 
 import phydrax as phx
 from phydrax.interchange import (
@@ -28,6 +31,7 @@ from phydrax.interchange import (
     read_icgem_gfc,
     read_las_curve,
     read_miniseed3,
+    read_rinex_observations,
     read_sac,
     read_sinex_positions,
     read_stationxml,
@@ -292,7 +296,7 @@ def test_electrical_mt_gravity_and_geodetic_text_profiles(tmp_path: Any) -> None
 
 def test_geotiff_preserves_pixel_centers_and_enforces_cell_limit(tmp_path: Path) -> None:
     rasterio = pytest.importorskip("rasterio")
-    # ty: ignore[unresolved-import]
+    # ty: ignore[import-not-found]
     from rasterio.transform import from_origin
 
     local = _local()
@@ -348,29 +352,158 @@ def test_geotiff_preserves_pixel_centers_and_enforces_cell_limit(tmp_path: Path)
         )
 
 
-def test_cf_netcdf_preserves_grid_coordinates_and_values(tmp_path: Path) -> None:
-    xr = pytest.importorskip("xarray")
-    local = _local()
+def _write_netcdf3_grid(
+    path: Path,
+    *,
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray,
+    dims: tuple[str, str] = ("y", "x"),
+    fill_value: Any = None,
+    scale_factor: float | None = None,
+    add_offset: float | None = None,
+) -> None:
+    with netcdf_file(str(path), "w") as nc:
+        nc.createDimension("y", y.size)
+        nc.createDimension("x", x.size)
+        vx = nc.createVariable("x", "d", ("x",))
+        vx[:] = x
+        vy = nc.createVariable("y", "d", ("y",))
+        vy[:] = y
+        typecode = {
+            np.dtype(np.int16): "h",
+            np.dtype(np.int32): "i",
+            np.dtype(np.float32): "f",
+            np.dtype(np.float64): "d",
+        }[z.dtype]
+        vz = nc.createVariable("z", typecode, dims)
+        vz[:] = z
+        if fill_value is not None:
+            vz._FillValue = fill_value
+        if scale_factor is not None:
+            vz.scale_factor = np.float64(scale_factor)
+        if add_offset is not None:
+            vz.add_offset = np.float64(add_offset)
 
-    netcdf = tmp_path / "grid.nc"
-    xr.Dataset(
-        {"z": (("y", "x"), np.asarray([[1.0, 2.0], [3.0, 4.0]]))},
-        coords={"x": [0.5, 1.5], "y": [1.5, 0.5]},
-    ).to_netcdf(netcdf)
-    grid = read_cf_netcdf_grid(
-        netcdf.name,
-        trusted_root=tmp_path,
-        limits=_limits(),
-        contract=local,
-        value_unit=METER,
-        variable="z",
-        x_name="x",
-        y_name="y",
-    )
-    np.testing.assert_allclose(grid.values, [[1, 2], [3, 4]])
-    np.testing.assert_allclose(grid.x, [0.5, 1.5])
-    np.testing.assert_allclose(grid.y, [1.5, 0.5])
-    np.testing.assert_array_equal(grid.valid, np.ones((2, 2), dtype=bool))
+
+def _write_netcdf4_grid(
+    path: Path,
+    *,
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray,
+    dims: tuple[str, str] | None = ("y", "x"),
+    fill_value: Any = None,
+    scale_factor: float | None = None,
+    add_offset: float | None = None,
+) -> None:
+    with h5py.File(path, "w") as handle:
+        dx = handle.create_dataset("x", data=x)
+        dy = handle.create_dataset("y", data=y)
+        dx.make_scale("x")
+        dy.make_scale("y")
+        dz = handle.create_dataset("z", data=z)
+        if dims is not None:
+            scale_map = {"x": dx, "y": dy}
+            dz.dims[0].attach_scale(scale_map[dims[0]])
+            dz.dims[1].attach_scale(scale_map[dims[1]])
+        if fill_value is not None:
+            dz.attrs["_FillValue"] = fill_value
+        if scale_factor is not None:
+            dz.attrs["scale_factor"] = np.float64(scale_factor)
+        if add_offset is not None:
+            dz.attrs["add_offset"] = np.float64(add_offset)
+
+
+def test_cf_netcdf_preserves_grid_coordinates_and_values(tmp_path: Path) -> None:
+    local = _local()
+    x = np.asarray([0.5, 1.5], dtype=np.float64)
+    y = np.asarray([1.5, 0.5], dtype=np.float64)
+    packed = np.asarray([[10, -999], [30, 40]], dtype=np.int16)
+
+    for suffix, writer in (
+        ("nc3.nc", _write_netcdf3_grid),
+        ("nc4.nc", _write_netcdf4_grid),
+    ):
+        netcdf = tmp_path / suffix
+        writer(
+            netcdf,
+            x=x,
+            y=y,
+            z=packed,
+            fill_value=np.int16(-999),
+            scale_factor=0.1,
+            add_offset=1.0,
+        )
+        grid = read_cf_netcdf_grid(
+            netcdf.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            contract=local,
+            value_unit=METER,
+            variable="z",
+            x_name="x",
+            y_name="y",
+        )
+        np.testing.assert_allclose(grid.values, [[2.0, 0.0], [4.0, 5.0]])
+        np.testing.assert_allclose(grid.x, [0.5, 1.5])
+        np.testing.assert_allclose(grid.y, [1.5, 0.5])
+        np.testing.assert_array_equal(
+            grid.valid, np.asarray([[True, False], [True, True]], dtype=np.bool_)
+        )
+        with pytest.raises(ValueError, match="resource limits"):
+            read_cf_netcdf_grid(
+                netcdf.name,
+                trusted_root=tmp_path,
+                limits=ResourceLimits(10_000_000, 8, 7, 100_000, 100),
+                contract=local,
+                value_unit=METER,
+                variable="z",
+                x_name="x",
+                y_name="y",
+            )
+
+        transposed = tmp_path / f"transposed_{suffix}"
+        writer(transposed, x=x, y=y, z=packed, dims=("x", "y"))
+        with pytest.raises(ValueError, match="exactly declared"):
+            read_cf_netcdf_grid(
+                transposed.name,
+                trusted_root=tmp_path,
+                limits=_limits(),
+                contract=local,
+                value_unit=METER,
+                variable="z",
+                x_name="x",
+                y_name="y",
+            )
+
+    missing_scales = tmp_path / "missing_scales.nc"
+    _write_netcdf4_grid(missing_scales, x=x, y=y, z=packed, dims=None)
+    with pytest.raises(ValueError, match="dimension scale"):
+        read_cf_netcdf_grid(
+            missing_scales.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            contract=local,
+            value_unit=METER,
+            variable="z",
+            x_name="x",
+            y_name="y",
+        )
+
+    cdf5 = tmp_path / "cdf5.nc"
+    cdf5.write_bytes(b"CDF\x05" + b"\x00" * 64)
+    with pytest.raises(ValueError, match="CDF-5"):
+        read_cf_netcdf_grid(
+            cdf5.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            contract=local,
+            value_unit=METER,
+            variable="z",
+            x_name="x",
+            y_name="y",
+        )
 
 
 def _waveform_utc() -> TimeReferenceContract:
@@ -387,41 +520,138 @@ def _waveform_utc() -> TimeReferenceContract:
     )
 
 
+def _sac_bytes(
+    samples: np.ndarray,
+    *,
+    endian: str = "<",
+    delta: float = 0.1,
+    b_offset: float = 0.0,
+    nzyear: int = 1970,
+    nzjday: int = 1,
+    nzhour: int = 0,
+    nzmin: int = 0,
+    nzsec: int = 0,
+    nzmsec: int = 0,
+    nvhdr: int = 6,
+    iftype: int = 1,
+    leven: int = 1,
+    knetwk: str = "XX",
+    kstnm: str = "AAA",
+    khole: str = "-12345  ",
+    kcmpnm: str = "BHZ",
+    truncate_bytes: int = 0,
+) -> bytes:
+    header = bytearray(632)
+    floats = [-12345.0] * 70
+    floats[0] = delta
+    floats[5] = b_offset
+    struct.pack_into(f"{endian}70f", header, 0, *floats)
+    ints = [-12345] * 40
+    ints[0:6] = [nzyear, nzjday, nzhour, nzmin, nzsec, nzmsec]
+    ints[6] = nvhdr
+    ints[9] = samples.size
+    ints[15] = iftype
+    ints[35] = leven
+    struct.pack_into(f"{endian}40i", header, 280, *ints)
+    for slot in range(24):
+        header[440 + 8 * slot : 440 + 8 * (slot + 1)] = b"-12345  "
+
+    def _put_str(offset: int, value: str) -> None:
+        encoded = value.encode("ascii")[:8].ljust(8, b" ")
+        header[offset : offset + 8] = encoded
+
+    _put_str(440, kstnm)
+    _put_str(464, khole)
+    _put_str(600, kcmpnm)
+    _put_str(608, knetwk)
+    payload = np.asarray(samples, dtype=np.dtype(f"{endian}f4")).tobytes()
+    raw = bytes(header) + payload
+    return raw[:-truncate_bytes] if truncate_bytes > 0 else raw
+
+
 def test_sac_preserves_waveform_identity_and_enforces_sample_limit(
     tmp_path: Path,
 ) -> None:
-    obspy = pytest.importorskip("obspy")
     utc = _waveform_utc()
-    trace = obspy.Trace(np.asarray([1.0, 2.0, 3.0], dtype=np.float32))
-    trace.stats.starttime = obspy.UTCDateTime(0)
-    trace.stats.delta = 0.1
-    trace.stats.network, trace.stats.station, trace.stats.channel = "XX", "AAA", "BHZ"
-    sac = tmp_path / "trace.sac"
-    trace.write(str(sac), format="SAC")
-    waveform = read_sac(
-        sac.name,
-        trusted_root=tmp_path,
-        limits=_limits(),
-        utc_time=utc,
-        sample_unit=PASCAL,
-    )
-    np.testing.assert_allclose(waveform.traces[0].series.values, [1, 2, 3])
-    sac_trace = waveform.traces[0]
-    assert (sac_trace.network, sac_trace.station, sac_trace.channel) == (
-        "XX",
-        "AAA",
-        "BHZ",
-    )
-    assert sac_trace.start_tai_seconds == 10.0
-    np.testing.assert_allclose(
-        sac_trace.series.support.broadcast_coordinates(), [0.0, 0.1, 0.2]
-    )
-    np.testing.assert_array_equal(sac_trace.series.sample_valid, [True, True, True])
-    with pytest.raises(ValueError, match="decoded-sample limit"):
-        read_sac(
+    samples = np.asarray([1.0, 2.0, 3.0], dtype=np.float32)
+
+    for tag, endian, b_offset in (("le", "<", 0.0), ("be", ">", 2.5)):
+        sac = tmp_path / f"trace_{tag}.sac"
+        sac.write_bytes(
+            _sac_bytes(
+                samples,
+                endian=endian,
+                delta=0.1,
+                b_offset=b_offset,
+                knetwk="XX",
+                kstnm="AAA",
+                khole="-12345  ",
+                kcmpnm="BHZ",
+            )
+        )
+        waveform = read_sac(
             sac.name,
             trusted_root=tmp_path,
+            limits=_limits(),
+            utc_time=utc,
+            sample_unit=PASCAL,
+        )
+        np.testing.assert_allclose(waveform.traces[0].series.values, [1.0, 2.0, 3.0])
+        sac_trace = waveform.traces[0]
+        assert (
+            sac_trace.network,
+            sac_trace.station,
+            sac_trace.location,
+            sac_trace.channel,
+        ) == ("XX", "AAA", "", "BHZ")
+        assert sac_trace.start_tai_seconds == pytest.approx(10.0 + b_offset)
+        np.testing.assert_allclose(
+            sac_trace.series.support.broadcast_coordinates(), [0.0, 0.1, 0.2]
+        )
+        np.testing.assert_array_equal(
+            sac_trace.series.sample_valid,
+            np.asarray([True, True, True], dtype=np.bool_),
+        )
+
+    le_sac = tmp_path / "trace_le.sac"
+    with pytest.raises(ValueError, match="decoded-sample limit"):
+        read_sac(
+            le_sac.name,
+            trusted_root=tmp_path,
             limits=ResourceLimits(10_000_000, 8, 2, 100_000, 100),
+            utc_time=utc,
+            sample_unit=PASCAL,
+        )
+
+    bad_nvhdr = tmp_path / "bad_nvhdr.sac"
+    bad_nvhdr.write_bytes(_sac_bytes(samples, nvhdr=5))
+    with pytest.raises(ValueError, match="NVHDR"):
+        read_sac(
+            bad_nvhdr.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            utc_time=utc,
+            sample_unit=PASCAL,
+        )
+
+    uneven = tmp_path / "uneven.sac"
+    uneven.write_bytes(_sac_bytes(samples, leven=0))
+    with pytest.raises(ValueError, match="LEVEN"):
+        read_sac(
+            uneven.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            utc_time=utc,
+            sample_unit=PASCAL,
+        )
+
+    truncated = tmp_path / "truncated.sac"
+    truncated.write_bytes(_sac_bytes(samples, truncate_bytes=4))
+    with pytest.raises(ValueError, match="payload byte length"):
+        read_sac(
+            truncated.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
             utc_time=utc,
             sample_unit=PASCAL,
         )
@@ -466,51 +696,109 @@ def test_miniseed3_preserves_waveform_identity_and_time_support(tmp_path: Path) 
 
 
 def test_stationxml_preserves_channel_orientation_and_position(tmp_path: Path) -> None:
-    obspy = pytest.importorskip("obspy")
-    # ty: ignore[unresolved-import]
-    from obspy.core.inventory import Channel, Inventory, Network, Site, Station
-
-    channel = Channel(
-        code="BHZ",
-        location_code="",
-        latitude=45,
-        longitude=-120,
-        elevation=100,
-        depth=1,
-        azimuth=0,
-        dip=-90,
-        sample_rate=10,
-    )
-    station = Station(
-        code="AAA",
-        latitude=45,
-        longitude=-120,
-        elevation=100,
-        creation_date=obspy.UTCDateTime(0),
-        site=Site(name="site"),
-        channels=[channel],
-    )
-    inventory = Inventory([Network(code="XX", stations=[station])], source="test")
     stationxml = tmp_path / "stations.xml"
-    inventory.write(stationxml, format="STATIONXML")
+    stationxml.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">\n'
+        "  <Source>test</Source>\n"
+        '  <Network code="XX">\n'
+        '    <Station code="AAA">\n'
+        "      <Latitude>45.0</Latitude>\n"
+        "      <Longitude>-120.0</Longitude>\n"
+        "      <Elevation>100.0</Elevation>\n"
+        '      <Channel code="BHZ" locationCode="">\n'
+        "        <Latitude>45.0</Latitude>\n"
+        "        <Longitude>-120.0</Longitude>\n"
+        "        <Elevation>100.0</Elevation>\n"
+        "        <Depth>1.0</Depth>\n"
+        "        <Azimuth>0.0</Azimuth>\n"
+        "        <Dip>-90.0</Dip>\n"
+        "        <SampleRate>10.0</SampleRate>\n"
+        "      </Channel>\n"
+        '      <Channel code="BHN" locationCode="00">\n'
+        "        <Latitude>45.0</Latitude>\n"
+        "        <Longitude>-120.0</Longitude>\n"
+        "        <Elevation>100.0</Elevation>\n"
+        "        <Depth>2.0</Depth>\n"
+        "        <Azimuth>0.0</Azimuth>\n"
+        "        <Dip>0.0</Dip>\n"
+        "        <SampleRate>20.0</SampleRate>\n"
+        "        <Response>\n"
+        "          <InstrumentSensitivity>\n"
+        "            <Value>1.25e9</Value>\n"
+        "            <Frequency>1.0</Frequency>\n"
+        "            <InputUnits><Name>M/S</Name></InputUnits>\n"
+        "            <OutputUnits><Name>COUNTS</Name></OutputUnits>\n"
+        "          </InstrumentSensitivity>\n"
+        '          <Stage number="1">\n'
+        "            <StageGain><Value>500.0</Value></StageGain>\n"
+        "          </Stage>\n"
+        "        </Response>\n"
+        "      </Channel>\n"
+        "    </Station>\n"
+        "  </Network>\n"
+        "</FDSNStationXML>\n",
+        encoding="utf-8",
+    )
     metadata = read_stationxml(
         stationxml.name,
         trusted_root=tmp_path,
         limits=_limits(),
         coordinates=_geographic(),
     )
-    np.testing.assert_allclose(metadata.channels[0].orientation, [0, 0, 1], atol=1e-12)
-    assert (
-        metadata.channels[0].network,
-        metadata.channels[0].station,
-        metadata.channels[0].channel,
-    ) == ("XX", "AAA", "BHZ")
-    np.testing.assert_allclose(metadata.channels[0].position, [-120.0, 45.0, 99.0])
-    assert metadata.channels[0].sample_rate_hz == 10.0
+    assert len(metadata.channels) == 2
+    ch0, ch1 = metadata.channels
+    np.testing.assert_allclose(ch0.orientation, [0.0, 0.0, 1.0], atol=1e-12)
+    assert (ch0.network, ch0.station, ch0.location, ch0.channel) == (
+        "XX",
+        "AAA",
+        "",
+        "BHZ",
+    )
+    np.testing.assert_allclose(ch0.position, [-120.0, 45.0, 99.0])
+    assert ch0.sample_rate_hz == 10.0
+    assert ch0.sensitivity is None
+    assert ch0.input_units is None
+    assert ch0.output_units is None
+
+    np.testing.assert_allclose(ch1.orientation, [0.0, 1.0, 0.0], atol=1e-12)
+    assert (ch1.network, ch1.station, ch1.location, ch1.channel) == (
+        "XX",
+        "AAA",
+        "00",
+        "BHN",
+    )
+    np.testing.assert_allclose(ch1.position, [-120.0, 45.0, 98.0])
+    assert ch1.sample_rate_hz == 20.0
+    assert ch1.sensitivity == pytest.approx(1.25e9)
+    assert ch1.input_units == "M/S"
+    assert ch1.output_units == "COUNTS"
+
+    doctype = tmp_path / "doctype.xml"
+    doctype.write_text(
+        '<?xml version="1.0"?>\n'
+        '<!DOCTYPE FDSNStationXML [<!ENTITY x "y">]>\n'
+        "<FDSNStationXML/>",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="DOCTYPE"):
+        read_stationxml(
+            doctype.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            coordinates=_geographic(),
+        )
+
+    with pytest.raises(ValueError, match="resource limits"):
+        read_stationxml(
+            stationxml.name,
+            trusted_root=tmp_path,
+            limits=ResourceLimits(10_000_000, 4, 100_000, 100_000, 100),
+            coordinates=_geographic(),
+        )
 
 
 def test_las_curve_preserves_units_and_trajectory_identity(tmp_path: Path) -> None:
-    pytest.importorskip("lasio")
     trajectory = BoreholeTrajectory(
         "well",
         # ty: ignore[invalid-argument-type]
@@ -521,8 +809,12 @@ def test_las_curve_preserves_units_and_trajectory_identity(tmp_path: Path) -> No
     )
     las = tmp_path / "well.las"
     las.write_text(
-        "~Version\nVERS. 2.0\nWRAP. NO\n~Well\nSTRT.M 0\nSTOP.M 10\nSTEP.M 5\nNULL. -999.25\n"
-        "~Curve\nDEPT.M : Depth\nRHOB.KG/M3 : Density\n~ASCII\n0 2000\n5 2100\n10 2200\n"
+        "# Comment line\n"
+        "~Version\nVERS. 2.0 : CWLS 2.0\nWRAP. NO\n"
+        "~Well\nSTRT.M 0\nSTOP.M 10\nSTEP.M 5\nNULL. -999.25\n"
+        "~Curve\nDEPT.M : Depth\nRHOB.KG/M3 : Density\n"
+        "~ASCII\n0 2000\n5 -999.25\n10 2200\n",
+        encoding="utf-8",
     )
     log = read_las_curve(
         las.name,
@@ -533,9 +825,375 @@ def test_las_curve_preserves_units_and_trajectory_identity(tmp_path: Path) -> No
         measured_depth_unit=METER,
         expected_index_unit_label="M",
     )
-    np.testing.assert_allclose(log.values, [2000, 2100, 2200])
+    np.testing.assert_allclose(log.values, [2000.0, 0.0, 2200.0])
     np.testing.assert_allclose(log.measured_depth_m, [0.0, 5.0, 10.0])
-    np.testing.assert_array_equal(log.valid, [True, True, True])
+    np.testing.assert_array_equal(
+        log.valid, np.asarray([True, False, True], dtype=np.bool_)
+    )
     assert log.mnemonic == "RHOB"
     assert log.value_unit_label == "KG/M3"
     assert log.trajectory_id == trajectory.trajectory_id
+
+    wrapped = tmp_path / "wrapped.las"
+    wrapped.write_text(
+        "~V\nVERS. 2.0\nWRAP. YES\n~W\nNULL. -999.25\n"
+        "~C\nDEPT.M : Depth\nGR.GAPI : Gamma\nRHOB.KG/M3 : Density\n"
+        "~A\n0.0\n40.0 2000.0\n5.0\n45.0 -999.25\n10.0\n50.0 2200.0\n",
+        encoding="utf-8",
+    )
+    log_wrapped = read_las_curve(
+        wrapped.name,
+        trusted_root=tmp_path,
+        limits=_limits(),
+        trajectory=trajectory,
+        mnemonic="RHOB",
+        measured_depth_unit=METER,
+        expected_index_unit_label="M",
+    )
+    np.testing.assert_allclose(log_wrapped.values, [2000.0, 0.0, 2200.0])
+    np.testing.assert_array_equal(
+        log_wrapped.valid, np.asarray([True, False, True], dtype=np.bool_)
+    )
+
+    las3 = tmp_path / "well3.las"
+    las3.write_text(
+        "~Version\nVERS. 3.0\nWRAP. NO\nDLM. COMMA\n"
+        "~Well\nNULL. -999.25\n"
+        "~Log_Definition\nDEPT.M : Depth\nRHOB.KG/M3 : Density\n"
+        "~Log_Data | Log_Definition\n0, 2000\n5, -999.25\n10, 2200\n",
+        encoding="utf-8",
+    )
+    log3 = read_las_curve(
+        las3.name,
+        trusted_root=tmp_path,
+        limits=_limits(),
+        trajectory=trajectory,
+        mnemonic="RHOB",
+        measured_depth_unit=METER,
+        expected_index_unit_label="M",
+    )
+    np.testing.assert_allclose(log3.values, [2000.0, 0.0, 2200.0])
+    np.testing.assert_array_equal(
+        log3.valid, np.asarray([True, False, True], dtype=np.bool_)
+    )
+
+    las3_wrap = tmp_path / "well3_wrap.las"
+    las3_wrap.write_text(
+        "~V\nVERS. 3.0\nWRAP. YES\n~W\nNULL. -999.25\n"
+        "~Log_Definition\nDEPT.M : Depth\nRHOB.KG/M3 : Density\n~Log_Data\n0\n2000\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="LAS 3.0 forbids WRAP=YES"):
+        read_las_curve(
+            las3_wrap.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            trajectory=trajectory,
+            mnemonic="RHOB",
+            measured_depth_unit=METER,
+            expected_index_unit_label="M",
+        )
+
+    ragged = tmp_path / "ragged.las"
+    ragged.write_text(
+        "~V\nVERS. 2.0\nWRAP. NO\n~W\nNULL. -999.25\n"
+        "~C\nDEPT.M : Depth\nRHOB.KG/M3 : Density\n~A\n0 2000\n5 2100 999\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="column count"):
+        read_las_curve(
+            ragged.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            trajectory=trajectory,
+            mnemonic="RHOB",
+            measured_depth_unit=METER,
+            expected_index_unit_label="M",
+        )
+
+    dup_curve = tmp_path / "dup.las"
+    dup_curve.write_text(
+        "~V\nVERS. 2.0\nWRAP. NO\n~W\nNULL. -999.25\n"
+        "~C\nDEPT.M : Depth\nRHOB.KG/M3 : A\nRHOB.KG/M3 : B\n~A\n0 1 2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate LAS curve"):
+        read_las_curve(
+            dup_curve.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            trajectory=trajectory,
+            mnemonic="RHOB",
+            measured_depth_unit=METER,
+            expected_index_unit_label="M",
+        )
+
+    with pytest.raises(ValueError, match="resource limits"):
+        read_las_curve(
+            las.name,
+            trusted_root=tmp_path,
+            limits=ResourceLimits(10_000_000, 8, 6, 100_000, 100),
+            trajectory=trajectory,
+            mnemonic="RHOB",
+            measured_depth_unit=METER,
+            expected_index_unit_label="M",
+        )
+
+
+def _rinex_gps_time_contract() -> TimeReferenceContract:
+    epoch_unix = (
+        datetime(2024, 1, 1, tzinfo=timezone.utc)
+        - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    ).total_seconds()
+    return TimeReferenceContract(
+        "gps",
+        "gps-2024",
+        epoch_unix + 19.0,
+        epoch_nominal_seconds=epoch_unix,
+    )
+
+
+def _format_rinex_header_line(content: str, label: str) -> str:
+    return f"{content:<60}{label}"
+
+
+def test_rinex_v2_wrapping_events_blank_slots_and_tai(tmp_path: Path) -> None:
+    svs = [f"G{num:02d}" for num in range(1, 14)]  # 13 SVs -> wraps >12
+    obs_codes = ["C1", "L1", "P1", "P2", "L2", "S1", "S2"]  # 7 obs -> wraps >5
+    header_lines = [
+        _format_rinex_header_line(
+            "     2.11           OBSERVATION DATA    M (MIXED)",
+            "RINEX VERSION / TYPE",
+        ),
+        _format_rinex_header_line(
+            f"{len(obs_codes):6d}" + "".join(f"    {code}" for code in obs_codes),
+            "# / TYPES OF OBSERV",
+        ),
+        _format_rinex_header_line("", "END OF HEADER"),
+    ]
+    epoch1_head = " 24  1  1  0  0  0.0000000  0 13" + "".join(svs[:12])
+    epoch1_cont = " " * 32 + svs[12]
+    body_lines = [epoch1_head, epoch1_cont]
+    for idx in range(len(svs)):
+        c1 = 20_000_000.0 + idx
+        s2 = 40.0 + idx
+        if idx == 1:
+            # Short/blank slots: C1 missing, S2 present on 2nd line
+            body_lines.append(" " * 16 + f"{100.0:14.3f}  ")
+            body_lines.append(" " * 16 + f"{s2:14.3f}  ")
+        else:
+            line1 = (
+                f"{c1:14.3f}  "
+                f"{100.0:14.3f}  "
+                f"{c1 + 1.0:14.3f}  "
+                f"{c1 + 2.0:14.3f}  "
+                f"{200.0:14.3f}  "
+            )
+            line2 = f"{35.0:14.3f}  {s2:14.3f}  "
+            body_lines.extend([line1, line2])
+    # Epoch flag 4 special event (2 header comment lines skipped)
+    body_lines.extend(
+        [
+            "                            4  2",
+            _format_rinex_header_line("EVENT LINE 1", "COMMENT"),
+            _format_rinex_header_line("EVENT LINE 2", "COMMENT"),
+        ]
+    )
+    # Second epoch with 1 satellite + 19xx year wrap (99 -> 1999) verified below
+    body_lines.extend(
+        [
+            " 24  1  1  0  0 30.0000000  0  1G13",
+            f"{20_000_100.0:14.3f}  ",
+            "",  # blank 2nd obs line -> S2 is NaN
+        ]
+    )
+    rinex2 = tmp_path / "obs.24o"
+    rinex2.write_text("\n".join(header_lines + body_lines) + "\n", encoding="ascii")
+
+    contract = _rinex_gps_time_contract()
+    obs = read_rinex_observations(
+        rinex2.name,
+        trusted_root=tmp_path,
+        limits=_limits(),
+        time_reference=contract,
+        observables=("C1", "S2"),
+    )
+    assert obs.satellites == tuple(sorted(svs))
+    assert obs.observables == ("C1", "S2")
+    assert obs.values.shape == (2, 13, 2)
+    epoch0_tai = float(contract.epoch_tai_seconds)
+    np.testing.assert_allclose(obs.times_tai_seconds, [epoch0_tai, epoch0_tai + 30.0])
+    # SV G02 (index 1): C1 blank -> invalid, S2 valid (41.0)
+    assert not bool(obs.valid[0, 1, 0])
+    assert float(obs.values[0, 1, 0]) == 0.0
+    assert bool(obs.valid[0, 1, 1])
+    assert float(obs.values[0, 1, 1]) == pytest.approx(41.0)
+    # SV G13 (index 12) at epoch 1: C1 = 20000100.0, S2 blank -> invalid
+    assert bool(obs.valid[1, 12, 0])
+    assert float(obs.values[1, 12, 0]) == pytest.approx(20_000_100.0)
+    assert not bool(obs.valid[1, 12, 1])
+
+    # Verify RINEX 2 19xx year mapping (99 -> 1999) and >9 obs type header continuation
+    ten_codes = ["C1", "L1", "P1", "P2", "L2", "D1", "D2", "S1", "S2", "C2"]
+    rinex2_1999 = tmp_path / "obs99.99o"
+    rinex2_1999.write_text(
+        "\n".join(
+            [
+                _format_rinex_header_line(
+                    "     2.11           OBSERVATION DATA    G",
+                    "RINEX VERSION / TYPE",
+                ),
+                _format_rinex_header_line(
+                    f"{10:6d}" + "".join(f"    {code}" for code in ten_codes[:9]),
+                    "# / TYPES OF OBSERV",
+                ),
+                _format_rinex_header_line(
+                    "      " + f"    {ten_codes[9]}",
+                    "# / TYPES OF OBSERV",
+                ),
+                _format_rinex_header_line("", "END OF HEADER"),
+                " 99 12 31 23 59  0.0000000  0  1  7",
+                " " * 80,
+                " " * 64 + f"{12345.678:14.3f}  ",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    epoch_1999_unix = (
+        datetime(1999, 12, 31, 23, 59, tzinfo=timezone.utc)
+        - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    ).total_seconds()
+    contract_1999 = TimeReferenceContract(
+        "gps",
+        "gps-1999",
+        epoch_1999_unix + 19.0,
+        epoch_nominal_seconds=epoch_1999_unix,
+    )
+    obs99 = read_rinex_observations(
+        rinex2_1999.name,
+        trusted_root=tmp_path,
+        limits=_limits(),
+        time_reference=contract_1999,
+        observables=("C2",),
+    )
+    assert obs99.satellites == ("G07",)
+    np.testing.assert_allclose(obs99.times_tai_seconds, [epoch_1999_unix + 19.0])
+    assert bool(obs99.valid[0, 0, 0])
+    assert float(obs99.values[0, 0, 0]) == pytest.approx(12345.678)
+
+    with pytest.raises(ValueError, match="resource limits"):
+        read_rinex_observations(
+            rinex2.name,
+            trusted_root=tmp_path,
+            limits=ResourceLimits(10_000_000, 8, 20, 100_000, 100),
+            time_reference=contract,
+            observables=("C1", "S2"),
+        )
+
+
+def test_rinex_v3_v4_multiconstellation_and_refusals(tmp_path: Path) -> None:
+    contract = _rinex_gps_time_contract()
+    gps_codes = [
+        "C1C",
+        "L1C",
+        "D1C",
+        "S1C",
+        "C2W",
+        "L2W",
+        "D2W",
+        "S2W",
+        "C2L",
+        "L2L",
+        "D2L",
+        "S2L",
+        "C5Q",
+        "L5Q",  # 14 codes -> wraps >13 onto continuation line
+    ]
+    for version in ("3.04", "4.00"):
+        lines = [
+            _format_rinex_header_line(
+                f"     {version}           OBSERVATION DATA    M",
+                "RINEX VERSION / TYPE",
+            ),
+            _format_rinex_header_line(
+                "G   14 " + " ".join(gps_codes[:13]),
+                "SYS / # / OBS TYPES",
+            ),
+            _format_rinex_header_line(
+                "       " + " ".join(gps_codes[13:]),
+                "SYS / # / OBS TYPES",
+            ),
+            _format_rinex_header_line(
+                "E    2 C1C L1C",
+                "SYS / # / OBS TYPES",
+            ),
+            _format_rinex_header_line("", "END OF HEADER"),
+            "> 2024 01 01 00 00  0.0000000  0  2",
+            "G05" + f"{21_000_000.0:14.3f}  " + " " * (16 * 12) + f"{99_000.5:14.3f}  ",
+            "E01" + f"{22_000_000.0:14.3f}  " + f"{88_000.25:14.3f}  ",
+        ]
+        path = tmp_path / f"obs_{version.replace('.', '_')}.rnx"
+        path.write_text("\n".join(lines) + "\n", encoding="ascii")
+        obs = read_rinex_observations(
+            path.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            time_reference=contract,
+            observables=("C1C", "L5Q"),
+        )
+        assert obs.satellites == ("E01", "G05")
+        np.testing.assert_allclose(obs.times_tai_seconds, [contract.epoch_tai_seconds])
+        # E01 has C1C, lacks L5Q
+        assert bool(obs.valid[0, 0, 0])
+        assert float(obs.values[0, 0, 0]) == pytest.approx(22_000_000.0)
+        assert not bool(obs.valid[0, 0, 1])
+        # G05 has C1C and 14th obs L5Q
+        assert bool(obs.valid[0, 1, 0])
+        assert float(obs.values[0, 1, 0]) == pytest.approx(21_000_000.0)
+        assert bool(obs.valid[0, 1, 1])
+        assert float(obs.values[0, 1, 1]) == pytest.approx(99_000.5)
+
+    hatanaka = tmp_path / "compact.crx"
+    hatanaka.write_text(
+        _format_rinex_header_line(
+            "3.0                 COMPACT RINEX FORMAT",
+            "CRINEX VERS   / TYPE",
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    with pytest.raises(ValueError, match="COMPACT RINEX FORMAT"):
+        read_rinex_observations(
+            hatanaka.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            time_reference=contract,
+            observables=("C1C",),
+        )
+
+    flag6 = tmp_path / "flag6.rnx"
+    flag6.write_text(
+        "\n".join(
+            [
+                _format_rinex_header_line(
+                    "     3.04           OBSERVATION DATA    G",
+                    "RINEX VERSION / TYPE",
+                ),
+                _format_rinex_header_line("G    1 C1C", "SYS / # / OBS TYPES"),
+                _format_rinex_header_line("", "END OF HEADER"),
+                "> 2024 01 01 00 00  0.0000000  6  1",
+                "G01" + f"{1.0:14.3f}  ",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    with pytest.raises(ValueError, match="flag 6"):
+        read_rinex_observations(
+            flag6.name,
+            trusted_root=tmp_path,
+            limits=_limits(),
+            time_reference=contract,
+            observables=("C1C",),
+        )

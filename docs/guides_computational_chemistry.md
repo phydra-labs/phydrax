@@ -72,11 +72,13 @@ Equal AO dimensions alone do not establish scientific identity.
 cuEST accelerates integrals, not an end-to-end vendor SCF implementation.
 PhydraX still owns RHF iteration, damping, DIIS, convergence, orbital solves,
 energy assembly, Pulay terms, stationary-state admission, and result provenance.
-Install the optional dependencies with `pip install 'phydrax[cuda13,cuest]'`;
-the `cuest` extra and CUDA runtime wheels do not themselves supply the PhydraX
-native extension or qualify the runtime. Follow the
-[installation instructions](installation.md) for wheel/native-build and runtime
-requirements. Native exact execution does not require this extra.
+Install `pip install 'phydrax[cuda13]'` together with a locally built
+`phydrax-cuest` wheelhouse runtime (cuEST is parked from public PyPI extras);
+the CUDA runtime wheels do not themselves supply the PhydraX native extension or
+qualify the runtime. Follow the
+[installation instructions](installation.md#optional-numerical-cuda-libraries) for
+wheel/native-build and runtime requirements. Native exact execution does not
+require CUDA or cuEST.
 
 `CuestIntegralPlan(auxiliary_basis, ...)` requires an explicitly prepared
 auxiliary basis and explicit `fitting_cutoff`, `relative_conditioning`,

@@ -1796,7 +1796,7 @@ rolls back and raises `FloatingPointError`.
 
 ## Causal fixed-trajectory HMC
 
-`sample_hmc(..., trajectory_method="causal")` keeps BlackJAX warmup, momentum
+`sample_hmc(..., trajectory_method="causal")` keeps native Phydrax warmup, momentum
 generation, energy evaluation, momentum flip, and Metropolis decision unchanged.
 Only the fixed-length velocity-Verlet trajectory is solved through the causal
 nonlinear recurrence. Production supports adapted diagonal inverse mass matrices
@@ -2214,3 +2214,27 @@ They use zero-padded FFT autocovariances and Geyer's initial-monotone sequence.
 The reported convention is `tau_int = 1 + 2 sum rho_lag`, so raw-scale
 effective sample size is `total_draws / tau_int`. Rank-normalized R-hat and
 bulk/tail ESS remain separate convergence evidence.
+
+## Extensible MCMC transition kernels and BlackJAX interoperability
+
+`AbstractMCMCTransitionKernel` and `MCMCTransitionEvidence` define Phydrax's
+extensible transition-kernel contract for `sample_kernel`, enabling custom
+pure-JAX MCMC transitions to reuse multi-chain execution, native Vehtari
+split-$\hat{R}$/ESS diagnostics, and checkpointing. `BlackJAXKernel` adapts any
+upstream BlackJAX sampling algorithm lazily when the optional `phydrax[uq]`
+extra (`arviz`, `blackjax`) is installed, keeping array-valued hyperparameters
+as dynamic JAX PyTree leaves.
+
+::: phydrax.uq.AbstractMCMCTransitionKernel
+
+---
+
+::: phydrax.uq.MCMCTransitionEvidence
+
+---
+
+::: phydrax.uq.BlackJAXKernel
+
+---
+
+::: phydrax.uq.sample_kernel

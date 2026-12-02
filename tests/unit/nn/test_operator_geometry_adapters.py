@@ -4,11 +4,10 @@
 
 import jax.numpy as jnp
 import jax.random as jr
-import numpy as np
 import pytest
-import trimesh
 
 import phydrax as phx
+from tests._support.mesh_primitives import box_mesh, surface_area
 
 
 def test_geometry_sampling_preserves_interior_and_boundary_measures() -> None:
@@ -74,9 +73,9 @@ def test_canonical_triangle_mesh_builds_graph_and_simplicial_operator_topologies
 
 
 def test_mesh_region_uses_surface_vertex_measure() -> None:
-    host_mesh = trimesh.creation.box(extents=(1.0, 2.0, 3.0))
+    vertices, faces = box_mesh((1.0, 2.0, 3.0))
     region = phx.geometry.mesh_region_from_source(
-        (np.asarray(host_mesh.vertices), np.asarray(host_mesh.faces)),
+        (vertices, faces),
         recenter=False,
     )
 
@@ -85,7 +84,7 @@ def test_mesh_region_uses_surface_vertex_measure() -> None:
     assert samples.topology is not None
 
     assert samples.coordinates.shape == (region.vertices.shape[0], 3)
-    assert jnp.sum(samples.quadrature()) == pytest.approx(float(host_mesh.area))
+    assert jnp.sum(samples.quadrature()) == pytest.approx(surface_area(vertices, faces))
     assert samples.topology.site == "vertex"
 
 

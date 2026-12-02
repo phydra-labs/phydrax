@@ -57,17 +57,17 @@ def test_graph_domain_samples_node_and_edge_type_components() -> None:
     edge_component = domain.component({"graph": phx.domain.EdgeType(0)})
     edge_batch = edge_component.sample(phx.domain.PointSampling(2, layout=structure))
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert node_batch.component_kind == "nodes"
     assert jnp.allclose(node_batch["graph"]["features"].data[:, 0], jnp.array([2.0]))
     assert jnp.allclose(
         jnp.asarray(node_batch[phx.domain.graph.GRAPH_ENTITY_INDEX_KEY].data),
         jnp.array([1], dtype=jnp.int32),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert edge_batch.component_kind == "edges"
     assert jnp.allclose(edge_batch["graph"]["features"].data[:, 0], jnp.array([0.5, 2.5]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(edge_component.mass.value, 2.0)
 
 
@@ -90,7 +90,7 @@ def test_graph_dataset_domain_resolves_node_types_per_case() -> None:
         jnp.array([0, 1], dtype=jnp.int32),
     )
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         domain.component({"graph": phx.domain.NodeType(1)}).mass.value,
         2.0,
     )

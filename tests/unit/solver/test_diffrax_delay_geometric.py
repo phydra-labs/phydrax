@@ -607,7 +607,7 @@ def test_quaternion_delay_uses_physical_tangent_and_local_spaces() -> None:
     assert problem.local_shape == (3,)
     assert jnp.allclose(solution.states[-1], expected, atol=2e-7)
     assert jnp.all(jax.vmap(geometry.contains)(solution.states))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert solution.interpolation.derivative(jnp.asarray(0.15)).shape == (3,)
 
 

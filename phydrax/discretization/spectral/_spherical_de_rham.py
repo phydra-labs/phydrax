@@ -179,7 +179,7 @@ class SphericalDeRhamComplex(AbstractDeRhamComplex):
         self.scalar_count = count
 
     @property
-    def dimension(self) -> int:
+    def dimension(self) -> int:  # ty: ignore[incompatible-property-override]
         return 2
 
     @property
@@ -187,7 +187,7 @@ class SphericalDeRhamComplex(AbstractDeRhamComplex):
         return "untwisted"
 
     @property
-    def realization_id(self) -> str:
+    def realization_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self._realization_id
 
     @property

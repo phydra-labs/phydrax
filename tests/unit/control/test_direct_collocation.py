@@ -122,7 +122,7 @@ def test_backward_euler_transcription_uses_nonuniform_physical_widths() -> None:
     assert jnp.allclose(values.dynamics[:, 0], jnp.asarray((1.0, -1.0)))
     assert compilation.constraint_layout.dynamics_slice == (0, 2)
     assert compilation.constraint_layout.initial_slice == (2, 3)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bool(compilation.jacobian_verification.passed)
 
     control_start, control_stop = compilation.decision_layout.control_slice
@@ -301,5 +301,5 @@ def test_sparse_jacobian_action_matches_direct_jvp() -> None:
         (direction,),
     )[1]
     assert jnp.allclose(operator_value, direct_value)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bool(compilation.hessian_verification.passed)

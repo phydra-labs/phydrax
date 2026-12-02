@@ -816,28 +816,67 @@ def test_format_catalog_is_deterministic_and_non_dispatching() -> None:
 
 
 def test_format_catalog_reports_owning_provider_extras() -> None:
+    by_format = {
+        capability.profile.format: capability for capability in format_capabilities()
+    }
     dependencies = {
-        capability.profile.format: capability.optional_dependency
-        for capability in format_capabilities()
+        name: capability.optional_dependency for name, capability in by_format.items()
     }
     expected = {
-        "cf-netcdf": "geophysical-data",
-        "zarr": "geophysical-data",
-        "grib": "geophysical-data",
-        "geotiff": "geophysics-io",
-        "miniseed3": "geophysics-io",
-        "sac": "geophysics-io",
-        "stationxml": "geophysics-io",
-        "rinex": "geophysics-io",
-        "las-well-log": "geophysics-io",
-        "pygmt-render": "geospatial-render",
-        "las-point-cloud": "lidar-las",
-        "root-tree": "hep-columnar",
-        "dna-damage-root": "radiation-interop",
+        "cf-netcdf": "geo",
+        "zarr": "geo",
+        "grib": "grib",
+        "geotiff": "geo",
+        "miniseed3": "geo",
+        "sac": None,
+        "stationxml": None,
+        "rinex": None,
+        "las-well-log": None,
+        "cf-radial": None,
+        "las-point-cloud": None,
+        "e57": None,
+        "xtf": None,
+        "nifti": None,
+        "mgz": None,
+        "fmu": None,
+        "h5md": None,
+        "yaml-chemical-mechanism": None,
+        "hdf5-profiled": None,
+        "pivlab-mat": None,
+        "pivlab-hdf5": None,
+        "openmc-statepoint": None,
+        "dagmc": None,
+        "pygmt-render": "pygmt",
+        "dicom": "imaging",
+        "imageio-raster": "imaging",
+        "gdsii": "layout",
+        "oasis": "layout",
+        "root-tree": "root",
+        "dna-damage-root": "root",
+        "onnx": "onnx-export",
+        "iree-vmfb-bundle": "iree",
+        "rosbag": "rosbag",
         "segy-rev1-ieee": None,
         "sinex": None,
     }
     assert {name: dependencies[name] for name in expected} == expected
+    declared_extras = {
+        dependency for dependency in dependencies.values() if dependency is not None
+    }
+    assert declared_extras == {
+        "geo",
+        "grib",
+        "imaging",
+        "iree",
+        "layout",
+        "onnx-export",
+        "pygmt",
+        "root",
+        "rosbag",
+    }
+    assert by_format["las-point-cloud"].extensions == (".las",)
+    assert ".mcap" in by_format["rosbag"].extensions
+    assert dict(by_format["fmu"].profile.qualifiers)["profile"] == "fmi-2-co-simulation"
 
 
 @pytest.mark.parametrize("fortran", [False, True], ids=["C", "F"])

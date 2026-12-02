@@ -69,7 +69,7 @@ def benchmark(order: int) -> dict[str, float | int | bool]:
         "h-refinement",
     )
     values = jnp.zeros((capacity, transfer.primal.shape[2]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     source_nodes = np.asarray(source.discretization.elements[0][0].reference_nodes)
     polynomial = source_nodes[:, 0] ** min(order, 2) + source_nodes[:, 1]
     values = values.at[0, : polynomial.size].set(polynomial)
@@ -80,7 +80,7 @@ def benchmark(order: int) -> dict[str, float | int | bool]:
         np.asarray(transfer.target_dof_count),
         strict=True,
     ):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         element = target.discretization.elements[0][0]
         local_nodes = np.asarray(element.reference_nodes)[:count]
         lower = np.asarray(target.geometry.reference_lower)[slot]

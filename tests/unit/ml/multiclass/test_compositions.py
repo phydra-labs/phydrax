@@ -242,9 +242,9 @@ def test_exact_and_smooth_classifier_chains_use_hard_and_smooth_link_outputs() -
     hard = hard_result.as_trainable()
     smooth = smooth_result.as_trainable()
     points = jnp.array([[0.05, 0.05], [-0.05, -0.05]])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     hard_first = hard.models[0].decision_function(points)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     smooth_first = smooth.models[0].decision_function(points)
     hard_link = (hard_first[..., 1] - hard_first[..., 0] >= 0.0).astype(points.dtype)
     smooth_link = jax.nn.sigmoid(smooth_first[..., 1] - smooth_first[..., 0]).astype(
@@ -256,25 +256,25 @@ def test_exact_and_smooth_classifier_chains_use_hard_and_smooth_link_outputs() -
     assert jnp.all((hard_link == 0.0) | (hard_link == 1.0))
     assert jnp.all((smooth_link > 0.0) & (smooth_link < 1.0))
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         hard.decision_function(points)[..., 1],
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         hard.models[1].decision_function(hard_augmented)[..., 1]
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         - hard.models[1].decision_function(hard_augmented)[..., 0],
     )
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         smooth.decision_function(points)[..., 1],
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         smooth.models[1].decision_function(smooth_augmented)[..., 1]
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         - smooth.models[1].decision_function(smooth_augmented)[..., 0],
     )
     assert not jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         hard.decision_function(points),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         smooth.decision_function(points),
     )
     assert (

@@ -2,7 +2,6 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -311,7 +310,7 @@ def test_stateful_transforms_tolerate_unselected_sampled_terms() -> None:
     )
     trained = solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         keep_best=False,
         log_every=0,
         train_term_sample_size=1,

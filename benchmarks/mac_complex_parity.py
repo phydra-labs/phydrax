@@ -70,7 +70,7 @@ def campaign(
         if name == "mac_laplacian":
             # Equinox annotates filter_jit as Callable, omitting runtime lower().
             compiled_mac, timing = measure_lower_and_compile(
-                lambda: _mac_laplacian.lower(  # ty: ignore[unresolved-attribute]
+                lambda: _mac_laplacian.lower(  # ty: ignore[missing-attribute]
                     operators, pressure
                 ),
                 lambda lowered: lowered.compile(),
@@ -81,7 +81,7 @@ def campaign(
             executable = compiled_mac.compiled
         else:
             compiled_complex, timing = measure_lower_and_compile(
-                lambda: _complex_laplacian.lower(  # ty: ignore[unresolved-attribute]
+                lambda: _complex_laplacian.lower(  # ty: ignore[missing-attribute]
                     divergence, pressure
                 ),
                 lambda lowered: lowered.compile(),

@@ -1348,12 +1348,12 @@ class MeshDistribution(StrictModule, NonTrainableState):
                 )
             )
         unique_coordinates = (
-            np.unique(np.concatenate(coordinate_rows))
+            np.unique(np.concatenate(coordinate_rows, dtype=np.int64))
             if any(values.size for values in coordinate_rows)
             else np.zeros((0,), dtype=np.int64)
         )
         unique_vertices = (
-            np.unique(np.concatenate(vertex_rows))
+            np.unique(np.concatenate(vertex_rows, dtype=np.int64))
             if any(values.size for values in vertex_rows)
             else np.zeros((0,), dtype=np.int64)
         )

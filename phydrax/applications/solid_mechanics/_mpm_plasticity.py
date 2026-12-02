@@ -30,6 +30,7 @@ from ...equations import (
     AbstractImplicitMPMConstitutivePlan,
     MPMConstitutiveCapabilities,
     MPMConstitutiveResponse,
+    MPMKinematics,
     MPMLinearizedConstitutiveResponse,
 )
 from ...typing import checked
@@ -159,7 +160,7 @@ class FiniteStrainJ2MPMConstitutivePlan(
     """Multiplicative finite-strain J2 update with Hencky elasticity."""
 
     dimension: int = eqx.field(static=True)
-    kinematics: str = eqx.field(static=True)
+    kinematics: MPMKinematics = eqx.field(static=True)
     state_shape: tuple[int, ...] = eqx.field(static=True)
     capabilities: MPMConstitutiveCapabilities
     yield_tolerance: float = eqx.field(static=True)

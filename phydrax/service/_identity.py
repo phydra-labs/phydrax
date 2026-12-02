@@ -15,6 +15,18 @@ from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 from urllib.parse import urlparse
 
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import (
+    ec,
+    ed448,
+    ed25519,
+    padding,
+    rsa,
+)
+from cryptography.x509.oid import ExtendedKeyUsageOID
+
 from ._auth import (
     _compact_token_segments,
     _json_segment,
@@ -340,22 +352,6 @@ def _verify_jwk(
     signature: bytes,
 ) -> bool:
     try:
-        from cryptography.exceptions import (
-            InvalidSignature,
-        )
-        from cryptography.hazmat.primitives import (
-            hashes,
-        )
-        from cryptography.hazmat.primitives.asymmetric import (
-            ed25519,
-            padding,
-            rsa,
-        )
-    except ImportError as error:
-        raise RuntimeError(
-            "OIDC asymmetric JWT verification requires the optional 'cryptography' package."
-        ) from error
-    try:
         if algorithm == "RS256":
             modulus = key.get("n")
             exponent = key.get("e")
@@ -499,25 +495,6 @@ class X509WorkloadCertificateValidator:
 
     def validate(self, certificate: bytes, /) -> WorkloadIdentity:
         try:
-            from cryptography import x509
-            from cryptography.hazmat.primitives import (
-                hashes,
-            )
-            from cryptography.hazmat.primitives.asymmetric import (
-                ec,
-                ed448,
-                ed25519,
-                padding,
-                rsa,
-            )
-            from cryptography.x509.oid import (
-                ExtendedKeyUsageOID,
-            )
-        except ImportError as error:
-            raise RuntimeError(
-                "X.509 workload identity validation requires the optional 'cryptography' package."
-            ) from error
-        try:
             leaf = (
                 x509.load_pem_x509_certificate(certificate)
                 if certificate.lstrip().startswith(b"-----BEGIN")
@@ -557,17 +534,27 @@ class X509WorkloadCertificateValidator:
         public_key = issuer.public_key()
         try:
             if isinstance(public_key, rsa.RSAPublicKey):
+                signature_hash = leaf.signature_hash_algorithm
+                if signature_hash is None:
+                    raise AuthenticationError(
+                        "mTLS certificate lacks a signature hash algorithm."
+                    )
                 public_key.verify(
                     leaf.signature,
                     leaf.tbs_certificate_bytes,
                     padding.PKCS1v15(),
-                    leaf.signature_hash_algorithm,
+                    signature_hash,
                 )
             elif isinstance(public_key, ec.EllipticCurvePublicKey):
+                signature_hash = leaf.signature_hash_algorithm
+                if signature_hash is None:
+                    raise AuthenticationError(
+                        "mTLS certificate lacks a signature hash algorithm."
+                    )
                 public_key.verify(
                     leaf.signature,
                     leaf.tbs_certificate_bytes,
-                    ec.ECDSA(leaf.signature_hash_algorithm),
+                    ec.ECDSA(signature_hash),
                 )
             elif isinstance(
                 public_key,

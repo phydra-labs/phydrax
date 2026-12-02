@@ -439,9 +439,9 @@ def test_small_volume_dynamical_recipes_lower_to_native_contracts() -> None:
         trajectory_steps=1,
     )
     prepared_clover = prepare_wilson_clover_nf2_recipe(clover, links)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert prepared_clover.dirac.inverse_evidence.storage_bytes > 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert bool(jnp.all(prepared_clover.dirac.inverse_evidence.finite))
 
     staggered = StaggeredHisqStyleRHMCRecipe(

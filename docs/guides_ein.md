@@ -5,8 +5,9 @@ small named-axis language for unary JAX transformations.
 
 ## Contractions
 
-`ein.contract` is the exact `opt_einsum.contract` function. Existing compact
-equations and optimization controls work unchanged:
+`ein.contract` is Phydrax's native pure-JAX/NumPy tensor contraction boundary
+with zero external contraction-planner dependencies. Existing compact equations
+and optimization controls work directly:
 
 ```python
 import jax.numpy as jnp
@@ -31,15 +32,13 @@ result = phx.ein.contract(
 )
 ```
 
-Backend inference, explicit contraction paths, `PathOptimizer` instances,
-`memory_limit`, `use_blas`, and backend-specific keyword behavior belong to
-opt-einsum. The convenience boundary does not add a hidden plan cache or change
-contraction order.
+Backend selection (`"auto"`, `"jax"`, `"numpy"`), explicit contraction paths,
+greedy/optimal path planning, `precision`, `preferred_element_type`, and
+`use_blas` are handled natively by `phydrax.ein`. The convenience boundary does
+not add a hidden plan cache or change contraction order.
 
-Package code imports contractions through `phydrax.ein`; direct
-`opt_einsum` imports are reserved for this boundary and tensor-network schedule
-owners. Tests and benchmarks may import upstream directly when it is the
-reference implementation under comparison.
+Package code imports contractions through `phydrax.ein` rather than calling
+`jax.numpy.einsum` directly.
 
 Use `phydrax.tensor_network` when a contraction requires admitted resource
 policies, immutable schedules, execution evidence, reverse replay, or

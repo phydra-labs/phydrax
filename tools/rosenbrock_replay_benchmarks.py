@@ -173,10 +173,10 @@ def _benchmark_case(kind: str, parameter: float, repeats: int, warmup: int) -> A
         "parameter": parameter,
         "accepted_steps": int(source.stats["accepted_steps"]),
         "attempts": int(source.stats["attempts"]),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "capacity": prepared.adaptive.maximum_accepted_steps,
         "capacity_utilization": float(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             source.stats["accepted_steps"] / prepared.adaptive.maximum_accepted_steps
         ),
         "record": record_timing.to_dict(),

@@ -218,22 +218,22 @@ def test_cotranslation_epochs_scenario_1() -> None:
     )
     assert activation.successful
     ledger = activation.ledger
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(ledger.mass_source, 2.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(ledger.momentum_source, [0.03, 0, 0], atol=1e-14)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(ledger.boundary_impulse, 0.0, atol=1e-14)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(ledger.carried_kinetic_energy, 0.5 * 0.03**2 / 2.0)
     np.testing.assert_allclose(
         activation.state.energy.total_energy - initial.energy.total_energy,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         ledger.external_work,
     )
     np.testing.assert_allclose(
         activation.state.energy.external_work,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         ledger.external_work,
     )
     step = eqx.filter_jit(activation.runtime.step_detailed)(
@@ -273,7 +273,7 @@ def test_cotranslation_epochs_scenario_1() -> None:
         activation.state.constraint_velocity_residual, 0.0, atol=1e-10
     )
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         activation.runtime.constraints.system.prepared_id
         == activation.runtime.system.prepared_id
     )

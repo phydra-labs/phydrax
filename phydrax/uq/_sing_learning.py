@@ -8,9 +8,10 @@ from typing import Any
 
 import equinox as eqx
 import jax.numpy as jnp
-import optax
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.optim._transformation import GradientTransformationLike
+from phydrax.typing import PyTree
 
 from .._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from .._sampling import derive_key, SampleAddress
@@ -129,7 +130,7 @@ def fit_sing(
     *,
     policy: SINGLearningPolicy,
     parameter_subspace: ParameterSubspace | None = None,
-    optimizer: optax.GradientTransformation,
+    optimizer: GradientTransformationLike,
     state: SINGState | None = None,
     observation_factor: Any = None,
     key: PRNGKey,

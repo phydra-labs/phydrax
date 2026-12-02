@@ -7,7 +7,6 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 import pytest
 
 import phydrax as phx
@@ -40,7 +39,7 @@ def test_riemannian_contracts() -> None:
         epsilon=1e-7,
     )
     state = optimizer.init(parameters)
-    transformation = optax.adam(
+    transformation = phx.optim.adam(
         0.05,
         b1=0.8,
         b2=0.9,
@@ -67,7 +66,7 @@ def test_riemannian_contracts() -> None:
             optax_state,
             expected,
         )
-        expected = optax.apply_updates(expected, updates)
+        expected = phx.optim.apply_updates(expected, updates)
         assert jnp.allclose(jnp.asarray(parameters["free"]), jnp.asarray(expected))
 
     assert state.second_moment["free"].shape == (2,)

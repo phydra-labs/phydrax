@@ -51,7 +51,7 @@ def test_hypergraph_contracts() -> None:
         jnp.asarray(incidence_batch[phx.domain.graph.GRAPH_ENTITY_INDEX_KEY].data),
         jnp.array([0, 1, 2, 3], dtype=jnp.int32),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(hyperedges.mass.value, 2.0)
     out = phx.graph.HypergraphConvolution(output_key="u_next")(_bundle().graph)
 

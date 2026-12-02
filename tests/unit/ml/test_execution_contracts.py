@@ -53,7 +53,7 @@ def test_hard_tree_is_discontinuous_piecewise_constant() -> None:
     assert contract.derivative.level(INPUT) is GradientLevel.NONE
     assert contract.derivative.level(PARAMETER) is GradientLevel.ALMOST_EVERYWHERE
     assert "split structure" in contract.derivative.nondifferentiable_outputs
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert contract.randomness.mode == "deterministic"
     assert contract.ports == result.model.model_ports()
     gradient = contract.derivative.admit(DifferentiationRequest((INPUT,)))

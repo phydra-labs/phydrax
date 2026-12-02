@@ -274,7 +274,7 @@ def test_zero_coefficient_periodic_les_statistics_match_no_les_terms() -> None:
     assert les_statistics.sgs_filter_id == resolved_filter.filter_id
     assert les_statistics.sgs_model_id == les_plan.prepared_model.model_id
     assert les_statistics.sgs_prepared_model_id == (les_plan.prepared_model.prepared_id)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert les_statistics.sgs_prepared_action_id == zero_les.algebraic_les.prepared_id
     assert les_statistics.sgs_regularization_id is not None
     assert not bool(les_statistics.sgs_regularization_available)

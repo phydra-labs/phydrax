@@ -5,11 +5,11 @@
 
 from typing import Any
 
-import blackjax
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 
+from phydrax._sampling._hamiltonian_primitives import build_nuts_kernel, nuts_init
 from phydrax.uq._interleaved_nuts import build_interleaved_nuts_advancer
 
 
@@ -26,7 +26,7 @@ def _draw_keys(seed: Any, *, num_chains: Any, num_draws: Any, start: Any = 0) ->
     )(sample_keys)
 
 
-def _run_blackjax(
+def _run_sequential_nuts(
     logdensity_fn: Any,
     states: Any,
     draw_keys: Any,
@@ -35,7 +35,7 @@ def _run_blackjax(
     *,
     max_num_doublings: Any,
 ) -> Any:
-    kernel = blackjax.nuts.build_kernel()
+    kernel = build_nuts_kernel()
 
     def run_chain(state: Any, keys: Any, step_size: Any, inverse_mass_matrix: Any) -> Any:
         def one_step(current: Any, draw_key: Any) -> Any:
@@ -71,9 +71,7 @@ def _assert_tree_close(left: Any, right: Any, *, atol: Any = 1e-12) -> None:
 def test_interleaved_nuts_contracts() -> None:
     for dense in [False, True]:
         positions = jnp.asarray([[0.2, -0.7], [1.3, 0.1], [-0.5, 2.0]])
-        states = jax.vmap(lambda position: blackjax.nuts.init(position, _logdensity))(
-            positions
-        )
+        states = jax.vmap(lambda position: nuts_init(position, _logdensity))(positions)
         step_sizes = jnp.asarray([0.2, 0.35, 0.5])
         if dense:
             inverse_mass_matrices = jnp.asarray(
@@ -86,7 +84,7 @@ def test_interleaved_nuts_contracts() -> None:
         else:
             inverse_mass_matrices = jnp.asarray([[1.0, 1.0], [0.8, 1.3], [1.5, 0.6]])
         draw_keys = _draw_keys(101, num_chains=3, num_draws=5)
-        baseline_states, (baseline_draws, baseline_info) = _run_blackjax(
+        baseline_states, (baseline_draws, baseline_info) = _run_sequential_nuts(
             _logdensity,
             states,
             draw_keys,
@@ -150,13 +148,11 @@ def test_interleaved_nuts_contracts() -> None:
         (20.0, 3, True),
     ]:
         positions = jnp.asarray([[1.0, 1.0], [-1.0, 0.5]])
-        states = jax.vmap(lambda position: blackjax.nuts.init(position, _logdensity))(
-            positions
-        )
+        states = jax.vmap(lambda position: nuts_init(position, _logdensity))(positions)
         step_sizes = jnp.full((2,), step_size)
         inverse_mass_matrices = jnp.ones((2, 2))
         draw_keys = _draw_keys(333, num_chains=2, num_draws=2)
-        _, (_, baseline_info) = _run_blackjax(
+        _, (_, baseline_info) = _run_sequential_nuts(
             _logdensity,
             states,
             draw_keys,
@@ -198,13 +194,11 @@ def test_interleaved_nuts_preserves_pytree_positions_and_nonzero_draw_indices() 
         "coefficient": jnp.asarray([[0.2], [1.0]]),
         "noise": jnp.asarray([[0.1, -0.7], [0.5, 0.4]]),
     }
-    states = jax.vmap(lambda position: blackjax.nuts.init(position, tree_logdensity))(
-        positions
-    )
+    states = jax.vmap(lambda position: nuts_init(position, tree_logdensity))(positions)
     step_sizes = jnp.asarray([0.25, 0.4])
     inverse_mass_matrices = jnp.asarray([[1.0, 0.8, 1.2], [0.7, 1.4, 0.9]])
     draw_keys = _draw_keys(202, num_chains=2, num_draws=4, start=7)
-    baseline_states, (baseline_draws, baseline_info) = _run_blackjax(
+    baseline_states, (baseline_draws, baseline_info) = _run_sequential_nuts(
         tree_logdensity,
         states,
         draw_keys,

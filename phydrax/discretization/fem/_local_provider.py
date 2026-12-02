@@ -778,7 +778,7 @@ class FiniteElementLocalProvider(StrictModule):
             points, weights = _degree_aware_reference_rule(
                 block.cell_kind,
                 degree,
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-attribute]
                 geometry_degree=discretization.coordinate_elements[block_index].degree,
             )
             references = []

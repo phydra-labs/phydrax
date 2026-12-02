@@ -415,7 +415,7 @@ def test_coherent_poisson_half_filled_uniform_channel_is_neutral() -> None:
         result.quantum.electron_density * h.cell_volumes, 1.0, rtol=1e-4
     )
     np.testing.assert_allclose(result.potential, 0.0, atol=2e-7)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(result.quantum.terminal_currents, 0.0, atol=1e-15)
 
 

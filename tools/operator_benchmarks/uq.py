@@ -13,10 +13,9 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import polars as pl
 
 import phydrax as phx
-from benchmarks._io import atomic_write, write_json_atomic
+from benchmarks._io import write_json_atomic
 from benchmarks._runtime import (
     compiler_evidence,
     CompilerEvidence,
@@ -26,7 +25,12 @@ from benchmarks._runtime import (
 )
 from phydrax.nn.operator import AbstractOperatorModel
 
-from .matrix import _batch_schema, benchmark_metadata, BenchmarkRunMetadata
+from .matrix import (
+    _batch_schema,
+    _write_jsonl_atomic,
+    benchmark_metadata,
+    BenchmarkRunMetadata,
+)
 from .models import compatible_architectures, OperatorArchitecture
 from .runner import _loss, _with_source_values, parameter_count, train_operator
 from .scenarios import OperatorBenchmarkEvaluation, OperatorBenchmarkScenario
@@ -339,7 +343,7 @@ def save_operator_uq_artifacts(
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
     json_path = root / "operator_uq_benchmarks.json"
-    parquet_path = root / "operator_uq_benchmarks.parquet"
+    table_path = root / "operator_uq_benchmarks.jsonl"
     rows = []
     for result in suite.results:
         common = {
@@ -360,12 +364,9 @@ def save_operator_uq_artifacts(
         }
         for evaluation in result.evaluations:
             rows.append(common | asdict(evaluation))
-    atomic_write(
-        parquet_path,
-        lambda temporary: pl.DataFrame(rows).write_parquet(temporary),
-    )
+    _write_jsonl_atomic(table_path, rows)
     write_json_atomic(json_path, suite.to_dict())
-    return json_path, parquet_path
+    return json_path, table_path
 
 
 def calibration_case_checksum(scenario: OperatorBenchmarkScenario, /) -> str:
@@ -439,7 +440,7 @@ def _evaluate_operator_uq(
         )
 
     compiled_predict, compilation = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: predict.lower(key),
         lambda lowered: lowered.compile(),
     )

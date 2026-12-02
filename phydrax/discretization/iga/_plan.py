@@ -226,14 +226,14 @@ def _common_overlay_breaks(
     result = []
     for axis_index, geometry_axis in enumerate(geometry_basis.axes):
         lower, upper = geometry_axis.parameter_interval
-        values = [np.asarray(geometry_axis.span_bounds).reshape((-1,))]
+        values = [np.asarray(geometry_axis.span_bounds, dtype=np.float64).reshape((-1,))]
         for field in fields:
             axis = field.basis.axes[axis_index]
             if axis.parameter_interval != (lower, upper):
                 raise ValueError(
                     "Geometry and field bases must share each parameter interval."
                 )
-            values.append(np.asarray(axis.span_bounds).reshape((-1,)))
+            values.append(np.asarray(axis.span_bounds, dtype=np.float64).reshape((-1,)))
         breaks = np.unique(np.concatenate(values))
         breaks = breaks[(breaks >= lower) & (breaks <= upper)]
         if breaks.size < 2 or np.any(np.diff(breaks) <= 0.0):

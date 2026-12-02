@@ -193,14 +193,14 @@ def _problem(
 def _time_call(function: Callable[[], object], repeats: int) -> Any:
     started = time.perf_counter()
     result = function()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     jax.block_until_ready(result.elbo.total_elbo)
     first_seconds = time.perf_counter() - started
     durations = []
     for _ in range(repeats):
         started = time.perf_counter()
         result = function()
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         jax.block_until_ready(result.elbo.total_elbo)
         durations.append(time.perf_counter() - started)
     return result, first_seconds, durations

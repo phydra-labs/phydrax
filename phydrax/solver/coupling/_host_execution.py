@@ -131,7 +131,9 @@ class AbstractHostCouplingParticipant(AbstractCouplingSubsystem):
     rollback: eqx.AbstractVar[HostRollback]
 
     @property
-    def capabilities(self) -> CouplingSubsystemCapabilities:
+    def capabilities(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> CouplingSubsystemCapabilities:
         """Host execution: never traced, replayable only through real restore."""
         return CouplingSubsystemCapabilities(
             jit=False,
@@ -143,7 +145,9 @@ class AbstractHostCouplingParticipant(AbstractCouplingSubsystem):
         )
 
     @property
-    def discretization_bundle_id(self) -> str | None:
+    def discretization_bundle_id(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> str | None:
         return None
 
     @property
@@ -209,23 +213,31 @@ class _CompiledParticipant(AbstractCouplingSubsystem):
         self.participant = participant
 
     @property
-    def subsystem_id(self) -> str:
+    def subsystem_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self.participant.subsystem_id
 
     @property
-    def input_ports(self) -> tuple[CouplingPort, ...]:
+    def input_ports(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> tuple[CouplingPort, ...]:
         return self.participant.input_ports
 
     @property
-    def output_ports(self) -> tuple[CouplingPort, ...]:
+    def output_ports(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> tuple[CouplingPort, ...]:
         return self.participant.output_ports
 
     @property
-    def capabilities(self) -> CouplingSubsystemCapabilities:
+    def capabilities(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> CouplingSubsystemCapabilities:
         return self.participant.capabilities
 
     @property
-    def discretization_bundle_id(self) -> str | None:
+    def discretization_bundle_id(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> str | None:
         return self.participant.discretization_bundle_id
 
     def advance_window(

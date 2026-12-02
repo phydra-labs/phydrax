@@ -189,7 +189,6 @@ See [Integrals and measures](guides_integrals.md) for target and plan details.
 
 ```python
 import jax.random as jr
-import optax
 
 model = phx.nn.models.MLP(
     in_size="scalar",
@@ -207,7 +206,7 @@ soft_solver = phx.solver.FunctionalSolver(
 )
 soft_solver = soft_solver.solve(
     num_iter=20,
-    optim=optax.adam(1e-3),
+    optim=phx.optim.adam(1e-3),
     seed=0,
     log_every=0,
 )

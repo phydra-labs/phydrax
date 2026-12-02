@@ -49,9 +49,10 @@ def _laplacian(shape: tuple[int, ...]) -> Any:
     for axis, count in enumerate(shape):
         factors = [sp.identity(extent, format="csr") for extent in shape]
         factors[axis] = sp.diags(
-            [-np.ones(count - 1), 2.0 * np.ones(count), -np.ones(count - 1)],
+            [[-1.0] * (count - 1), [2.0] * count, [-1.0] * (count - 1)],
             [-1, 0, 1],
             format="csr",
+            dtype=np.float64,
         )
         term = factors[0]
         for factor in factors[1:]:

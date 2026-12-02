@@ -15,7 +15,6 @@ from phydrax.privacy._provider import _prepare_private_gradient
 
 
 pytest.importorskip("dp_accounting")
-pytest.importorskip("jax_privacy")
 
 
 def _prepared(*, epsilon: float = 3.0, iterations: int = 3) -> Any:

@@ -157,7 +157,7 @@ class _NegativeInfiniteRoot(phx.optim.AbstractBranchAndBoundProblem):
             terminal=True,
         )
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def branch(self, node: Any, evaluation: Any) -> None:
         raise AssertionError((node, evaluation))
 
@@ -178,7 +178,7 @@ class _InfeasibleRoot(phx.optim.AbstractBranchAndBoundProblem):
         del node
         return phx.optim.BranchNodeEvaluation.proven_infeasible("root-infeasibility")
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def branch(self, node: Any, evaluation: Any) -> None:
         raise AssertionError((node, evaluation))
 

@@ -7,7 +7,6 @@ from __future__ import annotations
 import html
 from collections.abc import Mapping
 from importlib import import_module
-from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -27,8 +26,6 @@ from ..typing import checked
 
 
 def _h5py() -> ModuleType:
-    if find_spec("h5py") is None:
-        raise ImportError("Marker-flow output requires the optional 'h5py' package.")
     return import_module("h5py")
 
 

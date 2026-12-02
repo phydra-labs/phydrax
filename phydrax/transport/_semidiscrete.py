@@ -11,7 +11,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.scipy as jsp
-import optax
 from jax import Array
 from jax.typing import ArrayLike
 
@@ -34,6 +33,12 @@ from ..integration._targets import (
     DiscreteMeasureTarget,
     ProbabilityTarget,
     WeightedSampleTarget,
+)
+from ..optim._transformation import (
+    apply_updates,
+    GradientTransformationLike,
+    OptState,
+    require_gradient_transformation,
 )
 from ..typing import checked
 from ._costs import AbstractGroundCost
@@ -757,7 +762,7 @@ class SemidiscreteQuantizer(StrictModule):
     """
 
     solver: SemidiscreteSinkhorn
-    optimizer: optax.GradientTransformation
+    optimizer: GradientTransformationLike
     support_transform: Callable[[Array], Array] | None
     num_steps: int = eqx.field(static=True)
 
@@ -765,19 +770,20 @@ class SemidiscreteQuantizer(StrictModule):
     def __init__(
         self,
         solver: SemidiscreteSinkhorn,
-        optimizer: optax.GradientTransformation,
+        optimizer: GradientTransformationLike,
         /,
         *,
         num_steps: int,
         support_transform: Callable[[Array], Array] | None = None,
     ) -> None:
+        optimizer_ = require_gradient_transformation(optimizer, name="optimizer")
         steps = int(num_steps)
         if steps < 1:
             raise ValueError("num_steps must be positive.")
         if support_transform is not None and not callable(support_transform):
             raise TypeError("support_transform must be callable or None.")
         self.solver = solver
-        self.optimizer = optimizer
+        self.optimizer = optimizer_
         self.support_transform = support_transform
         self.num_steps = steps
 
@@ -821,15 +827,15 @@ class SemidiscreteQuantizer(StrictModule):
         optimizer_state = self.optimizer.init(parameters)
 
         def step(
-            carry: tuple[Array, optax.OptState], _: Array
-        ) -> tuple[tuple[Array, optax.OptState], tuple[Array, Array]]:
+            carry: tuple[Array, OptState], _: Array
+        ) -> tuple[tuple[Array, OptState], tuple[Array, Array]]:
             current, state = carry
             value, gradient = jax.value_and_grad(
                 lambda candidate: self.objective(problem, candidate)
             )(current)
             updates, next_state = self.optimizer.update(gradient, state, current)
             # apply_updates preserves the single-array parameter structure.
-            next_parameters = cast(Array, optax.apply_updates(current, updates))
+            next_parameters = cast(Array, apply_updates(current, updates))
             gradient_norm = jnp.linalg.norm(gradient)
             return (next_parameters, next_state), (value, gradient_norm)
 

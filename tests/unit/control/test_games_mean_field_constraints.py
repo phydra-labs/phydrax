@@ -632,7 +632,7 @@ def test_binding_aggregate_price_is_added_to_original_stationarity() -> None:
 
     assert result.status == ConstrainedMeanFieldGameStatus.SUCCESS
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.individual_evidence.original_stationarity_residual,
         1.0,
     )
@@ -640,7 +640,7 @@ def test_binding_aggregate_price_is_added_to_original_stationarity() -> None:
     assert result.aggregate_derivative_evidence is not None
     assert (
         result.aggregate_derivative_evidence.induced_flow_id
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         == result.induced_flow.mean_field_id
     )
 

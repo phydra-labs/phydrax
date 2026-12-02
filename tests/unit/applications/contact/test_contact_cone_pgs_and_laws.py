@@ -14,7 +14,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import Array
-from jaxtyping import PyTree
 
 from phydrax.applications.contact._articulated import (
     apply_articulated_contact_impulse,
@@ -83,6 +82,7 @@ from phydrax.linalg import (
     OperatorProperties,
 )
 from phydrax.linalg.svd import SVDSolvePolicy
+from phydrax.typing import PyTree
 
 
 _REF_SOLVER = ContactConeSolverPlan(

@@ -6,10 +6,9 @@
 import hashlib
 import json
 import zipfile
-from importlib import import_module
-from importlib.util import find_spec
 from typing import Any
 
+import h5py
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -268,47 +267,47 @@ def test_unstructured_case_loader_checkpoint_and_mesh_compatibility(
     phx.solver.write_finite_volume_checkpoint(checkpoint_path, checkpoint_plan, state)
     restored = phx.solver.read_finite_volume_checkpoint(checkpoint_path, checkpoint_plan)
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.content_state.conservative_content,
         state.content_state.conservative_content,
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.cell_average(),
         state.cell_average(),
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.content_state.effective_cell_volumes,
         state.content_state.effective_cell_volumes,
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.content_state.active_cell_mask,
         state.content_state.active_cell_mask,
     )
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.content_state.topology_epoch_id
         == state.content_state.topology_epoch_id
     )
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.content_state.geometry_layout_id
         == state.content_state.geometry_layout_id
     )
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.content_state.geometry_version
         == state.content_state.geometry_version
     )
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.content_state.evidence_policy_id
         == state.content_state.evidence_policy_id
     )
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         restored.runtime_state.content_state.evidence_version
         == state.content_state.evidence_version
     )
@@ -334,14 +333,8 @@ def test_unstructured_hdf5_xdmf_and_vtk_outputs_are_self_describing(
 ) -> None:
     _, discretization, _, state, _ = _unstructured_runtime()
     output = phx.solver.FiniteVolumeOutputPlan(tmp_path / "solution.h5", discretization)
-    if find_spec("h5py") is None:
-        with pytest.raises(ImportError, match="h5py"):
-            output.write_snapshot(discretization, state)
-        return
-
     index = output.write_snapshot(discretization, state)
     assert index == 0
-    h5py = import_module("h5py")
     with h5py.File(output.hdf5_path, "r") as handle:
         assert "schema_version" not in handle.attrs
         assert handle.attrs["topology_id"] == discretization.topology_id
@@ -445,11 +438,11 @@ def test_sliding_checkpoint_preserves_successor_identity_and_advance(
         checkpoint_plan,
     ).runtime_state
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert restored.sliding_event_id == state.sliding_event_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert restored.sliding_coupling_id == state.sliding_coupling_id
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(restored.sliding_shift, state.sliding_shift)
     for name in (
         "left_routes",
@@ -459,7 +452,7 @@ def test_sliding_checkpoint_preserves_successor_identity_and_advance(
         "right_measures",
     ):
         np.testing.assert_array_equal(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             getattr(restored.sliding_coupling, name),
             getattr(state.sliding_coupling, name),
         )
@@ -481,7 +474,6 @@ def test_sliding_checkpoint_preserves_successor_identity_and_advance(
 
 
 def test_ale_outputs_use_accepted_points_and_reject_stale_geometry(tmp_path: Any) -> None:
-    h5py = pytest.importorskip("h5py")
     discretization, runtime, initial = _moving_sliding_runtime()
     accepted = runtime.advance(initial, {"sliding_shift": 0.2})
     assert bool(np.asarray(accepted.accepted))
@@ -546,7 +538,6 @@ def test_ale_outputs_use_accepted_points_and_reject_stale_geometry(tmp_path: Any
 
 
 def test_unstructured_snapshot_rejects_shallow_water_views(tmp_path: Any) -> None:
-    pytest.importorskip("h5py")
     _, discretization, _, state, _ = _unstructured_runtime()
     output = phx.solver.FiniteVolumeOutputPlan(tmp_path / "solution.h5", discretization)
     cells = discretization.cell_count

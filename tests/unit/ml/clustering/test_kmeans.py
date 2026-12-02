@@ -47,10 +47,10 @@ def test_kmeans_preserves_case_sample_feature_and_ignored_target_axes() -> None:
 
     assert result.status.shape == (2,)
     assert jnp.all(result.status == ML_SUCCESS)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.centers.shape == (2, 2, 1)
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         model.centers,
         jnp.array([[[-2.5], [2.5]], [[10.5], [19.5]]]),
         atol=1e-5,
@@ -67,9 +67,9 @@ def test_kmeans_supports_complex_features_with_real_distances_and_centers() -> N
     model = result.as_trainable()
 
     assert result.status == ML_SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.issubdtype(model.centers.dtype, jnp.complexfloating)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.centers, jnp.array([[-1.5 + 1.0j], [1.5 - 1.0j]]))
     assert jnp.array_equal(model(features), jnp.array([0, 1, 0, 1]))
 
@@ -117,9 +117,9 @@ def test_kmeans_product_weights_sample_and_feature_masks_route_to_the_fit() -> N
     ).fit_batch(batch)
 
     assert product.status == ML_SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(product.as_trainable().centers[0, 0], 6.0, atol=1e-6)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(statistical.as_trainable().centers[0, 0], 7.5, atol=1e-6)
     assert jnp.allclose(product.diagnostics.cluster_mass, jnp.array([5.0]))
     assert jnp.allclose(product.diagnostics.effective_samples, 25.0 / 13.0)
@@ -174,13 +174,13 @@ def test_soft_kmeans_exercises_declared_prediction_and_fit_gradients() -> None:
     parameter_gradient = jax.grad(
         lambda centers: SoftClusterModel(
             centers,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             model.active_clusters,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             model.temperature,
             method="parameter-gradient",
         )(point)[0]
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
     )(model.centers)
     temperature_gradient = jax.grad(
         lambda temperature: (
@@ -254,11 +254,11 @@ def test_kmedoids_returns_observations_and_uses_deterministic_manhattan_ties() -
     model = result.as_trainable()
 
     assert result.status == ML_SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.centers, jnp.array([[0.0], [9.0]]))
     assert jnp.array_equal(model(features), jnp.array([0, 1, 0, 1]))
     assert jnp.all(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         jnp.any(model.centers[:, None, :] == features[None, :, :], axis=(1, 2))
     )
     assert result.derivative_contract.route is DerivativeRoute.STOPPED
@@ -279,7 +279,7 @@ def test_minibatch_kmeans_requires_a_key_and_replays_it_exactly() -> None:
     second = recipe.fit_batch(MLBatch(features), key=key)
 
     assert first.status == ML_SUCCESS
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(first.as_trainable().centers, second.as_trainable().centers)
     assert jnp.array_equal(first.model(features), second.model(features))
     assert first.derivative_contract.route is DerivativeRoute.STOPPED
@@ -328,12 +328,12 @@ def test_kmeans_accumulation_modes(accumulation: RelationAccumulation) -> None:
     recipe = KMeans(2, initialization="first", accumulation=accumulation)
     result = recipe.fit_batch(batch)
     repeat = recipe.fit_batch(batch)
-    assert jnp.allclose(result.as_trainable().centers, baseline.as_trainable().centers)  # ty: ignore[unresolved-attribute]
+    assert jnp.allclose(result.as_trainable().centers, baseline.as_trainable().centers)  # ty: ignore[missing-attribute]
     assert jnp.array_equal(result.model(features), baseline.model(features))
     if accumulation == "deterministic":
         assert jnp.array_equal(
-            result.as_trainable().centers,  # ty: ignore[unresolved-attribute]
-            repeat.as_trainable().centers,  # ty: ignore[unresolved-attribute]
+            result.as_trainable().centers,  # ty: ignore[missing-attribute]
+            repeat.as_trainable().centers,  # ty: ignore[missing-attribute]
         )
 
 

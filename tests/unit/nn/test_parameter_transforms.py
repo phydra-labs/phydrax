@@ -149,7 +149,7 @@ def test_linear_applies_parameter_transforms_to_effective_weights() -> None:
         weight_transform=StiefelTransform(),
         key=jr.key(3),
     )
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     effective_weight = stiefel_layer.weight_transform(stiefel_layer.weight)
     assert jnp.allclose(
         effective_weight.T @ effective_weight,

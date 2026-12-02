@@ -10,12 +10,12 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import GradientTransformationLike
+from phydrax.typing import PyTree
 
 from .._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from .._fingerprint import canonical_fingerprint
@@ -207,7 +207,7 @@ def fit_targeted_free_energy_map(
     validation_source: ArrayLike | None = None,
     validation_target: ArrayLike | None = None,
     policy: TargetedMapTrainingPolicy | None = None,
-    optimizer: optax.GradientTransformation | None = None,
+    optimizer: GradientTransformationLike | None = None,
 ) -> TargetedMapFitResult:
     """Fit the targeted free-energy map by weighted forward/reverse work.
 

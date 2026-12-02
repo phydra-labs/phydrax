@@ -98,7 +98,7 @@ def test_query_graph_components_select_source_target_and_edges() -> None:
     )
     assert jnp.allclose(target_batch["graph"]["features"].data[:, 0], jnp.array([0.0]))
     assert jnp.allclose(edge_batch["graph"]["distance"].data[:, 0], jnp.array([0.5, 0.5]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert targets.mass.value == 1.0
 
 

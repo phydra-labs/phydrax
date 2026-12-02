@@ -1160,7 +1160,8 @@ def run_opendss(
     if type(max_output_bytes) is not int or max_output_bytes <= 0:
         raise ValueError("max_output_bytes must be a positive integer.")
     _require_optional(
-        "opendssdirect", "install opendssdirect.py>=0.9 with its DSS native engine"
+        "opendssdirect",
+        "install phydrax[energy] (opendssdirect.py>=0.9 with its DSS native engine)",
     )
     if not license_id.strip() or not commands:
         raise ValueError("An explicit license_id and nonempty commands are required.")

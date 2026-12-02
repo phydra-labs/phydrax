@@ -743,10 +743,10 @@ def _verify_candidate_gates(
             name = str(gate["name"])
             if gate.get("category") != category:
                 raise ValueError("Qualification gate appears in the wrong category.")
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             if gate.get("metric_id") != metric_ids.get(name) or gate.get(
                 "criterion_id"
-                # ty: ignore[unresolved-attribute]
+                # ty: ignore[missing-attribute]
             ) != criterion_ids.get(name):
                 raise ValueError(
                     "Qualification gate does not bind its exact metric and criterion."

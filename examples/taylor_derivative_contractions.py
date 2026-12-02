@@ -15,7 +15,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 from jax import Array
 
 import phydrax as phx
@@ -157,7 +156,7 @@ def _randomized_pde(dimension: int, points: int, probes: int) -> dict[str, Any]:
     solver = phx.solver.FunctionalSolver(functions=functions, terms=(compiled.term,))
     trained = solver.solve(
         num_iter=1,
-        optim=optax.adam(0.02),
+        optim=phx.optim.adam(0.02),
         seed=7,
         jit=True,
         keep_best=False,

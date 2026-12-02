@@ -9,12 +9,12 @@ import json
 import math
 import os
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, BinaryIO, get_args, Iterator, Literal, Protocol, TypeAlias
+from typing import Any, BinaryIO, get_args, Literal, Protocol, TypeAlias
 
 import numpy as np
 
@@ -970,7 +970,7 @@ def _verified_archive_snapshot(
     /,
     *,
     limits: ArrayArchiveLimits | None,
-) -> Iterator[tuple[Path, str]]:
+) -> Generator[tuple[Path, str], None, None]:
     """Hold a bounded disk snapshot through validation and bundle publication."""
     admitted_limits = DEFAULT_ARRAY_ARCHIVE_LIMITS if limits is None else limits
     with tempfile.TemporaryDirectory(prefix="phydrax-lifecycle-snapshot-") as directory:

@@ -48,7 +48,14 @@ from benchmarks.meshfree_scaling import (
     PROJECT_ROOT,
     unit_cube_probes,
 )
-from phydrax import ArrayArchiveCorruptionError, config as pxconfig, execution, solver, uq
+from phydrax import (
+    ArrayArchiveCorruptionError,
+    config as pxconfig,
+    execution,
+    optim,
+    solver,
+    uq,
+)
 from phydrax.discretization import (
     PointBoundaryCondition,
     PointBoundaryPlan,
@@ -1332,8 +1339,6 @@ def measure_learned_correction_training(
     capacity: int, seed: int, config: MeshfreeConfig, /
 ) -> dict[str, Any]:
     """Gradient through projection and implicit adjoint, native training, audits."""
-    import optax
-
     from examples.meshfree_learned_metric_correction import (
         objective,
         train,
@@ -1368,7 +1373,7 @@ def measure_learned_correction_training(
     trained, coefficients = recorder.run(
         "solve",
         lambda: train(
-            training, target, initial, optimizer=optax.lbfgs(), steps=6, seed=seed
+            training, target, initial, optimizer=optim.lbfgs(), steps=6, seed=seed
         ),
         scope="train-components",
     )
@@ -1434,8 +1439,6 @@ def measure_learned_correction_failed_step(
     capacity: int, seed: int, config: MeshfreeConfig, /
 ) -> dict[str, Any]:
     """A candidate whose projection breaks the margin is rejected, never stepped on."""
-    import optax
-
     from examples.meshfree_learned_metric_correction import (
         objective,
         train,
@@ -1464,7 +1467,7 @@ def measure_learned_correction_failed_step(
             training,
             target,
             failing,
-            optimizer=optax.sgd(1e-3),
+            optimizer=optim.sgd(1e-3),
             steps=1,
             seed=seed,
             rejection_budget=1,

@@ -6,10 +6,10 @@
 from typing import Any
 
 import jax.numpy as jnp
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _triangle_graph(positions: Any = None) -> phx.graph.GraphIR:
@@ -45,7 +45,7 @@ def test_euclidean_edge_features_are_rigid_motion_invariant() -> None:
         graph.edges["squared_distance"],
         moved.edges["squared_distance"],
     )
-    expected_relative = oe.contract("ij,ej->ei", rotation, graph.edges["relative"])
+    expected_relative = ein.contract("ij,ej->ei", rotation, graph.edges["relative"])
     assert jnp.allclose(moved.edges["relative"], expected_relative)
 
 
@@ -74,7 +74,7 @@ def test_equivariant_graph_convolution_respects_rigid_motion() -> None:
     out = model(graph)
     moved_out = model(moved)
     rotation = jnp.array([[0.0, -1.0], [1.0, 0.0]])
-    expected_vector = oe.contract("ij,njf->nif", rotation, out.nodes["vector"])
+    expected_vector = ein.contract("ij,njf->nif", rotation, out.nodes["vector"])
 
     assert jnp.allclose(moved_out.nodes["scalar"], out.nodes["scalar"])
     assert jnp.allclose(moved_out.nodes["vector"], expected_vector)

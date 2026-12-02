@@ -159,7 +159,7 @@ def test_pyamgcl_source_api_preserves_pytree_rhs_and_refreshes(monkeypatch: Any)
         "bicgstab",
         {"solver": {"maxiter": 40, "tol": 1e-6}},
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert provider.solver.calls == 2
     assert jnp.allclose(matrix @ coordinates, expected_rhs)
     assert jnp.all(result.success)

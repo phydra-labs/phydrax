@@ -26,7 +26,6 @@ objective holds the groups it does not admit fixed.
 ```python
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import phydrax as phx
 
 work = phx.solver.AlgorithmicWorkObjective(
@@ -38,7 +37,7 @@ work = phx.solver.AlgorithmicWorkObjective(
     cases=right_hand_sides,
 )
 result = phx.solver.train_components(
-    preconditioner, (work,), optimizer=optax.adam(1e-2), steps=100, key=jr.key(0)
+    preconditioner, (work,), optimizer=phx.optim.adam(1e-2), steps=100, key=jr.key(0)
 )
 ```
 

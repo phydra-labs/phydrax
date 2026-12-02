@@ -3,8 +3,10 @@
 #
 
 
+import ctypes
 import hashlib
 import stat
+import sys
 import zipfile
 from typing import Any
 
@@ -12,6 +14,11 @@ import pytest
 
 from phydrax.interchange import ResourceReadError
 from phydrax.interchange.fmi import FMICoSimulationSession, inspect_fmu
+from phydrax.interchange.fmi._ctypes_loader import (
+    fmi2Boolean,
+    fmi_host_platform,
+    fmi_platform_candidates,
+)
 from tests._support.fmi import compile_specimen, package_fmu, SPECIMENS
 
 
@@ -164,3 +171,131 @@ def test_xml_entities_and_archive_expansion_fail_before_runtime_import(
             max_unpacked_bytes=4096,
         )
     assert expansion.value.reason == "limit"
+
+
+@pytest.mark.parametrize(
+    ("system", "machine", "expected"),
+    [
+        ("darwin", "arm64", ("aarch64-darwin", "darwin64")),
+        ("darwin", "x86_64", ("x86_64-darwin", "darwin64")),
+        ("linux", "x86_64", ("x86_64-linux", "linux64")),
+        ("linux", "aarch64", ("aarch64-linux", "linux64")),
+        ("linux", "i686", ("x86-linux", "linux32")),
+        ("win32", "AMD64", ("x86_64-windows", "win64")),
+        ("win32", "ARM64", ("aarch64-windows", "win64")),
+        ("win32", "x86", ("x86-windows", "win32")),
+    ],
+)
+def test_fmi_platform_candidates_search_fmi202_before_legacy(
+    system: str, machine: str, expected: tuple[str, ...]
+) -> None:
+    assert fmi_platform_candidates(system=system, machine=machine) == expected
+    assert fmi_host_platform(system=system, machine=machine) == expected[0]
+    assert ctypes.sizeof(fmi2Boolean) == ctypes.sizeof(ctypes.c_int32)
+
+
+def test_real_fmu_legacy_platform_fallback_and_deterministic_build_evidence(
+    tmp_path: Any,
+) -> None:
+    root = tmp_path.resolve()
+    library = compile_specimen(root, "energy_accumulator")
+    description = (SPECIMENS / "energy_accumulator.xml").read_text(encoding="utf-8")
+    candidates = fmi_platform_candidates()
+    assert len(candidates) == 2
+    canonical_platform, legacy_platform = candidates
+    canonical_path, canonical_digest = package_fmu(
+        root, library, description, "canonical.fmu", platform=canonical_platform
+    )
+    legacy_path, legacy_digest = package_fmu(
+        root, library, description, "legacy.fmu", platform=legacy_platform
+    )
+
+    with FMICoSimulationSession(
+        legacy_path.name,
+        sha256=legacy_digest,
+        trusted_root=root,
+        license_id="LicenseRef-PHYDRA-Proprietary",
+        start_values={"u": 2.0, "gain": 3.0, "label": "legacy-utf8-λ"},
+    ) as legacy_session:
+        assert legacy_session.get_values(("label",)) == {"label": "legacy-utf8-λ"}
+        step = legacy_session.advance(0.25)
+        assert step.status == "ok" and step.reached_time == 0.25
+        assert legacy_session.get_values(("x", "steps")) == {"x": 1.5, "steps": 1}
+        legacy_artifact = legacy_session.artifact
+        assert legacy_artifact.producer == "phydrax-fmi2"
+        assert legacy_artifact.producer_version == "2.0"
+
+    build_ids = []
+    for _ in range(2):
+        with FMICoSimulationSession(
+            canonical_path.name,
+            sha256=canonical_digest,
+            trusted_root=root,
+            license_id="LicenseRef-PHYDRA-Proprietary",
+        ) as session:
+            build_ids.append(session.artifact.build_id)
+    assert build_ids[0] == build_ids[1]
+    assert build_ids[0] != legacy_artifact.build_id
+
+
+def test_real_fmu_strings_discard_status_and_multiple_states(compiled_fmu: Any) -> None:
+    path, digest = compiled_fmu
+    with pytest.raises(TypeError, match="NUL-free"):
+        FMICoSimulationSession(
+            path.name,
+            sha256=digest,
+            trusted_root=path.parent,
+            license_id="LicenseRef-PHYDRA-Proprietary",
+            start_values={"label": "bad\x00value"},
+        )
+
+    with FMICoSimulationSession(
+        path.name,
+        sha256=digest,
+        trusted_root=path.parent,
+        license_id="LicenseRef-PHYDRA-Proprietary",
+        start_values={
+            "u": 2.0,
+            "gain": 1.5,
+            "event_time": 0.4,
+            "stop_at_event": False,
+            "label": "",
+        },
+    ) as session:
+        assert session.get_values(("label", "stop_at_event", "event_done")) == {
+            "label": "",
+            "stop_at_event": False,
+            "event_done": False,
+        }
+        state_t0 = session.save_state()
+        r1 = session.advance(0.2)
+        assert r1.status == "ok" and not r1.early_return and not r1.terminated
+        state_t1 = session.save_state()
+        discard = session.advance(0.8)
+        assert discard.status == "discard"
+        assert discard.early_return
+        assert not discard.terminated
+        assert discard.reached_time == pytest.approx(0.4)
+        assert session.get_values(("x", "event_done", "steps")) == {
+            "x": pytest.approx(-1.2),
+            "event_done": True,
+            "steps": 2,
+        }
+
+        session.restore_state(state_t1)
+        assert session.time == pytest.approx(0.2)
+        assert session.get_values(("x", "event_done", "steps")) == {
+            "x": pytest.approx(0.6),
+            "event_done": False,
+            "steps": 1,
+        }
+        session.restore_state(state_t0)
+        assert session.time == pytest.approx(0.0)
+        assert session.get_values(("x", "event_done", "steps")) == {
+            "x": pytest.approx(0.0),
+            "event_done": False,
+            "steps": 0,
+        }
+        session.free_state(state_t1)
+        session.free_state(state_t0)
+        assert sys.platform in ("darwin", "linux")

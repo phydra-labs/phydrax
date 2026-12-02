@@ -8,7 +8,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -102,7 +101,7 @@ def test_mixed_closure_and_preconditioner_train_through_separate_objectives() ->
     work = _work_objective(component=lambda value: value["relaxation"])
 
     result = phx.solver.train_components(
-        tree, (rollout, work), optimizer=optax.adam(5e-2), steps=60, key=jr.key(1)
+        tree, (rollout, work), optimizer=phx.optim.adam(5e-2), steps=60, key=jr.key(1)
     )
 
     assert result.selection == (("['closure'].rate",), ("['relaxation'].log_omega",))
@@ -119,7 +118,7 @@ def test_mixed_closure_and_preconditioner_train_through_separate_objectives() ->
 
     with pytest.raises(ValueError, match="no admissible training signal for accelerator"):
         phx.solver.train_components(
-            tree, (rollout,), optimizer=optax.adam(5e-2), steps=1, key=jr.key(1)
+            tree, (rollout,), optimizer=phx.optim.adam(5e-2), steps=1, key=jr.key(1)
         )
 
 
@@ -152,7 +151,7 @@ def test_failed_case_under_reject_attempt_rolls_back_and_exhausts_the_budget() -
 
     with pytest.raises(TrainingRejectionBudgetError) as raised:
         phx.solver.train_components(
-            tree, (objective,), optimizer=optax.sgd(1e-2), steps=3, key=jr.key(2)
+            tree, (objective,), optimizer=phx.optim.sgd(1e-2), steps=3, key=jr.key(2)
         )
     assert raised.value.outcome is TrainingAttemptOutcome.NONFINITE
     assert raised.value.state.parameters.rate == tree.rate
@@ -169,7 +168,7 @@ def test_failed_case_under_reject_attempt_rolls_back_and_exhausts_the_budget() -
                 accepted_results="reduce-support",
             ),
         ),
-        optimizer=optax.sgd(1e-2),
+        optimizer=phx.optim.sgd(1e-2),
         steps=3,
         key=jr.key(2),
     )
@@ -181,12 +180,12 @@ def test_failed_case_under_reject_attempt_rolls_back_and_exhausts_the_budget() -
 def test_checkpoint_resume_equals_the_uninterrupted_run(tmp_path: Any) -> None:
     tree = _Relaxation(0.1)
     uninterrupted = phx.solver.train_components(
-        tree, (_work_objective(),), optimizer=optax.adam(5e-2), steps=6, key=jr.key(3)
+        tree, (_work_objective(),), optimizer=phx.optim.adam(5e-2), steps=6, key=jr.key(3)
     )
     first = phx.solver.train_components(
         tree,
         (_work_objective(),),
-        optimizer=optax.adam(5e-2),
+        optimizer=phx.optim.adam(5e-2),
         steps=3,
         key=jr.key(3),
         checkpoint=tmp_path / "run",
@@ -194,7 +193,7 @@ def test_checkpoint_resume_equals_the_uninterrupted_run(tmp_path: Any) -> None:
     resumed = phx.solver.train_components(
         tree,
         (_work_objective(),),
-        optimizer=optax.adam(5e-2),
+        optimizer=phx.optim.adam(5e-2),
         steps=6,
         key=jr.key(3),
         checkpoint=tmp_path / "run",
@@ -210,7 +209,7 @@ def test_checkpoint_resume_equals_the_uninterrupted_run(tmp_path: Any) -> None:
         phx.solver.train_components(
             tree,
             (_work_objective(weight=2.0),),
-            optimizer=optax.adam(5e-2),
+            optimizer=phx.optim.adam(5e-2),
             steps=6,
             key=jr.key(3),
             checkpoint=tmp_path / "run",
@@ -266,7 +265,7 @@ def test_non_differentiable_component_trains_only_through_an_explicit_derivative
         ValueError, match="declares no JAX derivative.*distribution-evolution"
     ):
         phx.solver.train_components(
-            tree, (objective,), optimizer=optax.adam(1e-2), steps=1, key=jr.key(4)
+            tree, (objective,), optimizer=phx.optim.adam(1e-2), steps=1, key=jr.key(4)
         )
     result = phx.solver.train_components(
         tree,

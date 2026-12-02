@@ -10,7 +10,8 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -103,7 +104,7 @@ class ForceDensityStateSolver(AbstractStateSolver):
         self.decode_inputs = decode_inputs
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         route = (
             "nonlinear" if self.plan.problem.load_model.depends_on_positions else "linear"
         )

@@ -188,7 +188,7 @@ PYTHONPATH=. JAX_ENABLE_X64=1 python tools/energy_qualification.py \
 
 PYTHONPATH=. JAX_ENABLE_X64=1 python tools/energy_qualification.py \
   --scenario fmi --fmu "$ACCUMULATOR_FMU" --fmu-sha256 "$ACCUMULATOR_SHA256" \
-  --fmpy-version "$FMPY_RELEASE" --fmu-license "$FMU_LICENSE" \
+  --fmu-license "$FMU_LICENSE" \
   --scenario helics --helics-version "$HELICS_RELEASE" --helics-license "$HELICS_LICENSE" \
   --scenario opendss --opendss-version "$OPENDSSDIRECT_RELEASE" --opendss-license "$OPENDSS_LICENSE" \
   --output energy-results/external-interchange

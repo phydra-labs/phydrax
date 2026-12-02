@@ -945,10 +945,10 @@ def test_composed_payloads_after_prior_executable(
     values = np.random.default_rng(7).normal(size=(*shape, 1, 11))
     placed = plan.place_batched(values, representation="physical")
     # Equinox's Callable return annotation omits its runtime lowering API.
-    first = _field_roundtrip.lower(plan, placed).compile()  # ty: ignore[unresolved-attribute]
+    first = _field_roundtrip.lower(plan, placed).compile()  # ty: ignore[missing-attribute]
     first_result = jax.block_until_ready(first(plan, placed))
     np.testing.assert_allclose(first_result, values[..., :6], rtol=1e-12, atol=1e-12)
-    chain = _field_and_divergence_roundtrip.lower(plan, placed).compile()  # ty: ignore[unresolved-attribute]
+    chain = _field_and_divergence_roundtrip.lower(plan, placed).compile()  # ty: ignore[missing-attribute]
     for offset in (0.0, 0.25):
         changed = plan.place_batched(values + offset, representation="physical")
         actual = jax.block_until_ready(chain(plan, changed))

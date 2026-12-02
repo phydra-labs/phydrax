@@ -184,16 +184,10 @@ def slider_model(
         np.asarray([radius]),
         np.asarray([1], dtype=np.int64),
         materials=_materials(*friction),
-        **(
-            {
-                "plane_names": RobotNameIDMap(("floor",)),
-                "plane_normals": np.asarray([[0.0, 0.0, 1.0]]),
-                "plane_offsets": np.asarray([0.0]),
-                "plane_material_ids": np.asarray([1], dtype=np.int64),
-            }
-            if floor
-            else {}
-        ),
+        plane_names=RobotNameIDMap(("floor",)) if floor else None,
+        plane_normals=np.asarray([[0.0, 0.0, 1.0]]) if floor else None,
+        plane_offsets=np.asarray([0.0]) if floor else None,
+        plane_material_ids=np.asarray([1], dtype=np.int64) if floor else None,
     )
     stops = (
         None

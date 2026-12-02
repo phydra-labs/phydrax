@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast, TYPE_CHECKING
 
-from jaxtyping import PyTree
+from phydrax.typing import PyTree
 
 from ..._fingerprint import canonical_fingerprint
 from ..._jax_context import inside_jax_transformation

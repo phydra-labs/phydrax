@@ -50,9 +50,9 @@ def test_functional_stationarity_is_the_gradient_of_one_fixed_realization() -> N
         rtol=0.0,
         atol=0.0,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert prepared.problem.state_space.size == subspace.total_dimension
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert prepared.problem.residual_space.compatible(prepared.problem.state_space)
     assert prepared.root["fixed"] == root["fixed"]
     np.testing.assert_allclose(prepared.reconstruct(state)["u"], root["u"])

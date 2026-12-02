@@ -11,13 +11,13 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from phydrax.ein import contract
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import GradientTransformationLike
+from phydrax.typing import PyTree
 
 from ..._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -413,7 +413,7 @@ def fit_free_energy_model(
     model_id: str,
     policy: FreeEnergyTrainingPolicy | None = None,
     validation_data: MeanForceData | None = None,
-    optimizer: optax.GradientTransformation | None = None,
+    optimizer: GradientTransformationLike | None = None,
 ) -> FreeEnergyFitResult:
     """Fit a scalar free-energy model to mean-force data.
 

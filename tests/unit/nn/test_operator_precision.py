@@ -3,14 +3,13 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 
 import phydrax as phx
@@ -19,8 +18,8 @@ from phydrax import config as pxconfig
 
 class _LinearOperator(phx.nn.operator.AbstractOperatorModel):
     weight: jax.Array
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, weight: Any = 1.0) -> None:
         self.weight = jnp.asarray([[weight]], dtype=jnp.float32)
@@ -81,7 +80,7 @@ def test_dtype_policy_casts_values_without_quantizing_geometry() -> None:
         original_axis.quadrature_weights,
     )
     assert cast_axis.nodes.dtype == original_axis.nodes.dtype
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert cast_axis.quadrature_weights.dtype == original_axis.quadrature_weights.dtype
 
 
@@ -115,7 +114,7 @@ def test_point_geometry_and_topology_are_not_compute_cast() -> None:
     cast = policy.cast_batch(batch)
     cast_samples = cast.function_input("state")
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert cast_samples.values.dtype == jnp.float16
     # ty: ignore[invalid-argument-type]
     assert jnp.array_equal(cast_samples.coordinates, samples.coordinates)
@@ -312,7 +311,7 @@ def test_float16_fit_backs_off_and_keeps_float32_master_parameters() -> None:
     )
 
     assert result.completed_steps == 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert result.execution_model.weight.dtype == jnp.float32
     assert result.loss_scale_state is not None
     assert float(result.loss_scale_state.scale) == 4.0
@@ -383,7 +382,7 @@ def _mixed_precision_fit_kwargs() -> Any:
     return {
         "batch_size": 1,
         "shuffle": False,
-        "optimizer": optax.sgd(1e-2),
+        "optimizer": phx.optim.sgd(1e-2),
         "optimizer_id": "optax.sgd/0.01",
         "dtype_policy": phx.nn.operator.training.OperatorDTypePolicy(
             parameter_dtype="float32",
@@ -426,9 +425,9 @@ def test_nonfinite_microbatch_discards_the_complete_accumulation_window() -> Non
     )
 
     assert jnp.array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         mixed.execution_model.weight,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         reference.execution_model.weight,
     )
     assert mixed.loss_scale_state is not None
@@ -478,9 +477,9 @@ def test_dynamic_loss_scale_resume_is_bitwise_exact(tmp_path: Any) -> None:
     )
 
     assert jnp.array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         uninterrupted.execution_model.weight,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         resumed.execution_model.weight,
     )
     assert uninterrupted.history == resumed.history
@@ -502,12 +501,12 @@ def test_dynamic_loss_scale_resume_is_bitwise_exact(tmp_path: Any) -> None:
 
 
 def _nonfinite_optimizer() -> Any:
-    def init_fn(parameters: Any) -> Any:
-        del parameters
-        return optax.EmptyState()
+    def init_fn(params: Any) -> Any:
+        del params
+        return phx.optim.EmptyState()
 
-    def update_fn(updates: Any, state: Any, parameters: Any = None) -> Any:
-        del parameters
+    def update_fn(updates: Any, state: Any, params: Any = None) -> Any:
+        del params
         return (
             jax.tree_util.tree_map(
                 lambda update: jnp.full_like(update, jnp.inf),
@@ -516,8 +515,7 @@ def _nonfinite_optimizer() -> Any:
             state,
         )
 
-    # ty: ignore[invalid-argument-type]
-    return optax.GradientTransformation(init_fn, update_fn)
+    return phx.optim.GradientTransformation(init_fn, update_fn)
 
 
 def test_nonfinite_optimizer_candidate_is_not_treated_as_scale_overflow() -> None:
@@ -540,12 +538,12 @@ def test_nonfinite_optimizer_candidate_is_not_treated_as_scale_overflow() -> Non
 def test_float64_accumulation_casts_back_to_float32_optimizer_boundary() -> None:
     observed_dtypes = []
 
-    def init_fn(parameters: Any) -> Any:
-        del parameters
-        return optax.EmptyState()
+    def init_fn(params: Any) -> Any:
+        del params
+        return phx.optim.EmptyState()
 
-    def update_fn(updates: Any, state: Any, parameters: Any = None) -> Any:
-        del parameters
+    def update_fn(updates: Any, state: Any, params: Any = None) -> Any:
+        del params
         observed_dtypes.extend(
             leaf.dtype
             for leaf in jax.tree_util.tree_leaves(updates)
@@ -563,8 +561,7 @@ def test_float64_accumulation_casts_back_to_float32_optimizer_boundary() -> None
         steps=1,
         batch_size=1,
         gradient_accumulation=2,
-        # ty: ignore[invalid-argument-type]
-        optimizer=optax.GradientTransformation(init_fn, update_fn),
+        optimizer=phx.optim.GradientTransformation(init_fn, update_fn),
         optimizer_id="tests.record-gradient-dtype",
         dtype_policy=phx.nn.operator.training.OperatorDTypePolicy(
             parameter_dtype="float32",

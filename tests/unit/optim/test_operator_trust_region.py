@@ -45,7 +45,7 @@ class _NoMaterializeSelfAdjoint(la.AbstractLinearOperator):
     def adjoint_mv(self, vector: Any) -> Any:
         return self.mv(vector)
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def _materialize(self) -> None:
         raise AssertionError("Trust-region solve must remain matrix-free.")
 

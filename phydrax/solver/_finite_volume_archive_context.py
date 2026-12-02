@@ -20,8 +20,8 @@ from phydrax.meshing._overset_finite_volume import (
 
 
 if TYPE_CHECKING:
-    from phydrax.discretization._fv_precision import FiniteVolumePrecisionPolicy
     from phydrax._execution_runtime import ExecutionGroup
+    from phydrax.discretization._fv_precision import FiniteVolumePrecisionPolicy
     from phydrax.discretization._view_support import OwnerLocalCellGeometry
     from phydrax.graph._partition import GraphPartitionPlan
     from phydrax.meshing._assembly import MeshAssembly, MeshPart

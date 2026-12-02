@@ -191,15 +191,15 @@ def qualify_boundary_layer() -> dict[str, object]:
         lambda: phx.meshing.prepare_boundary_layers(wall, control)
     )
     before, wall_quality = _measured(lambda: _layer_quality(wall))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     after, layer_quality = _measured(lambda: _layer_quality(layers.mesh))
     certificate, certification = _measured(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: phx.discretization.certify_cell_geometry_validity(layers.mesh)
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     evidence = layers.evidence
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     cells = sum(block.cell_count for block in layers.mesh.blocks)
     requested = np.asarray(schedule.thicknesses, dtype=np.float64)
     measured = np.stack(
@@ -211,28 +211,28 @@ def qualify_boundary_layer() -> dict[str, object]:
     )
     thickness_error = float(np.max(np.abs(measured - requested) / requested))
     growth_error = float(np.max(np.abs(np.asarray(evidence.achieved_growth_rates) - 1.2)))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     layer_volume = float(np.sum(np.asarray(after.evaluation.measures)))
     enclosed = _layer_enclosed_volume(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         np.asarray(layers.cap.coordinates),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         _layer_block_rows(layers.cap),
     ) - _layer_enclosed_volume(np.asarray(wall.coordinates), _layer_block_rows(wall))
     volume_residual = abs(layer_volume - enclosed) / enclosed
     if (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         not layers.closed_cap
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         or layers.validity.certified_valid_count != cells
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         or certificate.certified_valid_count != cells
         or evidence.convex_ridge_count != 24
         or evidence.corner_patch_count != 8
         or evidence.detected_collision_count != 0
         or thickness_error > 1.0e-9
         or growth_error > 1.0e-9
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         or after.sampled_invalid_count != 0
         or volume_residual > 1.0e-10
     ):
@@ -258,13 +258,13 @@ def qualify_boundary_layer() -> dict[str, object]:
         lambda: phx.meshing.prepare_boundary_layers(channel, reduction)
     )
     reduced_certificate, reduced_certification = _measured(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: phx.discretization.certify_cell_geometry_validity(reduced.mesh)
     )
     # The cap faces away from its layers: lower-front faces point along +z.
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     cap_points = np.asarray(reduced.cap.coordinates)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     cap_corners = cap_points[_layer_block_rows(reduced.cap)]
     upward = (
         np.cross(
@@ -275,9 +275,9 @@ def qualify_boundary_layer() -> dict[str, object]:
     clearance = float(
         np.min(cap_corners[~upward][..., 2]) - np.max(cap_corners[upward][..., 2])
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     reduced_evidence = reduced.evidence
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     reduced_cells = sum(block.cell_count for block in reduced.mesh.blocks)
     if (
         reduced_evidence.predicted_collision_vertex_count != 50
@@ -286,7 +286,7 @@ def qualify_boundary_layer() -> dict[str, object]:
         or clearance <= 0.0
         or np.max(np.abs(np.asarray(reduced_evidence.achieved_growth_rates) - 1.2))
         > 1.0e-9
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         or reduced_certificate.certified_valid_count != reduced_cells
     ):
         raise RuntimeError("REDUCE_THICKNESS did not resolve the narrow-gap collision.")
@@ -301,18 +301,18 @@ def qualify_boundary_layer() -> dict[str, object]:
             "schedule_id": schedule.schedule_id,
         },
         "target": {
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "result_id": layers.result_id,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "mesh_id": layers.mesh.mesh_id,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "topology_id": layers.mesh.topology_id,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "vertices": layers.mesh.coordinates.shape[0],
             "cells": cells,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "cap_mesh_id": layers.cap.mesh_id,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "closed_cap": layers.closed_cap,
         },
         "runtime": _runtime_identity(),
@@ -328,7 +328,7 @@ def qualify_boundary_layer() -> dict[str, object]:
             "relative_volume_residual": volume_residual,
         },
         "certificates": {
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "layer_generation": _layer_certificate_counts(layers.validity),
             "independent": _layer_certificate_counts(certificate),
         },
@@ -340,7 +340,7 @@ def qualify_boundary_layer() -> dict[str, object]:
         "collision": {
             "gap": gap,
             "wall_faces": channel.blocks[0].cell_count,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "result_id": reduced.result_id,
             "front_clearance": clearance,
             "certificate": _layer_certificate_counts(reduced_certificate),

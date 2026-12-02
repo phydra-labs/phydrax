@@ -678,6 +678,9 @@ def _compressible_kinetic_declarations() -> tuple[CapabilityDeclaration, ...]:
 
 
 def _privacy_declarations() -> tuple[CapabilityDeclaration, ...]:
+    import importlib.metadata
+
+    provider_version = importlib.metadata.version("phydrax")
     support = tuple(
         SupportTuple(
             "privacy.control-plane",
@@ -702,7 +705,7 @@ def _privacy_declarations() -> tuple[CapabilityDeclaration, ...]:
                 "device-count": 1,
                 "randomness": "research-prng",
                 "prng-implementation": "threefry2x32",
-                "provider-version": "2.0.0",
+                "provider-version": provider_version,
             },
         )
         for accountant in ("pld", "rdp")
@@ -711,8 +714,8 @@ def _privacy_declarations() -> tuple[CapabilityDeclaration, ...]:
     )
     profile = CapabilityProfile(
         "privacy.operator-case-dpsgd.research",
-        "jax-privacy",
-        "2.0.0",
+        "phydrax-native",
+        provider_version,
         support,
         required_gates=(
             "artifact-redaction",

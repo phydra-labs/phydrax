@@ -3,7 +3,7 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -15,8 +15,8 @@ import phydrax as phx
 
 class _ResidualCorrectionOperator(phx.nn.operator.AbstractOperatorModel):
     gain: jax.Array
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, gain: Any = 0.5) -> None:
         self.gain = jnp.asarray(gain, dtype=jnp.float32)

@@ -117,7 +117,7 @@ def test_audit_rejects_degenerate_and_capacity_exhausted_surfaces() -> None:
         model.prepare()
     assert error.value.status is SurfacePreparationStatus.AUDIT_REJECTED
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         error.value.report is report or error.value.report.report_id == report.report_id
     )
 

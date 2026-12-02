@@ -146,7 +146,7 @@ def test_field_specific_facet_actions_use_the_field_basis_on_the_common_overlay(
     assert len(regions) == 4
     assert all(region.field_gathers[0].shape[1] == 4 for region in regions)
     assert all(region.reference_actions[0].local_width == 4 for region in regions)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert all(region.geometry_actions.tensor_plan.local_size == 9 for region in regions)
 
 

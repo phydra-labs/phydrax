@@ -8,7 +8,7 @@ import abc
 from collections.abc import Callable
 from typing import Any
 
-from jaxtyping import PyTree
+from phydrax.typing import PyTree
 
 from ..._iteration import IterationPlan
 from ..._strict import StrictModule

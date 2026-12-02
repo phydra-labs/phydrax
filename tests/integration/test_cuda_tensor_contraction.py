@@ -7,7 +7,7 @@ is a test failure. NumPy, not the native JAX executor, supplies numerical oracle
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from math import prod
@@ -45,7 +45,7 @@ _CASES = (
 
 
 @contextmanager
-def _cuda_case(provider: TensorProvider) -> Iterator[SimpleNamespace]:
+def _cuda_case(provider: TensorProvider) -> Generator[SimpleNamespace]:
     # Called only by test bodies, never during module collection.
     import equinox as eqx
     import jax

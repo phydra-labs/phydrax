@@ -91,21 +91,21 @@ def test_model_with_ports_binds_only_through_an_explicit_mapping_in_deps_order()
 
     field = domain.Model("x", "t", port_mapping=_identity(x_port, t_port))(fitted.model)
     evidence = field.port_binding
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.inputs == (
         (x_port.port_id, x_port.port_id),
         (t_port.port_id, t_port.port_id),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.outputs == tuple(
         (port.port_id, port.port_id) for port in fitted.model_ports().outputs
     )
     # Domains declare no units, so dimensions are recorded as unverified.
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not evidence.dimensions_verified
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert ("input", x_port.port_id, "dimensions") in evidence.unverified
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert ("input", x_port.port_id, "axes") not in evidence.unverified
 
     batch = domain.component().sample(

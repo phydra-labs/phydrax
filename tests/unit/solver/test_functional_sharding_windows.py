@@ -3,7 +3,6 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 import pytest
 
 import phydrax as phx
@@ -26,7 +25,7 @@ def test_functional_sharding_places_named_sample_axes_and_replicates_events() ->
 
     assert jnp.array_equal(placed.data, field.data)
     assert placed.dims == field.dims
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert placed.data.sharding.mesh == policy.mesh
     assert policy.field_sharding(field).spec == jax.sharding.PartitionSpec("data", None)
     assert jnp.allclose(jnp.sum(placed.data), 28.0)
@@ -69,7 +68,7 @@ def test_functional_time_windows_train_and_route_physical_query() -> None:
     plan = phx.solver.FunctionalTimeWindowPlan(
         schedule,
         _WindowAdapter(),
-        lambda index: optax.sgd(0.05),
+        lambda index: phx.optim.sgd(0.05),
         steps=1,
     )
     result = phx.solver.train_functional_time_windows(_scalar_solver(), plan)
@@ -87,7 +86,7 @@ def test_functional_time_windows_transfer_optimizer_state_independently() -> Non
     plan = phx.solver.FunctionalTimeWindowPlan(
         schedule,
         _WindowAdapter(),
-        lambda index: optax.adam(0.01),
+        lambda index: phx.optim.adam(0.01),
         steps=1,
         training=phx.solver.FunctionalTrainingPlan(
             update_alignment=phx.optim.ConflictFreeUpdatePolicy()
@@ -118,7 +117,7 @@ def test_functional_time_windows_reinitialize_incompatible_optimizer_state() -> 
     plan = phx.solver.FunctionalTimeWindowPlan(
         schedule,
         _WidthChangingWindowAdapter(),
-        lambda index: optax.adam(0.01),
+        lambda index: phx.optim.adam(0.01),
         steps=1,
         training=phx.solver.FunctionalTrainingPlan(),
         transfer_optimizer_state=True,

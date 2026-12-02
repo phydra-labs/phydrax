@@ -6,7 +6,7 @@
 
 from collections.abc import Sequence
 from math import prod
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -50,10 +50,9 @@ def in_order(model_ports: ModelPorts, owner_ports: ModelPorts, /) -> PortMapping
     )
 
 
-def _shape(size: int | tuple[int, ...] | str, /) -> tuple[int, ...]:
+def _shape(size: int | tuple[int, ...] | Literal["scalar"], /) -> tuple[int, ...]:
     if size == "scalar":
         return ()
-    # ty: ignore[invalid-return-type]
     return (size,) if isinstance(size, int) else tuple(size)
 
 
@@ -63,14 +62,14 @@ class PortedAffine(AbstractArrayModel):
     weight: jax.Array
     ports: ModelPorts
     in_size: int = eqx.field(static=True)
-    out_size: int | tuple[int, ...] | str = eqx.field(static=True)
+    out_size: int | tuple[int, ...] | Literal["scalar"] = eqx.field(static=True)
 
     def __init__(
         self,
         ports: ModelPorts,
         /,
         *,
-        out_size: int | tuple[int, ...] | str,
+        out_size: int | tuple[int, ...] | Literal["scalar"],
         weight: jax.Array | None = None,
     ) -> None:
         in_size = sum(prod(port.event_shape) for port in ports.inputs)

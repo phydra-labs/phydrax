@@ -73,7 +73,7 @@ def test_prepared_residual_refuses_invalid_artifacts(
 ) -> None:
     def provider(point: Array, _: None) -> phx.linalg.PreparedLinearization:
         if failure == "kind":
-            return point  # ty: ignore[invalid-return-type]
+            return point  # ty: ignore[invalid-explicit-return]
         source = (
             phx.linalg.PyTreeSpace(point, space_id="unrelated-scientific-space")
             if failure == "source"

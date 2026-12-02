@@ -936,11 +936,16 @@ def test_fail_closed_refusal_for_unsupported_problems_and_backends() -> None:
         la.TolerancePolicy(check_frequency=2, max_steps=10),
     )
 
-    # Direct backends (DenseLU, DenseCholesky, SparseLU) and lineax CG must refuse.
+    # Direct backends (DenseLU, DenseCholesky, SparseLU) must refuse.
     for tol in non_default_tolerances:
-        for method in (la.DenseLU(), la.DenseCholesky(), la.ConjugateGradient()):
+        for method in (la.DenseLU(), la.DenseCholesky()):
             with pytest.raises(ValueError, match="native-krylov"):
                 la.plan(square_problem, la.LinearSolvePolicy(method, tolerance=tol))
+        # ConjugateGradient now executes on native-krylov (native PCG) and supports controls.
+        cg_plan = la.plan(
+            square_problem, la.LinearSolvePolicy(la.ConjugateGradient(), tolerance=tol)
+        )
+        assert cg_plan.backend == "native-krylov"
         # BlockCG (native-block-krylov) must refuse.
         with pytest.raises(ValueError, match="native-krylov"):
             la.plan(

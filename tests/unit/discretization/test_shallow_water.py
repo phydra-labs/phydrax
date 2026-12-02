@@ -5,6 +5,7 @@
 
 from typing import Any
 
+import h5py
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -218,7 +219,6 @@ def test_coriolis_source_has_zero_mass_and_known_rotation() -> None:
 
 
 def test_output_snapshot_stores_shallow_water_observables(tmp_path: Any) -> None:
-    h5py = pytest.importorskip("h5py")
     compiled, _ = _compiled_1d(
         jnp.asarray((0.1, 0.3)),
         phx.discretization.PiecewiseConstantReconstruction(),

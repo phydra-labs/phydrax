@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from math import isfinite, prod
-from typing import Any, Literal
+from typing import Any, Literal, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -287,7 +287,10 @@ def _broadcast_field_value(value: Any, field: OperatorFieldBatch, /) -> Array:
 class AbstractOperatorOutputTransform(ABC):
     """Metadata-preserving differentiable transform of one physical prediction."""
 
-    field_name: str
+    if TYPE_CHECKING:
+
+        @property
+        def field_name(self) -> str: ...
 
     @abstractmethod
     def __call__(

@@ -70,9 +70,9 @@ def test_trajectory_dataset_measure_modes() -> None:
         measure="time_integral_sum",
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(avg.component().mass.value, jnp.mean(avg.durations))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(summed.component().mass.value, jnp.sum(summed.durations))
 
 

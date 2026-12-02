@@ -281,7 +281,7 @@ def test_semiconductor_pn_junction_candidate_refuses_invalid_state() -> None:
     assert bool(point.nonlinear_result.successful)
     assert not bool(point.successful)
     assert not bool(point.evidence.valid)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not bool(point.initial_result.successful)
 
 

@@ -162,7 +162,7 @@ def test_hep_root_reports_owning_extra_when_uproot_is_missing(
         correlation_groups=("nominal",),
     )
     with pytest.raises(
-        phx.interchange.hep.HEPOptionalDependencyError, match=r"phydrax\[hep-columnar\]"
+        phx.interchange.hep.HEPOptionalDependencyError, match=r"phydrax\[root\]"
     ):
         phx.interchange.hep.read_root_event_tree(
             "events.root",

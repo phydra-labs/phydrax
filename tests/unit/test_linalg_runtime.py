@@ -560,12 +560,10 @@ def test_matrix_free_iterative_system_and_least_squares_backends() -> None:
             ),
         ),
     )
-    assert cg.provenance.backend == "lineax"
+    assert cg.provenance.backend == "native-krylov"
     assert bool(cg.successful)
     assert jnp.allclose(cg.value, jnp.linalg.solve(matrix, rhs), rtol=1e-9, atol=1e-10)
-    assert cg.diagnostics.matvec_count == (
-        1 + cg.diagnostics.iterations + cg.diagnostics.iterations // 10
-    )
+    assert cg.diagnostics.matvec_count >= cg.diagnostics.iterations + 2
     assert cg.diagnostics.adjoint_matvec_count == 0
 
     rectangular = jnp.asarray([[1.0, 2.0], [0.0, 1.0], [2.0, -1.0]])

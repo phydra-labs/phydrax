@@ -3,7 +3,6 @@ from typing import Any
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import trimesh
 
 from phydrax.geometry import MeshRegion
 from phydrax.operators.integral.layer_potential._free_surface_green3d import (
@@ -22,19 +21,20 @@ from phydrax.operators.integral.layer_potential._galerkin3d import (
 from phydrax.solver._potential_flow_hydrodynamics import (
     solve_potential_flow_hydrodynamics_3d,
 )
+from tests._support.mesh_primitives import box_mesh, icosphere_mesh
 
 
-def _region(mesh: Any, *, feature_id: Any) -> Any:
+def _region(mesh: tuple[np.ndarray, np.ndarray], *, feature_id: str) -> MeshRegion:
+    vertices, faces = mesh
     return MeshRegion(
-        np.asarray(mesh.vertices),
-        np.asarray(mesh.faces, dtype=np.int32),
+        jnp.asarray(vertices, dtype=jnp.float64),
+        jnp.asarray(faces, dtype=jnp.int32),
         feature_id=feature_id,
     )
 
 
-def _submerged_sphere() -> Any:
-    mesh = trimesh.creation.icosphere(subdivisions=0, radius=0.5)
-    mesh.apply_translation((0.0, 0.0, -2.0))
+def _submerged_sphere() -> MeshRegion:
+    mesh = icosphere_mesh(0, radius=0.5, translation=(0.0, 0.0, -2.0))
     return _region(mesh, feature_id="submerged-octahedral-sphere")
 
 
@@ -138,7 +138,7 @@ def test_finite_depth_green_is_reciprocal_and_retains_tail_evidence() -> None:
 
 
 def test_transversal_cube_hydrostatics_and_waterline_invalidity() -> None:
-    cube = trimesh.creation.box(extents=(2.0, 2.0, 2.0))
+    cube = box_mesh((2.0, 2.0, 2.0))
     hydrostatics = prepare_hydrostatic_properties_3d(
         _region(cube, feature_id="surface-piercing-cube"),
         fluid_density=1000.0,
@@ -156,8 +156,7 @@ def test_transversal_cube_hydrostatics_and_waterline_invalidity() -> None:
     assert hydrostatics.frame_id == "tank-z-up"
     assert hydrostatics.unit_system_id == "si-water"
 
-    touching = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
-    touching.apply_translation((0.0, 0.0, 0.5))
+    touching = box_mesh((1.0, 1.0, 1.0), translation=(0.0, 0.0, 0.5))
     with pytest.raises(ValueError, match="Waterline vertices"):
         prepare_hydrostatic_properties_3d(
             _region(touching, feature_id="invalid-waterline-cube")

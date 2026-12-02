@@ -71,7 +71,6 @@ def save_onnx(
     preprocess: Callable[..., Any] | None = None,
     postprocess: Callable[..., Any] | None = None,
     vectorize: bool = False,
-    enable_double_precision: bool = True,
     validate: bool = False,
     validation_inputs: Sequence[Any] | None = None,
     rtol: float = 1e-3,
@@ -82,7 +81,9 @@ def save_onnx(
 
     This exports a single learned inference boundary, not a full solver, loss, or
     constraint graph. Passing `key=None` keeps deterministic exports free of
-    evaluation-time PRNG operations.
+    evaluation-time PRNG operations. Pass typed input specs (such as
+    `jax.ShapeDtypeStruct` or arrays) when exporting non-default dtypes such as
+    `float64`.
     """
     verification_inputs = None
     if validate:
@@ -112,7 +113,6 @@ def save_onnx(
             "inputs": list(inputs),
             "return_mode": "file",
             "output_path": staged_path,
-            "enable_double_precision": bool(enable_double_precision),
         }
         if input_names is not None:
             kwargs["input_names"] = list(input_names)
@@ -136,7 +136,6 @@ def save_onnx(
                 inputs=list(verification_inputs),
                 rtol=float(rtol),
                 atol=float(atol),
-                enable_double_precision=bool(enable_double_precision),
             )
             if not ok:
                 raise RuntimeError(message)
@@ -223,7 +222,7 @@ def load_onnx(
 ) -> HostInferenceAdapter:
     """Load an ONNX model for eager host inference through ONNX Runtime.
 
-    Requires `phydrax[onnx-inference]`. The model bytes must match the
+    Requires `phydrax[onnx]`. The model bytes must match the
     caller-supplied SHA-256 pin. Inputs and outputs must have fixed shapes and
     supported tensor types; they become the adapter's schemas. The session runs
     on ONNX Runtime's CPU execution provider. The returned `HostInferenceAdapter`
@@ -237,7 +236,7 @@ def load_onnx(
         or any(character not in "0123456789abcdef" for character in trusted_model_sha256)
     ):
         raise ValueError("trusted_model_sha256 must be a lowercase SHA-256 digest.")
-    _require_optional("onnxruntime", "phydrax[onnx-inference]")
+    _require_optional("onnxruntime", "phydrax[onnx]")
     source = Path(path).expanduser().absolute()
     resource = read_bounded_resource(
         source.name,

@@ -344,9 +344,9 @@ def test_reference_rights_denial_and_table_substitution_fail_closed() -> None:
         **_source_kwargs(speeds, cosines, differential, request_commercial=False),
         identical_particle_convention="labeled-full-sphere",
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert commercial.reference_manifest.manifest_id == (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         noncommercial.reference_manifest.manifest_id
     )
     assert commercial.requested_use_id != noncommercial.requested_use_id

@@ -2,7 +2,7 @@
 
 Phydrax separates a spectral basis, its physical evaluation support, modal degrees of
 freedom, nonlinear realization, and temporal method. Tensor spectral objects are global
-products rather than spectral elements. Spherical spaces instead bind exact S2FFT
+products rather than spectral elements. Spherical spaces instead bind exact native
 sampling theorems to a round-sphere support; neither path invents element topology.
 Local high-order tensor elements, mapped geometry, CG/DG coupling, and DGSEM
 live in the finite-element compiler; see [Spectral elements](guides_spectral_elements.md).
@@ -294,7 +294,7 @@ reconstructed = sphere.reconstruct(sphere_coefficients)
 laplacian_values = sphere.laplacian(values)
 ```
 
-The physical point-value field is the primary state. S2FFT coefficient storage has
+The physical point-value field is the primary state. Spherical coefficient storage has
 shape `(L, 2*L-1)` and contains invalid `|m| > ell` capacity; `SphericalModeLayout`
 owns the valid mask, conjugacy, degree groups, and logical mode identity. Invalid
 capacity is masked before arithmetic and is not advertised as a modal field space.
@@ -419,8 +419,8 @@ a finite-ball radius. The basis does not impose Cartesian-origin regularity or
 an outer boundary condition.
 
 `FourierLaguerrePlan` composes this radial transform with the existing
-`SphericalHarmonicPlan` without changing S2FFT's
-`s2fft-orthonormal-condon-shortley` convention. Sample and coefficient axes
+`SphericalHarmonicPlan` while preserving its orthonormal Condon--Shortley mode
+convention (`SphericalHarmonicPlan.normalization`). Sample and coefficient axes
 are respectively `(p, theta, phi)` and `(p, ell, m)`. The angular coefficient
 axes retain padded `(L, 2*L-1)` storage; invalid `|m| > ell` capacity remains
 inactive.

@@ -230,7 +230,7 @@ def test_random_vortex_antithetic_noise_has_zero_weak_mean() -> None:
         core_radius=jnp.full((2,), 0.1),
         volume=jnp.ones((2,)),
     )
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     plan = phx.applications.vortex_flow.RandomVortexSolverPlan(
         direct,
         0.01,
@@ -244,14 +244,14 @@ def test_random_vortex_antithetic_noise_has_zero_weak_mean() -> None:
 
 
 def test_assimilation_and_constrained_closure_enforce_contracts() -> None:
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     observation = phx.applications.vortex_flow.VortexObservationSet(
         jnp.eye(2),
         jnp.asarray((1.0, -1.0)),
         jnp.ones((2,)),
         kind="vorticity",
     )
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     assimilation = phx.applications.vortex_flow.VortexDataAssimilationPlan(
         (observation,),
         jnp.ones((2,)),
@@ -261,7 +261,7 @@ def test_assimilation_and_constrained_closure_enforce_contracts() -> None:
         def __call__(self, value: Any) -> Any:
             return jnp.zeros_like(value[:1])
 
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     closure = phx.applications.vortex_flow.ConstrainedLearnedClosure(
         ZeroModel(),
         jnp.zeros((2,)),
@@ -392,7 +392,7 @@ def test_native_rigid_vortex_coupling_uses_prepared_body_dynamics() -> None:
         del time, body_state, args
         return fluid, load, jnp.asarray(0.0)
 
-    # ty: ignore[call-non-callable]
+    # ty: ignore[not-callable]
     result = phx.applications.vortex_flow.VortexRigidCouplingPlan(
         bodies,
         "loose",

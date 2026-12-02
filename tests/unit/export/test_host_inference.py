@@ -139,7 +139,7 @@ def _write_model(path: Any, model_bytes: Any) -> Any:
 
 def test_onnx_runtime_host_inference_is_pinned_bound_and_host_only(tmp_path: Any) -> None:
     # Skips (with the reason in the report) when the optional
-    # `phydrax[onnx-inference]` runtime or the `onnx` builder is not installed.
+    # `phydrax[onnx]` runtime or the `onnx` builder is not installed.
     pytest.importorskip("onnxruntime")
     weight = np.asarray([[1.0, 0.5], [-1.0, 2.0], [0.25, 0.0]], dtype=np.float32)
     bias = np.asarray([0.5, -1.0], dtype=np.float32)

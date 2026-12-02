@@ -4,7 +4,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -171,7 +170,7 @@ def test_failed_requested_save_rejects_loss_before_optimizer_update() -> None:
     init_fn: Any = init_optimizer
     update_fn: Any = update_optimizer
 
-    optimizer = optax.GradientTransformation(init_fn, update_fn)
+    optimizer = phx.optim.GradientTransformation(init_fn, update_fn)
     original_rate = field.model.rate
     with pytest.raises(Exception, match="did not produce every requested save"):
         phx.solver.train_neural_cde(
@@ -191,7 +190,7 @@ def test_failed_requested_save_rejects_loss_before_optimizer_update() -> None:
 
 def test_optax_training_resume_is_step_for_step_equivalent() -> None:
     data = _training_data()
-    optimizer = optax.adam(2e-2)
+    optimizer = phx.optim.adam(2e-2)
     solve_options = {"rtol": 2e-6, "atol": 2e-8}
 
     uninterrupted = phx.solver.train_neural_cde(

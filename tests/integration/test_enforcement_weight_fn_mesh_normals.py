@@ -9,18 +9,16 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import trimesh
 
 import phydrax as phx
 from phydrax.enforcement._ansatz import _enforcement_weight_fn
+from tests._support.mesh_primitives import box_mesh
 
 
 def test_enforcement_weight_fn_mesh_normals_jittable() -> None:
-    mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    vertices, faces = box_mesh((1.0, 1.0, 1.0))
     geom = phx.domain.GeometryDomain(
-        phx.geometry.mesh_region_from_source(
-            (np.asarray(mesh.vertices), np.asarray(mesh.faces))
-        ).compile()
+        phx.geometry.mesh_region_from_source((vertices, faces)).compile()
     )
 
     def where(point: Any) -> Any:

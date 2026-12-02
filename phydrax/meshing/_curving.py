@@ -1977,7 +1977,7 @@ def verify_curved_geometry(
     if not isinstance(geometry, CellGeometrySpec):
         raise TypeError("geometry must be CellGeometrySpec.")
     classes = _node_classes(mesh, geometry, association, projection)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     degree = max(int(element.degree) for element in geometry.elements)
     blocks = _distortion_blocks(mesh, geometry, degree)
     return _evidence(

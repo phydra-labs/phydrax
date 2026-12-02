@@ -68,7 +68,7 @@ def _wordkey_skew_case() -> dict[str, Any]:
     plan = KeyGroupPlan(count, 64, (2**32 - 1,) * 4)
     ids = jnp.arange(count, dtype=jnp.int64) - jnp.int64(2**40)
     compiled, timing = measure_lower_and_compile(
-        lambda: _wordkey_build.lower(plan, keys, ids),  # ty: ignore[unresolved-attribute]
+        lambda: _wordkey_build.lower(plan, keys, ids),  # ty: ignore[missing-attribute]
         lambda lowered: lowered.compile(),
     )
     groups, first_seconds = measure_synchronized(lambda: compiled(plan, keys, ids))
@@ -125,7 +125,7 @@ def _wordkey_seeded_case(
     )
     negative = jnp.full((count,), -1e16 - 1e16j, dtype=jnp.complex128)
     compiled, timing = measure_lower_and_compile(
-        lambda: _seeded_reduce.lower(groups, negative, initial, accumulation),  # ty: ignore[unresolved-attribute]
+        lambda: _seeded_reduce.lower(groups, negative, initial, accumulation),  # ty: ignore[missing-attribute]
         lambda lowered: lowered.compile(),
     )
     _, first_seconds = measure_synchronized(
@@ -461,7 +461,7 @@ def _mpm_case() -> Any:
     return {
         "logical_nodes": count * count,
         "storage_nodes": storage.storage_capacity,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "active_blocks": int(state.storage_state.evidence.required_blocks),
         "state_bytes": _array_bytes(state),
         "compile_and_first_ms": first,

@@ -164,12 +164,8 @@ precision dtype, and leaf shape/dtype template. Checksum, identity, unknown/miss
 leaf, truncation, or dtype mismatches fail before `advance` can step.
 
 Visualization output is separate. `FiniteVolumeOutputPlan` writes ordinary Cartesian
-or fixed-block Cartesian snapshots to HDF5 and a temporal XDMF collection when the
-optional `hdf5` extra is installed:
-
-```bash
-pip install "phydrax[hdf5]"
-```
+or fixed-block Cartesian snapshots to HDF5 and a temporal XDMF collection using
+the core `h5py` dependency (no optional extra is required).
 
 Block output records immutable hierarchy metadata, coverage, routes, epoch, precision,
 optional partition evidence, and one grid per active block. Mapped XDMF output is not

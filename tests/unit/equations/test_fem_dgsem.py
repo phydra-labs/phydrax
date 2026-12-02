@@ -76,8 +76,8 @@ def _quad_discretization(order: Any = 2, *, curved: Any = False) -> Any:
         family = ReferenceNodalFamily("quadrilateral", order)
         coordinate_element = family.finite_element()
         xi, eta = np.meshgrid(
-            np.asarray(family.nodes_by_axis[0]),
-            np.asarray(family.nodes_by_axis[1]),
+            np.asarray(family.nodes_by_axis[0], dtype=np.float64),
+            np.asarray(family.nodes_by_axis[1], dtype=np.float64),
             indexing="ij",
         )
         bubble = xi * (1.0 - xi) * eta * (1.0 - eta)
@@ -394,13 +394,13 @@ def test_periodic_hex_free_stream_and_opposite_face_normals(curved: Any) -> None
     # ty: ignore[invalid-argument-type]
     np.testing.assert_allclose(compiled(0.0, state), 0.0, atol=4.0e-5)
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         compiled.dynamics.metrics.report.opposite_scaled_normal_defect,
         0.0,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         atol=compiled.dynamics.metrics.report.tolerance,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert compiled.dynamics.report.facet_route_count == 3
 
 
@@ -514,7 +514,11 @@ def test_compiler_rejects_unsupported_system_cell_metric_and_entropy_scope() -> 
         compile_conservation_problem(problem, triangle, method)
 
     sbp = TensorGLLSBPPlan(2).prepare()
-    xi, eta = np.meshgrid(np.asarray(sbp.nodes), np.asarray(sbp.nodes), indexing="ij")
+    xi, eta = np.meshgrid(
+        np.asarray(sbp.nodes, dtype=np.float64),
+        np.asarray(sbp.nodes, dtype=np.float64),
+        indexing="ij",
+    )
     inverted = np.stack((1.0 - xi, eta), axis=-1)[None, ...]
     with pytest.raises(ValueError, match="nonpositive determinant"):
         MappedTensorMetricPlan(sbp, 2).prepare(inverted)
@@ -606,20 +610,20 @@ def test_physical_slip_wall_disables_sampled_periodic_evidence() -> None:
     )
     # ty: ignore[invalid-argument-type]
     rate, diagnostics = compiled.residual_with_diagnostics(0.0, state)
-    # ty: ignore[invalid-argument-type, unresolved-attribute]
+    # ty: ignore[invalid-argument-type, missing-union-attribute]
     faces = compiled.dynamics.face_fluxes(0.0, state)
     np.testing.assert_allclose(rate, 0.0, atol=3.0e-6)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(diagnostics.conservation_balance_defect, 0.0, atol=3.0e-6)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(diagnostics.boundary_flux_rate[0], 0.0, atol=3.0e-6)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert np.all(np.asarray(faces.is_boundary))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert np.all(np.asarray(faces.neighbor_cells) == -1)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not diagnostics.sampled_entropy_inequality
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert compiled.dynamics.stable_step_evidence(state).positive
 
 
@@ -705,13 +709,13 @@ def test_tensor_ldg_constant_state_is_zero_and_has_positive_stability_step() -> 
         system.primitive_to_conserved(primitive),
         discretization.field_spaces[0].vector_space.shape,
     )
-    # ty: ignore[invalid-argument-type, unresolved-attribute]
+    # ty: ignore[invalid-argument-type, missing-union-attribute]
     gradient = compiled.dynamics.viscous_operator.corrected_gradient(0.0, state)
     # ty: ignore[invalid-argument-type]
     rate = compiled(0.0, state)
     np.testing.assert_allclose(gradient, 0.0, atol=3.0e-11)
     np.testing.assert_allclose(rate, 0.0, atol=3.0e-10)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     evidence = compiled.dynamics.stable_step_evidence(state)
     assert evidence.positive
     assert evidence.maximum_diffusive_rate > 0.0

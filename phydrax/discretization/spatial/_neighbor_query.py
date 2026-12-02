@@ -1121,16 +1121,16 @@ class MortonRadiusRelationPlan(StrictModule):
         order = inputs.sources.order
         status, evidence = _row_outcomes(
             inputs,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             rows.overflow,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             rows.certified,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             rows.required,
         )
         row_counts = jnp.where(
             status == MortonNeighborQueryStatus.COMPLETE,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             rows.counts,
             0,
         )

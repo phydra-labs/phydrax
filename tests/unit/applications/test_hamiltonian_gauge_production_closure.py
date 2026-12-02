@@ -135,7 +135,7 @@ def test_compact_two_skeleton_dense_mpo_mps_and_gauss_evolution_agree() -> None:
     )
     initial = (
         jnp.zeros((network.physical_dimension,), dtype="complex128")
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         .at[int(sector.subspace.basis_indices[0])]
         .set(1.0)
     )

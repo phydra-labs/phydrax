@@ -535,7 +535,7 @@ def _dp0_parent_routes(
     """Source-face row of every target face from the exact cell lineage."""
     source_ids = np.asarray(source.mesh.blocks[0].global_ids, dtype=np.int64)
     target_ids = np.asarray(adaptation.target.mesh.blocks[0].global_ids, dtype=np.int64)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     cells = adaptation.lineage.entity_lineage(2)
     parents = np.asarray(cells.source_global_ids, dtype=np.int64)
     children = np.asarray(cells.target_global_ids, dtype=np.int64)

@@ -294,7 +294,7 @@ scalar features. Atomic models use atomic numbers; molecular coarse models use
 explicit atom-type IDs. Each interaction combines a smooth sinusoidal radial
 basis and cosine cutoff with scalar messages and Cartesian vector messages.
 Channel maps are native PhydraX `Linear` layers using the parameter-transform
-contract; contractions use `opt_einsum.contract`. Vector channels only undergo
+contract; contractions use `phydrax.ein.contract`. Vector channels only undergo
 inner products, scalar gating, and multiplication by relative unit directions.
 The total energy is a masked sum of invariant per-atom scalar readouts and is
 therefore translation-, rotation-, and atom-permutation-invariant.

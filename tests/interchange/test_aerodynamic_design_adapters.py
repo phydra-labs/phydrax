@@ -47,9 +47,9 @@ def test_aerodynamic_design_adapters_scenario_1() -> None:
     point = XFOILOperatingPoint(2, 1e6)
     assert _parse_polar(_POLAR_HEADER, point) is None
     accepted = _parse_polar(_POLAR_HEADER + _ROW, point)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert accepted.lift == pytest.approx(0.218)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert accepted.drag == pytest.approx(0.0058)
     # A neighboring polar's row cannot be reused for an unconverged angle.
     with pytest.raises(ValueError, match="different angle"):
@@ -66,7 +66,7 @@ def test_aerodynamic_design_adapters_scenario_1() -> None:
         )
     )
     extended_result = _parse_polar(extended, point)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert extended_result.drag == pytest.approx(0.0058)
     point = XFOILOperatingPoint(2, 1e6)
     with pytest.raises(ValueError, match="conditions"):

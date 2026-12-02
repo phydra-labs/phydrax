@@ -338,7 +338,7 @@ def test_overset_face_artifact_is_complete_and_identity_bound() -> None:
     assert overset.face_artifact_id
     # ty: ignore[no-matching-overload]
     np.testing.assert_allclose(overset.receptor_face_points, points)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert overset.receptor_face_cells.shape == (2,)
     with pytest.raises(ValueError, match="require"):
         phx.discretization.UnstructuredOversetPlan(

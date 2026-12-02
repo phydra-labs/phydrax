@@ -236,7 +236,7 @@ def test_field_and_fe_adapters_match_point_reduction_and_h0() -> None:
     points = jnp.zeros((1, 1, 2))
 
     def energy(gradient: Any) -> Any:
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         return jnp.sum(action.density(values, gradient, points, None))
 
     np.testing.assert_allclose(

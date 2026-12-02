@@ -4,8 +4,8 @@
 
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 
+import phydrax.ein as ein
 from phydrax.discretization.lattice_boltzmann import (
     BoussinesqCouplingPlan,
     D2Q9,
@@ -69,7 +69,7 @@ def test_species_distributions_preserve_each_scalar_moment() -> None:
     np.testing.assert_allclose(recovered, concentration, atol=1e-12)
     np.testing.assert_allclose(
         flux,
-        oe.contract("...s,...d->...sd", concentration, velocity),
+        ein.contract("...s,...d->...sd", concentration, velocity),
         atol=1e-12,
     )
     result = collide_species(

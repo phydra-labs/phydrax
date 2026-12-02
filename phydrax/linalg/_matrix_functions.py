@@ -16,7 +16,8 @@ import jax.scipy as jsp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._admissibility import guard_derivative_validity
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint

@@ -279,17 +279,6 @@ def _additive_embedded_geometry(
     exact_differential: Any,
     inverse_jvp_scale: Any = 1.0,
 ) -> Any:
-    differential_actions = (
-        {
-            "retraction_jvp_action": (lambda state, local, velocity: velocity),
-            "retraction_inverse_jvp_action": (
-                lambda state, point, tangent: inverse_jvp_scale * tangent
-            ),
-            "retraction_vjp_action": (lambda state, local, cotangent: cotangent),
-        }
-        if exact_differential
-        else {}
-    )
     return EmbeddedStateGeometry(
         membership=lambda state: jnp.all(jnp.isfinite(state)),
         tangent_projection=lambda state, vector: vector,
@@ -301,7 +290,17 @@ def _additive_embedded_geometry(
             else "geometry:test-additive-no-differential"
         ),
         retraction_method="addition",
-        **differential_actions,
+        retraction_jvp_action=(
+            (lambda state, local, velocity: velocity) if exact_differential else None
+        ),
+        retraction_inverse_jvp_action=(
+            (lambda state, point, tangent: inverse_jvp_scale * tangent)
+            if exact_differential
+            else None
+        ),
+        retraction_vjp_action=(
+            (lambda state, local, cotangent: cotangent) if exact_differential else None
+        ),
     )
 
 

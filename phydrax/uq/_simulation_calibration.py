@@ -14,7 +14,8 @@ import jax.random as jr
 import jax.scipy as jsp
 import numpy as np
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import canonical_fingerprint
 from .._sampling import derive_key, SampleAddress

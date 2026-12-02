@@ -141,7 +141,7 @@ def _route_correspondence(compact: Any, mesh: Any, geometry: Any) -> Any:
     routes = np.flatnonzero(np.asarray(geometry.face_active))
     lookup = _compact_face_index(compact)
     keys = _route_keys(mesh, geometry)
-    faces = np.asarray([lookup[tuple(keys[route])] for route in routes])
+    faces = np.asarray([lookup[tuple(keys[route])] for route in routes], dtype=np.intp)
     cell_ids = np.asarray(mesh.cell_ids)
     compact_cell_ids = np.asarray(compact.cell_global_ids)
     owner_ids = cell_ids[np.asarray(geometry.owner_cells)[routes]]

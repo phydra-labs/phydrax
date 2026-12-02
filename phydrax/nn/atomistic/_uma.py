@@ -1792,17 +1792,19 @@ class PreparedUMAMergedModel(AbstractPreparedAtomisticModel):
         return self.source_revision_identity.fingerprint()
 
     @property
-    def prepared_id(self) -> str:
+    def prepared_id(self) -> str:  # ty: ignore[incompatible-property-override]
         """The identity of this merged realization (host boundary)."""
         return self.prepared_identity.fingerprint()
 
     @property
-    def model(self) -> UMAModel:
+    def model(self) -> UMAModel:  # ty: ignore[incompatible-property-override]
         """The exact raw model this realization merges."""
         return self.frozen_model.value
 
     @property
-    def capabilities(self) -> AtomisticPotentialCapabilities:
+    def capabilities(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> AtomisticPotentialCapabilities:
         return self.model.capabilities
 
     @property
@@ -1823,7 +1825,9 @@ class PreparedUMAMergedModel(AbstractPreparedAtomisticModel):
         )
 
     @property
-    def requirements(self) -> AtomisticPotentialRequirements:
+    def requirements(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> AtomisticPotentialRequirements:
         return self.model.requirements
 
     @property

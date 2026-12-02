@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from jaxtyping import PyTree
+from phydrax.typing import PyTree
 
 from .._iteration import IterationPlan
 from ._iteration import attach_terminal_optimization_iteration

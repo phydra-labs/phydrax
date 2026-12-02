@@ -51,7 +51,7 @@ def _anatomy() -> Any:
         dtype=np.int32,
     )
     mesh = CellMesh.from_tetrahedra(coordinates, tetrahedra)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     points = coordinates[np.asarray(mesh.connectivity.faces)]
     role_faces = {
         "endocardium": np.flatnonzero(np.all(points[..., 0] == 0.0, axis=1)),

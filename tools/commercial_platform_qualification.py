@@ -1133,7 +1133,7 @@ def _verify_provider_gates(
             or gate.get("outcome") != evaluated.outcome
         ):
             raise ValueError("Serialized gate coverage does not match exact evidence.")
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         outcomes.append(evaluated.outcome)
         gate_names.append(name)
 

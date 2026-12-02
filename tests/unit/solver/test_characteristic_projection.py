@@ -4,7 +4,6 @@
 
 import diffrax as dfx
 import jax.numpy as jnp
-import optax
 import pytest
 
 import phydrax as phx
@@ -50,7 +49,7 @@ def test_characteristic_projection_advances_fixed_field_over_time_grid() -> None
         problem,
         grid,
         inner_num_iter=1,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         characteristic_solver=dfx.Euler(),
         characteristic_dt0=0.01,
         log_every=0,

@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 
 import phydrax as phx
@@ -98,8 +97,8 @@ def test_structure_shape_nonfinite_and_active_contracts_are_checked() -> None:
 
 class _ScaledOperator(phx.nn.operator.AbstractOperatorModel):
     gain: jax.Array
-    in_size: str = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    in_size: Literal["scalar"] = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, gain: float) -> None:
         self.gain = jnp.asarray(gain)
@@ -121,20 +120,19 @@ class _ScaledOperator(phx.nn.operator.AbstractOperatorModel):
 
 
 def _fixed_additive_update(value: float) -> Any:
-    def initialize(parameters: Any) -> Any:
-        del parameters
+    def initialize(params: Any) -> Any:
+        del params
         return ()
 
-    def update(gradients: Any, state: Any, parameters: Any = None) -> Any:
-        del parameters
-        updates = jax.tree.map(
+    def update(updates: Any, state: Any, params: Any = None) -> Any:
+        del params
+        scaled = jax.tree.map(
             lambda leaf: jnp.full_like(leaf, value),
-            gradients,
+            updates,
         )
-        return updates, state
+        return scaled, state
 
-    # ty: ignore[invalid-argument-type]
-    return optax.GradientTransformation(initialize, update)
+    return phx.optim.GradientTransformation(initialize, update)
 
 
 def _two_term_functional_solver() -> Any:
@@ -165,7 +163,7 @@ def _two_term_functional_solver() -> Any:
 
 
 def test_functional_solver_composes_one_prepared_objective_vector() -> None:
-    optimizer = optax.sgd(0.1)
+    optimizer = phx.optim.sgd(0.1)
     baseline = _two_term_functional_solver().solve(
         num_iter=1,
         optim=optimizer,
@@ -234,7 +232,7 @@ def test_functional_solver_aligns_the_applied_optimizer_proposal() -> None:
     with pytest.raises(ValueError, match="gradient accumulation"):
         _two_term_functional_solver().solve(
             num_iter=1,
-            optim=optax.sgd(0.1),
+            optim=phx.optim.sgd(0.1),
             keep_best=False,
             log_every=0,
             gradient_accumulation=2,
@@ -263,7 +261,7 @@ def test_operator_fit_composes_explicit_loss_terms() -> None:
         loss_terms=terms,
         include_model_losses=False,
         gradient_composition=ConflictFreeGradientPolicy(),
-        optimizer=optax.sgd(0.05),
+        optimizer=phx.optim.sgd(0.05),
         optimizer_id="sgd",
         epochs=1,
         batch_size=2,
@@ -271,7 +269,7 @@ def test_operator_fit_composes_explicit_loss_terms() -> None:
         jit=False,
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert float(result.execution_model.gain) > 0.0
     assert result.final_loss < result.initial_loss
     with pytest.raises(ValueError, match="attached model losses"):
@@ -280,7 +278,7 @@ def test_operator_fit_composes_explicit_loss_terms() -> None:
             dataset,
             loss_terms=terms,
             gradient_composition=ConflictFreeGradientPolicy(),
-            optimizer=optax.sgd(0.05),
+            optimizer=phx.optim.sgd(0.05),
             optimizer_id="sgd",
             epochs=1,
             batch_size=2,
@@ -318,7 +316,7 @@ def test_operator_fit_aligns_an_ordinary_aggregate_optimizer_proposal() -> None:
         jit=True,
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     np.testing.assert_allclose(result.last_execution_model.gain, 0.0, atol=1e-10)
     statistics = result.update_alignment_statistics
     assert statistics is not None

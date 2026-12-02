@@ -617,7 +617,7 @@ def test_battery_oed_exact_finite_search_ranks_candidate() -> None:
     assert bool(search.exact)
     assert int(search.flat_indices[0]) == 2
     np.testing.assert_allclose(search.points[0], (2.0, 2.0))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert search.landscape_valid.tolist() == [True, True, True]
     assert problem.candidate_ids == candidates.candidate_ids
 
@@ -688,7 +688,7 @@ def test_jit_gradients_native_problem_and_provenance_are_deterministic() -> None
 
     problem = prepare_battery_oed_continuous_problem(first)
     assert isinstance(problem, MinimizationProblem)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert bool(problem.bounds.contains(amplitudes))
     (value, auxiliary), gradient = problem.value_and_gradient(amplitudes)
     assert bool(auxiliary.valid)

@@ -29,8 +29,8 @@ _DEFERRED_EXPORTS = {
     "HUCalibrationAnchor": "._ct",
     "HUToMaterialCalibration": "._ct",
     "HUToMaterialResult": "._ct",
-    "NibabelImageProvider": "._nibabel",
-    "NiftiExportResult": "._nibabel",
+    "NiftiExportResult": "._nifti",
+    "NiftiImageProvider": "._nifti",
     "ImagePlaneSupport": "._plane",
     "ANTsRegistrationProvider": "._providers",
     "Dcm2NiixProvider": "._providers",
@@ -120,7 +120,7 @@ if TYPE_CHECKING:
         HUToMaterialCalibration,
         HUToMaterialResult,
     )
-    from ._nibabel import NibabelImageProvider, NiftiExportResult
+    from ._nifti import NiftiExportResult, NiftiImageProvider
     from ._plane import ImagePlaneSupport
     from ._providers import (
         ANTsRegistrationProvider,
@@ -246,8 +246,8 @@ __all__ = [
     "MedicalImageSupport",
     "MedicalToolProvider",
     "MedicalToolResult",
-    "NibabelImageProvider",
     "NiftiExportResult",
+    "NiftiImageProvider",
     "MultisliceEvidence",
     "MultisliceRefractivePlan",
     "MultisliceResult",

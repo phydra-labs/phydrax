@@ -264,17 +264,23 @@ def test_capacity_class_beyond_a_declared_factor_limit_keeps_the_sparse_program(
     # entries (4,608 bytes); the sparse factor of the same program has 11
     # nonzeros in under 2,000 bytes. Each limit sits between the two.
     variables, entries, factor_bytes = 9, 128, 3000
-    factorization = SparseFactorizationPolicy(
-        "lu",
-        ordering="approximate-minimum-degree",
-        **(
-            {"max_factor_nnz": entries}
-            if limit == "max_factor_nnz"
-            else {"max_factor_bytes": factor_bytes}
-            if limit == "max_factor_bytes"
-            else {}
-        ),
-    )
+    if limit == "max_factor_nnz":
+        factorization = SparseFactorizationPolicy(
+            "lu",
+            ordering="approximate-minimum-degree",
+            max_factor_nnz=entries,
+        )
+    elif limit == "max_factor_bytes":
+        factorization = SparseFactorizationPolicy(
+            "lu",
+            ordering="approximate-minimum-degree",
+            max_factor_bytes=factor_bytes,
+        )
+    else:
+        factorization = SparseFactorizationPolicy(
+            "lu",
+            ordering="approximate-minimum-degree",
+        )
     limited = ConvexSolvePolicy(
         NativeHomogeneousConic(newton="factorized", factorization=factorization),
         termination=ConvexTermination(absolute=1e-7, maximum_steps=100),

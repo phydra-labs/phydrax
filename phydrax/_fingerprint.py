@@ -13,7 +13,8 @@ from typing import Any
 
 import jax
 import numpy as np
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 
 _ENCODER = json.JSONEncoder(

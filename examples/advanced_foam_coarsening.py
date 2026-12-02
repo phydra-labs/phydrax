@@ -47,7 +47,7 @@ def _coarsen(
 
 def _voronoi_foam(seed: int) -> np.ndarray:
     x = (np.arange(GRID) + 0.5) / GRID
-    points = np.stack(np.meshgrid(x, x, indexing="ij"), axis=-1)
+    points = np.stack(np.meshgrid(x, x, indexing="ij"), axis=-1, dtype=np.float64)
     centers = np.random.default_rng(seed).random((CELLS, 2))
     offsets = np.abs(points[:, :, None, :] - centers[None, None])
     offsets = np.minimum(offsets, 1.0 - offsets)
@@ -88,21 +88,25 @@ def run() -> dict[str, Any]:
     permeance = 0.25
     diffusion = td.GasDiffusionCoarsening(constrained, permeance)
     coarsening = _coarsen(diffusion, constrained.initial_state(foam), 30)
-    history = np.asarray(coarsening.evidence.step.label_counts, dtype=np.float64) / GRID**2
-    window = slice(3, 31)
-    sides = td.label_neighbor_counts(
-        np.asarray(foam), CELLS, minimum_contact=3
+    history = (
+        np.asarray(coarsening.evidence.step.label_counts, dtype=np.float64) / GRID**2
     )
+    window = slice(3, 31)
+    sides = td.label_neighbor_counts(np.asarray(foam), CELLS, minimum_contact=3)
     slope, crossover = td.von_neumann_mullins_fit(
         TIME_STEP * np.arange(history.shape[0])[window], history[window], sides
     )
     effective = permeance / (permeance + 1.0)
     return {
         "cells": CELLS,
-        "unconstrained_surviving_cells": int(np.sum(np.asarray(coarsened.state.active_labels))),
+        "unconstrained_surviving_cells": int(
+            np.sum(np.asarray(coarsened.state.active_labels))
+        ),
         "unconstrained_energy": (float(free_energy[0]), float(free_energy[-1])),
         "unconstrained_energy_monotone": bool(
-            np.all(np.diff(free_energy) <= np.asarray(coarsened.evidence.energy_tolerance))
+            np.all(
+                np.diff(free_energy) <= np.asarray(coarsened.evidence.energy_tolerance)
+            )
         ),
         "unconstrained_extinction_epochs": int(coarsened.state.epoch),
         "constrained_counts_exact": bool(

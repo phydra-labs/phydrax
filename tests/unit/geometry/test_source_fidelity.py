@@ -2422,14 +2422,6 @@ def test_source_boundary_chart_witness_retains_non_dyadic_partition_exactly() ->
     )
 
     def witness(*, exact: bool) -> SourceBoundaryChartWitness:
-        exact_kwargs = (
-            {
-                "target_reference_rational_tokens": rational_chart_tokens(exact_bank),
-                "source_parameter_rational_tokens": rational_chart_tokens(exact_bank),
-            }
-            if exact
-            else {}
-        )
         return SourceBoundaryChartWitness(
             mesh_id="non-dyadic-mesh",
             geometry_id="non-dyadic-geometry",
@@ -2443,12 +2435,17 @@ def test_source_boundary_chart_witness_retains_non_dyadic_partition_exactly() ->
             entity_global_ids=np.zeros((3,), dtype=np.int64),
             local_entity_indices=np.full((3,), -1, dtype=np.int64),
             target_reference_vertices=float_bank,
+            target_reference_rational_tokens=(
+                rational_chart_tokens(exact_bank) if exact else None
+            ),
             source_chart_ids=("source-chart",) * 3,
             source_entity_ids=("source-face",) * 3,
             occurrence_paths=((),) * 3,
             source_parameters=float_bank,
+            source_parameter_rational_tokens=(
+                rational_chart_tokens(exact_bank) if exact else None
+            ),
             orientations=np.ones((3,), dtype=np.int8),
-            **exact_kwargs,
         )
 
     exact_witness = witness(exact=True)

@@ -9,7 +9,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
 from phydrax.discretization import (
@@ -37,6 +36,7 @@ from phydrax.domain import (
     require_exact_mass,
     SampleLayout,
 )
+from phydrax.typing import PyTree
 
 from .._callable import _ensure_special_kwonly_args
 from .._doc import DOC_KEY0

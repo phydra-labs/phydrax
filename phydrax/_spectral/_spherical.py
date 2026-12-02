@@ -5,35 +5,40 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from importlib.metadata import version
 from math import prod
 from typing import Any, Literal, TypeAlias
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import s2fft
 from jax import Array
 from jax.core import ShapedArray
 from jax.extend import core as jax_core
 from jax.interpreters import ad, batching, mlir
 from jax.typing import ArrayLike, DTypeLike
-from s2fft.precompute_transforms import (
-    construct as s2fft_construct,
-    spherical as s2fft_precomputed,
-)
-from s2fft.sampling import s2_samples
-from s2fft.transforms import spherical as s2fft_spherical
-from s2fft.utils import quadrature as s2fft_quadrature
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._model import register_artifact_value
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..typing import parse
+from ._spherical_kernels import (
+    f_shape,
+    flm_shape,
+    generate_spherical_precomputes,
+    ntheta,
+    phis_equiang,
+    precomputed_spherical_forward,
+    precomputed_spherical_inverse,
+    quad_weights,
+    recursive_spherical_forward,
+    recursive_spherical_inverse,
+    SphericalSampling,
+    spin_spherical_kernel,
+    thetas,
+)
 
 
-SphericalSampling: TypeAlias = Literal["mw", "mwss", "dh", "gl"]
 SphericalExecution: TypeAlias = Literal["recursive", "precomputed"]
 _DEFAULT_PRECOMPUTE_BYTES = 512 * 1024**2
 _SPHERICAL_MODE_NORMALIZATION = "s2fft-orthonormal-condon-shortley"
@@ -100,8 +105,23 @@ def _recursive_transform_impl(
     reality: bool,
     inverse: bool,
 ) -> Array:
-    transform = s2fft_spherical.inverse_jax if inverse else s2fft_spherical.forward_jax
-    return transform(values, bandlimit, spin, None, sampling, reality, precomputes)
+    if inverse:
+        return recursive_spherical_inverse(
+            values,
+            bandlimit,
+            spin,
+            sampling,
+            reality,
+            precomputes,
+        )
+    return recursive_spherical_forward(
+        values,
+        bandlimit,
+        spin,
+        sampling,
+        reality,
+        precomputes,
+    )
 
 
 def _recursive_linear_impl(
@@ -240,23 +260,17 @@ class _RecursiveSphericalExecution(StrictModule, NonTrainableState):
             estimate=estimate,
             execution="recursive",
         )
-        forward = tuple(
-            s2fft.generate_precomputes_jax(
-                bandlimit,
-                spin,
-                sampling,
-                None,
-                True,
-            )
+        forward = generate_spherical_precomputes(
+            bandlimit,
+            spin,
+            sampling,
+            forward=True,
         )
-        inverse = tuple(
-            s2fft.generate_precomputes_jax(
-                bandlimit,
-                spin,
-                sampling,
-                None,
-                False,
-            )
+        inverse = generate_spherical_precomputes(
+            bandlimit,
+            spin,
+            sampling,
+            forward=False,
         )
         actual = _array_bytes((forward, inverse))
         if actual > limit:
@@ -322,11 +336,11 @@ class _PrecomputedSphericalExecution(StrictModule, NonTrainableState):
     ) -> None:
         order_count = bandlimit if reality else 2 * bandlimit - 1
         forward_theta = (
-            s2_samples.ntheta(2 * bandlimit, "mwss")
+            ntheta(2 * bandlimit, "mwss")
             if sampling in ("mw", "mwss")
-            else s2_samples.ntheta(bandlimit, sampling)
+            else ntheta(bandlimit, sampling)
         )
-        inverse_theta = s2_samples.ntheta(bandlimit, sampling)
+        inverse_theta = ntheta(bandlimit, sampling)
         estimate = (
             (forward_theta + inverse_theta)
             * bandlimit
@@ -339,7 +353,7 @@ class _PrecomputedSphericalExecution(StrictModule, NonTrainableState):
             execution="precomputed",
         )
         forward = jnp.asarray(
-            s2fft_construct.spin_spherical_kernel(
+            spin_spherical_kernel(
                 bandlimit,
                 spin=spin,
                 reality=reality,
@@ -348,7 +362,7 @@ class _PrecomputedSphericalExecution(StrictModule, NonTrainableState):
             )
         )
         inverse = jnp.asarray(
-            s2fft_construct.spin_spherical_kernel(
+            spin_spherical_kernel(
                 bandlimit,
                 spin=spin,
                 reality=reality,
@@ -374,14 +388,13 @@ class _PrecomputedSphericalExecution(StrictModule, NonTrainableState):
         sampling: SphericalSampling,
         reality: bool,
     ) -> Array:
-        return s2fft_precomputed.forward_transform_jax(
+        return precomputed_spherical_forward(
             values,
             self.forward_kernel,
             bandlimit,
             sampling,
             reality,
             spin,
-            None,
         )
 
     def inverse(
@@ -394,19 +407,18 @@ class _PrecomputedSphericalExecution(StrictModule, NonTrainableState):
         sampling: SphericalSampling,
         reality: bool,
     ) -> Array:
-        return s2fft_precomputed.inverse_transform_jax(
+        return precomputed_spherical_inverse(
             coefficients,
             self.inverse_kernel,
             bandlimit,
             sampling,
             reality,
             spin,
-            None,
         )
 
 
 class SphericalHarmonicPlan(StrictModule, NonTrainableState):
-    """Prepared differentiable S2FFT analysis/synthesis on an exact sampling theorem."""
+    """Prepared differentiable spherical harmonic analysis/synthesis on an exact sampling theorem."""
 
     theta: Array
     phi: Array
@@ -445,14 +457,12 @@ class SphericalHarmonicPlan(StrictModule, NonTrainableState):
         if selected_reality and selected_spin != 0:
             raise ValueError("reality acceleration is valid only for spin-zero fields.")
         execution_value = parse(selected_execution, SphericalExecution, "execution")
-        theta = np.asarray(
-            s2_samples.thetas(selected_bandlimit, sampling_value), dtype=np.float64
-        )
+        theta = np.asarray(thetas(selected_bandlimit, sampling_value), dtype=np.float64)
         phi = np.asarray(
-            s2_samples.phis_equiang(selected_bandlimit, sampling_value), dtype=np.float64
+            phis_equiang(selected_bandlimit, sampling_value), dtype=np.float64
         )
         pixel_weights = np.asarray(
-            s2fft_quadrature.quad_weights(
+            quad_weights(
                 selected_bandlimit,
                 sampling_value,
                 spin=0,
@@ -491,12 +501,8 @@ class SphericalHarmonicPlan(StrictModule, NonTrainableState):
         self.spin = selected_spin
         self.reality = selected_reality
         self.execution = execution_value
-        sample_shape = tuple(s2_samples.f_shape(selected_bandlimit, sampling_value))
-        coefficient_shape = tuple(s2_samples.flm_shape(selected_bandlimit))
-        if len(sample_shape) != 2 or len(coefficient_shape) != 2:
-            raise RuntimeError("S2FFT returned an invalid rank-two transform shape.")
-        self.sample_shape = (sample_shape[0], sample_shape[1])
-        self.coefficient_shape = (coefficient_shape[0], coefficient_shape[1])
+        self.sample_shape = f_shape(selected_bandlimit, sampling_value)
+        self.coefficient_shape = flm_shape(selected_bandlimit)
         self.layout_id = _spherical_mode_layout_id(
             selected_bandlimit,
             selected_spin,
@@ -505,7 +511,7 @@ class SphericalHarmonicPlan(StrictModule, NonTrainableState):
         self.fingerprint = canonical_fingerprint(
             {
                 "kind": "spherical-harmonic-plan",
-                "s2fft": version("s2fft"),
+                "backend": "native",
                 "bandlimit": selected_bandlimit,
                 "sampling": sampling_value,
                 "spin": selected_spin,

@@ -12,12 +12,11 @@ from typing import Any, Literal, TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import lineax as lx
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from .._dtype_names import canonical_dtype
 from .._fingerprint import canonical_fingerprint
@@ -26,6 +25,7 @@ from .._iteration import IterationEvidence
 from .._strict import StrictModule
 from .._uncertainty import UncertaintySource, validate_uncertainty_source
 from ..discretization import DiscretizationBundle, RealizedTemporalMesh
+from ..linalg import AbstractLinearOperator, ArraySpace
 from ..metrix import AbstractStateGeometry
 from ..stochastic._wiener import WienerRealization
 from ..typing import parse
@@ -126,30 +126,34 @@ class WienerTerm(StrictModule):
         /,
         *,
         output_shape: Sequence[int] | None = None,
-    ) -> lx.AbstractLinearOperator:
+    ) -> AbstractLinearOperator:
         """Evaluate and validate one explicitly operator-valued coefficient."""
         if self.representation != "operator":
             raise ValueError("coefficient_operator requires representation='operator'.")
         state_array = jnp.asarray(state)
         operator = self.coefficient(jnp.asarray(time), state_array, args)
-        if not isinstance(operator, lx.AbstractLinearOperator):
-            raise TypeError("Operator Wiener coefficients must return a Lineax operator.")
-        input_structure = operator.in_structure()
-        output_structure = operator.out_structure()
-        if not isinstance(input_structure, jax.ShapeDtypeStruct) or not isinstance(
-            output_structure, jax.ShapeDtypeStruct
+        if not isinstance(operator, AbstractLinearOperator):
+            raise TypeError(
+                "Operator Wiener coefficients must return a Phydrax AbstractLinearOperator."
+            )
+        if operator.batch_shape != ():
+            raise ValueError(
+                "Operator Wiener coefficients must return an unbatched linear operator."
+            )
+        if not isinstance(operator.source, ArraySpace) or not isinstance(
+            operator.target, ArraySpace
         ):
             raise TypeError(
                 "Operator Wiener coefficients initially require array spaces."
             )
-        if tuple(input_structure.shape) != self.noise_shape:
+        if tuple(operator.source.shape) != self.noise_shape:
             raise ValueError(
                 "Operator Wiener input structure must match the declared noise shape."
             )
         expected_output = (
             tuple(state_array.shape) if output_shape is None else tuple(output_shape)
         )
-        if tuple(output_structure.shape) != expected_output:
+        if tuple(operator.target.shape) != expected_output:
             raise ValueError(
                 "Operator Wiener output structure must match the declared tangent shape."
             )

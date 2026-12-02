@@ -370,13 +370,13 @@ def test_delete_and_reuse_cancel_pending_deliveries_and_all_learning_credit() ->
     deleted, cleared = ep.commit_synapse_network_relation_event_with_plasticity(
         delete, state, traces
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(cleared.pair_state.pre_trace[0], 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(cleared.pair_state.post_trace[0], 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(cleared.eligibility[0], 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(cleared.eligibility[1], traces.eligibility[1])
     reuse = ep.evaluate_synapse_relation_event(
         runtime, deleted.relations, _relation_event(ep.SynapseRelationEventKind.ACTIVATE)

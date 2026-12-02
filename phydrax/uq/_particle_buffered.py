@@ -11,14 +11,15 @@ from typing import Any, Literal
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import array_tree_fingerprint
 from .._sampling import derive_key, SampleAddress
 from .._strict import StrictModule
+from .._tree_math import tree_norm
 from ..typing import checked
 from ._minibatch_posterior import LikelihoodBatch, MinibatchPosteriorProblem
 from ._parameterized_state_space import ParameterizedStateSpaceProblem
@@ -284,7 +285,7 @@ class BufferedParticleGradientEstimator(AbstractStochasticGradientEstimator):
             likelihood_estimate
             + problem.parameter_space.unconstrained_log_prior(position)
         )
-        gradient_norm = optax.tree.norm(gradient)
+        gradient_norm = tree_norm(gradient)
         finite = (
             jnp.isfinite(log_density)
             & jnp.isfinite(gradient_norm)

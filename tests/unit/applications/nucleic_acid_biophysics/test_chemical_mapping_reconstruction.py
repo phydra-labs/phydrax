@@ -119,7 +119,7 @@ def test_chemical_mapping_reconstruction_scenario_1() -> None:
         condition_names=("temperature",),
     )
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         held_model.predict(fitted.optimization.parameters)[0],
         withheld.reactivity,
         atol=1e-6,
@@ -247,7 +247,7 @@ def test_real_rdat_retains_mutant_constructs_negative_reactivity_and_scores() ->
         baseline_groups=("shared",) * 4,
         condition_features=np.zeros((4, 0)),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     predicted = held_model.predict(fit.optimization.parameters)
     scores = tuple(
         entry.observation.score(y) for entry, y in zip(withheld, predicted, strict=True)

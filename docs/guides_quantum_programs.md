@@ -27,7 +27,7 @@ target order changes the operation.
 ## State-vector programs
 
 Local execution reshapes the state to subsystem axes, contracts only the selected
-axes with `opt_einsum.contract`, restores the register order, and returns the original
+axes with `phydrax.ein.contract`, restores the register order, and returns the original
 flat state shape. It never constructs the global embedded operator.
 
 ```python

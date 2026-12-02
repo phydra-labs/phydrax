@@ -44,7 +44,7 @@ adaptation = phx.meshing.execute_mesh_adaptation(
         ),
     )
 )
-# ty: ignore[unresolved-attribute]
+# ty: ignore[missing-union-attribute]
 transfer_defect = jnp.max(jnp.abs(adaptation.transfer.apply(jnp.ones((4,))) - 1.0))
 
 cg_field = phx.discretization.FiniteElementFieldSpec(

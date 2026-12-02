@@ -15,9 +15,9 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 import phydrax.axes as cx
+from phydrax.typing import PyTree
 
 from .._fingerprint import array_tree_fingerprint
 from .._likelihoods import AbstractLikelihood, GaussianLikelihood
@@ -30,7 +30,11 @@ from ..nn.operator.data import (
 )
 from ..nn.operator.training import OperatorBatchLoader
 from ..typing import checked
-from ._minibatch_posterior import AbstractObservationFactor, LikelihoodBatch
+from ._minibatch_posterior import (
+    AbstractObservationFactor,
+    LikelihoodBatch,
+    ObservationFactorSemantics,
+)
 from ._operator import (
     _broadcast_named,
     _output_mask,
@@ -262,7 +266,7 @@ class OperatorBatchObservationLikelihood(AbstractObservationFactor):
     ) = eqx.field(static=True)
     label: str = eqx.field(static=True)
     factor_id: str = eqx.field(static=True)
-    semantics: str = eqx.field(static=True)
+    semantics: ObservationFactorSemantics = eqx.field(static=True)
 
     @checked
     def __init__(

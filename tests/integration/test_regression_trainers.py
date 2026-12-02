@@ -7,7 +7,6 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 from phydrax.nn.models import MLP
@@ -47,7 +46,7 @@ def test_regression_2d_contracts() -> None:
 
     trained = solver.solve(
         num_iter=120,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         jit=True,
         keep_best=True,
@@ -59,7 +58,7 @@ def test_regression_2d_contracts() -> None:
 
     trained = solver.solve(
         num_iter=120,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         jit=True,
         keep_best=True,
@@ -88,7 +87,7 @@ def test_regression_2d_contracts() -> None:
 
     trained = solver.solve(
         num_iter=60,
-        optim=optax.lbfgs(learning_rate=1.0),
+        optim=phx.optim.lbfgs(learning_rate=1.0),
         seed=0,
         jit=True,
         keep_best=True,

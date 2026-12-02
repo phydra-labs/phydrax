@@ -169,7 +169,8 @@ def is_qcelemental_available() -> bool:
 def require_qcelemental() -> Any:
     if not is_qcelemental_available():
         raise ImportError(
-            "QCSchema object construction requires optional dependency 'qcelemental'."
+            "QCSchema object construction requires optional dependency 'qcelemental'; "
+            "install phydrax[chemistry]."
         )
     return importlib.import_module("qcelemental")
 

@@ -55,7 +55,7 @@ def test_ensemble_predictions_record_or_raise_for_invalid_members() -> None:
     )
     recorded = ensemble.predict(jnp.asarray([1.0, 2.0]), key=jr.key(4))
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.array_equal(jnp.asarray(recorded.valid.data), jnp.asarray([True, False]))
     assert jnp.array_equal(jnp.asarray(recorded.mean().data), jnp.asarray([2.0, 3.0]))
     with pytest.raises(FloatingPointError, match="invalid realizations"):

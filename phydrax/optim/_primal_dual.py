@@ -14,7 +14,8 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.flatten_util import ravel_pytree
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._linear_refresh import LinearRefreshState, prepare_refresh_state
 from .._tree_math import (

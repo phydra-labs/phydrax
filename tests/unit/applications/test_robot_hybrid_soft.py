@@ -157,7 +157,7 @@ class _FakePlant(AbstractDiscretePlant, NonTrainableState):
         status = jnp.zeros(case_shape, dtype=jnp.int32)
         return PlantProposal(payload, payload, attempted, attempted, status, status, ())
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def propose_step(
         self,
         context: PlantStepContext,
@@ -237,7 +237,7 @@ class _FakePort(AbstractHybridPlantPort, NonTrainableState):
             payload.angular_velocity,
         )
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def apply_frame_wrenches(
         self,
         payload: _BodyPayload,

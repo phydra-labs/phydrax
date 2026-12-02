@@ -3,7 +3,7 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -34,8 +34,8 @@ def _as_scalar(x: Any) -> Any:
 
 
 class XYLatentModel(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
 
     def __init__(self) -> None:
         self.in_size = 2
@@ -47,8 +47,8 @@ class XYLatentModel(_AbstractBaseModel):
 
 
 class ScalarLatentModel(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
 
     def __init__(self) -> None:
         self.in_size = "scalar"
@@ -60,8 +60,8 @@ class ScalarLatentModel(_AbstractBaseModel):
 
 
 class ConstantXYLatentModel(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
 
     def __init__(self) -> None:
         self.in_size = 2
@@ -72,8 +72,8 @@ class ConstantXYLatentModel(_AbstractBaseModel):
 
 
 class ScalarOffsetLatentModel(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
     offset: float
 
     def __init__(self, offset: float) -> None:

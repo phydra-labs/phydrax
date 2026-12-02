@@ -84,7 +84,8 @@ def run_smoke() -> dict[str, object]:
         [
             full_basis.basis_index(np.asarray(basis.coordinate(index)).tolist())
             for index in range(basis.dimension)
-        ]
+        ],
+        dtype=np.int64,
     )
     reference = jnp.asarray(np.asarray(full)[np.ix_(indices, indices)])
     vmc = lower_quantum_lattice_to_vmc(sector)

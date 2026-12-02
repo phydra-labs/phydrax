@@ -1084,7 +1084,9 @@ class PreparedControlledHamiltonian(AbstractPreparedAtomisticHamiltonian):
         )
 
     @property
-    def neighborhood_bundle(self) -> PreparedAtomisticNeighborhoodBundle:
+    def neighborhood_bundle(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> PreparedAtomisticNeighborhoodBundle:
         return self.potential.neighborhood_bundle
 
     def with_neighborhood_bundle(

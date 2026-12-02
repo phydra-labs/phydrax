@@ -293,9 +293,9 @@ def test_two_public_scenarios_keep_distinct_conditional_laws_and_histories() -> 
         "public-history:down",
         "public-history:up",
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.best_response_path_ids[0][0].startswith("best-response-paths:")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.induced_source_path_ids[0][0].startswith("independent-forward-paths:")
 
 
@@ -474,9 +474,9 @@ def test_damping_is_applied_separately_inside_each_conditional_law() -> None:
     np.testing.assert_array_equal(
         jnp.unique(result.conditional_flows[1].particles), jnp.asarray([2.0, 3.0])
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.current_flow_ids[1][0].startswith("conditional-union-mixture:0:")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.current_flow_ids[1][1].startswith("conditional-union-mixture:0:")
     assert result.law_mixture_id == "conditional-exact-union-support-mixture"
 

@@ -90,7 +90,7 @@ class UnstructuredParticleInternalMeshPlan(AbstractParticleInternalMeshPlan):
             raise ValueError("mesh_id must be nonempty.")
 
     @property
-    def cell_capacity(self) -> int:
+    def cell_capacity(self) -> int:  # ty: ignore[incompatible-property-override]
         return int(self.finite_volume.cell_global_ids.size)
 
     def prepare(self) -> PreparedUnstructuredParticleInternalMesh:

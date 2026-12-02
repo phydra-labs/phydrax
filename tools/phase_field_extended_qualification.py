@@ -301,7 +301,7 @@ def _adaptive_stochastic_distributed() -> dict[str, object]:
     )
     replay_defect = float(
         np.max(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             np.abs(np.asarray(first.candidate_state.phase - replay.candidate_state.phase))
         )
     )

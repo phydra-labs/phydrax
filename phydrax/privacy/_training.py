@@ -4,12 +4,17 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 from dataclasses import dataclass, field
 
 from .._fingerprint import canonical_fingerprint
 from .._validation import canonical_identifier, finite_real_scalar
 from ._accounting import AccountingMethod, PrivacyBudget
 from ._definition import NeighboringRelation, PrivateDataScope, TrustModel
+
+
+_NATIVE_PROVIDER_ID = "phydrax-native"
+_NATIVE_PROVIDER_VERSION = importlib.metadata.version("phydrax")
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,8 +30,8 @@ class DPSGDPlan:
     microbatch_size: int | None = None
     dtype: str = "float32"
     accounting_method: AccountingMethod = AccountingMethod.PLD
-    provider_id: str = "jax-privacy"
-    provider_version: str = "2.0.0"
+    provider_id: str = _NATIVE_PROVIDER_ID
+    provider_version: str = _NATIVE_PROVIDER_VERSION
     plan_id: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -69,8 +74,14 @@ class DPSGDPlan:
             raise TypeError("accounting_method must be an AccountingMethod.")
         provider_id = canonical_identifier(self.provider_id, "provider ID")
         provider_version = canonical_identifier(self.provider_version, "provider version")
-        if provider_id != "jax-privacy" or provider_version != "2.0.0":
-            raise ValueError("The initial DP-SGD profile is pinned to jax-privacy 2.0.0.")
+        if (
+            provider_id != _NATIVE_PROVIDER_ID
+            or provider_version != _NATIVE_PROVIDER_VERSION
+        ):
+            raise ValueError(
+                "The initial DP-SGD profile is pinned to "
+                f"{_NATIVE_PROVIDER_ID} {_NATIVE_PROVIDER_VERSION}."
+            )
         object.__setattr__(self, "sampling_probability", probability)
         object.__setattr__(self, "iterations", iterations)
         object.__setattr__(self, "clipping_norm", clipping_norm)

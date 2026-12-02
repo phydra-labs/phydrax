@@ -104,7 +104,7 @@ def test_campaign_exposes_matched_root_modes_without_changing_default_cases() ->
         cases["nonlinear-root-dense"].problem.identity()["fingerprint"]
         == cases["nonlinear-root-matrix-free"].problem.identity()["fingerprint"]
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert cases["nonlinear-root-sparse-pde"].problem.root_kind == (
         "semilinear-poisson-1d"
     )

@@ -9,7 +9,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -126,7 +125,7 @@ def test_existing_optax_dispatch_remains_unchanged() -> None:
     solver = _linear_solver()
     trained = solver.solve(
         num_iter=2,
-        optim=optax.sgd(1e-2),
+        optim=phx.optim.sgd(1e-2),
         seed=23,
         jit=False,
         keep_best=False,
@@ -453,6 +452,7 @@ def test_kfac_honors_training_signal_stop(monkeypatch: Any, phydrax_events: Any)
 
 
 def test_upstream_optax_lbfgs_decreases_deterministic_functional_loss() -> None:
+    optax = pytest.importorskip("optax")
     solver = _linear_solver()
     initial = solver.loss(key=jr.key(26))
 

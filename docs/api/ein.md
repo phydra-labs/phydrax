@@ -3,9 +3,12 @@
 `phydrax.ein` is the package-wide substrate for optimized tensor contractions and
 static JAX axis transformations.
 
-- `contract` is the exact `opt_einsum.contract` function object. Its compact and
-  interleaved equations, optimizer controls, backend selection, return types,
-  and errors are preserved.
+- `contract` is Phydrax's native pure-JAX/NumPy Einstein contraction and
+  path-planning boundary (zero external contraction-planner dependencies). It
+  supports both compact subscript strings and interleaved operand/label forms
+  (including arbitrary hashable labels), explicit paths, greedy/optimal path
+  optimization, `precision`, `preferred_element_type`, `use_blas`, and explicit
+  `"auto"`/`"jax"`/`"numpy"` backend selection.
 - `rearrange`, `reduce`, and `repeat` compile named unary patterns into a bounded
   sequence of JAX reshape, transpose, reduction, and broadcast primitives.
 
@@ -14,30 +17,14 @@ static-shape contract, and examples.
 
 ## Public API
 
-### `contract`
+::: phydrax.ein.contract
+    options:
+      show_root_heading: true
+      show_source: false
 
-```python
-contract(
-    subscripts,
-    *operands,
-    out=None,
-    use_blas=True,
-    optimize=True,
-    memory_limit=None,
-    backend="auto",
-    **kwargs,
-)
-```
-
-This is the exact `opt_einsum.contract` function object rather than a wrapper.
-See the
-[opt-einsum contract reference](https://optimized-einsum.readthedocs.io/en/stable/reference/generated/opt_einsum.contract.html)
-for compact/interleaved notation, path optimizers, and backend-specific
-arguments.
-
-Installing cuTENSOR or cuTensorNet does not alter this function object,
-register a provider backend here, change its optimizer, or intercept calls.
-Explicit optional execution is selected at the canonical owner:
+Installing cuTENSOR or cuTensorNet (`phydrax[cuda13,cuda13-tensor]`) does not
+alter `contract`, register a provider backend here, change its optimizer, or
+intercept calls. Explicit optional execution is selected at the canonical owner:
 `phydrax.tensor_network.prepare_contraction(plan, operands, execution=...)`,
 with `ContractionExecutionPolicy("cutensor")` or
 `ContractionExecutionPolicy("cutensornet")`. Omitting the execution request

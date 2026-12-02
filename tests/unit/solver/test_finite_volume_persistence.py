@@ -6,10 +6,10 @@
 import copy
 import json
 import zipfile
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
+import h5py
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -481,13 +481,7 @@ def test_block_output_records_epoch_metadata_coverage_routes_and_precision(
         runtime,
         partition=partition,
     )
-    if find_spec("h5py") is None:
-        with pytest.raises(ImportError, match="h5py"):
-            plan.write_snapshot(runtime, state)
-        return
-
     assert plan.write_snapshot(runtime, state) == 0
-    h5py = pytest.importorskip("h5py")
     with h5py.File(plan.hdf5_path) as handle:
         assert handle.attrs["geometry_kind"] == "block_amr"
         assert (
@@ -549,19 +543,15 @@ def test_checkpoint_rejects_manifest_corruption(tmp_path: Any) -> None:
         phx.solver.read_finite_volume_checkpoint(path, plan)
 
 
-def test_output_plan_is_explicitly_optional_when_h5py_is_unavailable(
+def test_output_plan_writes_hdf5_and_xdmf_snapshots(
     tmp_path: Any,
 ) -> None:
     _, discretization, state = _prepared_runtime()
     plan = phx.solver.FiniteVolumeOutputPlan(tmp_path / "solution.h5", discretization)
-    if find_spec("h5py") is None:
-        with pytest.raises(ImportError, match="h5py"):
-            plan.write_snapshot(discretization, state)
-    else:
-        index = plan.write_snapshot(discretization, state)
-        assert index == 0
-        assert Path(plan.hdf5_path).exists()
-        assert Path(plan.xdmf_path).exists()
+    index = plan.write_snapshot(discretization, state)
+    assert index == 0
+    assert Path(plan.hdf5_path).exists()
+    assert Path(plan.xdmf_path).exists()
 
 
 def test_interrupted_checkpoint_trajectory_matches_uninterrupted(tmp_path: Any) -> None:

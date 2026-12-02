@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from time import perf_counter
-from typing import NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import equinox as eqx
 import jax
@@ -55,11 +55,11 @@ from .._runtime import accepted_result_record, require_meshcore, runtime_identit
 
 class _FittedSizeModel(phx.AbstractArrayModel):
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
     weights: jnp.ndarray
     bias: jnp.ndarray
 
-    def __init__(self, weights: Sequence[float], bias: float, /) -> None:
+    def __init__(self, weights: Sequence[float] | np.ndarray, bias: float, /) -> None:
         self.in_size = len(weights)
         self.out_size = "scalar"
         self.weights = jnp.asarray(weights, dtype=jnp.float64)

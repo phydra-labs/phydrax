@@ -4,10 +4,10 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import jax.scipy.linalg as jsp_linalg
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _periodic_discretization(size: Any) -> Any:
@@ -281,7 +281,7 @@ def test_spde_callable_drift_identities_are_explicit_and_transitive() -> None:
             discretization,
             t0=0.0,
             t1=0.1,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             operator_id=operator.operator_id,
         )
     semilinear = phx.solver.semidiscretize_semilinear_spde(
@@ -292,7 +292,7 @@ def test_spde_callable_drift_identities_are_explicit_and_transitive() -> None:
         discretization,
         t0=0.0,
         t1=0.1,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         operator_id=operator.operator_id,
         nonlinear_id="unit-cubic-semilinear",
     )
@@ -304,7 +304,7 @@ def test_spde_callable_drift_identities_are_explicit_and_transitive() -> None:
         discretization,
         t0=0.0,
         t1=0.1,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         operator_id=operator.operator_id,
     )
 
@@ -351,7 +351,7 @@ def test_exact_modal_stochastic_convolution_replays_and_matches_covariance() -> 
     expected_terminal = jax.vmap(
         lambda normal: phx.solver.exact_modal_stochastic_convolution(
             basis,
-            # ty: ignore[invalid-argument-type, unresolved-attribute]
+            # ty: ignore[invalid-argument-type, missing-union-attribute]
             spde.semilinear_drift.compatible_noise_eigenvalues,
             duration,
             normal,
@@ -383,7 +383,7 @@ def test_exact_modal_stochastic_convolution_replays_and_matches_covariance() -> 
         jnp.expm1(2.0 * duration * linear_eigenvalues) / (2.0 * linear_eigenvalues),
         duration,
     )
-    expected_covariance = oe.contract(
+    expected_covariance = ein.contract(
         "ir,r,jr->ij",
         basis.modes.reshape((-1, basis.rank)),
         basis.eigenvalues * factors,
@@ -426,7 +426,7 @@ def test_spectral_reaction_diffusion_requires_real_diffusivity() -> None:
     )
 
     assert semidiscrete.semilinear_drift is not None
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert not jnp.iscomplexobj(semidiscrete.semilinear_drift.linear_operator.diagonal)
     with pytest.raises(ValueError, match="real-valued"):
         phx.solver.semidiscretize_reaction_diffusion(

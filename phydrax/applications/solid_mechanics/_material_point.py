@@ -15,6 +15,7 @@ from ...equations import (
     AbstractImplicitMPMConstitutivePlan,
     MPMConstitutiveCapabilities,
     MPMConstitutiveResponse,
+    MPMKinematics,
     MPMLinearizedConstitutiveResponse,
 )
 from ...operators.mechanics import (
@@ -34,7 +35,7 @@ class NeoHookeanMPMConstitutivePlan(
     """Stateless logarithmic Neo-Hookean material for 1-D, plane strain, or 3-D MPM."""
 
     dimension: int = eqx.field(static=True)
-    kinematics: str = eqx.field(static=True)
+    kinematics: MPMKinematics = eqx.field(static=True)
     state_shape: tuple[int, ...] = eqx.field(static=True)
     capabilities: MPMConstitutiveCapabilities
     plan_id: str = eqx.field(static=True)

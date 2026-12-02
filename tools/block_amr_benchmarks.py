@@ -163,7 +163,7 @@ def _compiled_phase(
 ) -> tuple[Any, dict[str, Any]]:
     jitted = eqx.filter_jit(function)
     executable, compilation = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: jitted.lower(*arguments),
         lambda lowered: lowered.compile(),
     )

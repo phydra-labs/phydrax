@@ -1,29 +1,31 @@
-# Experimental Intel GPU execution with oneAPI
+# Archived: Experimental Intel GPU execution with oneAPI
 
-`phydrax[oneapi]` uses the upstream JAX oneAPI plugin and PJRT runtime. It does
-not build or ship a Phydrax-owned Intel runtime. Scientific programs continue to
-use canonical JAX transformations and Phydrax's existing execution groups and
-sharding; there is no separate Intel array API or kernel backend.
+> **Status: Parked from public extras.** Phydrax has parked the public oneAPI
+> installation extra until upstream Intel JAX oneAPI publishes a matching
+> JAX/JAXlib 0.12.0 release. The host diagnostic helpers in `phydrax.backends`
+> (`collect_oneapi_environment`, `assess_oneapi_environment`, and
+> `oneapi_environment`) remain available for inspecting existing user-managed
+> environments, and this guide is retained only as an archival reference.
 
-**Status:** software integration is experimental; Intel GPU hardware and
-scientific qualification are pending. A successful dependency resolution, CPU
-smoke test, host assessment, or backend initialization is not GPU qualification.
-No CPU execution is counted as Intel GPU evidence.
+Upstream Intel JAX oneAPI uses the upstream JAX oneAPI plugin and PJRT runtime.
+It does not build or ship a Phydrax-owned Intel runtime. Scientific programs
+continue to use canonical JAX transformations and Phydrax's existing execution
+groups and sharding; there is no separate Intel array API or kernel backend.
 
-## Installation and release boundary
+**Qualification status:** Intel GPU hardware and scientific qualification are
+pending. A successful dependency resolution, CPU smoke test, host assessment, or
+backend initialization is not GPU qualification. No CPU execution is counted as
+Intel GPU evidence.
 
-Use a fresh **native Linux x86_64 standard-GIL CPython 3.13** environment:
+## Historical installation boundary
 
-```bash
-python3.13 -m venv /tmp/phydrax-oneapi
-source /tmp/phydrax-oneapi/bin/activate
-python -m pip install --upgrade pip
-python -m pip install 'phydrax[oneapi]'
-```
+Because the public oneAPI extra is parked, Phydrax does not publish an install
+extra for Intel oneAPI. Any experimental user-managed setup on **native Linux
+x86_64 standard-GIL CPython 3.13** must install upstream `jax-oneapi-plugin` and
+`jax-oneapi-pjrt` explicitly in a dedicated environment separate from CUDA 13,
+Metal, ROCm, and TPU environments:
 
-The selected stack is intentionally exact:
-
-| Distribution | Version |
+| Distribution | Historical mixed-stack version |
 | --- | --- |
 | `jax` | `0.12.0` |
 | `jaxlib` | `0.11.2` |
@@ -124,10 +126,11 @@ GPU was exercised or scientifically qualified. Unprobed facts have
 fabricated Phydrax source/build ID. These installed paths do not prove that
 those exact files were dynamically loaded.
 
-Choose oneAPI **before any numerical work** using a fresh process:
+Choose oneAPI **before any numerical work** using a fresh process when running
+against a user-managed Intel oneAPI environment:
 
 ```bash
-JAX_PLATFORMS=oneapi python examples/accelerator_scientific_execution.py --accelerator oneapi
+JAX_PLATFORMS=oneapi python your_program.py
 ```
 
 Or configure the existing runtime before backend initialization:
@@ -201,33 +204,10 @@ for exact failures. Higher-order derivative and FFT support must be established
 for the exact Phydrax qualification cases on actual selected hardware, not
 inferred from package installation or from a CPU reference computation.
 
-## Installed-wheel evidence
+## Qualification status
 
-The resolver check is software evidence only:
-
-```bash
-python -m tools.check_accelerator_extras \
-  --phydrax-wheel dist/<core>.whl \
-  --work-dir /tmp/extras-fresh \
-  --output /tmp/extras.json
-```
-
-Actual hardware qualification uses a new work directory and an installed wheel
-isolated from the source checkout:
-
-```bash
-python -m tools.qualify_accelerator_wheels \
-  --accelerator oneapi \
-  --phydrax-wheel dist/<core>.whl \
-  --python /path/to/python3.13 \
-  --work-dir /tmp/qualification-fresh \
-  --output /tmp/qualification.json
-```
-
-Run on native Linux x86_64 with the external driver and an actual Intel GPU;
-work directories must not already exist. Qualification binds installed
-distribution/file/runtime identities, requires the real selected oneAPI/SYCL
-runtime, and exercises all five exact scientific cases. Skipped cases cannot
-count as passes. Provisioning hardware or cloud resources is not part of this
-feature. Until such a hardware report exists, qualification remains explicitly
-pending even if every software-only check passes.
+Because the public oneAPI extra is parked from `pyproject.toml`, `oneapi` is not
+included in the published `tools.check_accelerator_extras` or
+`tools.qualify_accelerator_wheels` matrices. Intel GPU hardware qualification
+remains explicitly pending until upstream Intel JAX oneAPI publishes a matched
+JAX/JAXlib 0.12.0 release and dedicated hardware evidence is recorded.

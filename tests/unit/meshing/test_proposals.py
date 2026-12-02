@@ -1,6 +1,6 @@
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -212,9 +212,9 @@ def test_marking_proposal_respects_protected_cell_and_supports_rollback() -> Non
     np.testing.assert_array_equal(
         transaction.projection.marked_cell_ids, (10, 20, 30, 40)
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert adaptation.status is phx.meshing.MeshAdaptationStatus.PARTIAL
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(adaptation.evidence.rejected_refinement_ids, (10,))
     cells = np.asarray(result.mesh.blocks[0].global_ids)
     row = int(np.flatnonzero(cells == 10)[0])
@@ -222,7 +222,7 @@ def test_marking_proposal_respects_protected_cell_and_supports_rollback() -> Non
         result.mesh.blocks[0].vertices[row], source.mesh.blocks[0].vertices[0]
     )
     np.testing.assert_array_equal(result.mesh.coordinates[:5], source.mesh.coordinates)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     interpolated = adaptation.transition.vertex_stencil.apply(
         source.mesh.vertex_global_ids, source.mesh.coordinates[:, 0]
     )
@@ -278,18 +278,18 @@ def test_size_proposal_clamps_grades_and_commits_without_mutating_input() -> Non
         source, proposal, _policy(source, maximum_gradation=1.1)
     )
     field = transaction.projection.size_field
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     sizes = np.asarray(field.values)
     assert np.all(sizes >= 0.1 - 1e-12)
     assert np.all(sizes <= 2.0 + 1e-12)
     order = np.argsort(np.asarray(source.mesh.vertex_global_ids))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(field.sample_points, source.mesh.coordinates[order])
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(field.sample_entity_ids, scope.entity_ids)
     inverse = np.argsort(order)
     edges = inverse[np.asarray(source.mesh.connectivity.edges)]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     _assert_graded(sizes, np.asarray(field.sample_points), edges, 1.1)
     assert transaction.commit(source).mesh.topology_id != source.mesh.topology_id
     np.testing.assert_array_equal(proposal.values, (-5.0, 2.0, 0.2, 50.0, 1.0))
@@ -305,7 +305,7 @@ def test_metric_proposal_symmetrizes_clamps_caps_anisotropy_and_grades() -> None
     transaction = prepare_mesh_proposal(
         source, proposal, _policy(source, maximum_anisotropy=2.0, maximum_gradation=1.05)
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     values = np.asarray(transaction.projection.metric.values)
     eigenvalues = np.linalg.eigvalsh(values)
     np.testing.assert_allclose(values, values.swapaxes(-1, -2), atol=1e-12)
@@ -317,9 +317,9 @@ def test_metric_proposal_symmetrizes_clamps_caps_anisotropy_and_grades() -> None
     edges = np.argsort(order)[np.asarray(source.mesh.connectivity.edges)]
     _assert_graded(sizes, np.asarray(source.mesh.coordinates)[order], edges, 1.05)
     evidence = transaction.projection.metric_evidence
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.symmetrized_count == 4 and evidence.projected_tensor_count == 4
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.passed
     assert transaction.commit(source).mesh.topology_id != source.mesh.topology_id
 
@@ -351,7 +351,7 @@ def test_anisotropic_metric_proposal_adapts_via_native_metric_2d() -> None:
         for block in result.mesh.blocks
     ):
         pytest.fail("Metric proposal target is not triangular.")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     edges = np.asarray(connectivity.edges)
     delta = np.abs(points[edges[:, 1]] - points[edges[:, 0]])
     lengths = np.asarray(
@@ -408,9 +408,9 @@ def test_coordinate_proposal_relocates_unprotected_vertex_within_bounds_and_disp
     assert result.mesh.topology_id == source.mesh.topology_id
     assert result.quality.minimum_mean_ratio > 0
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         transaction.optimization.final_objective
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         < transaction.optimization.initial_objective
     )
 
@@ -498,7 +498,7 @@ def test_size_proposal_unit_gradation_propagates_minimum_size_across_mesh() -> N
         source, proposal, _policy(source, maximum_gradation=1.0)
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(projection.size_field.values, 0.1, atol=1e-12)
 
 
@@ -594,7 +594,7 @@ def test_learned_size_proposer_projects_sizes_within_safety_bounds() -> None:
         _policy(source, maximum_gradation=1.1),
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     sizes = np.asarray(transaction.projection.size_field.values)
     assert np.all(sizes >= 0.1 - 1e-12) and np.all(sizes <= 2.0 + 1e-12)
 
@@ -634,9 +634,9 @@ def test_learned_proposer_validates_and_binds_model_ports() -> None:
         port_mapping=in_order(owner, owner),
     )
     evidence = proposer.component_contract().port_binding
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.inputs == ((owner.inputs[0].port_id,) * 2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.unverified == ()
     proposal_features = _features(
         source,
@@ -657,7 +657,7 @@ class _AbstractScore(phx.AbstractArrayModel):
     weight: jax.Array
     bias: jax.Array
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, weight: Any, bias: Any = 0.0) -> None:
         self.weight = jnp.asarray(weight, dtype=jnp.float64)
@@ -747,9 +747,9 @@ def test_learned_marker_trains_against_dual_weighted_residual_targets() -> None:
 
     gradient = jax.grad(loss)(parameters)
     assert {id(leaf) for leaf in jax.tree.leaves(parameters)} == {
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         id(proposer.model.weight),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         id(proposer.model.bias),
     }
     assert all(jnp.all(jnp.isfinite(leaf)) for leaf in jax.tree.leaves(gradient))

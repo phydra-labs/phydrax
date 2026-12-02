@@ -319,7 +319,10 @@ def test_thin_gnat_squared_norm_and_gradient_match_full_reconstruction(
 def test_thin_gnat_refuses_original_wide_node_before_jax_narrowing() -> None:
     full, _ = _reduction()
     basis = _residual_basis(full, "residual", "thin-index")
-    with jax.enable_x64(False), pytest.raises(ValueError, match="outside"):
+    with (
+        phx.config.context(phx.config.NumericsConfig(enable_x64=False)),
+        pytest.raises(ValueError, match="outside"),
+    ):
         phx.rom.prepare_thin_gnat(
             basis,
             np.asarray([2**32, 1], dtype=np.uint64),

@@ -8,7 +8,8 @@ from typing import Any
 
 import equinox as eqx
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..linalg import PyTreeSpace
 from ..typing import checked

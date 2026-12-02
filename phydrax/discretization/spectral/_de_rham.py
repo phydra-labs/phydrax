@@ -187,7 +187,7 @@ class FourierDeRhamComplex(AbstractDeRhamComplex):
         self._bases = bases
 
     @property
-    def dimension(self) -> int:
+    def dimension(self) -> int:  # ty: ignore[incompatible-property-override]
         return self._dimension
 
     @property
@@ -195,7 +195,7 @@ class FourierDeRhamComplex(AbstractDeRhamComplex):
         return "untwisted"
 
     @property
-    def realization_id(self) -> str:
+    def realization_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return self._realization_id
 
     @property

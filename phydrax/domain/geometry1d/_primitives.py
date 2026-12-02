@@ -60,7 +60,7 @@ class Interval1d(_AbstractGeometry1D):
         self._label = label
 
     @property
-    def adf(self) -> Callable[[Array], Array]:
+    def adf(self) -> Callable[[Array], Array]:  # ty: ignore[incompatible-property-override]
         return self._adf
 
     @property

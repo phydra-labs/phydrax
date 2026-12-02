@@ -250,15 +250,21 @@ class MACELESPotential(AbstractAtomisticPotential):
         )
 
     @property
-    def configuration(self) -> MACEArchitecture:
+    def configuration(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> MACEArchitecture:
         return self.mace.configuration
 
     @property
-    def scale(self) -> AtomisticScaleContract:
+    def scale(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> AtomisticScaleContract:
         return self.mace.scale
 
     @property
-    def precision(self) -> AtomisticPrecisionPolicy:
+    def precision(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> AtomisticPrecisionPolicy:
         return self.mace.precision
 
     @property

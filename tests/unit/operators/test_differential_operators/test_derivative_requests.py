@@ -119,11 +119,11 @@ def test_degree_bound_algebra_decides_degeneracy_through_planning() -> None:
             trace_derivative_requests(_laplacian_residual, {"u": field})
     # A product of piecewise-linear fields has quadratic pieces.
     (request,) = trace_derivative_requests(_laplacian_residual, {"u": u * u})
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert request.admission.level(phx.DerivativeSurface.INPUT) is (
         phx.GradientLevel.ALMOST_EVERYWHERE
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert request.admission.conditions == ("singular-part-ignored",)
 
 
@@ -133,7 +133,7 @@ def test_accumulated_order_bounds_nested_derivatives() -> None:
 
     (request,) = trace_derivative_requests(_laplacian_residual, {"u": u})
     assert request.order == 2
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert request.admission.conditions == ()
     with pytest.raises(ValueError, match="Order-4 derivative.*regularity-degenerate"):
         trace_derivative_requests(
@@ -150,12 +150,12 @@ def test_owner_authority_governs_undeclared_and_almost_everywhere_regularity() -
     exploratory = phx.RegularityPolicy(allow_undeclared=True)
 
     (direct,) = trace_derivative_requests(_laplacian_residual, {"u": trial})
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert direct.admission.conditions == ("regularity-undeclared",)
     (admitted,) = trace_derivative_requests(
         _laplacian_residual, {"u": trial}, authority=surrogate, policy=exploratory
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert admitted.admission.conditions == ("regularity-undeclared",)
     for authority, policy in (
         (surrogate, None),
@@ -168,7 +168,7 @@ def test_owner_authority_governs_undeclared_and_almost_everywhere_regularity() -
 
     piecewise = _mlp_field(domain, jax.nn.relu, final_activation=jax.numpy.tanh)
     (direct,) = trace_derivative_requests(_laplacian_residual, {"u": piecewise})
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert direct.admission.conditions == ("singular-part-ignored",)
     with pytest.raises(ValueError, match="almost-everywhere-not-allowed"):
         trace_derivative_requests(

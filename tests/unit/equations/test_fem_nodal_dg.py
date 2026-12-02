@@ -7,9 +7,9 @@ from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 
 import phydrax as phx
+import phydrax.ein as ein
 from phydrax.discretization._cell_mesh import CellBlock, CellMesh
 from phydrax.discretization._conservation_boundary import ExtrapolationBoundary
 from phydrax.discretization._reference_cell import (
@@ -250,15 +250,15 @@ def test_mixed_triangle_quadrilateral_nodal_dg_uses_conservative_mortar() -> Non
     # ty: ignore[invalid-argument-type]
     rate, diagnostics = compiled.residual_with_diagnostics(0.0, state)
     np.testing.assert_allclose(rate, 0.0, atol=5.0e-10)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(diagnostics.conservation_rate, 0.0, atol=5.0e-10)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert len(compiled.dynamics.mortar_routes) == 1
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     mortar = compiled.dynamics.mortar_routes[0].mortar
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     flux = jnp.ones((mortar.physical_weights.shape[0], system.component_count))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(mortar.conservation_residual(flux), 0.0, atol=3.0e-12)
 
 
@@ -339,7 +339,7 @@ def test_prism_and_pyramid_nodal_dg_preserve_free_stream() -> None:
             ),
             entropy_pair=entropy_pair,
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         assert entropy_compiled.dynamics.entropy_operators[0] is not None
         # ty: ignore[invalid-argument-type]
         np.testing.assert_allclose(entropy_compiled(0.0, state), 0.0, atol=8.0e-8)
@@ -462,9 +462,9 @@ def test_polyhedral_three_dimensional_interface_is_conservative() -> None:
     # ty: ignore[invalid-argument-type]
     rate, diagnostics = compiled.residual_with_diagnostics(0.0, state)
     np.testing.assert_allclose(rate, 0.0, atol=3.0e-9)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(diagnostics.conservation_rate, 0.0, atol=3.0e-9)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert len(compiled.dynamics.three_dimensional_interface_routes) == 1
 
 
@@ -622,11 +622,11 @@ def test_nodal_dg_transformed_periodicity_is_conservative() -> None:
         system.primitive_to_conserved(jnp.asarray((1.0, 0.1, -0.05, 1.0))),
         discretization.field_spaces[0].vector_space.shape,
     )
-    # ty: ignore[invalid-argument-type, unresolved-attribute]
+    # ty: ignore[invalid-argument-type, missing-union-attribute]
     faces = compiled.dynamics.face_fluxes(0.0, state)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert faces.route_kinds == ("periodic", "periodic")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert compiled.dynamics.stable_step_evidence(state).positive
     # ty: ignore[invalid-argument-type]
     np.testing.assert_allclose(compiled(0.0, state), 0.0, atol=3.0e-10)
@@ -636,7 +636,7 @@ def test_nodal_dg_transformed_periodicity_is_conservative() -> None:
     )
     # ty: ignore[invalid-argument-type]
     _rate, diagnostics = compiled.residual_with_diagnostics(0.0, perturbed)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(diagnostics.conservation_rate, 0.0, atol=5.0e-9)
 
 
@@ -665,7 +665,7 @@ def test_nodal_entropy_plan_prepares_formal_simplex_sbp_operator() -> None:
         NodalDGConservationMethodPlan(RusanovFluxPlan(), entropy_stability=entropy_plan),
         entropy_pair=entropy_pair,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert len(compiled.dynamics.entropy_operators) == 1
     state = jnp.broadcast_to(
         system.primitive_to_conserved(jnp.asarray((1.0, 0.1, -0.05, 1.0))),
@@ -673,7 +673,7 @@ def test_nodal_entropy_plan_prepares_formal_simplex_sbp_operator() -> None:
     )
     # ty: ignore[invalid-argument-type]
     np.testing.assert_allclose(compiled(0.0, state), 0.0, atol=5.0e-9)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert compiled.dynamics.entropy_operators[0].formal_sbp
     filter_ = phx.equations.fem.EntropyFilterPlan(
         density_floor=1.0e-6,
@@ -685,12 +685,12 @@ def test_nodal_entropy_plan_prepares_formal_simplex_sbp_operator() -> None:
     filtered, filter_evidence = filter_.filter(0.0, troubled)
     assert filter_evidence.successful
     assert filter_evidence.applied
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     weights = jnp.sum(compiled.dynamics.mass_inverse.mass_matrices[0], axis=1)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     routes = compiled.dynamics.mass_inverse.routes[0]
-    before = oe.contract("ci,civ->v", weights, troubled[routes])
-    after = oe.contract("ci,civ->v", weights, filtered[routes])
+    before = ein.contract("ci,civ->v", weights, troubled[routes])
+    after = ein.contract("ci,civ->v", weights, filtered[routes])
     np.testing.assert_allclose(after, before, atol=3.0e-9)
 
 
@@ -769,9 +769,9 @@ def test_mixed_triangle_viscous_dg_preserves_stationary_rest_state() -> None:
     )
     # ty: ignore[invalid-argument-type]
     np.testing.assert_allclose(compiled(0.0, state), 0.0, atol=5.0e-9)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert compiled.dynamics.stable_step_evidence(state).maximum_diffusive_rate > 0.0
-    # ty: ignore[invalid-argument-type, unresolved-attribute]
+    # ty: ignore[invalid-argument-type, missing-union-attribute]
     residual, pushforward, pullback = compiled.dynamics.viscous_linearize(0.0, state)
     direction = jnp.linspace(-0.02, 0.02, state.size).reshape(state.shape)
     cotangent = jnp.linspace(0.03, -0.01, state.size).reshape(state.shape)

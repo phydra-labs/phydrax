@@ -6,9 +6,9 @@
 from typing import Any
 
 import jax.numpy as jnp
-import opt_einsum as oe
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _chart(name: Any) -> Any:
@@ -52,8 +52,8 @@ def test_schwarzschild_reference_has_expected_curvature_invariants() -> None:
     matrix = metric(point)
     inverse = metric.inverse(point)
     riemann = phx.metrix.riemann_tensor(metric, point)
-    lowered_riemann = oe.contract("al,lkij->akij", matrix, riemann)
-    kretschmann = oe.contract(
+    lowered_riemann = ein.contract("al,lkij->akij", matrix, riemann)
+    kretschmann = ein.contract(
         "abcd,ae,bf,cg,dh,efgh->",
         lowered_riemann,
         inverse,
@@ -154,4 +154,4 @@ def test_curved_flrw_reference_matches_friedmann_tensors_and_bianchi_identity() 
             contravariant,
             point,
         )
-        assert jnp.allclose(oe.contract("ijj->i", derivative), 0.0, atol=5e-10)
+        assert jnp.allclose(ein.contract("ijj->i", derivative), 0.0, atol=5e-10)

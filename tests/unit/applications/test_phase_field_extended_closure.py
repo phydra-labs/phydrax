@@ -327,9 +327,9 @@ def test_amr_stochastic_replay_and_distributed_ownership_are_identity_safe() -> 
         jnp.asarray(0), jnp.asarray(0.0), initial, jnp.asarray(0.01)
     )
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         first.candidate_state.phase,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         replay.candidate_state.phase,
     )
 

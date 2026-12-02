@@ -292,17 +292,16 @@ class BoundedThreadTaskExecutor(_BoundedFutureExecutor):
         size = self._reserve(task, byte_count)
         try:
             token = CancellationToken() if mode is CancellationMode.COOPERATIVE else None
-            # ty cannot solve T through a generic callable passed to Executor.submit.
             future: Future[T]
             if token is None:
-                future = self._executor.submit(  # ty: ignore[invalid-assignment]
+                future = self._executor.submit(
                     _call_without_token,
                     operation,
                     tuple(args),
                     dict(kwargs),
                 )
             else:
-                future = self._executor.submit(  # ty: ignore[invalid-assignment]
+                future = self._executor.submit(
                     _call_with_token,
                     operation,
                     token,
@@ -356,8 +355,7 @@ class SpawnedProcessTaskExecutor(_BoundedFutureExecutor):
             )
         size = self._reserve(task, byte_count)
         try:
-            # ty cannot solve T through a generic callable passed to Executor.submit.
-            future: Future[T] = self._executor.submit(  # ty: ignore[invalid-assignment]
+            future: Future[T] = self._executor.submit(
                 _call_without_token,
                 operation,
                 tuple(args),

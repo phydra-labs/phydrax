@@ -70,7 +70,7 @@ def _configuration(result: Any) -> Any:
 @pytest.fixture(scope="module")
 def sk() -> Any:
     sklearn = pytest.importorskip(
-        "sklearn", reason="Install phydrax[sklearn-interop] for conversion tests."
+        "sklearn", reason="Install phydrax[ml] for conversion tests."
     )
     from sklearn import (
         cluster,

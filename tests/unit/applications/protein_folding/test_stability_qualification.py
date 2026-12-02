@@ -369,7 +369,7 @@ def test_processed_stability_admission_preserves_grouped_locked_evaluation(
         "passed",
         (
             cohort.campaign.campaign_id,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             selection.chosen_fit.predictor.model_id,
             selection.chosen_fit_id,
             selection.selection_id,
@@ -472,7 +472,7 @@ def test_double_campaign_rejects_rekeyed_components_and_locked_family_leakage(
     pair_fit = fit_regularized_pair_interaction_model(
         cases,
         campaign,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         single_model_id=single_fit.predictor.model_id,
         ridge=1.0,
     )

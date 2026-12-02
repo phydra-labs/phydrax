@@ -14,7 +14,7 @@ import math
 import os
 import subprocess
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, ExitStack
 from functools import cache
 from pathlib import Path
@@ -227,7 +227,7 @@ def _duplicate(kernel: ctypes.CDLL, handle: int, *, inherit: bool) -> int:
 @contextmanager
 def _startup(
     kernel: ctypes.CDLL, stdout_fd: int, stderr_fd: int
-) -> Iterator[_StartupInfoEx]:
+) -> Generator[_StartupInfoEx, None, None]:
     import msvcrt
 
     with ExitStack() as stack:

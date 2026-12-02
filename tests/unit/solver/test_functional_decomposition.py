@@ -10,7 +10,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 
 import phydrax as phx
@@ -83,7 +82,7 @@ def test_joint_partition_of_unity_trains_canonical_local_parameters() -> None:
 
     result = phx.solver.solve_functional_decomposition(
         prepared,
-        optax.sgd(0.1),
+        phx.optim.sgd(0.1),
         jit=True,
         keep_best=False,
     )
@@ -126,13 +125,13 @@ def test_block_local_update_rejects_nonfinite_candidate_and_optimizer_state() ->
     # The value, gradient, candidate, and optimizer state are finite; the step
     # lands on the pole, so only the candidate objective is nonfinite.
     with pytest.raises(FloatingPointError, match="rejected as non-finite"):
-        phx.solver.solve_functional_decomposition(prepared, optax.sgd(-0.5), jit=False)
-    nonfinite_state_optimizer = optax.GradientTransformation(
-        # ty: ignore[invalid-argument-type]
-        lambda parameters: jnp.asarray(0.0),
-        # ty: ignore[invalid-argument-type]
-        lambda gradients, optimizer_state, params=None: (
-            jax.tree.map(jnp.zeros_like, gradients),
+        phx.solver.solve_functional_decomposition(
+            prepared, phx.optim.scale(0.5), jit=False
+        )
+    nonfinite_state_optimizer = phx.optim.GradientTransformation(
+        lambda params: jnp.asarray(0.0),
+        lambda updates, state, params=None: (
+            jax.tree.map(jnp.zeros_like, updates),
             jnp.asarray(jnp.inf),
         ),
     )
@@ -159,12 +158,12 @@ def test_jacobi_uses_one_snapshot_while_gauss_seidel_uses_latest_patch() -> None
 
     jacobi_result = phx.solver.solve_functional_decomposition(
         jacobi,
-        optax.sgd(0.1),
+        phx.optim.sgd(0.1),
         jit=True,
     )
     gauss_seidel_result = phx.solver.solve_functional_decomposition(
         gauss_seidel,
-        optax.sgd(0.1),
+        phx.optim.sgd(0.1),
         jit=True,
     )
 
@@ -233,7 +232,7 @@ def test_periodic_self_seam_term_trains_one_patch_field() -> None:
     )
 
     result = phx.solver.solve_functional_decomposition(
-        prepared, optax.sgd(0.1), jit=True, keep_best=False
+        prepared, phx.optim.sgd(0.1), jit=True, keep_best=False
     )
 
     ends = patch.domain.component().points({"x": jnp.asarray([[0.0], [1.0]])})
@@ -268,7 +267,7 @@ def test_block_decomposition_host_control_stops_after_committed_sweep() -> None:
     )
     result = phx.solver.solve_functional_decomposition(
         prepared,
-        optax.sgd(0.1),
+        phx.optim.sgd(0.1),
         session=session,
     )
 
@@ -293,7 +292,7 @@ def test_checkpoint_resume_matches_uninterrupted_block_training(
             phx.solver.BlockDecompositionTraining(3, 2, sweep="jacobi")
         ),
     )
-    optimizer = optax.adam(0.02)
+    optimizer = phx.optim.adam(0.02)
 
     uninterrupted = phx.solver.solve_functional_decomposition(
         prepared,
@@ -377,7 +376,7 @@ def test_schwarz_strategy_requires_pair_terms_and_reports_interface_defect() -> 
     )
     result = phx.solver.solve_functional_decomposition(
         prepared,
-        optax.sgd(0.1),
+        phx.optim.sgd(0.1),
         jit=True,
     )
 
@@ -416,13 +415,13 @@ def test_coarse_correction_freezes_base_and_trains_assembled_fine_field() -> Non
 
     trained = correction.training_solver.solve(
         num_iter=1,
-        optim=optax.sgd(0.05),
+        optim=phx.optim.sgd(0.05),
         jit=True,
         keep_best=False,
         log_every=0,
     )
     final = correction.finalize(trained)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert float(base_solver.functions["u"].func.value) == 1.0
     assert float(final.loss(key=jr.key(3))) < float(base_solver.loss(key=jr.key(3)))

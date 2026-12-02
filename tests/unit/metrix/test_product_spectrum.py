@@ -33,7 +33,7 @@ def test_product_laplacian_materializes_kronecker_basis_and_summed_values() -> N
     assert jnp.allclose(product.eigenvalues, jnp.asarray([0.0, 2.0, 2.0, 4.0]))
     assert jnp.allclose(product.probability_measure, 0.25)
     assert product.spectral_dimension == 2.0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert product.report.exact
     assert jnp.allclose(
         product.eigenfunctions.T
@@ -50,9 +50,9 @@ def test_product_mode_selection_preserves_complete_degenerate_clusters() -> None
 
     product = phx.metrix.product_laplacian_eigenbasis(factors, num_modes=3)
     assert jnp.allclose(product.eigenvalues, jnp.asarray([0.0, 2.0, 2.0]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert product.report.next_eigenvalue == pytest.approx(4.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not product.report.exact
 
 
@@ -84,9 +84,9 @@ def test_product_spectrum_uses_certified_factor_tail() -> None:
     )
 
     assert jnp.allclose(product.eigenvalues, jnp.asarray([0.0, 2.0]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert product.report.next_eigenvalue == pytest.approx(5.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not product.report.exact
 
 

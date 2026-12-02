@@ -14,9 +14,9 @@ import jax.numpy as jnp
 import optimistix as optx
 from jax import Array, core as jax_core
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
 
 from phydrax._strict import StrictModule
+from phydrax.typing import PyTree
 
 from ..linalg import AbstractRealCoordinateMap
 from ..stochastic._wiener import WienerRealization
@@ -477,25 +477,25 @@ class _RetardedSolverState(StrictModule):
 class _RetardedSolver(dfx.AbstractWrappedSolver):
     """Diffrax solver wrapper that threads accepted dense history through its state."""
 
-    solver: dfx.AbstractSolver  # ty: ignore[invalid-attribute-override]
+    solver: dfx.AbstractSolver  # ty: ignore[incompatible-attribute-override]
     history_capacity: int = eqx.field(static=True)
     history_mode: DelayHistoryMode = eqx.field(static=True)
     maximum_lag: Array | None
 
     @property
-    def term_structure(  # ty: ignore[invalid-attribute-override]
+    def term_structure(  # ty: ignore[incompatible-property-override]
         self,
     ) -> PyTree[type[dfx.AbstractTerm]]:
         return self.solver.term_structure
 
     @property
-    def interpolation_cls(  # ty: ignore[invalid-attribute-override]
+    def interpolation_cls(  # ty: ignore[incompatible-property-override]
         self,
     ) -> Callable[..., dfx.AbstractLocalInterpolation]:
         return self.solver.interpolation_cls
 
     @property
-    def term_compatible_contr_kwargs(  # ty: ignore[invalid-attribute-override]
+    def term_compatible_contr_kwargs(  # ty: ignore[incompatible-property-override]
         self,
     ) -> PyTree[dict[str, Any]]:
         return self.solver.term_compatible_contr_kwargs
@@ -773,7 +773,7 @@ class _NeutralRetardedSolver(_RetardedSolver):
     initial_transformed_state: Array
 
     @property
-    def interpolation_cls(  # ty: ignore[invalid-attribute-override]
+    def interpolation_cls(
         self,
     ) -> Callable[..., dfx.AbstractLocalInterpolation]:
         return dfx.LocalLinearInterpolation
@@ -883,15 +883,17 @@ class _CausalAdaptiveStepSizeController(dfx.AbstractAdaptiveStepSizeController):
         self.maximum_step = maximum_step
 
     @property
-    def rtol(self) -> RealScalarLike:
+    def rtol(self) -> RealScalarLike:  # ty: ignore[incompatible-property-override]
         return self.controller.rtol
 
     @property
-    def atol(self) -> RealScalarLike:
+    def atol(self) -> RealScalarLike:  # ty: ignore[incompatible-property-override]
         return self.controller.atol
 
     @property
-    def norm(self) -> Callable[[PyTree], RealScalarLike]:
+    def norm(  # ty: ignore[incompatible-property-override]
+        self,
+    ) -> Callable[[PyTree], RealScalarLike]:
         return self.controller.norm
 
     def wrap(self, direction: IntScalarLike) -> Self:

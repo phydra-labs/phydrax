@@ -182,8 +182,8 @@ deployment remain provider responsibilities.
 `OIDCJWKSTokenValidator` accepts only configured algorithms and uses an injected
 `JWKSProvider`; `HTTPSJWKSProvider` owns bounded HTTPS retrieval and caching.
 Asymmetric JWT and X.509 verification, plus `Ed25519Signer` and
-`Ed25519Verifier`, require the optional `commercial` dependency extra, which installs
-`cryptography`; construction fails explicitly when it is absent. `KMSSigner` and
+`Ed25519Verifier`, use the core `cryptography` dependency and are available in
+every PhydraX installation without an optional extra. `KMSSigner` and
 `KMSVerifier` delegate bytes to injected KMS providers and do
 not claim a particular cloud. `LocalSecretHandleBroker` is process-local reference
 storage, while `SigningTrustStore` makes activation, rotation, and revocation explicit.

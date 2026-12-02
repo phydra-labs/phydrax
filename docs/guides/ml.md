@@ -303,8 +303,8 @@ sample at a time.
 ## Interoperability boundary
 
 Optional converters accept selected already-fitted scikit-learn estimators and
-XGBoost JSON/UBJSON artifacts. Install `phydrax[sklearn-interop]` for scikit-learn
-conversion. Conversion is one-time and fail-closed:
+XGBoost JSON/UBJSON artifacts. Install `phydrax[ml]` for scikit-learn
+conversion (and optional Optax optimizer interop). Conversion is one-time and fail-closed:
 
 1. the converter checks the exact source class and supported configuration;
 2. every required fitted attribute is validated;
@@ -329,7 +329,7 @@ Models that stay in another framework are placed on an explicit execution tier
   that the training kernel commits only with an accepted update. `EquinoxModel`
   rejects `eqx.nn.StateIndex` state and names this adapter.
 - **host inference**: `phydrax.export.HostInferenceAdapter` and
-  `phydrax.export.load_onnx` (`phydrax[onnx-inference]`) run a host runtime
+  `phydrax.export.load_onnx` (`phydrax[onnx]`) run a host runtime
   eagerly with exact schemas, detached outputs, an artifact binding identity,
   and optional DLPack transport. `jit`, `vmap`, `grad`, `jvp`, and `vjp` are
   refused before the runtime runs.

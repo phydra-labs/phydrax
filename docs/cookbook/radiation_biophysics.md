@@ -86,10 +86,10 @@ synthetic pinned-format fixture; the benchmark command above itself uses columns
 The optional reader is real, not a stub or transport wrapper:
 
 ```bash
-python -m pip install -e '.[radiation-interop]'
+python -m pip install -e '.[root]'
 ```
 
-This installs `uproot>=5.7.6,<6`. The application root does not import `uproot`;
+This installs `awkward` and `uproot>=5.7.8,<6`. The application root does not import `uproot`;
 `import_dnadamage1_root` loads it only when invoked. A real-data invocation uses
 these existing public arguments after the caller has admitted the actual source:
 

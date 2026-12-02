@@ -64,7 +64,7 @@ def artifact_record(artifact: Any) -> Any:
     }
 
 
-def run_fmi_reference(path: Any, sha256: Any, version: Any, license_id: Any) -> Any:
+def run_fmi_reference(path: Any, sha256: Any, license_id: Any) -> Any:
     """The original accumulator specimen only; not a generic FMU acceptance claim."""
     from phydrax.interchange.fmi import FMICoSimulationSession
 
@@ -74,7 +74,6 @@ def run_fmi_reference(path: Any, sha256: Any, version: Any, license_id: Any) -> 
         sha256=sha256,
         trusted_root=path.parent,
         license_id=license_id,
-        expected_fmpy_version=version,
         start_values={"u": 3.0, "gain": 2.0, "event_time": 0.5, "stop_at_event": False},
     ) as session:
         if session.model.model_name != "PhydraxEnergyAccumulator":
@@ -292,9 +291,7 @@ def run_scenario(name: Any, args: Any, execution: Any) -> Any:
             "license_id": args.radiance_license,
         }
     if name == "fmi":
-        return run_fmi_reference(
-            args.fmu, args.fmu_sha256, args.fmpy_version, args.fmu_license
-        )
+        return run_fmi_reference(args.fmu, args.fmu_sha256, args.fmu_license)
     if name == "helics":
         return run_helics_reference(args.helics_version, args.helics_license)
     if name == "opendss":
@@ -316,7 +313,7 @@ def qualify(args: Any) -> Any:
             "radiance_version",
             "radiance_license",
         ),
-        "fmi": ("fmu", "fmu_sha256", "fmpy_version", "fmu_license"),
+        "fmi": ("fmu", "fmu_sha256", "fmu_license"),
         "helics": ("helics_version", "helics_license"),
         "opendss": ("opendss_version", "opendss_license"),
     }
@@ -532,7 +529,6 @@ def main() -> None:
         "radiance-version",
         "radiance-license",
         "fmu-sha256",
-        "fmpy-version",
         "fmu-license",
         "helics-version",
         "helics-license",

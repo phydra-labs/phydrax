@@ -504,9 +504,11 @@ Over-budget compilation refuses and names the sparse alternative; it never switc
 representations silently.
 
 `RecedingHorizonMPC` and `solve_receding_horizon_mpc` select sparse compilation
-and Clarabel by default. Select `LinearControlCompilationPolicy("dense")`
-explicitly to use a dense solver or differentiable MPC. Standalone QP compilation
-keeps its bounded dense default.
+and native `NativeHomogeneousConic(newton="factorized")` by default (zero
+optional dependencies). Select `LinearControlCompilationPolicy("dense")`
+explicitly to use a dense solver or differentiable MPC, or pass
+`ConvexSolvePolicy(ClarabelInteriorPoint())` explicitly when `phydrax[solvers]`
+is installed. Standalone QP compilation keeps its bounded dense default.
 
 ### Prepared QPs
 
@@ -579,7 +581,8 @@ differentiable there.
 `compile_linear_conic_control` appends exact SOC blocks directly to the sparse
 base relation and never retains a dense canonical QP or conic matrix.
 `solve_linear_conic_control` requires an explicit conic-capable policy such as
-`ClarabelInteriorPoint`.
+`NativeHomogeneousConic(newton="factorized")` or optional
+`ClarabelInteriorPoint` (`phydrax[solvers]`).
 
 These are exact affine SOC contracts. They are not sampled nonlinear or generic
 chance-constraint certificates.

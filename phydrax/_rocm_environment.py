@@ -383,6 +383,24 @@ def _assess_runtime(
         )
 
 
+def _has_owned_bundle(facts: RocmEnvironmentFacts, versions: dict[str, str], /) -> bool:
+    return (
+        any(name in versions for name in DISTRIBUTIONS)
+        or facts.bundle_manifest is not None
+        or facts.bundle_version is not None
+        or bool(facts.bundle_architectures)
+        or bool(facts.bundle_components)
+        or facts.bundle_loaded
+    )
+
+
+def _admits_external_sdk_version(version: str, /) -> bool:
+    match = re.match(r"^(\d+)\.(\d+)(?:\.\d+)?(?:\b|$)", version.strip())
+    if match is None:
+        return False
+    return (int(match.group(1)), int(match.group(2))) == (10, 1)
+
+
 def _assess_userspace(
     facts: RocmEnvironmentFacts,
     selected: int | None,
@@ -396,32 +414,53 @@ def _assess_userspace(
     if selected is None:
         return
     versions = dict(facts.versions)
-    for name in DISTRIBUTIONS:
-        found = versions.get(name)
-        if found != SDK_VERSION:
+    if _has_owned_bundle(facts, versions):
+        for name in DISTRIBUTIONS:
+            found = versions.get(name)
+            if found != SDK_VERSION:
+                issues.append(
+                    RocmEnvironmentIssue(
+                        "runtime-dependency-missing"
+                        if found is None
+                        else "runtime-dependency-mismatch",
+                        "error",
+                        f"Owned ROCm 10 runtime bundle requires {name}=={SDK_VERSION}; found {found!r}.",
+                    )
+                )
+        if facts.bundle_manifest is None or facts.bundle_version != SDK_VERSION:
             issues.append(
                 RocmEnvironmentIssue(
-                    "runtime-dependency-missing"
-                    if found is None
-                    else "runtime-dependency-mismatch",
+                    "runtime-dependency-missing",
                     "error",
-                    f"ROCm 10 requires owned {name}=={SDK_VERSION}; found {found!r}.",
+                    "A validated owned ROCm runtime manifest is required when phydrax-rocm-runtime components are installed.",
                 )
             )
-    if facts.bundle_manifest is None or facts.bundle_version != SDK_VERSION:
+        if facts.bundle_architectures != ARCHITECTURES:
+            issues.append(
+                RocmEnvironmentIssue(
+                    "runtime-bundle-invalid",
+                    "error",
+                    "The owned runtime must contain gfx1250, gfx942, and gfx950 architecture payloads.",
+                )
+            )
+        return
+    if facts.missing_runtime_dependencies:
         issues.append(
             RocmEnvironmentIssue(
                 "runtime-dependency-missing",
                 "error",
-                "A validated owned ROCm runtime manifest is required; install phydrax[rocm10].",
+                "Configured ROCm SDK paths do not exist: "
+                + ", ".join(facts.missing_runtime_dependencies),
             )
         )
-    if facts.bundle_architectures != ARCHITECTURES:
+    if facts.userspace_version is not None and not _admits_external_sdk_version(
+        facts.userspace_version
+    ):
         issues.append(
             RocmEnvironmentIssue(
-                "runtime-bundle-invalid",
+                "runtime-dependency-mismatch",
                 "error",
-                "The owned runtime must contain gfx1250, gfx942, and gfx950 architecture payloads.",
+                f"ROCm 10 requires an external ROCm 10.1 SDK or the optional owned phydrax-rocm-runtime=={SDK_VERSION} bundle; found external ROCm {facts.userspace_version!r}.",
             )
         )
 
@@ -448,11 +487,24 @@ def assess_rocm_environment(facts: RocmEnvironmentFacts, /) -> RocmEnvironmentRe
     selected = _assess_installation(facts, issues)
     _assess_userspace(facts, selected, issues)
     if not facts.device_probed:
+        if _has_owned_bundle(facts, dict(facts.versions)):
+            unknown_message = (
+                "Host metadata cannot establish loader resolution, kernel-driver compatibility, "
+                "device availability, or scientific qualification. The owned userspace is prepared "
+                "automatically at ROCm backend use; a compatible driver and device permissions remain prerequisites."
+            )
+        else:
+            unknown_message = (
+                "Host metadata cannot establish loader resolution, kernel-driver compatibility, "
+                "device availability, or scientific qualification. A compatible external ROCm 10.1 "
+                "userspace, kernel driver, and device permissions remain prerequisites unless the "
+                "optional phydrax-rocm-runtime wheelhouse bundle is installed."
+            )
         issues.append(
             RocmEnvironmentIssue(
                 "runtime-requirements-unknown",
                 "warning",
-                "Host metadata cannot establish loader resolution, kernel-driver compatibility, device availability, or scientific qualification. The owned userspace is prepared automatically at ROCm backend use; a compatible driver and device permissions remain prerequisites.",
+                unknown_message,
             )
         )
     if facts.selected_platforms is not None and "rocm" not in facts.selected_platforms:
@@ -578,9 +630,8 @@ def rocm_environment(*, initialize_backend: bool = False) -> RocmEnvironmentRepo
         return report
     try:
         provider = _runtime_provider()
-        if provider is None:
-            raise RuntimeError("Missing owned ROCm runtime; install phydrax[rocm10].")
-        provider.activate_rocm_bundle()
+        if provider is not None:
+            provider.activate_rocm_bundle()
         devices = tuple(jax.devices("rocm"))
         observed = tuple(
             RocmDeviceFacts(

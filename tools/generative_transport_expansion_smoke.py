@@ -12,7 +12,6 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import lineax as lx
 
 import phydrax as phx
 from phydrax._score_field import StateTimeScoreField
@@ -367,7 +366,7 @@ def run_smoke() -> Any:
 
     operator_term = phx.solver.WienerTerm(
         "operator-noise",
-        lambda t, state, args: lx.MatrixLinearOperator(0.2 * jnp.eye(2)),
+        lambda t, state, args: phx.linalg.DenseLinearOperator(0.2 * jnp.eye(2)),
         (2,),
         structure="additive",
         representation="operator",

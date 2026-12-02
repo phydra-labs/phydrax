@@ -6,7 +6,7 @@
 
 The FMU is Phydrax's original thermal-zone specimen
 (`tests/interchange/data/thermal_zone.{c,xml}`), compiled here with the local C
-compiler and loaded through FMPy: one lumped capacity `C1 dT1/dt = G (T_b - T1)`
+compiler and loaded through Phydrax's native FMI 2.0 ctypes loader: one lumped capacity `C1 dT1/dt = G (T_b - T1)`
 with its boundary temperature held over each communication step and integrated
 exactly. The native participant is a node of capacity `C2` advanced by SSPRK(3,3)
 substeps. The node temperature is held as the FMU boundary temperature; the FMU's
@@ -16,14 +16,13 @@ an extensive, ledger-certified amount.
 Both routes run through `prepare_host_coupling`: an explicit zone-first sweep and
 an implicit damped fixed-point window whose every iterate restores the FMU's
 native state. The reference is the analytic two-capacity solution; the total heat
-`C1 T1 + C2 T2` is conserved. Without FMPy or a C compiler the example reports that
+`C1 T1 + C2 T2` is conserved. Without a C compiler the example reports that
 the FMI evidence is inconclusive and exits without running.
 """
 
 import hashlib
-import importlib
-import importlib.util
 import math
+import platform
 import shutil
 import subprocess
 import sys
@@ -67,13 +66,23 @@ TEMPERATURE = cpl.CouplingQuantity("temperature", phx.units.KELVIN)
 
 
 def toolchain_absence() -> str | None:
-    if importlib.util.find_spec("fmpy") is None:
-        return "FMPy is not installed (install the 'fmi' extra)"
     if sys.platform not in ("darwin", "linux"):
         return "the specimen build supports POSIX macOS/Linux"
     if shutil.which("cc") is None:
         return "no C compiler 'cc' is available to build the FMU specimen"
     return None
+
+
+def _fmi_host_platform() -> str:
+    arch = platform.machine().lower()
+    if arch in ("arm64", "aarch64"):
+        arch_tag = "aarch64"
+    elif arch in ("amd64", "x86_64"):
+        arch_tag = "x86_64"
+    else:
+        arch_tag = arch
+    os_tag = "darwin" if sys.platform == "darwin" else "linux"
+    return f"{arch_tag}-{os_tag}"
 
 
 def build_fmu(root: Path, /) -> tuple[Path, str]:
@@ -95,11 +104,11 @@ def build_fmu(root: Path, /) -> tuple[Path, str]:
         timeout=60,
         capture_output=True,
     )
-    platform = importlib.import_module("fmpy").platform
+    fmi_platform = _fmi_host_platform()
     archive = root / "thermal_zone.fmu"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
         output.write(SPECIMEN / "thermal_zone.xml", "modelDescription.xml")
-        output.write(library, f"binaries/{platform}/{library.name}")
+        output.write(library, f"binaries/{fmi_platform}/{library.name}")
     return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
 

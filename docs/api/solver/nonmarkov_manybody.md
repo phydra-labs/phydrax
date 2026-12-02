@@ -102,7 +102,7 @@ arrays. Canonical ordinary contractions require every free label exactly once an
 the explicit output order, and every contracted label exactly twice; hyperedges
 and log-semiring inference are rejected rather than assigned implicit semantics.
 
-Planning is host-only and records the exact `opt_einsum` equation, path, FLOP
+Planning is host-only and records the exact contraction equation, path, FLOP
 estimate, largest intermediate, workspace, optimizer, structure fingerprint,
 precision policy, and resource policy. Preparation binds arrays; refresh accepts
 new values only at the identical shape, dtype, operand order, and topology.

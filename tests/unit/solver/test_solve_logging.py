@@ -7,9 +7,7 @@ from typing import Any
 
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
-from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 import phydrax as phx
 from phydrax._training import TrainingIterationKind
@@ -17,6 +15,7 @@ from phydrax.domain import DatasetDomain, HyperRectangle, PointSampling, TimeInt
 from phydrax.nn.models import MLP
 from phydrax.solver import FunctionalSolver
 from phydrax.terms import SupervisedDatasetTerm
+from tests._support.tfevents import read_scalar_tags
 
 
 def _make_supervised_solver(seed: int = 0) -> FunctionalSolver:
@@ -185,7 +184,7 @@ def test_solve_event_includes_observation_data_metrics(phydrax_events: Any) -> N
 
     solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         log_every=1,
     )
@@ -201,7 +200,7 @@ def test_solve_event_includes_classification_data_metrics(phydrax_events: Any) -
 
     solver.solve(
         num_iter=1,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         log_every=1,
     )
@@ -221,7 +220,7 @@ def test_solve_event_includes_evaluation_terms(phydrax_events: Any) -> None:
 
     solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         log_every=1,
     )
@@ -237,7 +236,7 @@ def test_solve_can_subsample_train_terms_and_log_all_terms(phydrax_events: Any) 
 
     solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         log_every=1,
         train_term_sample_size=1,
@@ -253,7 +252,7 @@ def test_solve_contracts() -> None:
 
     solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         log_every=0,
         log_terms=False,
@@ -264,7 +263,7 @@ def test_solve_contracts() -> None:
     with pytest.raises(ValueError, match="train_term_sample_size"):
         solver.solve(
             num_iter=1,
-            optim=optax.adam(1e-2),
+            optim=phx.optim.adam(1e-2),
             train_term_sample_size=0,
         )
 
@@ -305,7 +304,7 @@ def test_solve_tensorboard_log_includes_loss_and_data_metrics(tmp_path: Any) -> 
 
     solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         log_every=0,
         tensorboard_log_dir=log_dir,
@@ -315,9 +314,7 @@ def test_solve_tensorboard_log_includes_loss_and_data_metrics(tmp_path: Any) -> 
     event_files = tuple(log_dir.glob("events.out.tfevents.*"))
     assert event_files
 
-    accumulator = EventAccumulator(str(log_dir))
-    accumulator.Reload()
-    scalar_tags = set(accumulator.Tags()["scalars"])
+    scalar_tags = read_scalar_tags(log_dir)
 
     assert "train/loss" in scalar_tags
     assert "train/best_loss" in scalar_tags
@@ -332,16 +329,14 @@ def test_solve_tensorboard_log_includes_eval_metrics(tmp_path: Any) -> None:
 
     solver.solve(
         num_iter=2,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         log_every=0,
         tensorboard_log_dir=log_dir,
         tensorboard_every=1,
     )
 
-    accumulator = EventAccumulator(str(log_dir))
-    accumulator.Reload()
-    scalar_tags = set(accumulator.Tags()["scalars"])
+    scalar_tags = read_scalar_tags(log_dir)
 
     assert "train/terms/000_train_data/value" in scalar_tags
     assert "eval/terms/000_eval_data/value" in scalar_tags
@@ -366,7 +361,7 @@ def test_functional_session_receives_cadenced_scalars_without_step_logs(
 
     _make_supervised_solver().solve(
         num_iter=3,
-        optim=optax.adam(1e-2),
+        optim=phx.optim.adam(1e-2),
         seed=0,
         log_every=0,
         session=session,

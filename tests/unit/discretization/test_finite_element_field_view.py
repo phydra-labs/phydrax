@@ -3,7 +3,7 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -515,7 +515,7 @@ class _TemperatureModel(phx.AbstractArrayModel):
     output_port: phx.ValuePort = eqx.field(static=True)
     input_port: phx.ValuePort = eqx.field(static=True)
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, input_port: Any, output_port: Any) -> None:
         self.weight = jnp.asarray((0.5, -0.25))

@@ -70,7 +70,7 @@ def test_simplicial_graph_field_batches_preserve_vertex_and_face_support() -> No
     assert sorted(
         map(float, incidence_batch["graph"]["incidence_sign"].data.tolist())
     ) == [-1.0, 1.0, 1.0]
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert vertices.mass.value == 3.0
 
 

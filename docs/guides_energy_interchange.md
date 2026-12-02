@@ -53,9 +53,11 @@ types `ExternalTensorSpec`, `ExternalPrimalStage`, `ExternalAdjointAction`, and
   substitute code between verification and launch. `pin_executable`
   computes the pin for a selected file; independent release/digest qualification
   remains the caller's responsibility.
-- Native sessions record installed distribution versions, manifests and native
-  binary digests. `expected_version` (FMI: `expected_fmpy_version`) enforces a
-  caller-selected package release. OpenDSS additionally identifies its DSS-Python
+- Native sessions record installed distribution versions, manifests, and native
+  binary digests. `expected_version` enforces a caller-selected package release
+  for optional `phydrax[energy]` providers (HELICS and OpenDSS); FMI 2.0 uses
+  Phydrax's built-in `ctypes` loader and records worker and FMU binary digests.
+  OpenDSS additionally identifies its DSS-Python
   binding and native backend build. No adapter invents redistribution permission
   for the engine, FMU, weather file, model, or reference outputs.
 - Wall-clock timeout kills the owned process group and removes the work directory.
@@ -173,7 +175,8 @@ qualification, base quantities, phase selection/aggregation, and sign conversion
 `phydrax.interchange.fmi` exports `inspect_fmu`, `FMIVariable`, `FMIUnit`,
 `FMIModelDescription`, `FMICoSimulationSession`, `FMIStepResult`, and `FMIState`,
 plus the physical coupling binding described below.
-The optional runtime is FMPy; a compatible FMU native binary is also required.
+FMI 2.0 Co-Simulation runs via Phydrax's built-in standard-library `ctypes`
+loader with zero optional dependencies; a compatible FMU native binary is required.
 No source compilation, FMU conversion, Model Exchange solver, FMI3 clock support,
 or missing-library fallback occurs implicitly.
 
@@ -354,14 +357,15 @@ runtime tests explicitly skip when their dependencies/compiler are unavailable.
 
 EnergyPlus needs a matching executable, support resources, ReadVarsESO, validated
 model and weather data. Radiance needs each selected command and its explicit
-resource library path. FMI needs FMPy plus a compatible FMI2 Co-Simulation binary;
-HELICS needs its Python/native installation and an accessible broker/core;
-OpenDSS needs OpenDSSDirect.py 0.9 or newer with its DSS-Python native backend.
+resource library path. FMI needs only a compatible FMI2 Co-Simulation binary
+(the `ctypes` loader is built in); HELICS and OpenDSS are provided by
+`phydrax[energy]` (HELICS needs its native installation and an accessible
+broker/core; OpenDSS needs OpenDSSDirect.py 0.9 or newer with its DSS-Python
+native backend).
 License/source/digest manifests must come from the caller's qualified artifacts.
 
 The adapters follow the published interfaces rather than copying foreign code:
 [FMI standard](https://fmi-standard.org/),
-[FMPy FMI2 interface](https://github.com/CATIA-Systems/FMPy/blob/main/src/fmpy/fmi2.py),
 [HELICS C API](https://docs.helics.org/en/latest/references/api-reference/C_API.html),
 [PyHELICS](https://github.com/GMLC-TDC/pyhelics), and
 [OpenDSSDirect.py](https://dss-extensions.org/OpenDSSDirect.py/).

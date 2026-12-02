@@ -1500,10 +1500,7 @@ SCENARIOS: tuple[Scenario, ...] = (
             _FMI_COUPLING + "test_derivative_requests_through_the_fmu_are_refused",
             _FMI_COUPLING + "test_host_route_requires_a_host_participant",
         ),
-        optional_providers=(
-            OptionalProvider("fmpy", "python-module"),
-            OptionalProvider("cc", "executable"),
-        ),
+        optional_providers=(OptionalProvider("cc", "executable"),),
     ),
     Scenario(
         "execution-wrappers",

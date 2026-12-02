@@ -15,9 +15,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._config_state import (
     context as configuration_context,
@@ -99,6 +99,15 @@ from ..optim._riemannian import (
     AbstractRiemannianOptimizer,
 )
 from ..optim._scalar import ScalarIterativeState
+from ..optim._transformation import (
+    apply_updates,
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+    has_line_search_state,
+    is_extra_args_transformation,
+    is_gradient_transformation,
+    rprop,
+)
 from ..optim._unconstrained import _AbstractScalarExtensionState
 from ..optim._update_alignment import (
     _alignment_conflicts,
@@ -173,16 +182,12 @@ if TYPE_CHECKING:
 
 
 _KERNEL_CONTEXT = "FunctionalSolver.solve"
-_LINE_SEARCH_STATE_TYPES = (
-    optax.ScaleByBacktrackingLinesearchState,
-    optax.ScaleByZoomLinesearchState,
-)
 
 
 @dataclass(frozen=True, slots=True)
 class _FunctionalOptimizerRoute:
-    line_search: optax.GradientTransformationExtraArgs | None
-    standard: optax.GradientTransformation | None
+    line_search: GradientTransformationExtraArgsLike | None
+    standard: GradientTransformationLike | None
     composite: AbstractCompositeLeastSquaresMethod | None
     iterative: AbstractScalarIterativeMethod | None
     least_squares: AbstractLeastSquaresMethod | None
@@ -221,8 +226,8 @@ def _resolve_functional_optimizer(
             "optim must be a Phydrax mirror or Riemannian optimizer, or an Optax transformation, not a string."
         )
 
-    _opt_linesearch: optax.GradientTransformationExtraArgs | None = None
-    _opt_standard: optax.GradientTransformation | None = None
+    _opt_linesearch: GradientTransformationExtraArgsLike | None = None
+    _opt_standard: GradientTransformationLike | None = None
     _opt_composite: AbstractCompositeLeastSquaresMethod | None = None
     _opt_iterative: AbstractScalarIterativeMethod | None = None
     _opt_least_squares: AbstractLeastSquaresMethod | None = None
@@ -249,9 +254,9 @@ def _resolve_functional_optimizer(
                 "because an ambient transform need not preserve manifold membership."
             )
         _opt_riemannian = optim
-    elif isinstance(optim, optax.GradientTransformationExtraArgs):
+    elif is_extra_args_transformation(optim):
         _opt_linesearch = optim
-    elif isinstance(optim, optax.GradientTransformation):
+    elif is_gradient_transformation(optim):
         _opt_standard = optim
     else:
         raise TypeError(
@@ -303,14 +308,10 @@ def _resolve_functional_optimizer(
 def _with_line_search_route(
     route: _FunctionalOptimizerRoute, parameters: Any, /
 ) -> _FunctionalOptimizerRoute:
-    """Demote an extra-argument Optax transformation without a line search."""
+    """Demote an extra-argument transformation without a line search."""
     if route.line_search is None:
         return route
-    state = route.line_search.init(parameters)
-    leaves = jax.tree.leaves(
-        state, is_leaf=lambda value: isinstance(value, _LINE_SEARCH_STATE_TYPES)
-    )
-    if any(isinstance(value, _LINE_SEARCH_STATE_TYPES) for value in leaves):
+    if has_line_search_state(route.line_search, parameters):
         return route
     return replace(route, line_search=None, standard=route.line_search)
 
@@ -500,7 +501,7 @@ class _ConflictFreeOptaxRule(AbstractKernelUpdateRule):
     """
 
     rejection_commit_policy: ClassVar[tuple[str, ...]] = ()
-    optimizer: optax.GradientTransformation = eqx.field(static=True)
+    optimizer: GradientTransformationLike = eqx.field(static=True)
     evaluation_view: EvaluationParametersFn | None = eqx.field(static=True)
     composition: ConflictFreeGradientPolicy | None
     alignment: ConflictFreeUpdatePolicy | None
@@ -510,7 +511,7 @@ class _ConflictFreeOptaxRule(AbstractKernelUpdateRule):
 
     def __init__(
         self,
-        optimizer: optax.GradientTransformation,
+        optimizer: GradientTransformationLike,
         /,
         *,
         composition: ConflictFreeGradientPolicy | None,
@@ -616,7 +617,7 @@ class _ConflictFreeOptaxRule(AbstractKernelUpdateRule):
                 constructed_conflict=constructed_conflict,
             )
             successful = successful & result.successful
-        candidate = optax.apply_updates(parameters, updates)
+        candidate = apply_updates(parameters, updates)
         next_state = ConflictFreeOptaxState(optimizer_state, statistics, result)
         return candidate, next_state, rule_state, successful
 
@@ -1666,9 +1667,9 @@ def solve_gradient(
     | AbstractScalarIterativeMethod
     | AbstractMirrorOptimizer
     | AbstractRiemannianOptimizer
-    | optax.GradientTransformation
-    | optax.GradientTransformationExtraArgs
-    | Any = optax.rprop(1e-3),
+    | GradientTransformationLike
+    | GradientTransformationExtraArgsLike
+    | Any = rprop(1e-3),
     evaluation_parameters: EvaluationParametersFn | None = None,
     parameter_paths: tuple[str, ...] | None = None,
     parameter_shapes: tuple[tuple[int, ...], ...] = (),

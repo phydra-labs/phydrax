@@ -501,7 +501,9 @@ def _point_cloud_topology(
     )
     graphs = []
     mappings = []
-    for case_points, case_valid in zip(flattened, valid, strict=True):
+    for case_index in range(flattened.shape[0]):
+        case_points = flattened[case_index, :, :]
+        case_valid = valid[case_index, :]
         selected = case_points[case_valid]
         if selected.shape[0] == 0:
             raise ValueError("Every point-cloud geometry case requires one valid point.")

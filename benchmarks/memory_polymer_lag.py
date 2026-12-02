@@ -49,7 +49,7 @@ def main() -> None:
         wave = jnp.linspace(0.0, 4.0, 16, dtype=jnp.float64)
         compiled, timing = measure_lower_and_compile(
             # Equinox's decorator stub preserves the callable but omits its lower API.
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             lambda: eqx.filter_jit(SequenceFormFactorPlan.evaluate).lower(plan, wave),
             lambda lowered: lowered.compile(),
         )

@@ -77,15 +77,15 @@ def test_full_closure_detects_residual_outside_retained_projection() -> None:
         ),
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert retained.residual_energy(state) < 1e-20
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(full.residual_energy(state), 0.125, rtol=1e-11, atol=1e-11)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert full.report.exact
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert full.report.evaluation_shape == (23,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert full.residual_coefficients(state)[0].shape == (23,)
 
 
@@ -114,11 +114,11 @@ def test_all_coordinate_chebyshev_time_derivative_is_exact_and_differentiable() 
         space,
         phx.discretization.PseudospectralMethodPlan(),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     state = compiled.project_state(space.axes[0].nodes)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     energy = jax.jit(lambda value: compiled.residual_energy(value))(state)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     gradient = jax.grad(lambda value: compiled.residual_energy(value))(state)
 
     assert energy < 1e-20
@@ -148,7 +148,7 @@ def test_nonpolynomial_full_residual_requires_explicit_approximation() -> None:
         method,
         require_exact=False,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not compiled.report.exact
 
 
@@ -168,7 +168,7 @@ def test_conditions_are_rejected_unless_external_handling_is_explicit() -> None:
         method,
         condition_handling="external",
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert compiled.report.condition_handling == "external"
 
 
@@ -221,7 +221,7 @@ def test_periodic_coordinate_values_do_not_claim_finite_exactness() -> None:
         phx.discretization.PseudospectralMethodPlan(),
         require_exact=False,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not compiled.report.exact
 
 

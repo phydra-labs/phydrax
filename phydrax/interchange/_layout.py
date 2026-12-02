@@ -735,7 +735,8 @@ def _gdstk(resource: BoundedResource) -> Any:
     except ImportError as error:
         raise LayoutAdapterError(
             AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE,
-            "GDSII/OASIS import requires the optional gdstk runtime.",
+            "GDSII/OASIS import requires the optional gdstk runtime; "
+            "install phydrax[layout].",
             resource_manifest=resource.manifest,
         ) from error
 

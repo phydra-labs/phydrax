@@ -13,7 +13,8 @@ import scipy.linalg as spla
 import scipy.sparse as sp
 from jax import Array, core as jax_core
 from jax.typing import DTypeLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
@@ -276,7 +277,7 @@ class GalerkinHierarchyBuilder(AbstractPreconditionerBuilder):
         return self._builder_id
 
     @property
-    def default_refresh(self) -> str:
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
         return "numeric"
 
     @property
@@ -789,7 +790,7 @@ class SmoothedAggregationHierarchyBuilder(AbstractPreconditionerBuilder):
         return self._builder_id
 
     @property
-    def default_refresh(self) -> str:
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
         return "numeric"
 
     def properties_for(

@@ -84,7 +84,7 @@ def test_asymmetric_workset_accepts_independent_side_widths_and_mortar_data() ->
 
     assert dict(workset.gathers)["u"].shape == (1, 4)
     assert dict(workset.neighbor_gathers)["u"].shape == (1, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert workset.mortar_metric.opposite_normal_error == 0.0
 
 

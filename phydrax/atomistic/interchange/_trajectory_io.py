@@ -8,7 +8,6 @@ import base64
 import json
 from collections.abc import Iterator
 from importlib import import_module
-from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
 from typing import Any, overload
@@ -31,8 +30,6 @@ from .._units import AtomisticUnitSystem
 
 
 def _h5py() -> ModuleType:
-    if find_spec("h5py") is None:
-        raise ImportError("H5MD trajectory I/O requires the optional 'h5py' package.")
     return import_module("h5py")
 
 

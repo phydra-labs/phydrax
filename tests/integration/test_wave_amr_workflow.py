@@ -73,5 +73,5 @@ def test_wave_amr_fixed_step_adaptive_epoch_and_resource_workflow() -> None:
     )
     assert resources.admitted
     assert not resources.executable
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert resources.hierarchy.resource_evidence_id

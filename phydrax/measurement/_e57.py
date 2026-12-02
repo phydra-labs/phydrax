@@ -2,18 +2,22 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Bounded E57 multi-scan point-product admission."""
+"""Bounded native ASTM E2807 v1.0 E57 multi-scan point-product admission."""
 
 from __future__ import annotations
 
+import math
+import struct
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from importlib import import_module, util
+from numbers import Integral
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Any
+from typing import BinaryIO, Literal
 
 import numpy as np
 
+from .._document_resource import decode_xml_resource
+from .._external_resource import bounded_resource_from_bytes, ResourceLimits
 from .._fingerprint import canonical_fingerprint
 from .._physical import SpatialCoordinateContract
 from ..geometry.analytic import RigidFrame
@@ -30,6 +34,590 @@ from ._field import QuantityField, SamplingSemantics, SpatialSamplingKind
 from ._quantity import QuantitySpec, ValueKind, ValueLayout
 from ._support import PointSampleSupport
 from .lidar import LidarPointProduct
+
+
+_E57_SIGNATURE = b"ASTM-E57"
+_E57_HEADER_BYTES = 48
+_E57_SECTION_HEADER_BYTES = 32
+_E57_MAX_PAGE_SIZE = 1_048_576
+_E57_MAX_XML_BYTES = 64 * 1024 * 1024
+_E57_PAGE_CACHE_LIMIT = 64
+_E57_INT64_MIN = -(1 << 63)
+_E57_INT64_MAX = (1 << 63) - 1
+_E57_REQUIRED_COORDS = ("cartesianX", "cartesianY", "cartesianZ")
+_E57_CONSUMED_FIELDS = frozenset(
+    {
+        "cartesianX",
+        "cartesianY",
+        "cartesianZ",
+        "cartesianInvalidState",
+        "intensity",
+        "colorRed",
+        "colorGreen",
+        "colorBlue",
+        "rowIndex",
+        "columnIndex",
+    }
+)
+
+
+def _build_crc32c_table() -> tuple[int, ...]:
+    # Reflected Castagnoli polynomial (bit-reversal of 0x1EDC6F41).
+    poly = 0x82F63B78
+    table: list[int] = []
+    for index in range(256):
+        crc = index
+        for _ in range(8):
+            crc = (crc >> 1) ^ (poly if crc & 1 else 0)
+        table.append(crc)
+    return tuple(table)
+
+
+_CRC32C_TABLE = _build_crc32c_table()
+
+
+def _crc32c(data: bytes | memoryview, /) -> int:
+    crc = 0xFFFFFFFF
+    table = _CRC32C_TABLE
+    for byte in data:
+        crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def _read_exact(stream: BinaryIO, size: int, /) -> bytes:
+    chunks = bytearray()
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise ValueError("Unexpected end of E57 stream.")
+        chunks.extend(chunk)
+        remaining -= len(chunk)
+    return bytes(chunks)
+
+
+@dataclass(frozen=True, slots=True)
+class _E57FileHeader:
+    file_physical_length: int
+    xml_physical_offset: int
+    xml_logical_length: int
+    page_size: int
+
+
+@dataclass(frozen=True, slots=True)
+class _E57FieldSpec:
+    name: str
+    kind: Literal["Float", "ScaledInteger", "Integer"]
+    precision: Literal["single", "double"] = "double"
+    minimum: int = _E57_INT64_MIN
+    maximum: int = _E57_INT64_MAX
+    scale: float = 1.0
+    offset: float = 0.0
+    bit_width: int = 64
+
+
+@dataclass(frozen=True, slots=True)
+class _E57ScanMeta:
+    guid: str
+    rotation: np.ndarray
+    translation: np.ndarray
+    points_file_offset: int
+    record_count: int
+    stream_fields: tuple[_E57FieldSpec, ...]
+
+
+class _E57PagedReader:
+    """Verified page-framed logical reader over an ASTM E2807 v1.0 stream."""
+
+    def __init__(
+        self, stream: BinaryIO, file_size: int, header: _E57FileHeader, /
+    ) -> None:
+        self._stream = stream
+        self.file_size = file_size
+        self.page_size = header.page_size
+        self.logical_page_size = header.page_size - 4
+        self.page_count = file_size // header.page_size
+        self.total_logical_bytes = self.page_count * self.logical_page_size
+        self._cache: dict[int, bytes] = {}
+        # Verify page 0 checksum immediately so header bytes are authenticated.
+        self._read_page(0)
+
+    def _read_page(self, page_index: int, /) -> bytes:
+        cached = self._cache.get(page_index)
+        if cached is not None:
+            return cached
+        if page_index < 0 or page_index >= self.page_count:
+            raise ValueError(f"E57 page index {page_index} is out of bounds.")
+        self._stream.seek(page_index * self.page_size)
+        page = _read_exact(self._stream, self.page_size)
+        payload = page[: self.logical_page_size]
+        expected_crc = struct.unpack_from(">I", page, self.logical_page_size)[0]
+        actual_crc = _crc32c(payload)
+        if actual_crc != expected_crc:
+            raise ValueError(
+                f"E57 page {page_index} CRC-32C mismatch "
+                f"(expected {expected_crc:#010x}, computed {actual_crc:#010x})."
+            )
+        if len(self._cache) >= _E57_PAGE_CACHE_LIMIT:
+            self._cache.pop(next(iter(self._cache)))
+        self._cache[page_index] = payload
+        return payload
+
+    def physical_to_logical(self, physical_offset: int, /) -> int:
+        if physical_offset < 0 or physical_offset >= self.file_size:
+            raise ValueError(f"E57 physical offset {physical_offset} is out of bounds.")
+        page_index, in_page = divmod(physical_offset, self.page_size)
+        if in_page >= self.logical_page_size:
+            raise ValueError(
+                f"E57 physical offset {physical_offset} lands inside a page CRC trailer."
+            )
+        return page_index * self.logical_page_size + in_page
+
+    def read_logical_span(self, logical_start: int, length: int, /) -> bytes:
+        if (
+            logical_start < 0
+            or length < 0
+            or logical_start + length > self.total_logical_bytes
+        ):
+            raise ValueError(
+                f"E57 logical span [{logical_start}, {logical_start + length}) exceeds file bounds."
+            )
+        if length == 0:
+            return b""
+        out = bytearray()
+        cursor = logical_start
+        remaining = length
+        while remaining > 0:
+            page_index, in_page = divmod(cursor, self.logical_page_size)
+            page = self._read_page(page_index)
+            take = min(remaining, self.logical_page_size - in_page)
+            out.extend(page[in_page : in_page + take])
+            cursor += take
+            remaining -= take
+        return bytes(out)
+
+
+def _read_e57_header(stream: BinaryIO, file_size: int, /) -> _E57FileHeader:
+    if file_size < _E57_HEADER_BYTES:
+        raise ValueError("E57 source is smaller than the 48-byte file header.")
+    stream.seek(0)
+    raw = _read_exact(stream, _E57_HEADER_BYTES)
+    (
+        signature,
+        major,
+        minor,
+        physical_length,
+        xml_physical_offset,
+        xml_logical_length,
+        page_size,
+    ) = struct.unpack("<8sIIQQQQ", raw)
+    if signature != _E57_SIGNATURE:
+        raise ValueError(f"Invalid E57 signature {signature!r}; expected b'ASTM-E57'.")
+    if major != 1 or minor != 0:
+        raise ValueError(f"Unsupported E57 version {major}.{minor}; expected 1.0.")
+    if physical_length != file_size:
+        raise ValueError(
+            f"E57 header filePhysicalLength ({physical_length}) disagrees with source size ({file_size})."
+        )
+    if page_size < 64 or page_size > _E57_MAX_PAGE_SIZE or page_size % 4 != 0:
+        raise ValueError(f"Invalid E57 pageSize={page_size}.")
+    if file_size % page_size != 0:
+        raise ValueError(
+            f"E57 physical file length ({file_size}) is not a multiple of pageSize ({page_size})."
+        )
+    if xml_logical_length < 1 or xml_logical_length > _E57_MAX_XML_BYTES:
+        raise ValueError(
+            f"E57 xmlLogicalLength={xml_logical_length} is outside bounded metadata limits."
+        )
+    return _E57FileHeader(
+        file_physical_length=physical_length,
+        xml_physical_offset=xml_physical_offset,
+        xml_logical_length=xml_logical_length,
+        page_size=page_size,
+    )
+
+
+def _local_name(tag: str, /) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _find_child(parent: ET.Element, name: str, /) -> ET.Element | None:
+    for child in parent:
+        if _local_name(child.tag) == name:
+            return child
+    return None
+
+
+def _find_children(parent: ET.Element, name: str, /) -> list[ET.Element]:
+    return [child for child in parent if _local_name(child.tag) == name]
+
+
+def _parse_xml_float(element: ET.Element | None, default: float, /) -> float:
+    if element is None or element.text is None or not element.text.strip():
+        return default
+    value = float(element.text.strip())
+    if not math.isfinite(value):
+        raise ValueError("E57 XML numeric field must be finite.")
+    return value
+
+
+def _parse_pose(scan_elem: ET.Element, /) -> tuple[np.ndarray, np.ndarray]:
+    pose = _find_child(scan_elem, "pose")
+    if pose is None:
+        return np.eye(3, dtype=np.float64), np.zeros((3,), dtype=np.float64)
+    rot_elem = _find_child(pose, "rotation")
+    if rot_elem is None or len(rot_elem) == 0:
+        rotation = np.eye(3, dtype=np.float64)
+    else:
+        w = _parse_xml_float(_find_child(rot_elem, "w"), 0.0)
+        x = _parse_xml_float(_find_child(rot_elem, "x"), 0.0)
+        y = _parse_xml_float(_find_child(rot_elem, "y"), 0.0)
+        z = _parse_xml_float(_find_child(rot_elem, "z"), 0.0)
+        norm = math.sqrt(w * w + x * x + y * y + z * z)
+        if not math.isfinite(norm) or abs(norm - 1.0) > 1.0e-4:
+            raise ValueError(f"E57 pose quaternion must have unit norm; got {norm:.6g}.")
+        w, x, y, z = w / norm, x / norm, y / norm, z / norm
+        rotation = np.array(
+            [
+                [
+                    1.0 - 2.0 * (y * y + z * z),
+                    2.0 * (x * y - z * w),
+                    2.0 * (x * z + y * w),
+                ],
+                [
+                    2.0 * (x * y + z * w),
+                    1.0 - 2.0 * (x * x + z * z),
+                    2.0 * (y * z - x * w),
+                ],
+                [
+                    2.0 * (x * z - y * w),
+                    2.0 * (y * z + x * w),
+                    1.0 - 2.0 * (x * x + y * y),
+                ],
+            ],
+            dtype=np.float64,
+        )
+    trans_elem = _find_child(pose, "translation")
+    if trans_elem is None:
+        translation = np.zeros((3,), dtype=np.float64)
+    else:
+        translation = np.array(
+            [
+                _parse_xml_float(_find_child(trans_elem, "x"), 0.0),
+                _parse_xml_float(_find_child(trans_elem, "y"), 0.0),
+                _parse_xml_float(_find_child(trans_elem, "z"), 0.0),
+            ],
+            dtype=np.float64,
+        )
+    return rotation, translation
+
+
+def _parse_prototype_field(child: ET.Element, /) -> _E57FieldSpec:
+    name = _local_name(child.tag)
+    field_type = child.attrib.get("type")
+    if field_type == "Float":
+        precision = child.attrib.get("precision", "double")
+        if precision == "single":
+            return _E57FieldSpec(
+                name=name, kind="Float", precision="single", bit_width=32
+            )
+        if precision == "double":
+            return _E57FieldSpec(
+                name=name, kind="Float", precision="double", bit_width=64
+            )
+        raise ValueError(
+            f"Unsupported E57 Float precision {precision!r} for field {name!r}."
+        )
+    if field_type == "ScaledInteger":
+        minimum = int(child.attrib.get("minimum", str(_E57_INT64_MIN)))
+        maximum = int(child.attrib.get("maximum", str(_E57_INT64_MAX)))
+        if minimum > maximum:
+            raise ValueError(f"E57 ScaledInteger field {name!r} has minimum > maximum.")
+        scale = float(child.attrib.get("scale", "1.0"))
+        offset = float(child.attrib.get("offset", "0.0"))
+        if not (math.isfinite(scale) and math.isfinite(offset)):
+            raise ValueError(
+                f"E57 ScaledInteger field {name!r} has non-finite scale or offset."
+            )
+        span = maximum - minimum
+        bit_width = 0 if span == 0 else span.bit_length()
+        if bit_width > 64:
+            raise ValueError(
+                f"E57 ScaledInteger field {name!r} exceeds 64-bit storage width."
+            )
+        return _E57FieldSpec(
+            name=name,
+            kind="ScaledInteger",
+            minimum=minimum,
+            maximum=maximum,
+            scale=scale,
+            offset=offset,
+            bit_width=bit_width,
+        )
+    if field_type == "Integer":
+        minimum = int(child.attrib.get("minimum", str(_E57_INT64_MIN)))
+        maximum = int(child.attrib.get("maximum", str(_E57_INT64_MAX)))
+        if minimum > maximum:
+            raise ValueError(f"E57 Integer field {name!r} has minimum > maximum.")
+        span = maximum - minimum
+        bit_width = 0 if span == 0 else span.bit_length()
+        if bit_width > 64:
+            raise ValueError(f"E57 Integer field {name!r} exceeds 64-bit storage width.")
+        return _E57FieldSpec(
+            name=name,
+            kind="Integer",
+            minimum=minimum,
+            maximum=maximum,
+            bit_width=bit_width,
+        )
+    raise ValueError(
+        f"Unsupported E57 prototype field type {field_type!r} for field {name!r}."
+    )
+
+
+def _resolve_codecs(
+    points_elem: ET.Element,
+    prototype_fields: list[_E57FieldSpec],
+    /,
+) -> tuple[_E57FieldSpec, ...]:
+    codecs_elem = _find_child(points_elem, "codecs")
+    if codecs_elem is None:
+        return tuple(prototype_fields)
+    codec_children = _find_children(codecs_elem, "vectorChild")
+    if not codec_children:
+        return tuple(prototype_fields)
+    by_name = {spec.name: spec for spec in prototype_fields}
+    ordered: list[_E57FieldSpec] = []
+    assigned: set[str] = set()
+    for codec in codec_children:
+        child_tags = {_local_name(sub.tag) for sub in codec}
+        if (
+            not child_tags <= {"inputs", "bitPackCodec"}
+            or "bitPackCodec" not in child_tags
+        ):
+            unknown = sorted(child_tags - {"inputs", "bitPackCodec"})
+            raise ValueError(
+                f"Unsupported E57 codec configuration: {unknown or 'missing bitPackCodec'}."
+            )
+        inputs_elem = _find_child(codec, "inputs")
+        if inputs_elem is None:
+            raise ValueError("E57 codec entry is missing required <inputs>.")
+        input_nodes = _find_children(inputs_elem, "vectorChild")
+        if len(input_nodes) != 1 or input_nodes[0].text is None:
+            raise ValueError(
+                "E57 bitPackCodec entry must bind exactly one prototype field."
+            )
+        field_name = input_nodes[0].text.strip().lstrip("/")
+        spec = by_name.get(field_name)
+        if spec is None:
+            raise ValueError(
+                f"E57 codec references unknown prototype field {field_name!r}."
+            )
+        if field_name in assigned:
+            raise ValueError(
+                f"E57 codec assigns duplicate prototype field {field_name!r}."
+            )
+        ordered.append(spec)
+        assigned.add(field_name)
+    for spec in prototype_fields:
+        if spec.name not in assigned:
+            ordered.append(spec)
+    return tuple(ordered)
+
+
+def _parse_e57_scans(
+    xml_bytes: bytes,
+    maximum_points_per_scan: int,
+    /,
+) -> list[_E57ScanMeta]:
+    resource = bounded_resource_from_bytes(
+        xml_bytes,
+        limits=ResourceLimits(_E57_MAX_XML_BYTES, 128, 2_000_000, 2_000_000, 0),
+    )
+    root = decode_xml_resource(resource).root
+    if _local_name(root.tag) != "e57Root":
+        raise ValueError(f"Expected <e57Root> element, got <{_local_name(root.tag)}>.")
+    data3d = _find_child(root, "data3D")
+    if data3d is None:
+        raise ValueError("E57 XML metadata contains no <data3D> section.")
+    scan_nodes = _find_children(data3d, "vectorChild")
+    if not scan_nodes:
+        raise ValueError("E57 <data3D> section contains no scans.")
+    scans: list[_E57ScanMeta] = []
+    for scan_node in scan_nodes:
+        guid_elem = _find_child(scan_node, "guid")
+        if guid_elem is None or guid_elem.text is None or not guid_elem.text.strip():
+            raise ValueError("E57 scan metadata is missing a non-empty <guid>.")
+        guid = guid_elem.text.strip()
+        rotation, translation = _parse_pose(scan_node)
+        points_elem = _find_child(scan_node, "points")
+        if points_elem is None or points_elem.attrib.get("type") != "CompressedVector":
+            raise ValueError("E57 scan is missing a CompressedVector <points> element.")
+        file_offset_raw = points_elem.attrib.get("fileOffset")
+        record_count_raw = points_elem.attrib.get("recordCount")
+        if file_offset_raw is None or record_count_raw is None:
+            raise ValueError("E57 <points> lacks required fileOffset or recordCount.")
+        points_file_offset = int(file_offset_raw)
+        record_count = int(record_count_raw)
+        if record_count < 1 or record_count > maximum_points_per_scan:
+            raise MemoryError("E57 scan exceeds maximum_points_per_scan.")
+        proto_elem = _find_child(points_elem, "prototype")
+        if proto_elem is None:
+            raise ValueError("E57 <points> element lacks a <prototype>.")
+        prototype_fields = [_parse_prototype_field(child) for child in proto_elem]
+        field_names = {spec.name for spec in prototype_fields}
+        if any(name not in field_names for name in _E57_REQUIRED_COORDS):
+            raise ValueError("E57 scan lacks Cartesian coordinates.")
+        stream_fields = _resolve_codecs(points_elem, prototype_fields)
+        scans.append(
+            _E57ScanMeta(
+                guid=guid,
+                rotation=rotation,
+                translation=translation,
+                points_file_offset=points_file_offset,
+                record_count=record_count,
+                stream_fields=stream_fields,
+            )
+        )
+    return scans
+
+
+def _unpack_e57_data_packet(
+    packet: bytes,
+    stream_count: int,
+    chunks: list[list[bytes]],
+    /,
+) -> None:
+    packet_len = len(packet)
+    if packet_len < 6:
+        raise ValueError("E57 DataPacket is too small for bytestreamCount.")
+    bytestream_count = struct.unpack_from("<H", packet, 4)[0]
+    if bytestream_count != stream_count:
+        raise ValueError(
+            f"E57 DataPacket bytestreamCount={bytestream_count} disagrees with prototype count {stream_count}."
+        )
+    table_end = 6 + 2 * bytestream_count
+    if table_end > packet_len:
+        raise ValueError("E57 DataPacket bytestream length table exceeds packet size.")
+    lengths = struct.unpack_from(f"<{bytestream_count}H", packet, 6)
+    pos = table_end
+    if pos + sum(lengths) > packet_len:
+        raise ValueError("E57 DataPacket bytestream payloads exceed packet size.")
+    for index, seg_len in enumerate(lengths):
+        if seg_len:
+            chunks[index].append(packet[pos : pos + seg_len])
+            pos += seg_len
+
+
+def _gather_compressed_bytestreams(
+    reader: _E57PagedReader,
+    file_offset: int,
+    stream_count: int,
+    /,
+) -> list[bytes]:
+    section_start = reader.physical_to_logical(file_offset)
+    header_bytes = reader.read_logical_span(section_start, _E57_SECTION_HEADER_BYTES)
+    section_id, section_logical_length, data_physical_offset, _index_offset = (
+        struct.unpack("<B7xQQQ", header_bytes)
+    )
+    if section_id != 1:
+        raise ValueError(f"Expected E57 CompressedVector sectionId=1, got {section_id}.")
+    if section_logical_length < _E57_SECTION_HEADER_BYTES:
+        raise ValueError("E57 CompressedVector sectionLogicalLength is too small.")
+    section_end = section_start + section_logical_length
+    if section_end > reader.total_logical_bytes:
+        raise ValueError("E57 CompressedVector section exceeds file logical length.")
+    cursor = reader.physical_to_logical(data_physical_offset)
+    if cursor < section_start + _E57_SECTION_HEADER_BYTES or cursor > section_end:
+        raise ValueError("E57 dataPhysicalOffset lies outside its section.")
+    chunks: list[list[bytes]] = [[] for _ in range(stream_count)]
+    while cursor < section_end:
+        if cursor + 4 > section_end:
+            raise ValueError("E57 packet header is truncated at section boundary.")
+        prefix = reader.read_logical_span(cursor, 4)
+        packet_type, _flags, length_minus_1 = struct.unpack("<BBH", prefix)
+        packet_len = length_minus_1 + 1
+        if packet_len < 4 or packet_len % 4 != 0 or cursor + packet_len > section_end:
+            raise ValueError(
+                f"Invalid E57 packet logical length {packet_len} at logical offset {cursor}."
+            )
+        if packet_type in (0, 2):
+            cursor += packet_len
+            continue
+        if packet_type != 1:
+            raise ValueError(f"Unsupported E57 packetType={packet_type}.")
+        packet = reader.read_logical_span(cursor, packet_len)
+        _unpack_e57_data_packet(packet, stream_count, chunks)
+        cursor += packet_len
+    return [b"".join(parts) for parts in chunks]
+
+
+def _decode_bitpack_uint64(payload: bytes, count: int, bit_width: int, /) -> np.ndarray:
+    if bit_width == 0:
+        return np.zeros((count,), dtype=np.uint64)
+    needed_bytes = (count * bit_width + 7) // 8
+    if len(payload) < needed_bytes:
+        raise ValueError(
+            f"E57 bitPackCodec bytestream is truncated: need {needed_bytes} bytes, got {len(payload)}."
+        )
+    if bit_width == 8:
+        return np.frombuffer(payload, dtype=np.uint8, count=count).astype(np.uint64)
+    if bit_width == 16:
+        return np.frombuffer(payload, dtype=np.dtype("<u2"), count=count).astype(
+            np.uint64
+        )
+    if bit_width == 32:
+        return np.frombuffer(payload, dtype=np.dtype("<u4"), count=count).astype(
+            np.uint64
+        )
+    if bit_width == 64:
+        return np.frombuffer(payload, dtype=np.dtype("<u8"), count=count).copy()
+    padded = np.zeros((needed_bytes + 9,), dtype=np.uint8)
+    padded[:needed_bytes] = np.frombuffer(payload, dtype=np.uint8, count=needed_bytes)
+    bit_offsets = np.arange(count, dtype=np.uint64) * np.uint64(bit_width)
+    byte_idx = (bit_offsets >> np.uint64(3)).astype(np.intp)
+    bit_shift = bit_offsets & np.uint64(7)
+    n_bytes = min(8, (bit_width + 14) // 8)
+    word = padded[byte_idx].astype(np.uint64)
+    for byte_offset in range(1, n_bytes):
+        word |= padded[byte_idx + byte_offset].astype(np.uint64) << np.uint64(
+            8 * byte_offset
+        )
+    shifted = word >> bit_shift
+    if bit_width >= 58:
+        high_byte = padded[byte_idx + 8].astype(np.uint64)
+        nonzero_shift = bit_shift > np.uint64(0)
+        high_shift = np.where(nonzero_shift, np.uint64(64) - bit_shift, np.uint64(0))
+        shifted |= np.where(nonzero_shift, high_byte << high_shift, np.uint64(0))
+    mask = (np.uint64(1) << np.uint64(bit_width)) - np.uint64(1)
+    return shifted & mask
+
+
+def _decode_e57_field(spec: _E57FieldSpec, payload: bytes, count: int, /) -> np.ndarray:
+    if spec.kind == "Float":
+        dtype = np.dtype("<f4") if spec.precision == "single" else np.dtype("<f8")
+        needed_bytes = count * dtype.itemsize
+        if len(payload) < needed_bytes:
+            raise ValueError(f"E57 Float bytestream for {spec.name!r} is truncated.")
+        return np.frombuffer(payload, dtype=dtype, count=count).astype(
+            np.float64, copy=True
+        )
+    raw = _decode_bitpack_uint64(payload, count, spec.bit_width)
+    span = spec.maximum - spec.minimum
+    if np.any(raw > np.uint64(span)):
+        raise ValueError(
+            f"E57 field {spec.name!r} contains value exceeding declared maximum."
+        )
+    if spec.kind == "ScaledInteger":
+        if spec.minimum >= _E57_INT64_MIN and spec.maximum <= _E57_INT64_MAX:
+            signed = (raw + np.uint64(spec.minimum & 0xFFFFFFFFFFFFFFFF)).view(np.int64)
+            return signed.astype(np.float64) * spec.scale + spec.offset
+        return (raw.astype(np.float64) + float(spec.minimum)) * spec.scale + spec.offset
+    if spec.minimum < _E57_INT64_MIN or spec.maximum > _E57_INT64_MAX:
+        raise ValueError(
+            f"E57 Integer field {spec.name!r} range exceeds signed int64 bounds."
+        )
+    return (raw + np.uint64(spec.minimum & 0xFFFFFFFFFFFFFFFF)).view(np.int64)
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,7 +739,108 @@ def _attribute(
     )
 
 
+def _build_scan_record(
+    scan_index: int,
+    scan: _E57ScanMeta,
+    raw: dict[str, np.ndarray],
+    reference: ReferenceArtifactManifest,
+    coordinate_contract: SpatialCoordinateContract,
+    campaign_id: str,
+    image_assets: tuple[MeasurementAsset, ...],
+    /,
+) -> E57ScanRecord:
+    count = scan.record_count
+    points = np.column_stack(
+        tuple(np.asarray(raw[name], dtype=np.float64) for name in _E57_REQUIRED_COORDS)
+    )
+    invalid = np.zeros((count,), dtype=np.bool_)
+    if "cartesianInvalidState" in raw:
+        invalid |= np.asarray(raw["cartesianInvalidState"]) != 0
+    identifiers = tuple(
+        f"{campaign_id}.scan-{scan_index}.point-{index}" for index in range(count)
+    )
+    support = PointSampleSupport(
+        points, identifiers, coordinate_contract, active_mask=~invalid
+    )
+    attributes: list[QuantityField] = []
+    if "intensity" in raw:
+        attributes.append(
+            _attribute(
+                f"{campaign_id}.scan-{scan_index}.intensity",
+                np.asarray(raw["intensity"], dtype=np.float64),
+                support,
+                ValueKind.REAL_SCALAR,
+            )
+        )
+    if all(name in raw for name in ("colorRed", "colorGreen", "colorBlue")):
+        color = np.stack(
+            tuple(
+                np.asarray(raw[name], dtype=np.float64)
+                for name in ("colorRed", "colorGreen", "colorBlue")
+            ),
+            axis=-1,
+        )
+        attributes.append(
+            QuantityField(
+                f"{campaign_id}.scan-{scan_index}.color",
+                QuantitySpec(
+                    "e57",
+                    "color",
+                    "detector-color",
+                    ONE,
+                    "sensor.color",
+                    support_association="point",
+                ),
+                ValueLayout(
+                    ValueKind.VECTOR,
+                    (3,),
+                    ("red", "green", "blue"),
+                    "detector-color-basis",
+                ),
+                support,
+                SamplingSemantics(SpatialSamplingKind.POINT),
+                color,
+                ~invalid,
+            )
+        )
+    row = None if "rowIndex" not in raw else np.asarray(raw["rowIndex"], dtype=np.int64)
+    column = (
+        None
+        if "columnIndex" not in raw
+        else np.asarray(raw["columnIndex"], dtype=np.int64)
+    )
+    report_id = canonical_fingerprint(
+        {
+            "kind": "e57-scan-import",
+            "source": reference.manifest_id,
+            "scan": scan_index,
+        }
+    )
+    product = LidarPointProduct(
+        support,
+        tuple(attributes),
+        DerivationRecord(
+            DataOrigin.EXTERNAL,
+            DataStage.DERIVED,
+            transformation_id=report_id,
+            adapter_report_ids=(report_id,),
+        ),
+        f"e57:{reference.manifest_id}:{scan_index}",
+        (reference,),
+    )
+    return E57ScanRecord(
+        scan.guid,
+        product,
+        RigidFrame(scan.rotation, scan.translation),
+        row,
+        column,
+        tuple(value.asset_id for value in image_assets),
+    )
+
+
 class E57Provider:
+    """Native ASTM E2807 v1.0 multi-scan point-product admission provider."""
+
     def read(
         self,
         path: str | Path,
@@ -162,154 +851,57 @@ class E57Provider:
         campaign_id: str,
         maximum_source_bytes: int = 4_000_000_000,
         maximum_points_per_scan: int = 20_000_000,
-        image_assets: tuple = (),
+        image_assets: tuple[MeasurementAsset, ...] = (),
     ) -> E57ScanCollection:
-        if util.find_spec("pye57") is None:
-            raise ImportError("E57 admission requires the optional 'e57' extra.")
-        if reference.size_bytes > maximum_source_bytes:
+        for name, value in (
+            ("maximum_source_bytes", maximum_source_bytes),
+            ("maximum_points_per_scan", maximum_points_per_scan),
+        ):
+            if isinstance(value, bool) or not isinstance(value, Integral):
+                raise TypeError(f"{name} must be an integer.")
+            if value < 1:
+                raise ValueError(f"{name} must be positive.")
+        if reference.size_bytes > int(maximum_source_bytes):
             raise MemoryError("E57 source exceeds maximum_source_bytes.")
         reference.require_rights()
         source = Path(path).expanduser().absolute()
-        backend = import_module("pye57")
-        with TemporaryDirectory(prefix="phydrax-e57-read-") as temporary:
-            staged = Path(temporary) / source.name
-            with open_reference_artifact(source, reference) as resource:
-                with staged.open("wb") as output:
-                    while chunk := resource.stream.read(1024 * 1024):
-                        output.write(chunk)
-            document = backend.E57(str(staged))
-            try:
-                return self._read_document(
-                    document,
-                    reference,
-                    coordinate_contract,
-                    campaign_id,
-                    maximum_points_per_scan,
-                    image_assets,
+        with open_reference_artifact(source, reference) as resource:
+            file_size = resource.manifest.size_bytes
+            header = _read_e57_header(resource.stream, file_size)
+            reader = _E57PagedReader(resource.stream, file_size, header)
+            xml_start = reader.physical_to_logical(header.xml_physical_offset)
+            xml_bytes = reader.read_logical_span(xml_start, header.xml_logical_length)
+            scans = _parse_e57_scans(xml_bytes, int(maximum_points_per_scan))
+            records: list[E57ScanRecord] = []
+            for scan_index, scan in enumerate(scans):
+                streams = _gather_compressed_bytestreams(
+                    reader, scan.points_file_offset, len(scan.stream_fields)
                 )
-            finally:
-                document.close()
-
-    def _read_document(
-        self,
-        document: Any,
-        reference: ReferenceArtifactManifest,
-        coordinate_contract: SpatialCoordinateContract,
-        campaign_id: str,
-        maximum_points_per_scan: int,
-        image_assets: tuple,
-        /,
-    ) -> E57ScanCollection:
-        records = []
-        losses = []
-        for scan_index in range(document.scan_count):
-            header = document.get_header(scan_index)
-            raw = document.read_scan_raw(scan_index)
-            required = ("cartesianX", "cartesianY", "cartesianZ")
-            if any(name not in raw for name in required):
-                raise ValueError("E57 scan lacks Cartesian coordinates.")
-            count = len(raw["cartesianX"])
-            if count < 1 or count > maximum_points_per_scan:
-                raise MemoryError("E57 scan exceeds maximum_points_per_scan.")
-            points = np.column_stack(tuple(np.asarray(raw[name]) for name in required))
-            invalid = np.zeros((count,), dtype=np.bool_)
-            if "cartesianInvalidState" in raw:
-                invalid |= np.asarray(raw["cartesianInvalidState"]) != 0
-            identifiers = tuple(
-                f"{campaign_id}.scan-{scan_index}.point-{index}" for index in range(count)
-            )
-            support = PointSampleSupport(
-                points, identifiers, coordinate_contract, active_mask=~invalid
-            )
-            attributes = []
-            if "intensity" in raw:
-                attributes.append(
-                    _attribute(
-                        f"{campaign_id}.scan-{scan_index}.intensity",
-                        np.asarray(raw["intensity"], dtype=np.float64),
-                        support,
-                        ValueKind.REAL_SCALAR,
+                decoded: dict[str, np.ndarray] = {}
+                for spec, payload in zip(scan.stream_fields, streams, strict=True):
+                    if spec.name in _E57_CONSUMED_FIELDS:
+                        decoded[spec.name] = _decode_e57_field(
+                            spec, payload, scan.record_count
+                        )
+                records.append(
+                    _build_scan_record(
+                        scan_index,
+                        scan,
+                        decoded,
+                        reference,
+                        coordinate_contract,
+                        campaign_id,
+                        image_assets,
                     )
                 )
-            if all(name in raw for name in ("colorRed", "colorGreen", "colorBlue")):
-                color = np.stack(
-                    tuple(
-                        np.asarray(raw[name], dtype=np.float64)
-                        for name in ("colorRed", "colorGreen", "colorBlue")
-                    ),
-                    axis=-1,
-                )
-                attributes.append(
-                    QuantityField(
-                        f"{campaign_id}.scan-{scan_index}.color",
-                        QuantitySpec(
-                            "e57",
-                            "color",
-                            "detector-color",
-                            ONE,
-                            "sensor.color",
-                            support_association="point",
-                        ),
-                        ValueLayout(
-                            ValueKind.VECTOR,
-                            (3,),
-                            ("red", "green", "blue"),
-                            "detector-color-basis",
-                        ),
-                        support,
-                        SamplingSemantics(SpatialSamplingKind.POINT),
-                        color,
-                        ~invalid,
-                    )
-                )
-            row = (
-                None
-                if "rowIndex" not in raw
-                else np.asarray(raw["rowIndex"], dtype=np.int64)
-            )
-            column = (
-                None
-                if "columnIndex" not in raw
-                else np.asarray(raw["columnIndex"], dtype=np.int64)
-            )
-            report_id = canonical_fingerprint(
-                {
-                    "kind": "e57-scan-import",
-                    "source": reference.manifest_id,
-                    "scan": scan_index,
-                }
-            )
-            product = LidarPointProduct(
-                support,
-                tuple(attributes),
-                DerivationRecord(
-                    DataOrigin.EXTERNAL,
-                    DataStage.DERIVED,
-                    transformation_id=report_id,
-                    adapter_report_ids=(report_id,),
-                ),
-                f"e57:{reference.manifest_id}:{scan_index}",
-                (reference,),
-            )
-            rotation = np.asarray(header.rotation_matrix)
-            translation = np.asarray(header.translation)
-            records.append(
-                E57ScanRecord(
-                    str(header.guid),
-                    product,
-                    RigidFrame(rotation, translation),
-                    row,
-                    column,
-                    tuple(value.asset_id for value in image_assets),
-                )
-            )
+        losses: list[AdapterLoss] = []
         if not image_assets:
             losses.append(
                 AdapterLoss(
                     "images2D",
                     "import",
                     "unsupported",
-                    "The selected backend did not expose embedded E57 images; none were claimed.",
+                    "Embedded E57 2D images are not decoded by this reader; none were claimed.",
                     changes_interpretation=False,
                     affected_capability_ids=("e57.embedded-images",),
                 )

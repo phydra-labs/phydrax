@@ -143,16 +143,16 @@ def test_prescribed_outward_flux_controls_global_balance() -> None:
             math.fsum(
                 balance_terms[:, index].tolist()
                 + [
-                    # ty: ignore[unresolved-attribute]
+                    # ty: ignore[missing-union-attribute]
                     float(diagnostics.boundary_outward_flux[index]),
-                    # ty: ignore[unresolved-attribute]
+                    # ty: ignore[missing-union-attribute]
                     -float(diagnostics.source_integral[index]),
                 ]
             )
             for index in range(balance_terms.shape[1])
         ]
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_array_equal(diagnostics.conservation_defect, expected_defect)
 
     np.testing.assert_allclose(
@@ -160,7 +160,7 @@ def test_prescribed_outward_flux_controls_global_balance() -> None:
         [-7.0],
         atol=1e-12,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     np.testing.assert_allclose(diagnostics.conservation_defect, [0.0], atol=1e-12)
 
 

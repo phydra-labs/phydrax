@@ -4,10 +4,9 @@ from dataclasses import dataclass
 
 import diffrax as dfx
 import jax.numpy as jnp
-from jax import Array
-from jaxtyping import Key
 
 import phydrax as phx
+from phydrax.typing import PRNGKey
 
 
 @dataclass(frozen=True)
@@ -64,7 +63,7 @@ class MemoryParticleReferenceBenchmarkResult:
 
 
 def run_levy_stable_reference_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     num_paths: int = 8192,
@@ -124,7 +123,7 @@ def run_levy_stable_reference_benchmark(
 
 
 def run_fractional_rough_reference_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     num_paths: int = 1024,
@@ -201,7 +200,7 @@ def run_fractional_rough_reference_benchmark(
 
 
 def run_memory_particle_reference_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     num_paths: int = 4096,

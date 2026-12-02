@@ -6,7 +6,6 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import pytest
-from opt_einsum import contract
 
 from phydrax.atomistic import (
     AtomicStructure,
@@ -21,6 +20,7 @@ from phydrax.atomistic import (
 )
 from phydrax.atomistic._graph import AtomisticGraphLayout
 from phydrax.discretization import ParticleImageCapacity
+from phydrax.ein import contract
 from phydrax.nn.atomistic import PaiNNPotential
 from phydrax.nn.atomistic._painn import _PaiNNInteraction
 from phydrax.sparse import StreamedRelationPlan
@@ -77,7 +77,7 @@ def test_energy_invariant_force_equivariant_under_rigid_motion() -> None:
 def test_atom_permutation_preserves_energy_and_permutes_force() -> None:
     model = _model()
     structure = _structure()
-    permutation = np.asarray([2, 0, 1])
+    permutation = np.asarray([2, 0, 1], dtype=np.intp)
     permuted = AtomicStructure(
         np.asarray(structure.atomic_numbers)[permutation],
         np.asarray(structure.positions)[permutation],

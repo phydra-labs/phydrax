@@ -44,22 +44,22 @@ def test_forest_sum_product_matches_exact_marginals_factor_beliefs_and_normalize
 
     assert prepared.forest
     assert result.successful
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.marginals_exact
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.log_normalizer_exact
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.log_normalizer_kind == "exact"
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         jnp.exp(result.variable_log_probabilities.values),
         exact.variable_probabilities.values,
         atol=1e-10,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.log_normalizer == pytest.approx(float(exact.log_normalizer), abs=1e-10)
     for inferred, expected in zip(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.factor_probabilities,
         exact.factor_probabilities,
     ):
@@ -78,13 +78,13 @@ def test_forest_max_product_backtracks_consistent_exact_map() -> None:
         phx.pgm.initialize_belief_propagation(prepared),
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.map_available
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.optimal
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.array_equal(result.map_assignment, exact.map_assignment)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.map_log_score == pytest.approx(float(exact.map_log_score))
 
 
@@ -110,13 +110,13 @@ def test_loopy_result_reports_fixed_point_without_claiming_exactness() -> None:
 
     assert not prepared.forest
     assert result.successful
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not result.marginals_exact
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not result.log_normalizer_exact
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.log_normalizer_kind == "bethe"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.all(jnp.isfinite(result.variable_log_probabilities.values))
 
 
@@ -134,9 +134,9 @@ def test_hard_evidence_remains_exact_and_never_creates_nan_messages() -> None:
 
     assert result.successful
     assert not jnp.any(jnp.isnan(result.state.messages))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.exp(result.variable_log_probabilities.values[0]) == pytest.approx(1.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.isneginf(result.variable_log_probabilities.values[1])
 
 
@@ -156,7 +156,7 @@ def test_sum_product_log_normalizer_gradient_matches_exact_factor_marginals() ->
             refreshed,
             phx.pgm.initialize_belief_propagation(refreshed),
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         return result.log_normalizer
 
     gradient = jax.grad(inferred_log_normalizer)(base_table)

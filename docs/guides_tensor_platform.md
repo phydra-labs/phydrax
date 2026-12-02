@@ -143,8 +143,8 @@ distributed failure returns no accepted aggregate.
 `phydrax.tensor_network` owns topology, schedules, precision, admission, and
 scientific evidence. `prepare_contraction(plan, operands, execution=...)` selects
 a local executor; installing optional libraries never changes the default
-`"native"`. Ordinary `phydrax.ein.contract` remains the exact upstream
-opt-einsum function: there is no global interception or provider switch.
+`"native"`. Ordinary `phydrax.ein.contract` remains Phydrax's native contraction
+boundary: there is no global interception or provider switch.
 
 The execution request has exactly these constructor controls:
 

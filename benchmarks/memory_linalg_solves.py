@@ -62,8 +62,9 @@ def _derivative(matrix: jax.Array, rhs: jax.Array) -> jax.Array:
 
 def _sparse_cases(size: int, counts: list[int]) -> list[dict[str, Any]]:
     matrix = sp.diags(
-        (-np.ones(size - 1), np.full(size, 4.0), -np.ones(size - 1)),
+        (-1.0, 4.0, -1.0),
         (-1, 0, 1),
+        shape=(size, size),
         format="csc",
     )
     providers = ["scipy-superlu"]

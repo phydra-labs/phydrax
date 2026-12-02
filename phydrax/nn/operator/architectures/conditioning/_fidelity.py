@@ -265,8 +265,8 @@ class FidelityCorrectionOperator(AbstractOperatorModel):
     path: FidelityPath
     source_level_id: str
     target_level_id: str
-    in_size: int | tuple[int, ...] | str
-    out_size: int | tuple[int, ...] | str
+    in_size: int | tuple[int, ...] | Literal["scalar"]
+    out_size: int | tuple[int, ...] | Literal["scalar"]
 
     @checked
     def __init__(

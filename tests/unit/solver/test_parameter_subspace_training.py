@@ -9,7 +9,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -49,7 +48,7 @@ def test_functional_solver_contracts() -> None:
 
     trained = solver.solve(
         num_iter=20,
-        optim=optax.adamw(5e-2, weight_decay=0.1),
+        optim=phx.optim.adamw(5e-2, weight_decay=0.1),
         parameter_subspace=subspace,
         keep_best=False,
         log_every=0,
@@ -67,7 +66,7 @@ def test_functional_solver_contracts() -> None:
     assert bool(frozen_equal)
     solver = _solver()
     with pytest.raises(ValueError, match="requires an explicit"):
-        solver.solve(num_iter=1, optim=optax.sgd(1e-2), log_every=0)
+        solver.solve(num_iter=1, optim=phx.optim.sgd(1e-2), log_every=0)
 
     unrelated = phx.nn.parameters.ParameterSubspace(
         {"weight": jnp.ones((1,))},
@@ -76,7 +75,7 @@ def test_functional_solver_contracts() -> None:
     with pytest.raises(ValueError, match="does not describe"):
         solver.solve(
             num_iter=1,
-            optim=optax.sgd(1e-2),
+            optim=phx.optim.sgd(1e-2),
             parameter_subspace=unrelated,
             log_every=0,
         )

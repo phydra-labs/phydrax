@@ -318,14 +318,13 @@ def _qualify_predicate(
     )
     swapped = function(arrays[1], arrays[0], *arrays[2:], mode=mode.EXACT).signs
     # Distinct ids: the index-ordered perturbation used inside the triangulations.
-    # ty: ignore[too-many-positional-arguments]
     perturbed = symbolic(*arrays, np.arange(arity, dtype=np.int64))
     routes = {
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "filtered": (filtered.signs, filtered.certain),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "device": (np.asarray(device.signs), np.asarray(device.certain)),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "exact": (exact.signs, exact.certain),
     }
     records = {
@@ -345,11 +344,11 @@ def _qualify_predicate(
         "device_cold": device_cold,
         "device_warm": device_warm,
         "exact": exact_stage,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "exact_native_rows": int(np.count_nonzero(~filtered.certain)),
         "integer_reference": reference_stage,
     }
-    # ty: ignore[invalid-return-type, unresolved-attribute]
+    # ty: ignore[invalid-explicit-return, missing-attribute]
     return records, resources, exact.signs, int(np.count_nonzero(swapped != -exact.signs))
 
 
@@ -479,23 +478,21 @@ def _delaunay_record(points: np.ndarray, /) -> dict[str, object]:
 
     exact = phx.geometry.PredicateMode.EXACT
     triangulation, stage = _measured(lambda: phx.geometry.DelaunayTriangulation(points))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     simplices = triangulation.simplices
     corners = tuple(points[simplices[:, index]] for index in range(simplices.shape[1]))
     # Every (simplex, point) pair.
     balls = tuple(corner[:, None, :] for corner in corners)
     if points.shape[1] == 2:
         orientation = phx.geometry.orient2d(*corners, mode=exact)
-        # ty: ignore[too-many-positional-arguments]
         inside = phx.geometry.incircle(*balls, points[None], mode=exact)
     else:
         orientation = phx.geometry.orient3d(*corners, mode=exact)
-        # ty: ignore[too-many-positional-arguments]
         inside = phx.geometry.insphere(*balls, points[None], mode=exact)
     hull = ConvexHull(points).volume
     measure = float(np.sum(_simplex_measures(points, simplices)))
     repeated = phx.geometry.DelaunayTriangulation(points)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     evidence = triangulation.evidence
     record = {
         "points": points.shape[0],
@@ -653,10 +650,10 @@ def _constrained_record() -> tuple[
     unrefined, unrefined_stage = _measured(lambda: triangulate(False))
     refined, refined_stage = _measured(lambda: triangulate(True))
     repeated = triangulate(True)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     areas = _simplex_measures(refined.points, refined.triangles)
     orientation = phx.geometry.orient2d(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         *(refined.points[refined.triangles[:, index]] for index in range(3)),
         mode=phx.geometry.PredicateMode.EXACT,
     )
@@ -673,41 +670,41 @@ def _constrained_record() -> tuple[
     after, after_stage = _measured(lambda: certify(refined))
     plate_area = 4.0 - 0.25
     record = {
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "status": refined.evidence.status,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "route": refined.evidence.route,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "predicate_mode": refined.evidence.predicate_mode.value,
         "requested_minimum_angle_degrees": min_angle,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "minimum_angle_degrees": refined.evidence.minimum_angle_degrees,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "unrefined_minimum_angle_degrees": unrefined.evidence.minimum_angle_degrees,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "certified_minimum_angle_degrees": float(np.degrees(after.quality.minimum_angle)),
         "requested_maximum_area": max_area,
         "maximum_area": float(np.max(areas)),
         "relative_area_residual": abs(float(np.sum(areas)) - plate_area) / plate_area,
         "positive_orientations": int(np.count_nonzero(orientation.signs == 1)),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "triangles": refined.triangles.shape[0],
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "unrefined_triangles": unrefined.triangles.shape[0],
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "steiner_points": refined.evidence.steiner_count,
         # ty: ignore[invalid-argument-type]
         "conformity": _segment_conformity(refined, segments),
         # ty: ignore[invalid-argument-type]
         "unrefined_conformity": _segment_conformity(unrefined, segments),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         "evidence_id": refined.evidence.evidence_id,
         "repeat_equal": bool(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             repeated.evidence.evidence_id == refined.evidence.evidence_id
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             and np.array_equal(repeated.points, refined.points)
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             and np.array_equal(repeated.triangles, refined.triangles)
         ),
         "resources": {
@@ -732,12 +729,12 @@ def _constrained_record() -> tuple[
             for item in conformity
         )
         or not record["repeat_equal"]
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         or not (before.audit.passed and after.audit.passed)
         or record["certified_minimum_angle_degrees"] < min_angle * (1.0 - 1.0e-12)
     ):
         raise RuntimeError(f"Constrained Delaunay qualification failed: {record}")
-    # ty: ignore[invalid-return-type]
+    # ty: ignore[invalid-explicit-return]
     return record, before, after
 
 
@@ -818,10 +815,10 @@ def _diagram_pair(
         upper,
         voronoi_stage,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     deviation = float(np.max(np.abs(unweighted.cells.measures - voronoi.cells.measures)))
     voronoi_record["unweighted_power_maximum_deviation"] = deviation
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     if deviation > 1.0e-10 * float(np.max(voronoi.cells.measures)):
         raise RuntimeError("Unweighted power cells differ from the Voronoi cells.")
     return {
@@ -867,7 +864,7 @@ def qualify_triangulation() -> dict[str, object]:
     )
     redundant = {
         "redundant_count": hidden.evidence.redundant_count,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "dual_vertex_map": hidden.dual_vertex_map.tolist(),
         "redundant_measure": float(hidden.cells.measures[3]),
         "measure_sum": float(np.sum(hidden.cells.measures)),
@@ -886,7 +883,7 @@ def qualify_triangulation() -> dict[str, object]:
         },
         **{
             f"constrained_{name}": stage
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             for name, stage in constrained.pop("resources").items()
         },
         **{name: record.pop("resources") for name, record in diagrams.items()},

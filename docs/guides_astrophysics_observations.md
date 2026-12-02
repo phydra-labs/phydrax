@@ -2,7 +2,7 @@
 
 The native observation path separates observer projection, source occultation,
 instrument response, and normalized likelihoods. It reuses Phydrax observation,
-posterior, state-space, and BlackJAX contracts rather than introducing an astronomy
+posterior, state-space, and native MCMC contracts rather than introducing an astronomy
 inference runtime.
 
 ## Transit photon counts

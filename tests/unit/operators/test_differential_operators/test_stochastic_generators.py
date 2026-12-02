@@ -3,10 +3,10 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _interval_function(function: Any) -> Any:
@@ -208,7 +208,7 @@ def test_stochastic_trace_estimate_reports_replayable_probe_uncertainty() -> Non
     observable = lambda x: jnp.asarray(
         [jnp.dot(x, x), x[0] ** 4 + 2.0 * x[1] ** 2 + x[2] ** 2]
     )
-    exact = oe.contract(
+    exact = ein.contract(
         "ij,oij->o",
         matrix,
         jax.jacrev(jax.jacrev(observable))(state),

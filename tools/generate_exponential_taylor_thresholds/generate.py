@@ -31,10 +31,10 @@ from itertools import accumulate
 from operator import mul
 from pathlib import Path
 
-# ty: ignore[unresolved-import]
+# ty: ignore[import-not-found]
 import flint
 
-# ty: ignore[unresolved-import]
+# ty: ignore[import-not-found]
 from flint import arb, arb_poly, fmpq, fmpq_series
 
 

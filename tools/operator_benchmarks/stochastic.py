@@ -2,16 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import ceil
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 from jax import Array
-from jaxtyping import Key
 
 import phydrax as phx
 import phydrax.ein as ein
+from phydrax.typing import PRNGKey
 
 
 def _metadata(
@@ -98,7 +98,7 @@ def _operator_dataset(
     return dataset.take(selected)
 
 
-def _smooth_initial_states(key: Key[Array, ""], cases: int, size: int, /) -> Array:
+def _smooth_initial_states(key: PRNGKey, cases: int, size: int, /) -> Array:
     x = jnp.linspace(0.0, 1.0, size, endpoint=False)
     coefficients = jr.normal(key, (cases, 5))
     basis = jnp.stack(
@@ -141,8 +141,8 @@ class LinearGaussianReferenceOperator(phx.nn.operator.AbstractProbabilisticOpera
     drift_eigenvectors: Array
     modal_noise_covariance: Array
     diagonal_jitter: float
-    in_size: str
-    out_size: str
+    in_size: Literal["scalar"]
+    out_size: Literal["scalar"]
 
     def __init__(
         self,
@@ -231,7 +231,7 @@ class LinearGaussianReferenceOperator(phx.nn.operator.AbstractProbabilisticOpera
 
 
 def stochastic_heat_transition_data(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     grid_size: int = 16,
@@ -330,7 +330,7 @@ def stochastic_heat_transition_data(
 
 
 def allen_cahn_transition_data(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     grid_size: int = 8,
@@ -458,7 +458,7 @@ def _operator_predictive(samples: Any, batch: Any, sample_dim: Any) -> Any:
 
 
 def run_stochastic_heat_gaussian_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     data: phx.stochastic.StochasticTransitionView | None = None,
@@ -596,7 +596,7 @@ class StochasticHeatProcessBenchmarkResult:
 
 
 def run_stochastic_heat_process_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     data: phx.stochastic.StochasticTransitionView | None = None,
@@ -896,7 +896,7 @@ def _fit_allen_cahn_trial(
 
 
 def run_allen_cahn_flow_benchmark(
-    key: Key[Array, ""],
+    key: PRNGKey,
     /,
     *,
     data: phx.stochastic.StochasticTransitionView | None = None,

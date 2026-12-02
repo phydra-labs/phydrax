@@ -24,7 +24,8 @@ import jax.scipy as jsp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._differentiation import ComponentAuthority
 from .._dtype_names import format_embeds, precision_dtype_name, strictly_narrower

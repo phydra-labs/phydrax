@@ -7,7 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -19,9 +19,9 @@ from _runtime import (
     measure_lower_and_compile,
     measure_repeated,
 )
-from opt_einsum import contract
 
 import phydrax as phx
+from phydrax.ein import contract
 
 
 def _array_outputs(value: Any, /) -> tuple[jax.Array, ...]:
@@ -88,10 +88,16 @@ def _timed_case(
     )
 
 
-def _monotonicity(mode: str, feature_count: int, /) -> tuple[str, ...]:
+def _monotonicity(
+    mode: str, feature_count: int, /
+) -> tuple[Literal["free", "increasing", "decreasing"], ...]:
     if mode == "free":
         return ("free",) * feature_count
-    pattern = ("free", "increasing", "decreasing")
+    pattern: tuple[Literal["free", "increasing", "decreasing"], ...] = (
+        "free",
+        "increasing",
+        "decreasing",
+    )
     return tuple(pattern[index % len(pattern)] for index in range(feature_count))
 
 

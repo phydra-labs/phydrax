@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from importlib import metadata
 from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from typing import Any, assert_never, TYPE_CHECKING
 
 from packaging.utils import canonicalize_name
 
@@ -45,7 +45,7 @@ def accelerator_device() -> jax.Device:
     import jax
 
     from phydrax import config
-    from phydrax.backends import oneapi_environment, rocm_environment, tpu_environment
+    from phydrax.backends import rocm_environment, tpu_environment
 
     selected = selected_accelerator()
     if config.snapshot().platforms != selected.qualification_platforms:
@@ -54,12 +54,12 @@ def accelerator_device() -> jax.Device:
             f"JAX_PLATFORMS={','.join(selected.qualification_platforms)}"
         )
     match selected:
-        case Accelerator.ONEAPI:
-            report = oneapi_environment(initialize_backend=True)
         case Accelerator.TPU:
             report = tpu_environment(initialize_backend=True)
         case Accelerator.ROCM10:
             report = rocm_environment(initialize_backend=True)
+        case _:
+            assert_never(selected)
     if not report.successful or not report.facts.device_probed:
         raise RuntimeError(f"Accelerator is unavailable: {report.issues}")
     devices = jax.local_devices(backend=selected.runtime_platform)
@@ -78,18 +78,15 @@ def accelerator_device() -> jax.Device:
     device = matching[0]
     runtime = str(device.client.platform_version)
     client_platform = str(device.client.platform)
-    if selected is Accelerator.TPU:
-        valid = device.platform == "tpu" and client_platform == "tpu"
-    elif selected.rocm_major is not None:
-        valid = selected.matches_rocm_runtime(device.platform, client_platform, runtime)
-    else:
-        valid = device.platform == "oneapi" or (
-            device.platform == "gpu"
-            and (
-                client_platform.lower() in {"oneapi", "sycl"}
-                or runtime.lower().startswith(("oneapi", "sycl"))
+    match selected:
+        case Accelerator.TPU:
+            valid = device.platform == "tpu" and client_platform == "tpu"
+        case Accelerator.ROCM10:
+            valid = selected.matches_rocm_runtime(
+                device.platform, client_platform, runtime
             )
-        )
+        case _:
+            assert_never(selected)
     if not valid:
         raise RuntimeError(
             f"Selected {selected} but actual runtime is {device.platform}/{client_platform}/{runtime}"
@@ -260,19 +257,20 @@ def record_compiled_region(
 
 def diagnostic_evidence() -> dict[str, object]:
     """Retain provider-owned probed file/runtime facts without inventing build IDs."""
-    from phydrax.backends import oneapi_environment, rocm_environment, tpu_environment
+    from phydrax.backends import rocm_environment, tpu_environment
 
-    match selected_accelerator():
-        case Accelerator.ONEAPI:
-            report = oneapi_environment(initialize_backend=True)
+    selected = selected_accelerator()
+    match selected:
         case Accelerator.TPU:
             report = tpu_environment(initialize_backend=True)
         case Accelerator.ROCM10:
             report = rocm_environment(initialize_backend=True)
+        case _:
+            assert_never(selected)
     if not report.successful or not report.facts.device_probed:
         raise RuntimeError(f"Selected runtime diagnostics refused: {report.issues}")
     evidence = asdict(report)
-    if selected_accelerator() is Accelerator.ROCM10:
+    if selected is Accelerator.ROCM10:
         evidence["automatic_runtime_environment"] = {
             key: os.environ.get(key)
             for key in (
@@ -303,7 +301,7 @@ def installed_provenance(
     from phydrax.backends import frontend_index_patch_identity
 
     selected = selected_accelerator()
-    expected = selected.distributions
+    expected = dict(selected.distributions)
     package = Path(phydrax.__file__).resolve()
     if not package.is_relative_to(venv.resolve()):
         raise RuntimeError(
@@ -314,6 +312,12 @@ def installed_provenance(
     names = {
         canonicalize_name(str(item.metadata["Name"])) for item in metadata.distributions()
     }
+    require_bundle = os.environ.get("PHYDRAX_ROCM_REQUIRE_BUNDLE") == "1"
+    has_bundle = selected is Accelerator.ROCM10 and (
+        require_bundle or any(name in names for name in selected.runtime_distributions)
+    )
+    if has_bundle:
+        expected.update(selected.runtime_distributions)
     if selected is Accelerator.ROCM10 and any(
         name.startswith("jax-rocm") and name not in expected for name in names
     ):
@@ -366,7 +370,7 @@ def installed_provenance(
             "installed_sha256": hashlib.sha256(canonical).hexdigest(),
         }
     bundle_evidence = None
-    if selected is Accelerator.ROCM10:
+    if has_bundle:
         from importlib import import_module
 
         bundle = import_module("phydrax_rocm_runtime._loader").inspect_rocm_bundle()

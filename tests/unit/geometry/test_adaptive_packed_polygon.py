@@ -282,14 +282,19 @@ def test_replay_float_identity_distinguishes_signed_zero() -> None:
 
 def test_native_simple_cases_match_scalar_contour_kernel() -> None:
     rng = np.random.default_rng(4102)
-    corners = tuple(map(tuple, _CORNER_OFFSETS))
+    corners = tuple((int(row[0]), int(row[1]), int(row[2])) for row in _CORNER_OFFSETS)
     handled_count = 0
     for pattern in range(1, 255):
         signs = np.asarray(
             [1 if pattern & (1 << i) else -1 for i in range(8)], dtype=np.int8
         )
         values = signs * rng.uniform(0.3, 2.0, size=8)
-        edge_keys = [tuple(sorted((corners[a], corners[b]))) for a, b in _CUBE_EDGES]
+        edge_keys = [
+            (corners[a], corners[b])
+            if corners[a] <= corners[b]
+            else (corners[b], corners[a])
+            for a, b in _CUBE_EDGES
+        ]
         crossing = [i for i, (a, b) in enumerate(_CUBE_EDGES) if signs[a] != signs[b]]
         if len(crossing) not in (3, 4):
             continue
@@ -358,7 +363,7 @@ def test_native_simple_cases_match_scalar_contour_kernel() -> None:
 
 def test_native_five_and_six_edge_contours_match_scalar() -> None:
     rng = np.random.default_rng(5329)
-    corners = tuple(map(tuple, _CORNER_OFFSETS))
+    corners = tuple((int(row[0]), int(row[1]), int(row[2])) for row in _CORNER_OFFSETS)
     handled_by_size = {5: 0, 6: 0}
     for _ in range(8):
         for pattern in range(1, 255):
@@ -375,7 +380,12 @@ def test_native_five_and_six_edge_contours_match_scalar() -> None:
             ):
                 continue
             values = signs * rng.uniform(0.3, 2.0, size=8)
-            edge_keys = [tuple(sorted((corners[a], corners[b]))) for a, b in _CUBE_EDGES]
+            edge_keys = [
+                (corners[a], corners[b])
+                if corners[a] <= corners[b]
+                else (corners[b], corners[a])
+                for a, b in _CUBE_EDGES
+            ]
             sorted_edges = sorted(edge_keys[i] for i in crossing)
             lookup = {key: row for row, key in enumerate(sorted_edges)}
             points = np.asarray(
@@ -436,10 +446,13 @@ def test_native_five_and_six_edge_contours_match_scalar() -> None:
 def test_translated_tiny_quad_diagonal_matches_scalar(displacement: float) -> None:
     base = np.asarray((0.417, -0.319, 0.173))
     step = 0.001
-    corners = tuple(map(tuple, _CORNER_OFFSETS))
+    corners = tuple((int(row[0]), int(row[1]), int(row[2])) for row in _CORNER_OFFSETS)
     signs = np.where(_CORNER_OFFSETS[:, 0], 1, -1).astype(np.int8)
     values = signs.astype(np.float64)
-    edge_keys = [tuple(sorted((corners[a], corners[b]))) for a, b in _CUBE_EDGES]
+    edge_keys = [
+        (corners[a], corners[b]) if corners[a] <= corners[b] else (corners[b], corners[a])
+        for a, b in _CUBE_EDGES
+    ]
     crossing = [i for i, (a, b) in enumerate(_CUBE_EDGES) if signs[a] != signs[b]]
     sorted_edges = sorted(edge_keys[i] for i in crossing)
     lookup = {key: row for row, key in enumerate(sorted_edges)}
@@ -661,10 +674,13 @@ def _scalar_and_native_cell(
     values: np.ndarray, scale: float, root_error: float
 ) -> tuple[int, list[tuple[int, int, int]], np.ndarray, np.ndarray, np.ndarray]:
     """Contour one cell of the affine field on both paths with exact roots."""
-    corners = tuple(map(tuple, _CORNER_OFFSETS))
+    corners = tuple((int(row[0]), int(row[1]), int(row[2])) for row in _CORNER_OFFSETS)
     signs = np.where(values > 0.0, 1, -1).astype(np.int8)
     crossing = [i for i, (a, b) in enumerate(_CUBE_EDGES) if signs[a] != signs[b]]
-    edge_keys = [tuple(sorted((corners[a], corners[b]))) for a, b in _CUBE_EDGES]
+    edge_keys = [
+        (corners[a], corners[b]) if corners[a] <= corners[b] else (corners[b], corners[a])
+        for a, b in _CUBE_EDGES
+    ]
     sorted_edges = sorted(edge_keys[i] for i in crossing)
     lookup = {key: row for row, key in enumerate(sorted_edges)}
     by_corner = dict(zip(corners, values, strict=True))

@@ -397,13 +397,13 @@ def test_internal_coordinate_generation_scenario_2() -> None:
         np.asarray(batch.proposal_status) & int(AtomisticProposalStatus.DECODER_INVALID)
     ) != 0
     assert np.array_equal(decoder_rejected, ~np.asarray(batch.decoder_evidence.valid))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert batch.internal_coordinates.shape == (2, decoder.coordinate_size)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert batch.raw_decoded_coordinates.shape == (2, support.template.atom_capacity, 3)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert batch.decoded_coordinates.shape == (2, support.template.atom_capacity, 3)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert batch.failures.successful.shape == (2,)
     assert len(batch.sample_ids) == 2
     assert batch.physical_energy_evidence is None

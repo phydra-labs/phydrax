@@ -53,7 +53,7 @@ surrogate, and an implicit ``SolverObjective`` training it, are refused.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import final, NoReturn
+from typing import final, Literal, NoReturn
 
 import equinox as eqx
 import jax
@@ -118,7 +118,7 @@ class TemperatureNetwork(phx.AbstractArrayModel):
 
     network: phx.nn.models.MLP
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, network: phx.nn.models.MLP, /) -> None:
         self.network = network

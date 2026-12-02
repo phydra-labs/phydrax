@@ -8,10 +8,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 from phydrax._numerics._quadrature_rules import QuadratureRuleData
 from phydrax.discretization.fem._high_order import (
     ReferenceNodalFamily,
@@ -145,8 +145,8 @@ def test_quad_and_hex_dense_factorized_mass_diffusion_jvp_vjp_agree() -> None:
         )
         basis = reference.basis_values
         gradients = reference.basis_gradients
-        dense_mass = oe.contract("q,qi,qj->ij", metric.weighted_measure[0], basis, basis)
-        dense_diffusion = oe.contract(
+        dense_mass = ein.contract("q,qi,qj->ij", metric.weighted_measure[0], basis, basis)
+        dense_diffusion = ein.contract(
             "qab,qia,qjb->ij", metric.weighted_metric[0], gradients, gradients
         )
         state = jnp.linspace(-0.4, 1.1, width)

@@ -98,9 +98,9 @@ def main() -> None:
         {
             "initial_loss": fit.initial_training_loss,
             "final_loss": fit.final_training_loss,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "solver_valid": sample.solver_valid.tolist(),
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             "physical_valid": sample.valid.tolist(),
         }
     )

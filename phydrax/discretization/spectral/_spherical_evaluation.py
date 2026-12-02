@@ -13,11 +13,13 @@ import jax
 import jax.numpy as jnp
 from jax import Array, lax
 from jax.typing import ArrayLike
-from s2fft.recursions.price_mcewen import compute_all_slices_jax
-from s2fft.recursions.risbo_jax import compute_full as _wigner_small_d
 
 import phydrax.ein as ein
 
+from ..._spectral._spherical_kernels import (
+    price_mcewen_slices,
+    risbo_wigner_d_full as _wigner_small_d,
+)
 from ...special._dtype import _exact_zero, promote_real
 from ...special._spherical_harmonic import _normalize_directions, _seed, _step
 
@@ -126,14 +128,13 @@ def _price_mcewen_synthesis(
     payload_count = modal.shape[-1]
     orders = jnp.arange(-(bandlimit - 1), bandlimit, dtype=theta.dtype)
     azimuth_phase = jnp.exp(1j * phi[:, None] * orders[None, :])
-    slices = compute_all_slices_jax(theta, bandlimit, -spin)
+    slices = price_mcewen_slices(theta, bandlimit, spin)
     result = jnp.zeros(
         (theta.size, payload_count),
         dtype=jnp.result_type(modal.dtype, azimuth_phase.dtype),
     )
     for degree in range(abs(spin), bandlimit):
-        # Price--McEwen stores the m axis in descending order.
-        wigner_slice = jnp.flip(slices[:, :, degree], axis=0).T
+        wigner_slice = slices[:, :, degree].T
         result = _accumulate_degree(
             result,
             modal,
@@ -142,8 +143,7 @@ def _price_mcewen_synthesis(
             degree,
             spin,
         )
-    convention_phase = -1.0 if abs(spin) % 2 == 0 else 1.0
-    return convention_phase * result
+    return result
 
 
 def _risbo_synthesis(

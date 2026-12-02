@@ -41,7 +41,7 @@ solving:
    the same operations with an ad hoc layout; `sample` returns final states only and
    rejects any failed path.
 
-The diagonal diffusion coefficient lowers to `lineax.DiagonalLinearOperator`; no dense
+The diagonal diffusion coefficient lowers to a diagonal linear operator; no dense
 identity factor is allocated. Solver status, temporal precision, Wiener identity, and
 backend result remain on the returned `DifferentialSolution`, and
 `ReverseDiffusionResult` keeps the realization's root key and law beside the

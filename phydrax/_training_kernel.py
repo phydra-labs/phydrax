@@ -23,9 +23,9 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ._differentiation import (
     authority_admits,
@@ -436,14 +436,26 @@ class AbstractKernelUpdateRule(StrictModule):
         return _finite(rule_state)
 
 
+# Imported after AbstractKernelUpdateRule so optim._evolution_strategy never sees
+# a partially initialized training kernel when either package is imported first.
+from .optim._transformation import (
+    apply_updates,
+    GradientTransformationExtraArgsLike,
+    GradientTransformationLike,
+    is_extra_args_transformation,
+    line_search_accepted,
+    require_gradient_transformation,
+)
+
+
 @final
 class OptaxUpdateRule(AbstractKernelUpdateRule):
-    """Optax transformation that accepts every finite update.
+    """Gradient transformation that accepts every finite update.
 
     Extra-argument transformations receive the attempt `value` and `grad`.
     `reevaluates_objective=True` also passes `value_fn` (the attempt's
-    `objective_value`, as Optax line searches require) and therefore refuses
-    microbatch accumulation; such an attempt is accepted only when every Optax
+    `objective_value`, as line searches require) and therefore refuses
+    microbatch accumulation; such an attempt is accepted only when every
     line-search state reports a finite positive learning rate.
     `evaluation_parameters(optimizer_state, parameters)` is the
     optimizer-prescribed evaluation view (for example schedule-free averaging);
@@ -453,7 +465,7 @@ class OptaxUpdateRule(AbstractKernelUpdateRule):
     """
 
     rejection_commit_policy: ClassVar[tuple[str, ...]] = ()
-    optimizer: optax.GradientTransformation = eqx.field(static=True)
+    optimizer: GradientTransformationLike = eqx.field(static=True)
     evaluation_view: EvaluationParametersFn | None = eqx.field(static=True)
     rule_id: str = eqx.field(static=True)
     reevaluates_objective: bool = eqx.field(static=True)
@@ -461,24 +473,23 @@ class OptaxUpdateRule(AbstractKernelUpdateRule):
     @checked
     def __init__(
         self,
-        optimizer: optax.GradientTransformation,
+        optimizer: GradientTransformationLike,
         /,
         *,
         rule_id: str,
         reevaluates_objective: bool = False,
         evaluation_parameters: EvaluationParametersFn | None = None,
     ) -> None:
+        optimizer_ = require_gradient_transformation(optimizer, name="optimizer")
         if not isinstance(reevaluates_objective, bool):
             raise TypeError("reevaluates_objective must be a bool.")
-        if reevaluates_objective and not isinstance(
-            optimizer, optax.GradientTransformationExtraArgs
-        ):
+        if reevaluates_objective and not is_extra_args_transformation(optimizer_):
             raise ValueError(
                 "Only extra-argument Optax transformations can re-evaluate the objective."
             )
         if evaluation_parameters is not None and not callable(evaluation_parameters):
             raise TypeError("evaluation_parameters must be callable or None.")
-        self.optimizer = optimizer
+        self.optimizer = optimizer_
         self.evaluation_view = evaluation_parameters
         self.rule_id = _identifier(rule_id, "rule_id")
         self.reevaluates_objective = reevaluates_objective
@@ -507,11 +518,12 @@ class OptaxUpdateRule(AbstractKernelUpdateRule):
         if self.reevaluates_objective:
             optimizer = self.optimizer
             # The constructor admits reevaluation only for extra-args transformations.
-            if not (isinstance(optimizer, optax.GradientTransformationExtraArgs)):
+            if not is_extra_args_transformation(optimizer):
                 raise RuntimeError(
-                    "Internal invariant failed: isinstance(optimizer, optax.GradientTransformationExtraArgs)."
+                    "Internal invariant failed: is_extra_args_transformation(optimizer)."
                 )
-            updates, next_state = optimizer.update(
+            extra_optimizer = cast(GradientTransformationExtraArgsLike, optimizer)
+            updates, next_state = extra_optimizer.update(
                 gradients,
                 rule_state,
                 parameters,
@@ -519,34 +531,17 @@ class OptaxUpdateRule(AbstractKernelUpdateRule):
                 grad=gradients,
                 value_fn=context.objective_value,
             )
-            candidate = optax.apply_updates(parameters, updates)
-            return candidate, next_state, rule_state, _line_search_accepted(next_state)
-        elif isinstance(self.optimizer, optax.GradientTransformationExtraArgs):
-            updates, next_state = self.optimizer.update(
+            candidate = apply_updates(parameters, updates)
+            return candidate, next_state, rule_state, line_search_accepted(next_state)
+        elif is_extra_args_transformation(self.optimizer):
+            extra_optimizer = cast(GradientTransformationExtraArgsLike, self.optimizer)
+            updates, next_state = extra_optimizer.update(
                 gradients, rule_state, parameters, value=value, grad=gradients
             )
         else:
             updates, next_state = self.optimizer.update(gradients, rule_state, parameters)
-        candidate = optax.apply_updates(parameters, updates)
+        candidate = apply_updates(parameters, updates)
         return candidate, next_state, rule_state, jnp.asarray(True)
-
-
-_LINE_SEARCH_STATES = (
-    optax.ScaleByBacktrackingLinesearchState,
-    optax.ScaleByZoomLinesearchState,
-)
-
-
-def _line_search_accepted(optimizer_state: PyTree[Any], /) -> Array:
-    """Every Optax line-search state found a finite positive learning rate."""
-    accepted = jnp.asarray(True)
-    for state in jax.tree_util.tree_leaves(
-        optimizer_state, is_leaf=lambda value: isinstance(value, _LINE_SEARCH_STATES)
-    ):
-        if isinstance(state, _LINE_SEARCH_STATES):
-            rate = state.learning_rate
-            accepted = accepted & jnp.all(jnp.isfinite(rate) & (rate > 0.0))
-    return accepted
 
 
 def _real_dtype(parameters: PyTree[Any], /) -> Any:

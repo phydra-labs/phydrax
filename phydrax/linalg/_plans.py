@@ -127,14 +127,13 @@ LinearBackend: TypeAlias = Literal[
     "native-krylov",
     "native-block-krylov",
     "native-refinement",
-    "lineax",
 ]
 
 
 def _derivative_uses_pcg(problem: AbstractLinearProblem, method: str, /) -> bool:
     """PCG admission plus Euclidean pairing certifies coordinate SPD solves."""
     return (
-        method == "pcg"
+        method in ("pcg", "cg")
         and _certified_self_adjoint(problem.operator)
         and _certified_positive_definite(problem.operator)
         and _has_euclidean_pairing(problem.operator.source)
@@ -252,13 +251,13 @@ class LinearSolvePlan(StrictModule):
             )
             self.recycling_state_bytes = _recycling_state_bytes(problem, policy)
             self.uses_host_sparse = backend == "host-sparse"
-            self.uses_non_traceable_backend = backend in ("host-sparse", "lineax")
+            self.uses_non_traceable_backend = backend == "host-sparse"
             self.supports_primal_factors = _backend_supports_primal_factors(
                 problem, backend, method
             )
         if primal_krylov_basis_bytes_per_rhs is not None:
             self.primal_krylov_basis_bytes_per_rhs = primal_krylov_basis_bytes_per_rhs
-        elif backend in ("native-krylov", "native-block-krylov", "lineax") and candidates:
+        elif backend in ("native-krylov", "native-block-krylov") and candidates:
             self.primal_krylov_basis_bytes_per_rhs = candidates[
                 -1
             ].krylov_basis_bytes_per_rhs
@@ -455,7 +454,7 @@ def plan(
     _validate_derivative_route(
         problem, selected, policy_, refinement_subplans=refinement_subplans
     )
-    if policy_.require_device_binding and backend in ("host-sparse", "lineax"):
+    if policy_.require_device_binding and backend == "host-sparse":
         raise ValueError(
             f"Selected backend {backend!r} cannot bind numerical state on device."
         )
@@ -1567,30 +1566,24 @@ def _validate_craig(
 
 def _validate_conjugate_gradient(
     problem: AbstractLinearProblem,
-    policy: LinearSolvePolicy,
     operator: AbstractLinearOperator,
     preconditioner_properties: PreconditionerProperties | None,
     /,
 ) -> LinearBackend:
     if not isinstance(problem, LinearSystem):
         raise TypeError("CG requires a LinearSystem.")
-    if not _has_diagonal_pairing(operator.source):
-        raise ValueError(
-            "Lineax methods require a Euclidean or diagonal source pairing; "
-            "use FGMRES for a general Hilbert pairing."
-        )
-    if not _certified_positive_definite(operator) or not _is_real(operator):
-        raise ValueError(
-            "Lineax CG requires a real certified positive-definite operator."
-        )
+    if not _certified_positive_definite(operator):
+        raise ValueError("CG requires certified positive definiteness.")
     if preconditioner_properties is not None and not (
         preconditioner_properties.certifies("positive_definite")
+        and preconditioner_properties.certifies("self_adjoint")
         and preconditioner_properties.certifies("linear")
         and preconditioner_properties.certifies("stationary")
     ):
-        raise ValueError("CG requires a fixed, linear, positive-definite preconditioner.")
-    _reject_algorithmic_lineax(policy)
-    return "lineax"
+        raise ValueError(
+            "CG requires a fixed, linear, self-adjoint, positive-definite preconditioner."
+        )
+    return "native-krylov"
 
 
 def _validate_gmres(
@@ -2064,21 +2057,12 @@ def _validate_method(
     if isinstance(method, LSMR):
         return _validate_lsmr(problem, policy)
     if isinstance(method, ConjugateGradient):
-        return _validate_conjugate_gradient(
-            problem, policy, operator, preconditioner_properties
-        )
+        return _validate_conjugate_gradient(problem, operator, preconditioner_properties)
     if isinstance(method, GMRES):
         return _validate_gmres(problem, operator, preconditioner_properties)
     if isinstance(method, BiCGStab):
         return _validate_bicgstab(problem, policy, operator, preconditioner_properties)
     raise TypeError(f"Unsupported linear method {type(method).__name__}.")
-
-
-def _reject_algorithmic_lineax(policy: LinearSolvePolicy, /) -> None:
-    if policy.differentiation.mode == "algorithmic":
-        raise ValueError(
-            "Lineax does not expose the executed finite iteration derivative."
-        )
 
 
 def _native_lsmr_eligible(
@@ -2663,7 +2647,7 @@ def _selected_estimate_with_primal_krylov(
     )
     primal_krylov = (
         estimate.krylov_basis_bytes_per_rhs
-        if backend in ("native-krylov", "native-block-krylov", "lineax")
+        if backend in ("native-krylov", "native-block-krylov")
         else 0
     )
     return estimate, primal_krylov
@@ -2724,7 +2708,6 @@ def _selected_estimate(
         _structured_factorization_bytes(problem.operator) if structured_direct else 0
     )
     iterative = backend in (
-        "lineax",
         "native-krylov",
         "native-block-krylov",
     )
@@ -3119,9 +3102,7 @@ def _require_selected_resources(
         )
     else:
         basis_rhs_count = (
-            rhs_count
-            if backend in ("native-krylov", "native-block-krylov", "lineax")
-            else 1
+            rhs_count if backend in ("native-krylov", "native-block-krylov") else 1
         )
         required_krylov_basis = basis_rhs_count * estimate.krylov_basis_bytes_per_rhs
     checks = (

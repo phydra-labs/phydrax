@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from collections.abc import Callable, Sequence
@@ -348,9 +349,20 @@ def _assert_batches_equal(
     _assert_records_equal(left, right)
 
 
+def _zstd_available() -> bool:
+    for name in ("compression.zstd", "backports.zstd"):
+        parent = name.split(".", 1)[0]
+        if importlib.util.find_spec(parent) is None:
+            continue
+        if importlib.util.find_spec(name) is not None:
+            return True
+    return False
+
+
 @pytest.fixture
-def zarr_runtime() -> None:
-    pytest.importorskip("zarr")
+def zstd_runtime() -> None:
+    if not _zstd_available():
+        pytest.skip("requires Python 3.14+ compression.zstd or backports.zstd")
 
 
 def test_schema_declares_explicit_level_and_field_semantics() -> None:
@@ -599,11 +611,12 @@ def test_source_identity_binds_content_and_order() -> None:
 
 @pytest.mark.parametrize(("compression", "level"), [("none", None), ("zstd", 3)])
 def test_store_round_trip_is_bitwise_and_layout_independent(
-    zarr_runtime: None,
     tmp_path: Path,
     compression: AtomisticStoreCompression,
     level: int | None,
 ) -> None:
+    if compression == "zstd" and not _zstd_available():
+        pytest.skip("requires Python 3.14+ compression.zstd or backports.zstd")
     source = _source()
     root = tmp_path / "store"
     writer = _writer(root, compression=compression, compression_level=level)
@@ -632,7 +645,7 @@ def test_store_round_trip_is_bitwise_and_layout_independent(
 
 
 def test_interrupted_commit_publication_keeps_prior_revision(
-    zarr_runtime: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _source()
     root = tmp_path / "store"
@@ -658,7 +671,7 @@ def test_interrupted_commit_publication_keeps_prior_revision(
 
 
 def test_interrupted_shard_publication_publishes_no_revision(
-    zarr_runtime: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _source()
     root = tmp_path / "store"
@@ -685,7 +698,7 @@ def test_interrupted_shard_publication_publishes_no_revision(
 
 
 def test_readers_keep_complete_prior_revisions_after_append(
-    zarr_runtime: None, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     schema = _schema()
     records = _records(schema)
@@ -706,7 +719,7 @@ def test_readers_keep_complete_prior_revisions_after_append(
     assert latest.source_id == AtomisticStructureSource(schema, records).source_id
 
 
-def test_revision_and_identity_refusal(zarr_runtime: None, tmp_path: Path) -> None:
+def test_revision_and_identity_refusal(tmp_path: Path) -> None:
     schema = _schema()
     records = _records(schema)
     first = AtomisticStructureSource(schema, records[:2])
@@ -744,7 +757,7 @@ def test_revision_and_identity_refusal(zarr_runtime: None, tmp_path: Path) -> No
 
 
 def test_retract_and_compact_publish_lineage_revisions(
-    zarr_runtime: None, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     schema = _schema()
     records = _records(schema)
@@ -773,7 +786,7 @@ def test_retract_and_compact_publish_lineage_revisions(
         writer.retract(retracted, ["structure-1"], reason="again")
     assert unknown.value.reason == "identity"
     compactor = _writer(
-        root, records_per_shard=1, compression="zstd", compression_level=5
+        root, records_per_shard=1, target_chunk_bytes=128, compression="none"
     )
     compacted = compactor.compact(retracted)
     assert compacted.operation == "compact"
@@ -795,7 +808,7 @@ def test_retract_and_compact_publish_lineage_revisions(
         )
 
 
-def test_tampered_store_content_is_refused(zarr_runtime: None, tmp_path: Path) -> None:
+def test_tampered_store_content_is_refused(tmp_path: Path) -> None:
     source = _source()
     root = tmp_path / "store"
     writer = _writer(root)
@@ -825,9 +838,7 @@ def test_tampered_store_content_is_refused(zarr_runtime: None, tmp_path: Path) -
     assert forged.value.reason == "malformed"
 
 
-def test_zarr_metadata_is_validated_before_decoding(
-    zarr_runtime: None, tmp_path: Path
-) -> None:
+def test_zarr_metadata_is_validated_before_decoding(tmp_path: Path) -> None:
     source = _source()
     root = tmp_path / "store"
     writer = _writer(root, records_per_shard=3)
@@ -880,9 +891,7 @@ def test_zarr_metadata_is_validated_before_decoding(
     assert malformed.value.reason == "malformed"
 
 
-def test_resource_limits_refuse_before_allocation(
-    zarr_runtime: None, tmp_path: Path
-) -> None:
+def test_resource_limits_refuse_before_allocation(tmp_path: Path) -> None:
     source = _source()
     root = tmp_path / "store"
     writer = _writer(root)
@@ -927,7 +936,7 @@ def _empty_shards(root: Path) -> bool:
     return not shards.exists() or not any(shards.iterdir())
 
 
-def test_decoded_chunk_and_read_decode_limits(zarr_runtime: None, tmp_path: Path) -> None:
+def test_decoded_chunk_and_read_decode_limits(zstd_runtime: None, tmp_path: Path) -> None:
     source = _source()
     root = tmp_path / "store"
     chunk = 1 << 12
@@ -991,7 +1000,7 @@ def _forged_commit(
 
 
 def test_shard_cardinality_is_admitted_before_member_enumeration(
-    zarr_runtime: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _source()
     root = tmp_path / "store"
@@ -1037,7 +1046,7 @@ def test_shard_cardinality_is_admitted_before_member_enumeration(
         )
 
 
-def test_wrapping_stored_counts_are_refused(zarr_runtime: None, tmp_path: Path) -> None:
+def test_wrapping_stored_counts_are_refused(tmp_path: Path) -> None:
     schema = _schema()
     source = AtomisticStructureSource(
         schema,
@@ -1115,9 +1124,7 @@ def test_repeated_read_accounting_refuses_int64_overflow() -> None:
     assert accounting.value.reason == "limit"
 
 
-def test_writer_never_publishes_a_head_outside_its_limits(
-    zarr_runtime: None, tmp_path: Path
-) -> None:
+def test_writer_never_publishes_a_head_outside_its_limits(tmp_path: Path) -> None:
     schema = _schema()
     records = _records(schema)
     first = AtomisticStructureSource(schema, records[:2])
@@ -1157,3 +1164,133 @@ def test_writer_never_publishes_a_head_outside_its_limits(
         ).commit.commit_id
         == retracted.commit_id
     )
+
+
+def test_uncompressed_decoded_chunk_and_read_decode_limits(tmp_path: Path) -> None:
+    source = _source()
+    root = tmp_path / "store"
+    chunk = 1 << 12
+    strict = _writer(
+        root,
+        target_chunk_bytes=chunk,
+        compression="none",
+        limits=_limits(max_chunk_bytes=chunk // 2),
+    )
+    created = strict.create(source.schema, name="fixture-store")
+    with pytest.raises(AtomisticStoreError, match="chunk limit") as encoded:
+        strict.append(created, source)
+    assert encoded.value.reason == "limit"
+    assert _empty_shards(root)
+    writer = _writer(root, target_chunk_bytes=chunk, compression="none")
+    writer.append(created, source)
+    with pytest.raises(AtomisticStoreError, match="chunk limit") as decoded:
+        open_atomistic_structure_store(root, limits=_limits(max_chunk_bytes=chunk // 2))
+    assert decoded.value.reason == "limit"
+    bounded = open_atomistic_structure_store(
+        root, limits=_limits(max_chunk_bytes=chunk, max_decoded_bytes=2 * chunk)
+    )
+    _assert_batches_equal(
+        bounded.read([1, 0, 1], fields=("charge",)),
+        source.read([1, 0, 1], fields=("charge",)),
+    )
+    with pytest.raises(AtomisticStoreError, match="decode limit") as touched:
+        bounded.read([0], fields=("charge", "positions"))
+    assert touched.value.reason == "limit"
+
+
+def test_native_zarr_v3_metadata_emits_canonical_codecs_and_fill_values(
+    tmp_path: Path,
+) -> None:
+    source = _source()
+    root = tmp_path / "store"
+    writer = _writer(root, records_per_shard=3, compression="none")
+    created = writer.create(source.schema, name="fixture-store")
+    appended = writer.append(created, source)
+    shard_dir = root / "shards" / appended.shards[0].shard_id
+
+    root_meta = json.loads((shard_dir / "zarr.json").read_text(encoding="utf-8"))
+    assert root_meta == {
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": {
+            "phydrax_atomistic_structure_shard": {"schema_id": source.schema.schema_id}
+        },
+    }
+
+    charge_meta = json.loads(
+        (shard_dir / "value.charge" / "zarr.json").read_text(encoding="utf-8")
+    )
+    assert charge_meta["data_type"] == "int8"
+    assert charge_meta["fill_value"] == 0
+    assert charge_meta["codecs"] == [{"name": "bytes", "configuration": {}}]
+
+    avail_meta = json.loads(
+        (shard_dir / "available.energy" / "zarr.json").read_text(encoding="utf-8")
+    )
+    assert avail_meta["data_type"] == "bool"
+    assert avail_meta["fill_value"] is False
+    assert avail_meta["codecs"] == [{"name": "bytes", "configuration": {}}]
+
+    pol_meta = json.loads(
+        (shard_dir / "value.polarizability" / "zarr.json").read_text(encoding="utf-8")
+    )
+    assert pol_meta["data_type"] == "complex128"
+    assert pol_meta["fill_value"] == [0.0, 0.0]
+    assert pol_meta["codecs"] == [
+        {"name": "bytes", "configuration": {"endian": "little"}}
+    ]
+
+    pos_meta = json.loads(
+        (shard_dir / "value.positions" / "zarr.json").read_text(encoding="utf-8")
+    )
+    assert pos_meta["data_type"] == "float64"
+    assert pos_meta["fill_value"] == 0.0
+    assert pos_meta["codecs"] == [
+        {"name": "bytes", "configuration": {"endian": "little"}}
+    ]
+
+
+def test_zstd_missing_dependency_reports_atomistic_extra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source()
+    root = tmp_path / "store"
+    writer = _writer(root, compression="zstd", compression_level=3)
+    created = writer.create(source.schema, name="fixture-store")
+    original_find_spec = importlib.util.find_spec
+
+    def without_zstd(name: str, package: str | None = None) -> Any:
+        if name in ("compression", "compression.zstd", "backports", "backports.zstd"):
+            return None
+        return original_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", without_zstd)
+    structure_store._zstd_module.cache_clear()
+    try:
+        with pytest.raises(ImportError, match=r"phydrax\[atomistic\]"):
+            writer.append(created, source)
+    finally:
+        structure_store._zstd_module.cache_clear()
+
+
+def test_external_zarr_reads_native_shard(tmp_path: Path) -> None:
+    zarr = pytest.importorskip("zarr")
+    source = _source()
+    root = tmp_path / "store"
+    writer = _writer(root, records_per_shard=3, compression="none")
+    created = writer.create(source.schema, name="fixture-store")
+    appended = writer.append(created, source)
+    shard_dir = root / "shards" / appended.shards[0].shard_id
+
+    group = zarr.open_group(store=shard_dir, mode="r", zarr_format=3)
+    assert group.attrs["phydrax_atomistic_structure_shard"] == {
+        "schema_id": source.schema.schema_id
+    }
+    expected = source.read([0, 1, 2])
+    for name, values in expected.values.items():
+        actual = np.asarray(group[f"value.{name}"][...])
+        assert actual.dtype == values.dtype
+        assert actual.shape == values.shape
+        assert actual.tobytes() == values.tobytes()
+    for name, mask in expected.available.items():
+        np.testing.assert_array_equal(np.asarray(group[f"available.{name}"][...]), mask)

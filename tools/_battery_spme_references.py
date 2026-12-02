@@ -79,12 +79,12 @@ def reference_runtime_identity(engine: Any) -> Any:
             ):
                 continue
             path = installed.locate_file(item)
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             if not path.is_file():
                 raise FileNotFoundError(
                     f"Installed reference dependency bytes are missing: {item}"
                 )
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             files.append((str(item), digest))
@@ -548,7 +548,7 @@ def eq48_voltage(data: Any, current: Any, surfaces: Any, electrolyte_regions: An
 def pybamm_parameter_values(data: Any = SyntheticSpmeData()) -> Any:
     """Construct from an empty mapping, never PyBaMM's bundled parameter sets."""
     os.environ["PYBAMM_DISABLE_TELEMETRY"] = "true"
-    # ty: ignore[unresolved-import]
+    # ty: ignore[import-not-found]
     import pybamm
 
     if version("pybamm") != PYBAMM_VERSION:
@@ -649,7 +649,7 @@ def pybamm_reference(
     the linearized Eq.48 voltage for the canonical equation comparison.
     """
     os.environ["PYBAMM_DISABLE_TELEMETRY"] = "true"
-    # ty: ignore[unresolved-import]
+    # ty: ignore[import-not-found]
     import pybamm
 
     times, boundaries, currents = _schedule(times, boundaries, currents, data)

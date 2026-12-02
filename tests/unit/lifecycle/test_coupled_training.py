@@ -10,7 +10,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 import pytest
 
 from phydrax._array_tree import ArrayPyTreeSchema
@@ -33,6 +32,7 @@ from phydrax.dynamics._plant import (
     PlantStepContext,
 )
 from phydrax.lifecycle import coupled_training_step, CoupledTrainingPolicy
+from phydrax.optim import sgd
 
 
 class _DriftPlant(AbstractDiscretePlant):
@@ -133,7 +133,7 @@ def _context(state: Any) -> Any:
 
 def _kernel(tree: Any, *, lane_layout: Any = None) -> Any:
     spec = TrainingKernelSpec(
-        OptaxUpdateRule(optax.sgd(0.25), rule_id="sgd"),
+        OptaxUpdateRule(sgd(0.25), rule_id="sgd"),
         context="coupled training test",
         rejection_budget=3,
         lane_layout=lane_layout,

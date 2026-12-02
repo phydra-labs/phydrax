@@ -13,7 +13,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
@@ -519,8 +520,7 @@ class PreparedConvergentContactPotential(StrictModule, NonTrainableState):
         )
         # Failed candidate witnesses report a -inf gap; their energy is undefined.
         defined = (
-            jnp.min(jnp.stack((edge_vertex[1], face_vertex[1], edge_edge[1])))
-            > -jnp.inf
+            jnp.min(jnp.stack((edge_vertex[1], face_vertex[1], edge_edge[1]))) > -jnp.inf
         )
         return jnp.where(
             epoch.successful & defined,

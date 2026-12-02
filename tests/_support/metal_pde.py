@@ -25,12 +25,11 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 
 import phydrax as phx
 import phydrax.axes as cx
 from phydrax.operators.differential import laplacian
-from phydrax.optim import adam
+from phydrax.optim import adam, GradientTransformation
 
 
 WIDTH = 16
@@ -94,7 +93,7 @@ def poisson_loss(
     return jnp.mean(residual**2) + jnp.mean(boundary_values**2)
 
 
-def optimizer() -> optax.GradientTransformation:
+def optimizer() -> GradientTransformation:
     return adam(LEARNING_RATE)
 
 

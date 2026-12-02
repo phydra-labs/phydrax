@@ -15,6 +15,7 @@ from jax.typing import ArrayLike
 from ..._fingerprint import canonical_fingerprint
 from ..._probability import AbstractProbabilityLaw
 from ..._strict import StrictModule
+from ...domain._measure import MeasureKind
 from ...typing import PRNGKey
 from ._density import ContinuousFlowDensityResult, ContinuousFlowLaw
 from ._transport import ContinuousTransport
@@ -85,7 +86,7 @@ class RiemannianContinuousFlowLaw(AbstractProbabilityLaw):
         return self.coordinate_law.batch_shape
 
     @property
-    def density_measure_kind(self) -> str:
+    def density_measure_kind(self) -> MeasureKind:
         return "riemannian"
 
     def sample(self, key: PRNGKey, sample_shape: tuple[int, ...] = ()) -> Array:

@@ -4,9 +4,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import opt_einsum as oe
 import pytest
 
+import phydrax.ein as ein
 from phydrax.nn.operator import FunctionSamples, OperatorAxis, OperatorBatch
 from phydrax.nn.operator.adapters import GroupAveragedOperator
 from phydrax.nn.operator.architectures import LatticeEquivariantCNO
@@ -222,7 +222,7 @@ def test_scalar_invariant_basis_transfer_reports_exact_central_embedding_and_rej
         residual_tolerance=1e-10,
     )
     central = jnp.zeros((3, 3, 1, 1)).at[1, 1, 0, 0].set(1.0)
-    source_coefficients = oe.contract(
+    source_coefficients = ein.contract(
         "ri,i->r",
         source.basis.reshape(source.rank, -1),
         central.reshape(-1),

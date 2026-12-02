@@ -837,7 +837,7 @@ class MeshAdaptationResult(StrictModule, NonTrainableState):
             raise ValueError("UNCHANGED must preserve the exact source result.")
         if outcome.transition is not None and (
             outcome.transition.target.result_id != outcome.target.result_id
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             or outcome.transition.lineage.lineage_id != outcome.lineage.lineage_id
         ):
             raise ValueError("The transition must describe the certified target.")

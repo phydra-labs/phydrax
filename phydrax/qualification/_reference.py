@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -333,7 +333,7 @@ def open_reference_artifact(
     /,
     *,
     trusted_root: str | os.PathLike[str] | None = None,
-) -> Iterator[OpenedResource]:
+) -> Generator[OpenedResource, None, None]:
     """Open and verify one large seekable reference artifact without retaining it."""
 
     if not isinstance(manifest, ReferenceArtifactManifest):

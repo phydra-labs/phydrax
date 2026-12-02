@@ -9,7 +9,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import BinaryIO, Literal
@@ -181,7 +181,7 @@ def open_bounded_resource(
     *,
     trusted_root: str | os.PathLike[str],
     limits: ResourceLimits,
-) -> Iterator[OpenedResource]:
+) -> Generator[OpenedResource, None, None]:
     """Open one admitted seekable resource without retaining its bytes in memory."""
 
     consumer_boundary = False

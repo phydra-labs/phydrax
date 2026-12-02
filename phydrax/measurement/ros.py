@@ -229,7 +229,9 @@ class RosbagImportPlan:
         campaign_id: str,
     ) -> RosbagImportResult:
         if util.find_spec("rosbags") is None:
-            raise ImportError("ROS bag admission requires the optional 'rosbag' extra.")
+            raise ImportError(
+                "ROS bag admission requires rosbags; install phydrax[rosbag]."
+            )
         reference.require_rights()
         if reference.size_bytes > self.maximum_source_bytes:
             raise MemoryError("ROS bag exceeds maximum_source_bytes.")

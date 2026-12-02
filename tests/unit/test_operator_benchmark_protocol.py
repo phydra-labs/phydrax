@@ -5,10 +5,9 @@ from typing import Any, TypeVar
 
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
-import polars as pl
 import pytest
 
+import phydrax.ein as ein
 import tools.operator_benchmarks.protocol as benchmark_protocol
 from phydrax.exterior import FormType
 from phydrax.nn.operator import OperatorTargetBatch
@@ -86,6 +85,14 @@ def _present(value: _T | None, /) -> _T:
 def _target_batch(value: object, /) -> OperatorTargetBatch:
     assert isinstance(value, OperatorTargetBatch)
     return value
+
+
+def _read_jsonl(path: Path, /) -> list[dict[str, Any]]:
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -817,7 +824,7 @@ def test_irregular_and_graph_shifts_reuse_the_same_physical_realizations() -> No
     shifted_kernel = -jnp.log(
         jnp.sqrt(jnp.sum(shifted_displacement**2, axis=-1) + 1e-3)
     ) / (2.0 * jnp.pi)
-    expected_shifted_target = oe.contract(
+    expected_shifted_target = ein.contract(
         "qs,cs,s->cq",
         shifted_kernel,
         _array(shifted_samples.values),
@@ -1339,11 +1346,12 @@ def test_runs_matched_search_and_persists_artifacts(
     assert "schema_version" not in payload
     assert payload["trials"][0]["learning_curve"]
     assert payload["external_audits"] == []
-    assert "compiler_estimated_memory_bytes_mean" in pl.read_parquet(paths[1]).columns
-    assert pl.read_parquet(paths[2]).height == 2
-    assert pl.read_parquet(paths[3]).height == 1
-    assert pl.read_parquet(paths[4]).height == 0
-    assert all(pl.read_parquet(paths[index]).height == 1 for index in range(5, 9))
+    aggregate_rows = _read_jsonl(paths[1])
+    assert "compiler_estimated_memory_bytes_mean" in aggregate_rows[0]
+    assert len(_read_jsonl(paths[2])) == 2
+    assert len(_read_jsonl(paths[3])) == 1
+    assert len(_read_jsonl(paths[4])) == 0
+    assert all(len(_read_jsonl(paths[index])) == 1 for index in range(5, 9))
 
 
 def test_pareto_mode_sweeps_sizes_without_fabricating_missing_metrics(
@@ -2027,24 +2035,22 @@ def test_symmetry_benchmark_records_fno_defects_and_durable_artifact(
     )
 
     paths = save_benchmark_protocol_artifacts(tmp_path, result)
-    symmetry_path = next(
-        path for path in paths if path.name == "operator_symmetry.parquet"
-    )
-    symmetry_frame = pl.read_parquet(symmetry_path)
-    assert set(symmetry_frame["architecture"]) == {
+    symmetry_path = next(path for path in paths if path.name == "operator_symmetry.jsonl")
+    symmetry_rows = _read_jsonl(symmetry_path)
+    assert {row["architecture"] for row in symmetry_rows} == {
         "fno",
         "fno_p4_augmented",
         "lattice_equivariant_cno",
     }
     sample_path = next(
-        path for path in paths if path.name == "operator_sample_efficiency.parquet"
+        path for path in paths if path.name == "operator_sample_efficiency.jsonl"
     )
-    assert set(pl.read_parquet(sample_path)["architecture"]) == {
+    assert {row["architecture"] for row in _read_jsonl(sample_path)} == {
         "fno",
         "fno_p4_augmented",
         "lattice_equivariant_cno",
     }
-    assert all(path.name != "operator_symmetry_decisions.parquet" for path in paths)
+    assert all(path.name != "operator_symmetry_decisions.jsonl" for path in paths)
     payload = json.loads(paths[0].read_text(encoding="utf-8"))
     assert payload["symmetry_audits"][0]["passed"]
     assert len(payload["symmetry_results"]) == 3

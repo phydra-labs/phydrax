@@ -120,14 +120,14 @@ def test_exact_galerkin_builder_constructs_rap_and_reuses_transfers_on_refresh()
         materialization=materialization,
     )
     refreshed_coarse = la.materialize(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         refreshed.hierarchy.levels[1].operator,
         materialization,
     )
 
     assert any(
         "transfers-reused" in decision
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         for decision in refreshed.hierarchy.diagnostics.reuse_decisions
     )
     assert jnp.allclose(
@@ -264,16 +264,16 @@ def test_smoothed_aggregation_builds_decreasing_deterministic_hierarchy() -> Non
     )
     assert any(
         "reuse-invalidated-builder-dependency-change" in decision
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         for decision in invalidated.hierarchy.diagnostics.reuse_decisions
     )
     assert not any(
         "aggregates-reused" in decision
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         for decision in invalidated.hierarchy.diagnostics.reuse_decisions
     )
     assert (
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         invalidated.hierarchy.diagnostics.reuse_dependency_fingerprint
         == changed_builder.builder_id
     )
@@ -324,7 +324,7 @@ def test_galerkin_route_planning_preserves_sparse_and_matrix_free_paths() -> Non
     assert sparse_hierarchy.diagnostics.coarse_construction_modes == (
         "planned-sparse-assembly",
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert sparse_hierarchy.levels[1].operator.sparse_storage().canonical
     # Rebuild-all refresh retains no symbolic product recipe as state.
     assert sparse_hierarchy.sparse_assemblies == (None,)
@@ -419,7 +419,7 @@ def test_symbolic_sparse_galerkin_refresh_reuses_routes_and_invalidates_patterns
     )
     materialization = la.MaterializationPolicy(max_entries=1, max_bytes=64)
     action = builder.prepare(operator, materialization=materialization)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     original_assembly = action.hierarchy.sparse_assemblies[0]
     assert original_assembly is not None
 
@@ -433,7 +433,7 @@ def test_symbolic_sparse_galerkin_refresh_reuses_routes_and_invalidates_patterns
         changed_operator,
         materialization=materialization,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     refreshed_assembly = refreshed.hierarchy.sparse_assemblies[0]
 
     assert refreshed_assembly is not None
@@ -441,12 +441,12 @@ def test_symbolic_sparse_galerkin_refresh_reuses_routes_and_invalidates_patterns
     assert refreshed_assembly.numeric_version == 1
     assert any(
         "sparse-route-reused;coarse-values-refreshed" in decision
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         for decision in refreshed.hierarchy.diagnostics.reuse_decisions
     )
     assert jnp.allclose(
         la.materialize(
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             refreshed.hierarchy.levels[1].operator,
             la.MaterializationPolicy(max_entries=4, max_bytes=1024),
         ),
@@ -462,14 +462,14 @@ def test_symbolic_sparse_galerkin_refresh_reuses_routes_and_invalidates_patterns
         ),
         materialization=materialization,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     rebuilt_assembly = rebuilt.hierarchy.sparse_assemblies[0]
 
     assert rebuilt_assembly is not None
     assert rebuilt_assembly.numeric_version == 0
     assert any(
         "reuse-invalidated-pattern-change" in decision
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         for decision in rebuilt.hierarchy.diagnostics.reuse_decisions
     )
 
@@ -505,18 +505,18 @@ def test_smoothed_aggregation_reuses_symbolic_sparse_products() -> None:
         materialization=materialization,
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert all(value is not None for value in action.hierarchy.sparse_assemblies)
     assert all(
         value is not None and value.numeric_version == 1
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         for value in refreshed.hierarchy.sparse_assemblies
     )
     assert all(
         "sparse-route-reused;coarse-values-refreshed" in decision
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         for decision in refreshed.hierarchy.diagnostics.reuse_decisions[
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-attribute]
             : len(refreshed.hierarchy.sparse_assemblies)
         ]
     )

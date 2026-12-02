@@ -4,7 +4,7 @@
 
 
 import warnings
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -89,8 +89,8 @@ def _axis_for_label_in_coord_batch(batch: Any, label: str) -> str:
 
 
 class ScalarLatentModel(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
 
     def __init__(self) -> None:
         self.in_size = "scalar"
@@ -102,8 +102,8 @@ class ScalarLatentModel(_AbstractBaseModel):
 
 
 class MonomialScalarLatentModel(_AbstractBaseModel):
-    in_size: int | str
-    out_size: int | str
+    in_size: int | Literal["scalar"]
+    out_size: int | Literal["scalar"]
     power: int
 
     def __init__(self, power: int) -> None:

@@ -17,6 +17,7 @@ from jax.typing import ArrayLike
 from ..._fingerprint import canonical_fingerprint
 from ..._probability import _leading_shape, AbstractProbabilityLaw
 from ..._strict import StrictModule
+from ...domain._measure import MeasureKind
 from ...stochastic._path_diffusion import TrajectoryEventLayout
 from ...typing import checked, PRNGKey
 
@@ -154,7 +155,7 @@ class TrajectoryFlowLaw(AbstractProbabilityLaw):
         return self.coefficient_law.batch_shape
 
     @property
-    def density_measure_kind(self) -> str:
+    def density_measure_kind(self) -> MeasureKind:
         return "trajectory"
 
     def sample(self, key: PRNGKey, sample_shape: tuple[int, ...] = ()) -> Array:

@@ -158,7 +158,10 @@ def _fraction(value: Fraction) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _neg(value: Interval) -> tuple[np.ndarray, np.ndarray]:
-    return -np.asarray(value[1]), -np.asarray(value[0])
+    return (
+        -np.asarray(value[1], dtype=np.float64),
+        -np.asarray(value[0], dtype=np.float64),
+    )
 
 
 def _stack_interval(

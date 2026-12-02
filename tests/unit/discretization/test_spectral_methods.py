@@ -137,9 +137,9 @@ def test_constrained_legendre_basis_and_boundary_lift_satisfy_endpoint_data() ->
         phx.discretization.AxisDomain.interval(-1.0, 1.0),
         precision=space.plan.precision,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     synthesis = np.asarray(space.axes[0].modal_transform.synthesis)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     base_analysis = np.asarray(base.modal_transform.analysis)
     normalizers = np.sqrt(0.5 * (2.0 * np.arange(base.mode_count) + 1.0))
     base_coefficients = (

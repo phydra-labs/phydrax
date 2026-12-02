@@ -58,7 +58,7 @@ SUITE_PATH = "tests/integration/test_ml_interoperability_qualification.py"
 CAPABILITY = "ml-interoperability.qualification-gate"
 APPROVAL_ID = "ml-interoperability-final-plan"
 REVIEWER_ID = "ml-interoperability-runner"
-ENVIRONMENT_PACKAGES = ("equinox", "jax", "jaxlib", "numpy", "optax")
+ENVIRONMENT_PACKAGES = ("equinox", "jax", "jaxlib", "numpy")
 
 # Logical clock: the report carries causal order, never wall time.
 CRITERION_TICK = 1

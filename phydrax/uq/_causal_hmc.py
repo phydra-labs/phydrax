@@ -8,20 +8,26 @@ from collections.abc import Callable
 from math import isfinite
 from typing import Any, Literal, NamedTuple, TypeAlias
 
-import blackjax.mcmc.hmc as blackjax_hmc
-import blackjax.mcmc.integrators as integrators
-import blackjax.mcmc.metrics as metrics
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-from blackjax.mcmc.proposal import safe_energy_diff, static_binomial_sampling
-from blackjax.mcmc.trajectory import hmc_energy
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
+from phydrax.typing import PyTree
+
+from .._sampling._hamiltonian_primitives import (
+    flip_momentum,
+    gaussian_euclidean_metric,
+    hmc_energy,
+    HMCState,
+    IntegratorState,
+    safe_energy_diff,
+    static_binomial_sampling,
+    velocity_verlet,
+)
 from .._strict import StrictModule
 from ..nonlinear import (
     CausalAdjointPolicy,
@@ -44,9 +50,7 @@ _Phase: TypeAlias = tuple[PyTree[Array], PyTree[Array]]
 # (converged, fallback, iterations, max residual, accepted, rejected, evaluations).
 _BlockRecord: TypeAlias = tuple[Array, Array, Array, Array, Array, Array, Array]
 _LogDensity: TypeAlias = Callable[[PyTree[Any]], Array]
-_Integrator: TypeAlias = Callable[
-    [integrators.IntegratorState, ArrayLike], integrators.IntegratorState
-]
+_Integrator: TypeAlias = Callable[[IntegratorState, ArrayLike], IntegratorState]
 _BlockBuilder: TypeAlias = Callable[[Array, _Phase, dict[str, Array]], Array]
 
 
@@ -196,7 +200,7 @@ class CausalHMCInfo(NamedTuple):
     is_accepted: Array
     is_divergent: Array
     energy: Array
-    proposal: integrators.IntegratorState
+    proposal: IntegratorState
     num_integration_steps: Array
     causal_converged: Array
     causal_fallback_used: Array
@@ -218,7 +222,7 @@ def _sequential_block(
 ) -> _Phase:
     position, momentum = phase
     logdensity, gradient = jax.value_and_grad(logdensity_fn)(position)
-    initial = integrators.IntegratorState(position, momentum, logdensity, gradient)
+    initial = IntegratorState(position, momentum, logdensity, gradient)
     final = jax.lax.fori_loop(
         0,
         block_length,
@@ -293,7 +297,7 @@ def _causal_block(
     config: CausalHMCConfig,
     /,
 ) -> tuple[_Phase, _BlockRecord]:
-    integrator = integrators.velocity_verlet(logdensity_fn, metric.kinetic_energy)
+    integrator = velocity_verlet(logdensity_fn, metric.kinetic_energy)
     dimension = jnp.asarray(inverse_mass_matrix).shape[0]
     if config.linearization == "pair-hutchinson":
         probes = jr.rademacher(
@@ -326,7 +330,7 @@ def _causal_block(
         del driver
         position, momentum = previous
         logdensity, gradient = jax.value_and_grad(logdensity_fn)(position)
-        state = integrators.IntegratorState(
+        state = IntegratorState(
             position,
             momentum,
             logdensity,
@@ -401,10 +405,10 @@ def build_causal_hmc_kernel(
     *,
     divergence_threshold: float = 1000.0,
 ) -> Callable[
-    [Array, blackjax_hmc.HMCState, _LogDensity, ArrayLike, ArrayLike, int],
-    tuple[blackjax_hmc.HMCState, CausalHMCInfo],
+    [Array, HMCState, _LogDensity, ArrayLike, ArrayLike, int],
+    tuple[HMCState, CausalHMCInfo],
 ]:
-    """Build a BlackJAX-compatible fixed-trajectory causal HMC kernel."""
+    """Build a native fixed-trajectory causal HMC kernel."""
 
     if not isinstance(config, CausalHMCConfig):
         raise TypeError("config must be a CausalHMCConfig.")
@@ -414,12 +418,12 @@ def build_causal_hmc_kernel(
 
     def kernel(
         rng_key: Array,
-        state: blackjax_hmc.HMCState,
+        state: HMCState,
         logdensity_fn: _LogDensity,
         step_size: ArrayLike,
         inverse_mass_matrix: ArrayLike,
         num_integration_steps: int,
-    ) -> tuple[blackjax_hmc.HMCState, CausalHMCInfo]:
+    ) -> tuple[HMCState, CausalHMCInfo]:
         inverse_mass = jnp.asarray(inverse_mass_matrix)
         if inverse_mass.ndim not in (1, 2):
             raise ValueError(
@@ -448,7 +452,7 @@ def build_causal_hmc_kernel(
         steps = int(num_integration_steps)
         if steps < 1:
             raise ValueError("num_integration_steps must be positive.")
-        metric = metrics.default_metric(inverse_mass)
+        metric = gaussian_euclidean_metric(inverse_mass)
         key_momentum, key_integrator = jr.split(rng_key, 2)
         momentum: Any = metric.sample_momentum(key_momentum, state.position)
         phase: tuple[Any, Any] = (state.position, momentum)
@@ -474,15 +478,15 @@ def build_causal_hmc_kernel(
 
         position, final_momentum = phase
         logdensity, gradient = jax.value_and_grad(logdensity_fn)(position)
-        end_state = blackjax_hmc.flip_momentum(
-            integrators.IntegratorState(
+        end_state = flip_momentum(
+            IntegratorState(
                 position,
                 final_momentum,
                 logdensity,
                 gradient,
             )
         )
-        initial_integrator_state = integrators.IntegratorState(
+        initial_integrator_state = IntegratorState(
             state.position,
             momentum,
             state.logdensity,
@@ -503,7 +507,7 @@ def build_causal_hmc_kernel(
         converged, fallback, iterations, residual, accepted, rejected, evaluations = (
             jax.tree.map(lambda *values: jnp.stack(values), *block_records)
         )
-        next_state = blackjax_hmc.HMCState(
+        next_state = HMCState(
             sampled.position,
             sampled.logdensity,
             sampled.logdensity_grad,

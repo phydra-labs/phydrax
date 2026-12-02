@@ -64,14 +64,14 @@ def test_periodic_spectral_conservation_and_entropy_diagnostics() -> None:
         ]
     )
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         diagnostics.semidiscrete_integral_rate,
         expected_rate,
         rtol=8e-15,
         atol=0.0,
     )
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         diagnostics.conservation_defect,
         expected_rate,
         rtol=8e-15,
@@ -85,13 +85,13 @@ def test_periodic_spectral_conservation_and_entropy_diagnostics() -> None:
         rtol=1e-10,
         atol=1e-10,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.max(jnp.abs(diagnostics.conservation_defect)) < 1e-11
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert diagnostics.entropy is not None
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.abs(diagnostics.entropy.semidiscrete_entropy_rate) < 1e-11
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert diagnostics.entropy.admissible
 
 
@@ -143,19 +143,19 @@ def test_spectral_conservation_honors_widened_reduction_precision() -> None:
         ]
     )
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert diagnostics.semidiscrete_integral_rate.dtype == jnp.float64
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert diagnostics.conservation_defect.dtype == jnp.float64
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         diagnostics.semidiscrete_integral_rate,
         expected,
         rtol=8e-15,
         atol=0.0,
     )
     np.testing.assert_allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         diagnostics.conservation_defect,
         expected,
         rtol=8e-15,
@@ -207,7 +207,7 @@ def test_periodic_fourier_split_form_is_conservative_entropy_stable_and_chunk_in
     assert diagnostics.entropy.entropy_stable
     assert diagnostics.entropy.convective_entropy_defect < 5e-11
     assert diagnostics.entropy.pair_workspace_bytes > 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert space.periodic_cell.fully_periodic
 
 
@@ -255,7 +255,7 @@ def test_split_form_workspace_bound_includes_every_transverse_line() -> None:
             maximum_pair_workspace_bytes=expected_workspace,
         )
     ).prepare(space)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert prepared.split_form.report.pair_workspace_bytes == expected_workspace
 
 

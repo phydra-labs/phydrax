@@ -43,7 +43,7 @@ def _actions(
     mechanical = direction[: setup.mechanical_schur.source.size]
     # Exact local elimination must annihilate BOTH scalar rows, despite the
     # pressure pivot's identically zero diagonal. It is not scalar Jacobi.
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     scalar = -setup.scalar_inverse.apply(blocks[0][1].mv(mechanical))
     scalar_residual, mechanical_residual = setup.block_operator.mv((scalar, mechanical))
     builder = model.plan.method.linear_policy.preconditioning.builder

@@ -652,8 +652,8 @@ its evidence and refusals:
   accepted boundary through one lifecycle composition rebind and continues the
   windows.
 - `fmi_host_coupling.py` couples a compiled thermal-zone FMU to a native node
-  under explicit host orchestration; without FMPy or a C compiler it reports the
-  missing prerequisite.
+  under explicit host orchestration; without a C compiler to build the specimen
+  FMU it reports the missing prerequisite.
 - `coupled_lane_worksets.py` evaluates a twelve-strip mortar chain per owner and
   as bounded lane worksets and checks both against the exact harmonic field.
 

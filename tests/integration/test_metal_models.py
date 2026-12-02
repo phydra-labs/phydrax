@@ -337,7 +337,7 @@ def _write_mace_cpu_reference(path: str, /) -> None:
     arrays.update(
         _host_outputs("crystal", eqx.filter_jit(evaluate)(batch.positions, batch.cells))
     )
-    np.savez(path, **arrays)
+    np.savez(path, allow_pickle=True, **arrays)
 
 
 _CPU_REFERENCE_PROGRAM = """

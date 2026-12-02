@@ -16,7 +16,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 
 import phydrax as phx
 import phydrax.closure_data as closure_data
@@ -31,7 +30,7 @@ from benchmarks._runtime import (
     measure_synchronized,
 )
 from phydrax import config as pxconfig
-from phydrax.optim import adam
+from phydrax.optim import adam, OptState
 
 
 MODEL_SEED = 17_031
@@ -312,12 +311,12 @@ def _train(
     @eqx.filter_jit
     def update(
         candidate: Any,
-        state: optax.OptState,
+        state: OptState,
         states: jax.Array,
         energies: jax.Array,
         fluxes: jax.Array,
         reference: jax.Array,
-    ) -> tuple[Any, optax.OptState, jax.Array]:
+    ) -> tuple[Any, OptState, jax.Array]:
         value, gradient = loss_and_gradient(
             candidate, states, energies, fluxes, reference
         )

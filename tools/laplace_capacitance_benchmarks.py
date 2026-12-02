@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 
 import phydrax as phx
+from tools._mesh_primitives import icosphere_mesh
 
 
 _TETRA_FACES = jnp.asarray([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]], dtype=jnp.int32)
@@ -61,17 +62,18 @@ def _region(case: str) -> Any:
         return phx.geometry.MeshRegion(vertices, faces)
     sphere_faces = _sphere_face_count(case)
     if sphere_faces is not None:
-        import trimesh
-
-        mesh = trimesh.creation.icosphere(
-            subdivisions=_SPHERE_SUBDIVISIONS[sphere_faces],
+        vertices, faces = icosphere_mesh(
+            _SPHERE_SUBDIVISIONS[sphere_faces],
             radius=1.0,
         )
-        if mesh.faces.shape[0] != sphere_faces:
+        if faces.shape[0] != sphere_faces:
             raise ValueError(
                 "[geometry] Deterministic icosphere refinement produced an unexpected face count."
             )
-        return phx.geometry.MeshRegion(np.asarray(mesh.vertices), np.asarray(mesh.faces))
+        return phx.geometry.MeshRegion(
+            jnp.asarray(vertices, dtype=jnp.float64),
+            jnp.asarray(faces, dtype=jnp.int32),
+        )
     raise ValueError(f"[geometry] Unknown benchmark case {case!r}.")
 
 
@@ -124,7 +126,7 @@ def _case(case: str) -> Any:
     action = prepared.strong_operator.mv(vector)
     jax.block_until_ready(action)
     action_seconds = time.perf_counter() - started
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     dense_error = float(jnp.max(jnp.abs(action - prepared.dense_oracle.matrix @ vector)))
 
     started = time.perf_counter()

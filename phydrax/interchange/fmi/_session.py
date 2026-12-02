@@ -1,7 +1,7 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
-"""Bounded FMI 2.0 synchronous Co-Simulation through optional FMPy."""
+"""Bounded FMI 2.0 synchronous Co-Simulation through native ctypes."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from ..._external_runtime import (
     _host_only,
     _HostWorker,
     _limits,
-    _require_optional,
 )
 from ..._external_worker import _DEFAULT_BYTES
 from ..._fingerprint import canonical_fingerprint
@@ -175,7 +174,7 @@ def _xml_description(data: bytes, digest: str) -> FMIModelDescription:
         else:
             depth -= 1
     # typeshed omits the `root` attribute CPython sets on exhausted iterparse iterators.
-    root = parser.root  # ty: ignore[unresolved-attribute]
+    root = parser.root  # ty: ignore[missing-attribute]
     if root.tag != "fmiModelDescription" or root.get("fmiVersion") != "2.0":
         raise ValueError("Only FMI 2.0 synchronous Co-Simulation is supported.")
     co_simulation = root.find("CoSimulation")
@@ -336,7 +335,6 @@ class FMICoSimulationSession:
         stop_time: float | None = None,
         start_values: Mapping[str, Any] | None = None,
         timeout: float = 30,
-        expected_fmpy_version: str | None = None,
         source_url: str = "",
         max_archive_bytes: int = 64 * 1024 * 1024,
         max_unpacked_bytes: int = 256 * 1024 * 1024,
@@ -360,10 +358,6 @@ class FMICoSimulationSession:
             max_archive_bytes=max_archive_bytes,
             max_unpacked_bytes=max_unpacked_bytes,
             max_files=max_files,
-        )
-        _require_optional(
-            "fmpy",
-            "install FMPy and supply an FMI 2.0 Co-Simulation FMU with a host-compatible binary",
         )
         values = self._validated_values(start_values or {}, initializing=True)
         resource = read_bounded_resource(
@@ -393,7 +387,6 @@ class FMICoSimulationSession:
                 "start_values": values,
                 "max_unpacked_bytes": max_unpacked_bytes,
                 "max_files": max_files,
-                "expected_version": expected_fmpy_version,
             },
             inputs={"model.fmu": resource.data},
             timeout=timeout,
@@ -422,7 +415,7 @@ class FMICoSimulationSession:
         return _artifact(
             "fmi2-co-simulation-session",
             {"calls": self._worker.calls, "runtime": self._worker.info},
-            producer="FMPy/FMI2",
+            producer="phydrax-fmi2",
             version=self._worker.info["version"],
             build_id=self._worker.info["build_id"],
             license_id=self._license,

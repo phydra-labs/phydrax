@@ -432,9 +432,9 @@ def test_component_binding_resolves_port_mapping() -> None:
         model, ComponentAuthority.MODEL, port_mapping=mapping, owner_ports=owner
     )
     evidence = binding.contract().port_binding
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.inputs == ((_position().port_id, owner.inputs[0].port_id),)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not evidence.spaces_verified
 
     with pytest.raises(ValueError, match="explicit PortMapping"):
@@ -486,7 +486,7 @@ def test_port_declaring_model_never_binds_without_owner_ports() -> None:
         .contract()
         .port_binding
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert evidence.inputs == ((_position().port_id, _position().port_id),)
     with pytest.raises(ValueError, match="model without ports"):
         ComponentContract(
@@ -518,9 +518,9 @@ def test_component_derivative_admission_rejects_undeclared_regularity() -> None:
     admission = binding.contract(
         request=DifferentiationRequest((INPUT,), authority=ComponentAuthority.MODEL)
     ).derivative_admission
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not admission.supported
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert admission.reasons == ("regularity-undeclared",)
     with pytest.raises(ValueError, match="bound authority"):
         binding.contract(

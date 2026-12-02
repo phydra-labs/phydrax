@@ -14,13 +14,12 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 
 import phydrax as phx
 from benchmarks._runtime import synchronize
 from phydrax._interpolation import bspline_stencil
 from phydrax._trainable import partition_parameters
-from phydrax.optim import adam
+from phydrax.optim import adam, apply_updates
 
 
 def _benchmark(
@@ -122,7 +121,7 @@ def _adaptation_quality_records() -> dict[str, dict[str, float | int]]:
             ),
         )
         adaptation_ms = 1e3 * (time.perf_counter() - started)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         adapted_grid = adapted.layers[0].edge_basis.grid
         # ty: ignore[invalid-argument-type]
         uniform_error = _fit_relative_error(uniform_grid, target)
@@ -191,9 +190,9 @@ def _per_input_grid_record(repeats: int) -> dict[str, Any]:
         fitting,
         plan=phx.nn.models.KANGridAdaptationPlan(blend=0.0, per_input=True),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     shared_grid = shared.layers[0].edge_basis.grid
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     grid_bank = per_input.layers[0].edge_basis.grid
     shared_errors = tuple(
         _sampled_fit_relative_error(
@@ -215,7 +214,7 @@ def _per_input_grid_record(repeats: int) -> dict[str, Any]:
     )
     coefficients = jr.normal(
         jr.key(115),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         (1, 2, shared.layers[0].edge_basis.coefficient_count),
     )
 
@@ -282,7 +281,7 @@ def _trainable_grid_record() -> dict[str, float | int | bool]:
         calibration,
         plan=phx.nn.models.KANGridAdaptationPlan(blend=0.0),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     fixed_grid = adapted.layers[0].edge_basis.grid
     trainable_grid = phx.nn.models.TrainableBSplineGrid.from_grid(
         fixed_grid,
@@ -309,7 +308,7 @@ def _trainable_grid_record() -> dict[str, float | int | bool]:
     def step(candidate: Any, state: Any) -> Any:
         loss, gradient = jax.value_and_grad(objective)(candidate)
         updates, new_state = optimizer.update(gradient, state, candidate)
-        return optax.apply_updates(candidate, updates), new_state, loss
+        return apply_updates(candidate, updates), new_state, loss
 
     started = time.perf_counter()
     for _ in range(400):

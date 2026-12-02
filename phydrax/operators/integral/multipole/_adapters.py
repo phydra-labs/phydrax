@@ -52,7 +52,7 @@ def evaluate_laplace_layer_multipole_3d(
         source_weights,
         prepared.plan.source_capacity,
     )
-    # ty: ignore[invalid-return-type]
+    # ty: ignore[invalid-explicit-return]
     return prepared.evaluate(
         source_positions,
         strengths,

@@ -10,9 +10,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-import opt_einsum as oe
 import pytest
 
+import phydrax.ein as ein
 from phydrax.discretization.fem._generic import _degree_aware_reference_rule
 from phydrax.discretization.fem._high_order import (
     lagrange_1d_tabulation,
@@ -166,16 +166,16 @@ def test_anisotropic_contracts() -> None:
             math.prod(evaluation_shape) * len(orders),
         ).reshape(evaluation_shape + (len(orders),))
 
-        dense_interpolation = oe.contract(
+        dense_interpolation = ein.contract(
             "qd,d->q", dense_values, coefficients.reshape((-1,))
         )
-        dense_gradient = oe.contract(
+        dense_gradient = ein.contract(
             "qdk,d->qk", dense_gradients, coefficients.reshape((-1,))
         )
-        dense_interpolation_transpose = oe.contract(
+        dense_interpolation_transpose = ein.contract(
             "qd,q->d", dense_values, value_seed.reshape((-1,))
         )
-        dense_gradient_transpose = oe.contract(
+        dense_gradient_transpose = ein.contract(
             "qdk,qk->d",
             dense_gradients,
             gradient_seed.reshape((-1, len(orders))),
@@ -448,7 +448,7 @@ def test_simplex_family_and_prepared_reference_reproduce_polynomials(
         ),
         FiniteElementPrecisionPolicy(),
     )
-    mass = oe.contract(
+    mass = ein.contract(
         "q,qi,qj->ij",
         reference.weights,
         reference.basis_values,

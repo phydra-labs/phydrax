@@ -33,6 +33,7 @@ from .._views import (
     FieldQueryEvidence,
     FieldQueryStatus,
     FieldSideBinding,
+    FieldSupportCoverage,
     FieldTracePolicy,
     FieldTraceSide,
     PreparedFieldReconstruction,
@@ -107,7 +108,7 @@ class SpectralFieldReconstructionKernel(
         return 0
 
     @property
-    def support_coverage(self) -> str:
+    def support_coverage(self) -> FieldSupportCoverage:
         return "complete"
 
     def locate(

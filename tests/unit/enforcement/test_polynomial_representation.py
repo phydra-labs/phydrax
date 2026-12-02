@@ -240,6 +240,6 @@ def test_weight_and_scaling_actions_lower_to_equivariant_enforcement_maps() -> N
         0.0,
         atol=1e-5,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert lowered.coefficient_space.shape == (1,)
     assert not lowered.certificate.round_trip_exact

@@ -13,12 +13,16 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
 from jax.typing import ArrayLike
-from jaxtyping import PyTree
 
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import (
+    chain,
+    clip_by_global_norm,
+    GradientTransformationLike,
+)
+from phydrax.typing import PyTree
 
 from ..._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from ..._doc import DOC_KEY0
@@ -522,7 +526,7 @@ def fit_learned_piv(
     /,
     *,
     key: PRNGKey = DOC_KEY0,
-    optimizer: optax.GradientTransformation | None = None,
+    optimizer: GradientTransformationLike | None = None,
     session: IterationSession | None = None,
 ) -> LearnedPIVFitResult:
     """Fit with semantic accepted-update batch sampling and standard Optax updates.
@@ -562,8 +566,8 @@ def fit_learned_piv(
         )
 
     transformation = (
-        optax.chain(
-            optax.clip_by_global_norm(config.maximum_gradient_norm),
+        chain(
+            clip_by_global_norm(config.maximum_gradient_norm),
             adam(config.learning_rate),
         )
         if optimizer is None

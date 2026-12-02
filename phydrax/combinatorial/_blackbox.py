@@ -10,7 +10,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array, core as jax_core
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._strict import StrictModule
 from ._method import AbstractLinearCombinatorialMethod, solve_combinatorial

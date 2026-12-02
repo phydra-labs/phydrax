@@ -110,7 +110,10 @@ def water_molecules(
         raise ValueError("count must be positive.")
     rng = np.random.default_rng(seed)
     side = math.ceil(count ** (1.0 / 3.0) - 1e-12)
-    grid = np.stack(np.meshgrid(*(np.arange(side),) * 3, indexing="ij"), axis=-1)
+    grid = np.asarray(
+        np.stack(np.meshgrid(*(np.arange(side),) * 3, indexing="ij"), axis=-1),
+        dtype=np.float64,
+    )
     centers = spacing * grid.reshape((-1, 3))[:count].astype(np.float64)
     molecules = [
         WATER @ _rotation(rng).T + center + jitter * rng.normal(size=(3, 3))
@@ -128,7 +131,10 @@ def water_box(
     rng = np.random.default_rng(seed)
     cell = (molecules * WATER_VOLUME) ** (1.0 / 3.0) * SHEAR
     side = math.ceil(molecules ** (1.0 / 3.0) - 1e-12)
-    grid = np.stack(np.meshgrid(*(np.arange(side),) * 3, indexing="ij"), axis=-1)
+    grid = np.asarray(
+        np.stack(np.meshgrid(*(np.arange(side),) * 3, indexing="ij"), axis=-1),
+        dtype=np.float64,
+    )
     fractional = (grid.reshape((-1, 3))[:molecules] + 0.5) / side
     centers = fractional @ cell
     positions = [
@@ -655,11 +661,13 @@ def training_fields(
     scenario: FamilyScenario, columns: Sequence[ConditionColumn], /
 ) -> AtomisticTrainingFields:
     """Loader slots of geometry, periodic cell and every stored condition."""
-    periodic = {"cell": "cell", "periodic": "periodic"} if scenario.periodic else {}
+    cell = "cell" if scenario.periodic else None
+    periodic = "periodic" if scenario.periodic else None
     if not columns:
-        return AtomisticTrainingFields(**periodic)
+        return AtomisticTrainingFields(cell=cell, periodic=periodic)
     return AtomisticTrainingFields(
-        **periodic,
+        cell=cell,
+        periodic=periodic,
         conditioning=scenario.spec,
         conditions={column.field.name: column.field.name for column in columns},
     )

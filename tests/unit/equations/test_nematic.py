@@ -4,9 +4,9 @@
 
 import jax.numpy as jnp
 import numpy as np
-from opt_einsum import contract
 
 import phydrax as phx
+from phydrax.ein import contract
 
 
 def test_nematic_basis_is_orthonormal_symmetric_and_traceless() -> None:

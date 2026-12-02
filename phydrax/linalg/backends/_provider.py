@@ -40,7 +40,6 @@ from ._jax_structured import (
     solve_structured_transformed,
     StructuredState,
 )
-from ._lineax import prepare_lineax, solve_lineax
 from ._native_block_krylov import (
     prepare_native_block_krylov,
     solve_native_block_krylov,
@@ -66,7 +65,6 @@ if TYPE_CHECKING:
     from ._jax_dense import DenseBackendOutput
     from ._jax_sparse import SparseBackendOutput
     from ._jax_structured import StructuredBackendOutput
-    from ._lineax import LineaxBackendOutput, LineaxState
     from ._native_block_krylov import (
         NativeBlockKrylovBackendOutput,
         NativeBlockKrylovState,
@@ -616,40 +614,6 @@ class _NativeKrylovProvider(AbstractLinearProvider):
         )
 
 
-class _LineaxProvider(AbstractLinearProvider):
-    backends = ("lineax",)
-    supports_implicit_differentiation = True
-    accepts_initial_guess = True
-
-    def bind(
-        self,
-        symbolic_state: Any,
-        problem: Any,
-        plan: LinearSolvePlan,
-        /,
-        *,
-        preconditioner: AbstractPreconditioner | None = None,
-        numeric_version: Any = 0,
-    ) -> LineaxState:
-        del symbolic_state, numeric_version
-        return prepare_lineax(problem, plan, preconditioner=preconditioner)
-
-    def solve(
-        self,
-        state: Any,
-        rhs: Any,
-        plan: LinearSolvePlan,
-        /,
-        *,
-        initial_guess: Any = None,
-        control: LinearSolveControl | None = None,
-        iteration: IterationPlan | None = None,
-        iteration_state: IterationRuntimeState | None = None,
-    ) -> LineaxBackendOutput:
-        del iteration, iteration_state
-        return solve_lineax(state, rhs, plan, initial_guess=initial_guess)
-
-
 @final
 class _NativeRefinementProvider(AbstractLinearProvider):
     backends = ("native-refinement",)
@@ -768,7 +732,6 @@ _PROVIDERS: tuple[AbstractLinearProvider, ...] = (
     _NativeBlockKrylovProvider(),
     _NativeKrylovProvider(),
     _NativeRefinementProvider(),
-    _LineaxProvider(),
 )
 
 

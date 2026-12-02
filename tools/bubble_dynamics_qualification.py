@@ -96,7 +96,9 @@ def _model(
 
 def rayleigh_collapse() -> Record:
     radius, pressure, ratio = 1.0e-3, 1.0e5, 1.0e-2
-    reference = float(bd.rayleigh_collapse_time(radius, pressure, DENSITY, final_radius_ratio=ratio))
+    reference = float(
+        bd.rayleigh_collapse_time(radius, pressure, DENSITY, final_radius_ratio=ratio)
+    )
     errors = []
     steps = []
     successful = []
@@ -171,9 +173,7 @@ def rayleigh_plesset_energy() -> Record:
         "relative_energy_drift": drifts,
         "solve_successful": successful,
         "successful": native_successful,
-        "passed": native_successful
-        and drifts[-1] < 1.0e-7
-        and drifts[-1] < drifts[0],
+        "passed": native_successful and drifts[-1] < 1.0e-7 and drifts[-1] < drifts[0],
     }
 
 
@@ -191,9 +191,7 @@ def _driven_result(
 
 
 def compressible_limits() -> Record:
-    reference_result = _driven_result(
-        _model("rayleigh_plesset", viscosity=1.0e-3), 3.0e4
-    )
+    reference_result = _driven_result(_model("rayleigh_plesset", viscosity=1.0e-3), 3.0e4)
     reference = np.asarray(reference_result.trajectory.radius)
     successful = [bool(reference_result.successful)]
     factors = (1.0, 10.0, 100.0, 1000.0)
@@ -211,8 +209,13 @@ def compressible_limits() -> Record:
         keller.append(
             float(np.max(np.abs(np.asarray(result.trajectory.radius) - reference)))
         )
-    orders = [float(np.log10(keller[index] / keller[index + 1])) for index in range(len(keller) - 1)]
-    material = TaitBarotropicMaterial(DENSITY, SOUND_SPEED, exponent=7.15, background_pressure=AMBIENT)
+    orders = [
+        float(np.log10(keller[index] / keller[index + 1]))
+        for index in range(len(keller) - 1)
+    ]
+    material = TaitBarotropicMaterial(
+        DENSITY, SOUND_SPEED, exponent=7.15, background_pressure=AMBIENT
+    )
     gilmore_differences = []
     amplitudes = (3.0e3, 1.0e4, 3.0e4, 1.0e5)
     for amplitude in amplitudes:
@@ -258,13 +261,22 @@ def minnaert_and_coated_resonance() -> Record:
     for tension in (0.0, 0.072):
         model = _model("rayleigh_plesset", interface=bd.CleanBubbleInterfaceLaw(tension))
         response = bd.linear_bubble_response(model, 1.0e-3, 2.0 * np.pi * 3.0e3)
-        exact = float(bd.minnaert_angular_frequency(1.0e-3, AMBIENT, DENSITY, 1.4, surface_tension=tension))
+        exact = float(
+            bd.minnaert_angular_frequency(
+                1.0e-3, AMBIENT, DENSITY, 1.4, surface_tension=tension
+            )
+        )
         errors.append(abs(float(response.resonance_frequency) / exact - 1.0))
         successful.append(bool(response.successful))
     radius, elasticity, initial = 2.0e-6, 0.55, 0.02
     shell = bd.MarmottantShell(elasticity, initial, 0.072, 1.5e-8)
     coated = bd.linear_bubble_response(
-        _model("keller_miksis", gas=bd.PolytropicBubbleGasLaw(1.07), interface=shell, viscosity=1.0e-3),
+        _model(
+            "keller_miksis",
+            gas=bd.PolytropicBubbleGasLaw(1.07),
+            interface=shell,
+            viscosity=1.0e-3,
+        ),
         radius,
         2.0 * np.pi * 3.0e6,
     )
@@ -281,13 +293,14 @@ def minnaert_and_coated_resonance() -> Record:
     return {
         "reference": "Minnaert (1933) with capillarity; Marmottant et al. (2005) elastic-branch resonance",
         "minnaert_relative_error": errors,
-        "minnaert_1mm_hz": float(bd.minnaert_angular_frequency(1.0e-3, AMBIENT, DENSITY, 1.4)) / (2.0 * np.pi),
+        "minnaert_1mm_hz": float(
+            bd.minnaert_angular_frequency(1.0e-3, AMBIENT, DENSITY, 1.4)
+        )
+        / (2.0 * np.pi),
         "coated_relative_error": coated_error,
         "response_successful": successful,
         "successful": native_successful,
-        "passed": native_successful
-        and max(errors) < 1.0e-10
-        and coated_error < 1.0e-10,
+        "passed": native_successful and max(errors) < 1.0e-10 and coated_error < 1.0e-10,
     }
 
 
@@ -319,7 +332,10 @@ def marmottant_events() -> Record:
     successful = [outcome[1] for outcome in outcomes]
     count = min(sequence.shape[0] for sequence in sequences)
     reference = sequences[-1][:count]
-    errors = [float(np.max(np.abs(sequence[:count] - reference)) * 2.9e6) for sequence in sequences[:-1]]
+    errors = [
+        float(np.max(np.abs(sequence[:count] - reference)) * 2.9e6)
+        for sequence in sequences[:-1]
+    ]
     native_successful = all(successful)
     return {
         "reference": "event times at rtol 1e-11",
@@ -410,7 +426,9 @@ FIG5B_RADIUS_UNCERTAINTY_UM = 0.5e-3
 FIG5B_TIME_UNCERTAINTY_US = 4.0e-3
 
 
-def _fig5b_model(equation: bd.RadialBubbleEquation, ambient: float) -> bd.RadialBubbleModel:
+def _fig5b_model(
+    equation: bd.RadialBubbleEquation, ambient: float
+) -> bd.RadialBubbleModel:
     return bd.RadialBubbleModel(
         equation,
         bd.PolytropicBubbleGasLaw(FIG5B_POLYTROPIC_INDEX),
@@ -428,12 +446,16 @@ def _fig5b_model(equation: bd.RadialBubbleEquation, ambient: float) -> bd.Radial
     )
 
 
-def _fig5b_solve(equation: bd.RadialBubbleEquation, ambient: float, frequency: float) -> Record:
+def _fig5b_solve(
+    equation: bd.RadialBubbleEquation, ambient: float, frequency: float
+) -> Record:
     """Rarefaction-first unwindowed burst from rest at `R0 = R_buckling`."""
     end = (FIG5B_CYCLES + 1.4) / frequency
     samples = np.linspace(0.0, 1.05 * end, 16001)
     burst = samples <= FIG5B_CYCLES / frequency
-    pressure = np.where(burst, -FIG5B_AMPLITUDE * np.sin(2.0 * np.pi * frequency * samples), 0.0)
+    pressure = np.where(
+        burst, -FIG5B_AMPLITUDE * np.sin(2.0 * np.pi * frequency * samples), 0.0
+    )
     plan = bd.SingleBubblePlan(
         _fig5b_model(equation, ambient),
         bd.SampledPressureDrive(samples, pressure),
@@ -460,16 +482,30 @@ def _fig5b_solve(equation: bd.RadialBubbleEquation, ambient: float, frequency: f
     }
 
 
-def _extrema(times: np.ndarray, radius: np.ndarray, velocity: np.ndarray) -> list[tuple[str, float, float]]:
+def _extrema(
+    times: np.ndarray, radius: np.ndarray, velocity: np.ndarray
+) -> list[tuple[str, float, float]]:
     """Wall-velocity sign changes refined by a parabola through three samples."""
     step = times[1] - times[0]
     rows = []
     for index in np.where(np.sign(velocity[:-1]) * np.sign(velocity[1:]) < 0.0)[0]:
-        center = int(np.clip(index + (abs(velocity[index + 1]) < abs(velocity[index])), 1, times.size - 2))
+        center = int(
+            np.clip(
+                index + (abs(velocity[index + 1]) < abs(velocity[index])),
+                1,
+                times.size - 2,
+            )
+        )
         before, middle, after = radius[center - 1 : center + 2]
         shift = 0.5 * (before - after) / (before - 2.0 * middle + after)
         value = middle - 0.25 * (before - after) * shift
-        rows.append(("max" if velocity[index] > 0.0 else "min", times[center] + shift * step, value))
+        rows.append(
+            (
+                "max" if velocity[index] > 0.0 else "min",
+                times[center] + shift * step,
+                value,
+            )
+        )
     return rows
 
 
@@ -482,14 +518,18 @@ def _fig5b_crossings(solution: Record) -> Record:
     """Rest-level crossings localized by the regime tape against the digitized figure."""
     simulated = [
         ("buckle" if buckled else "unbuckle", 1.0e6 * time)
-        for buckled, time in zip(solution["to_buckled"], solution["transition_times"], strict=True)
+        for buckled, time in zip(
+            solution["to_buckled"], solution["transition_times"], strict=True
+        )
     ]
     interior = simulated[:FIG5B_INTERIOR_CROSSINGS]
     reference = FIG5B_DIGITIZED_CROSSINGS_US[:FIG5B_INTERIOR_CROSSINGS]
     complete = [kind for kind, _ in interior] == [kind for kind, _ in reference]
     residual = [mine - theirs for (_, mine), (_, theirs) in zip(interior, reference)]
     starts = range(0, FIG5B_INTERIOR_CROSSINGS - 1, 2)
-    durations = [interior[i + 1][1] - interior[i][1] for i in starts if i + 1 < len(interior)]
+    durations = [
+        interior[i + 1][1] - interior[i][1] for i in starts if i + 1 < len(interior)
+    ]
     digitized = [reference[i + 1][1] - reference[i][1] for i in starts]
     duration_error = [mine - theirs for mine, theirs in zip(durations, digitized)]
     return {
@@ -499,10 +539,14 @@ def _fig5b_crossings(solution: Record) -> Record:
         "buckled_duration_digitized_us": digitized,
         "buckled_duration_error_us": duration_error,
         "post_burst_simulated_us": simulated[FIG5B_INTERIOR_CROSSINGS:],
-        "post_burst_digitized_us": FIG5B_DIGITIZED_CROSSINGS_US[FIG5B_INTERIOR_CROSSINGS:],
-        "crossing_gate": complete and max(map(abs, residual)) <= 3.0 * FIG5B_TIME_UNCERTAINTY_US,
+        "post_burst_digitized_us": FIG5B_DIGITIZED_CROSSINGS_US[
+            FIG5B_INTERIOR_CROSSINGS:
+        ],
+        "crossing_gate": complete
+        and max(map(abs, residual)) <= 3.0 * FIG5B_TIME_UNCERTAINTY_US,
         "duration_gate": complete
-        and max(map(abs, duration_error)) <= 3.0 * np.sqrt(2.0) * FIG5B_TIME_UNCERTAINTY_US,
+        and max(map(abs, duration_error))
+        <= 3.0 * np.sqrt(2.0) * FIG5B_TIME_UNCERTAINTY_US,
     }
 
 
@@ -515,14 +559,19 @@ def _fig5b_comparison(solution: Record) -> Record:
     maxima = [(time, value) for kind, time, value in extrema if kind == "max"]
     minima = [(time, value) for kind, time, value in extrema if kind == "min"]
     interior_error = [
-        mine[1] - theirs[1] for mine, theirs in zip(maxima[1:5], FIG5B_DIGITIZED_MAXIMA_UM[1:5])
-    ] + [mine[1] - theirs[1] for mine, theirs in zip(minima[:5], FIG5B_DIGITIZED_MINIMA_UM)]
+        mine[1] - theirs[1]
+        for mine, theirs in zip(maxima[1:5], FIG5B_DIGITIZED_MAXIMA_UM[1:5])
+    ] + [
+        mine[1] - theirs[1] for mine, theirs in zip(minima[:5], FIG5B_DIGITIZED_MINIMA_UM)
+    ]
     rest = 1.0e6 * FIG5B_RADIUS
     figure_plus = max(value for _, value in FIG5B_DIGITIZED_MAXIMA_UM) - rest
     figure_minus = rest - min(value for _, value in FIG5B_DIGITIZED_MINIMA_UM)
     figure_ratio = figure_plus / figure_minus
     ratio_uncertainty = (
-        figure_ratio * FIG5B_RADIUS_UNCERTAINTY_UM * np.hypot(1.0 / figure_plus, 1.0 / figure_minus)
+        figure_ratio
+        * FIG5B_RADIUS_UNCERTAINTY_UM
+        * np.hypot(1.0 / figure_plus, 1.0 / figure_minus)
     )
     simulated_ratio = _asymmetry(radius, rest)
     crossings = _fig5b_crossings(solution)
@@ -539,7 +588,9 @@ def _fig5b_comparison(solution: Record) -> Record:
             "first_maximum_digitized_us_um": FIG5B_DIGITIZED_MAXIMA_UM[0],
             "first_maximum_simulated_us_um": maxima[0] if maxima else None,
             "post_burst_bump_digitized_us_um": (bump_time, bump_radius),
-            "radius_simulated_at_bump_time_um": float(np.interp(bump_time, times, radius)),
+            "radius_simulated_at_bump_time_um": float(
+                np.interp(bump_time, times, radius)
+            ),
             "final_level_digitized_um": FIG5B_DIGITIZED_FINAL_LEVEL_UM,
             "radius_simulated_at_1.95us_um": float(np.interp(1.95, times, radius)),
         },
@@ -562,10 +613,16 @@ def marmottant_fig5b() -> Record:
     # Paper Eq. (7): the period average of p_g R^4 over that of R^4, "1.2 P0" for Fig. 5(b).
     averaged_by_period = []
     for cycle in (1, 2, 3):
-        window = (primary["times"] >= cycle * period) & (primary["times"] < (cycle + 1) * period)
+        window = (primary["times"] >= cycle * period) & (
+            primary["times"] < (cycle + 1) * period
+        )
         fourth = primary["radius"][window] ** 4
         averaged_by_period.append(
-            float(np.sum(primary["gas_pressure"][window] * fourth) / np.sum(fourth) / AMBIENT)
+            float(
+                np.sum(primary["gas_pressure"][window] * fourth)
+                / np.sum(fourth)
+                / AMBIENT
+            )
         )
     averaged = float(np.mean(averaged_by_period))
     rest = FIG5B_RADIUS
@@ -591,9 +648,9 @@ def marmottant_fig5b() -> Record:
             solution["radius"][solution["valid"]], rest
         )
     frequency_ratios["2.9MHz"] = comparison["asymmetry_simulated"]
-    spread = (max(frequency_ratios.values()) - min(frequency_ratios.values())) / comparison[
-        "asymmetry_simulated"
-    ]
+    spread = (
+        max(frequency_ratios.values()) - min(frequency_ratios.values())
+    ) / comparison["asymmetry_simulated"]
     statements = {
         "compression_only_ratio_below_one": comparison["gates"]["compression_only"],
         "averaged_gas_pressure_over_p0_by_period_2_to_4": averaged_by_period,
@@ -655,9 +712,14 @@ def marmottant_fig5b() -> Record:
 
 def prosperetti_thermal() -> Record:
     radius, gamma, conductivity = 1.0e-5, 1.4, 0.0262
-    amount = AMBIENT * float(bd.sphere_volume(radius)) / (bd.MOLAR_GAS_CONSTANT * TEMPERATURE)
-    diffusivity = conductivity * (gamma - 1.0) * float(bd.sphere_volume(radius)) / (
-        gamma * bd.MOLAR_GAS_CONSTANT * amount
+    amount = (
+        AMBIENT * float(bd.sphere_volume(radius)) / (bd.MOLAR_GAS_CONSTANT * TEMPERATURE)
+    )
+    diffusivity = (
+        conductivity
+        * (gamma - 1.0)
+        * float(bd.sphere_volume(radius))
+        / (gamma * bd.MOLAR_GAS_CONSTANT * amount)
     )
     peclets = np.asarray([0.5, 5.0, 50.0, 500.0])
     frequencies = peclets * diffusivity / radius**2
@@ -681,10 +743,17 @@ def prosperetti_thermal() -> Record:
             {
                 "nodes": nodes,
                 "polytropic_relative_error": float(
-                    np.max(np.abs(np.asarray(response.effective_polytropic_index) / exact.real - 1.0))
+                    np.max(
+                        np.abs(
+                            np.asarray(response.effective_polytropic_index) / exact.real
+                            - 1.0
+                        )
+                    )
                 ),
                 "thermal_damping_relative_error": float(
-                    np.max(np.abs(np.asarray(response.thermal_damping) / exact_damping - 1.0))
+                    np.max(
+                        np.abs(np.asarray(response.thermal_damping) / exact_damping - 1.0)
+                    )
                 ),
                 "successful": bool(response.successful),
             }
@@ -713,7 +782,9 @@ class _DissolutionFloor:
         return float(state[0] - self.floor)
 
 
-def _history_reference(properties: bd.GasSolutionProperties, radius: float, end: float) -> float:
+def _history_reference(
+    properties: bd.GasSolutionProperties, radius: float, end: float
+) -> float:
     """Independent method of lines: EP interface balance with a resolved half-line heat equation.
 
     The Duhamel history term `√D D_t^{1/2} Δc` equals `−D ∂_x u(0, t)` for
@@ -725,7 +796,9 @@ def _history_reference(properties: bd.GasSolutionProperties, radius: float, end:
     ratio = float(properties.saturation_ratio)
     tension = float(properties.surface_tension)
     temperature = float(properties.temperature)
-    points = np.concatenate(([0.0], np.geomspace(1.0e-10, 20.0 * np.sqrt(diffusivity * end), 700)))
+    points = np.concatenate(
+        ([0.0], np.geomspace(1.0e-10, 20.0 * np.sqrt(diffusivity * end), 700))
+    )
     spacing = np.diff(points)
     interior = points[1:-1]
     left, right = spacing[:-1], spacing[1:]
@@ -737,8 +810,11 @@ def _history_reference(properties: bd.GasSolutionProperties, radius: float, end:
         return saturation * (1.0 + 2.0 * tension / (r * AMBIENT)) - ratio * saturation
 
     def amount_slope(r: float) -> float:
-        return (3.0 * AMBIENT * r**2 + 4.0 * tension * r) * 4.0 * np.pi / (
-            3.0 * bd.MOLAR_GAS_CONSTANT * temperature
+        return (
+            (3.0 * AMBIENT * r**2 + 4.0 * tension * r)
+            * 4.0
+            * np.pi
+            / (3.0 * bd.MOLAR_GAS_CONSTANT * temperature)
         )
 
     def field(_: float, state: np.ndarray) -> np.ndarray:
@@ -746,7 +822,9 @@ def _history_reference(properties: bd.GasSolutionProperties, radius: float, end:
         boundary = excess(r)
         h0, h1 = spacing[0], spacing[0] + spacing[1]
         gradient = (
-            -boundary * (h0 + h1) / (h0 * h1) + profile[0] * h1 / (h0 * (h1 - h0)) - profile[1] * h0 / (h1 * (h1 - h0))
+            -boundary * (h0 + h1) / (h0 * h1)
+            + profile[0] * h1 / (h0 * (h1 - h0))
+            - profile[1] * h0 / (h1 * (h1 - h0))
         )
         flux = diffusivity * boundary / r - diffusivity * gradient
         rate = -4.0 * np.pi * r**2 * flux / amount_slope(r)
@@ -757,7 +835,7 @@ def _history_reference(properties: bd.GasSolutionProperties, radius: float, end:
     size = interior.shape[0] + 1
     # Radius couples to the first two profile nodes; the first node sees the radius
     # through the Dirichlet value; the profile itself is tridiagonal.
-    pattern = diags([np.ones(size - 1), np.ones(size), np.ones(size - 1)], [-1, 0, 1]).tolil()
+    pattern = diags([1.0, 1.0, 1.0], [-1, 0, 1], shape=(size, size)).tolil()
     pattern[0, 2] = 1.0
     solution = solve_ivp(
         field,
@@ -780,7 +858,10 @@ def epstein_plesset() -> Record:
     lifetime = float(bd.quasi_static_dissolution_time(radius, closed))
     quasi = bd.solve_epstein_plesset(
         bd.EpsteinPlessetPlan(
-            closed, np.linspace(0.0, 1.2 * lifetime, 5), route="quasi_static", initial_radius=radius
+            closed,
+            np.linspace(0.0, 1.2 * lifetime, 5),
+            route="quasi_static",
+            initial_radius=radius,
         ).prepare(radius)
     )
     closed_error = abs(float(quasi.evidence.lifetime) / (lifetime * (1.0 - 1.0e-6)) - 1.0)
@@ -827,7 +908,9 @@ def epstein_plesset() -> Record:
 
 def lohse_zhang() -> Record:
     properties = bd.GasSolutionProperties(2.0e-9, 0.6, 2.0, 0.072, AMBIENT, TEMPERATURE)
-    plan = bd.PinnedSurfaceBubblePlan(properties, 1.0, np.linspace(0.0, 2.0e-2, 11), contact="pinned")
+    plan = bd.PinnedSurfaceBubblePlan(
+        properties, 1.0, np.linspace(0.0, 2.0e-2, 11), contact="pinned"
+    )
     equilibrium = plan.equilibrium(1.0e-6)
     trajectories = []
     successful = []
@@ -840,7 +923,9 @@ def lohse_zhang() -> Record:
     return {
         "reference": "Lohse & Zhang (2015): sin(theta_gas) = zeta L / L_c, L_c = 4 sigma / p0; theta ~ 20.6 deg at L = 1 um, zeta = 1",
         "equilibrium_gas_angle_deg": angle,
-        "equilibrium_liquid_angle_deg": float(np.degrees(equilibrium.liquid_contact_angle)),
+        "equilibrium_liquid_angle_deg": float(
+            np.degrees(equilibrium.liquid_contact_angle)
+        ),
         "stability_derivative_per_s": float(equilibrium.stability_derivative),
         "final_angles_from_40_and_8_deg": trajectories,
         "solve_successful": successful,
@@ -877,13 +962,17 @@ def _crossing_frequency(times: np.ndarray, signal: np.ndarray) -> float:
 
 def cloud_two_bubble_modes() -> Record:
     radius = 10.0e-6
-    omega0 = float(bd.minnaert_angular_frequency(radius, AMBIENT, DENSITY, 1.4, surface_tension=0.0))
+    omega0 = float(
+        bd.minnaert_angular_frequency(radius, AMBIENT, DENSITY, 1.4, surface_tension=0.0)
+    )
     times = np.linspace(0.0, 8.0 * np.pi / omega0, 1601)[1:]
     rows: list[Record] = []
     for ratio in (3.0, 4.0, 8.0):
         for sign in (1.0, -1.0):
             displaced = (radius * (1.0 + 1.0e-4), radius * (1.0 + sign * 1.0e-4))
-            group = _cloud_pair(_model("rayleigh_plesset"), (radius, radius), ratio * radius, displaced)
+            group = _cloud_pair(
+                _model("rayleigh_plesset"), (radius, radius), ratio * radius, displaced
+            )
             plan = bd.BubbleCloudPlan(
                 (group,),
                 bd.ConstantPressureDrive(0.0),
@@ -895,8 +984,12 @@ def cloud_two_bubble_modes() -> Record:
             signal = np.asarray(result.trajectory.radius[:, 0]) - radius
             measured = _crossing_frequency(np.asarray(result.trajectory.times), signal)
             expected = omega0 / np.sqrt(1.0 + sign / ratio)
-            kinetic = 2.0 * np.pi * DENSITY * radius**3 * float(
-                np.nanmax(np.asarray(result.trajectory.wall_velocity)) ** 2
+            kinetic = (
+                2.0
+                * np.pi
+                * DENSITY
+                * radius**3
+                * float(np.nanmax(np.asarray(result.trajectory.wall_velocity)) ** 2)
             )
             rows.append(
                 {
@@ -907,7 +1000,10 @@ def cloud_two_bubble_modes() -> Record:
                     "measured_angular_frequency": measured,
                     "expected_angular_frequency": expected,
                     "relative_error": measured / expected - 1.0,
-                    "work_residual_over_kinetic": abs(float(result.evidence.work_residual)) / kinetic,
+                    "work_residual_over_kinetic": abs(
+                        float(result.evidence.work_residual)
+                    )
+                    / kinetic,
                 }
             )
     native_successful = all(row["successful"] for row in rows)
@@ -936,10 +1032,15 @@ def _linear_bjerknes_toward(
     successful = []
     for radius in radii:
         response = bd.linear_bubble_response(model, radius, np.array([omega]))
-        volumes.append(4.0 * np.pi * radius**2 * complex(response.radius_response[0]) * amplitude)
+        volumes.append(
+            4.0 * np.pi * radius**2 * complex(response.radius_response[0]) * amplitude
+        )
         successful.append(bool(response.successful))
-    force = DENSITY * omega**2 * (volumes[0] * np.conj(volumes[1])).real / (
-        8.0 * np.pi * distance**2
+    force = (
+        DENSITY
+        * omega**2
+        * (volumes[0] * np.conj(volumes[1])).real
+        / (8.0 * np.pi * distance**2)
     )
     return force, all(successful)
 
@@ -950,7 +1051,10 @@ def cloud_bjerknes_sign() -> Record:
         "keller_miksis", viscosity=2.0e-2, interface=bd.CleanBubbleInterfaceLaw(0.072)
     )
     rows: dict[str, Record] = {}
-    for label, radii in (("both-below", (2.0e-6, 3.0e-6)), ("straddling", (2.0e-6, 30.0e-6))):
+    for label, radii in (
+        ("both-below", (2.0e-6, 3.0e-6)),
+        ("straddling", (2.0e-6, 30.0e-6)),
+    ):
         plan = bd.BubbleCloudPlan(
             (_cloud_pair(model, radii, distance),),
             bd.HarmonicPressureDrive(amplitude, omega),
@@ -984,7 +1088,9 @@ def cloud_bjerknes_sign() -> Record:
 def _cloud_lattice(count_per_side: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     rng = np.random.default_rng(count_per_side)
     axis = np.arange(count_per_side) * 60.0e-6
-    lattice = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), axis=-1).reshape(-1, 3)
+    lattice = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), axis=-1).reshape(
+        -1, 3
+    )
     points = lattice + rng.uniform(-10.0e-6, 10.0e-6, size=lattice.shape)
     radii = rng.uniform(6.0e-6, 12.0e-6, size=lattice.shape[0])
     return points, radii, rng.uniform(-2.0, 2.0, size=lattice.shape[0])
@@ -1073,7 +1179,9 @@ def cloud_retarded_limit() -> Record:
             sound_speed=sound_speed,
         )
         group = _cloud_pair(model, (10.0e-6, 8.0e-6), 80.0e-6)
-        incompressible = bd.solve_bubble_cloud(bd.BubbleCloudPlan((group,), drive, times).prepare())
+        incompressible = bd.solve_bubble_cloud(
+            bd.BubbleCloudPlan((group,), drive, times).prepare()
+        )
         retarded = bd.solve_bubble_cloud(
             bd.BubbleCloudPlan((group,), drive, times, coupling="retarded").prepare()
         )
@@ -1084,7 +1192,12 @@ def cloud_retarded_limit() -> Record:
                 "successful": bool(incompressible.successful & retarded.successful),
                 "max_radius_difference_m": float(
                     np.max(
-                        np.abs(np.asarray(retarded.trajectory.radius - incompressible.trajectory.radius))
+                        np.abs(
+                            np.asarray(
+                                retarded.trajectory.radius
+                                - incompressible.trajectory.radius
+                            )
+                        )
                     )
                 ),
                 "retardation_ratio": float(retarded.evidence.retardation_ratio),
@@ -1121,10 +1234,16 @@ def cloud_emission_linear() -> Record:
         end = 20.0 * period + delay
         emission_times = np.linspace(end - window, end, 801)
         plan = bd.BubbleCloudPlan(
-            (bd.BubbleSpeciesGroup(model, np.array([radius]), np.zeros((1, 3)), bubble_ids=(0,)),),
+            (
+                bd.BubbleSpeciesGroup(
+                    model, np.array([radius]), np.zeros((1, 3)), bubble_ids=(0,)
+                ),
+            ),
             bd.HarmonicPressureDrive(amplitude, omega),
             np.linspace(0.0, end, 401)[1:],
-            emission=bd.FarFieldEmissionPlan(np.array([[distance, 0.0, 0.0]]), emission_times),
+            emission=bd.FarFieldEmissionPlan(
+                np.array([[distance, 0.0, 0.0]]), emission_times
+            ),
         )
         result = bd.solve_bubble_cloud(plan.prepare())
         if result.emission is None:
@@ -1132,8 +1251,19 @@ def cloud_emission_linear() -> Record:
         pressure = np.asarray(result.emission.pressure)[:, 0]
         weights = np.full(emission_times.shape, emission_times[1] - emission_times[0])
         weights[[0, -1]] *= 0.5
-        measured = 2.0 * abs(np.sum(weights * pressure * np.exp(-1j * omega * emission_times))) / window
-        expected = DENSITY * omega**2 * radius**2 * abs(complex(response.radius_response[0])) * amplitude / distance
+        measured = (
+            2.0
+            * abs(np.sum(weights * pressure * np.exp(-1j * omega * emission_times)))
+            / window
+        )
+        expected = (
+            DENSITY
+            * omega**2
+            * radius**2
+            * abs(complex(response.radius_response[0]))
+            * amplitude
+            / distance
+        )
         rows.append(
             {
                 "distance_m": distance,

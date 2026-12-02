@@ -8,7 +8,7 @@ unchanged. An observed external change is retained across overlapping scopes.
 """
 
 import gc
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import RLock
@@ -36,7 +36,7 @@ def _observe_thresholds(current: tuple[int, int, int], /) -> None:
 
 
 @contextmanager
-def collection_scope() -> Iterator[None]:
+def collection_scope() -> Generator[None, None, None]:
     """Raise the young threshold temporarily without disabling cyclic collection.
 
     The collector is process-wide. Overlapping scopes defer an out-of-order

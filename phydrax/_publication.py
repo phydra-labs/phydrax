@@ -21,7 +21,7 @@ import os
 import secrets
 import stat
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -85,7 +85,7 @@ class ResourceSetPublicationReceipt:
 
 
 @contextmanager
-def _preserve_publication_error() -> Iterator[None]:
+def _preserve_publication_error() -> Generator[None, None, None]:
     """Keep the operation's original failure when releasing staging resources."""
     original = sys.exception()
     try:

@@ -3,7 +3,7 @@
 #
 
 
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -15,7 +15,7 @@ from phydrax._model import AbstractArrayModel
 
 class _ParentProductModel(AbstractArrayModel):
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self) -> None:
         self.in_size = 2

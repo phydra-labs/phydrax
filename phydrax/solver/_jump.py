@@ -1136,7 +1136,9 @@ class _ClippedBrownianPath(dfx.AbstractBrownianPath):
     path: dfx.AbstractBrownianPath
     _t0: Array
     _t1: Array
-    levy_area: type = eqx.field(static=True)
+    levy_area: type[dfx.BrownianIncrement | dfx.SpaceTimeLevyArea] = eqx.field(
+        static=True
+    )
 
     def __init__(
         self,
@@ -1150,11 +1152,11 @@ class _ClippedBrownianPath(dfx.AbstractBrownianPath):
         self.levy_area = path.levy_area
 
     @property
-    def t0(self) -> Array:  # ty: ignore[invalid-attribute-override]
+    def t0(self) -> Array:  # ty: ignore[incompatible-property-override]
         return self._t0
 
     @property
-    def t1(self) -> Array:  # ty: ignore[invalid-attribute-override]
+    def t1(self) -> Array:  # ty: ignore[incompatible-property-override]
         return self._t1
 
     def evaluate(

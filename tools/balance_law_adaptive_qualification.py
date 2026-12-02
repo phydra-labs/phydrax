@@ -105,7 +105,7 @@ def _mode_report(
 
     def loss(gravity: Any) -> Any:
         result = scheduled.rollout(initial, {"gravity": gravity})
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         momentum = result.final_state.transport_state.cell_average()[..., 1]
         return jnp.sum(momentum**2)
 
@@ -144,13 +144,13 @@ def _mode_report(
         "gradient": float(gradient),
         "finite_difference_gradient": float(finite_difference),
         "gradient_residual": float(jnp.abs(gradient - finite_difference)),
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "compiled_argument_bytes": memory.argument_size_in_bytes,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "compiled_output_bytes": memory.output_size_in_bytes,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "compiled_temporary_bytes": memory.temp_size_in_bytes,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         "compiled_alias_bytes": memory.alias_size_in_bytes,
         "state_bytes": state_bytes,
         "estimated_checkpoint_state_bytes": state_bytes * checkpoint_count,

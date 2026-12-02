@@ -46,7 +46,7 @@ def test_landau_fixing_reduces_residual_and_retains_transformation_evidence() ->
     assert result.evidence.transformation.reconstruction_residual < 2e-6
     assert space.contains(result.links)
     assert space.group.contains(result.transformation)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     direction = jnp.ones(result.faddeev_popov.source.shape)
     image = jax.jit(lambda value: result.faddeev_popov.mv(value))(direction)
     assert image.shape == direction.shape

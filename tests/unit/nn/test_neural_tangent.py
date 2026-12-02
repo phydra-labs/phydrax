@@ -28,7 +28,7 @@ def test_empirical_ntk_matches_linear_analytic_kernel_and_actions() -> None:
     assert jnp.allclose(prepared.jvp(tangent), design @ tangent)
     assert jnp.allclose(prepared.vjp(cotangent), design.T @ cotangent)
     assert jnp.allclose(prepared.kernel.mv(cotangent), expected @ cotangent)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(prepared.parameter_gram.mv(tangent), design.T @ design @ tangent)
 
 

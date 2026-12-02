@@ -100,7 +100,7 @@ def test_adaptive_interval_keeps_error_and_partition_decisions_high_precision() 
     )
 
     assert estimate.value.data.dtype == jnp.float32
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert estimate.error_estimate.dtype == jnp.float64
     assert estimate.diagnostics.estimated_error.dtype == jnp.float64
     assert estimate.diagnostics.partition is not None
@@ -130,7 +130,7 @@ def test_adaptive_cubature_separates_execution_precision_roles() -> None:
 
     assert rule.rule_id == rule_id
     assert estimate.value.dtype == jnp.float32
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert estimate.error_estimate.dtype == jnp.float64
     assert estimate.diagnostics.partition is not None
     assert estimate.diagnostics.partition.integral_estimates.dtype == jnp.float64
@@ -156,6 +156,6 @@ def test_monte_carlo_statistics_follow_accumulation_and_decision_precision() -> 
     )
 
     assert estimate.value.data.dtype == jnp.float32
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert estimate.error_estimate.dtype == jnp.float64
     assert estimate.diagnostics.standard_error.dtype == jnp.float64

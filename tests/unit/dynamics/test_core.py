@@ -345,11 +345,11 @@ def test_evolve_skips_backend_after_first_failed_segment() -> None:
     )
 
     np.testing.assert_array_equal(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         result.transition_evidence.attempted,
         jnp.asarray([True, False, False]),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert int(result.transition_evidence.first_failure_status) == 77
 
 

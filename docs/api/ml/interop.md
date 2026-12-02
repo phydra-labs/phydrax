@@ -18,9 +18,10 @@ Loading never imports an external estimator implementation.
 
 ## External fitted-model conversion
 
-Install `phydrax[sklearn-interop]` to use `from_sklearn` with a supported fitted
-scikit-learn estimator. The extra installs `scikit-learn>=1.9.1,<1.11`; conversion
-accepts only audited exact fitted classes and configurations.
+Install `phydrax[ml]` to use `from_sklearn` with a supported fitted
+scikit-learn estimator. The extra installs `scikit-learn>=1.9.1,<1.11` (along
+with optional `optax`); conversion accepts only audited exact fitted classes and
+configurations.
 
 `from_xgboost_artifact` parses saved JSON/UBJSON without importing XGBoost. Both
 validate fitted state, copy prediction-affecting arrays and metadata once, and

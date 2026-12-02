@@ -3,7 +3,8 @@
 This recipe is `examples/atomistic_distillation.py`. A randomly initialized native
 MACE teacher labels perturbed water structures with energies, forces, and stored
 Hessian-vector products of Rademacher probes, streamed batch by batch into a bounded,
-resumable structure store (the `atomistic-data` extra). A student is fitted offline on
+resumable structure store (built-in native Zarr v3 with zero optional extras for
+default `compression="none"`, or `phydrax[atomistic]` for `compression="zstd"`). A student is fitted offline on
 energy, force, and HVP objectives, then one on-policy segment (ROLLOUT → LABEL → TRAIN
 → QUALIFY → PROMOTE) runs from the student's own native Langevin dynamics. The segment
 is interrupted after its LABEL commit and resumed from the committed restart, as a

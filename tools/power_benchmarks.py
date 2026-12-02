@@ -129,7 +129,7 @@ def main() -> Any:
             "original_feasibility": float(ac_result.original_feasibility),
             "objective": float(ac_result.objective),
             "jacobian_entries": ac.program.jacobian_plan.nnz,
-            # ty: ignore[unresolved-attribute]
+            # ty: ignore[missing-union-attribute]
             "hessian_entries": ac.program.hessian_plan.nnz,
         }
     )

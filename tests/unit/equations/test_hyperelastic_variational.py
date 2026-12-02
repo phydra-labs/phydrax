@@ -113,7 +113,7 @@ def test_neo_hookean_contracts() -> None:
     points = jnp.zeros((1, 1, 2))
 
     with pytest.raises(ValueError, match="square matrix"):
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         action.term.density(
             {"u": phx.variational.LocalFieldJet(gradient=gradients)},
             phx.variational.LocalGeometry(points),

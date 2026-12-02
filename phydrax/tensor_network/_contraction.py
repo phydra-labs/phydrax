@@ -7,8 +7,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Sequence
 from math import prod
-from multiprocessing import get_context
-from multiprocessing.connection import Connection
 from numbers import Integral
 from time import perf_counter
 from typing import Literal
@@ -16,7 +14,6 @@ from typing import Literal
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import opt_einsum as oe
 from jax import Array
 from jax.core import Tracer
 from jax.typing import ArrayLike
@@ -29,6 +26,7 @@ from .._precision import (
 )
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
+from ..ein import contract, contract_path_shapes, get_symbol
 from ..typing import checked
 from ._contraction_provider import (
     ContractionExecutionPolicy,
@@ -227,38 +225,6 @@ class ContractionPlanCache(NonTrainableState):
         return len(self._plans)
 
 
-def _bounded_contract_path_worker(
-    connection: Connection,
-    equation: str,
-    shapes: tuple[tuple[int, ...], ...],
-    optimizer: Literal["greedy", "optimal"],
-) -> None:
-    try:
-        # Readiness separates startup from search evidence; the owner bounds
-        # their combined wall time and can terminate either phase.
-        connection.send(None)
-        started = perf_counter()
-        path, information = oe.contract_path(
-            equation,
-            *shapes,
-            shapes=True,
-            optimize=optimizer,
-        )
-        elapsed = perf_counter() - started
-        connection.send(
-            (
-                tuple(tuple(int(index) for index in step) for step in path),
-                int(information.opt_cost),
-                elapsed,
-                None,
-            )
-        )
-    except BaseException as error:
-        connection.send((None, None, None, f"{type(error).__name__}: {error}"))
-    finally:
-        connection.close()
-
-
 def _bounded_contract_path(
     equation: str,
     shapes: tuple[tuple[int, ...], ...],
@@ -266,65 +232,24 @@ def _bounded_contract_path(
     timeout: float,
     /,
 ) -> tuple[tuple[tuple[int, ...], ...], int]:
-    started = perf_counter()
-    if 1 <= len(shapes) <= 2:
-        # There is no path search with one or two operands. Retain opt_einsum's
-        # canonical cost arithmetic without spawning/importing the package.
-        fixed_path = ((0,),) if len(shapes) == 1 else ((0, 1),)
-        _, information = oe.contract_path(
-            equation, *shapes, shapes=True, optimize=list(fixed_path)
-        )
-        if perf_counter() - started > timeout:
-            raise TimeoutError("Contraction planning exceeded maximum_planning_seconds.")
-        return fixed_path, int(information.opt_cost)
-    context = get_context("spawn")
-    receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(
-        target=_bounded_contract_path_worker,
-        args=(sender, equation, shapes, optimizer),
-    )
-    process.start()
-    sender.close()
+    deadline = perf_counter() + timeout
+    match optimizer:
+        case "greedy":
+            mode: Literal["greedy", "optimal"] = "greedy"
+        case "optimal":
+            mode = "optimal"
+        case _:
+            raise ValueError("optimizer must be 'greedy' or 'optimal'.")
     try:
-        # Bound interpreter startup as well as search; a dead readiness worker
-        # cannot leave preparation waiting outside its admitted wall deadline.
-        remaining = timeout - (perf_counter() - started)
-        if remaining <= 0.0 or not receiver.poll(remaining):
-            raise TimeoutError(
-                "Contraction planner startup exceeded maximum_planning_seconds."
-            )
-        receiver.recv()
-        remaining = timeout - (perf_counter() - started)
-        if remaining <= 0.0 or not receiver.poll(remaining):
-            process.terminate()
-            raise TimeoutError("Contraction planning exceeded maximum_planning_seconds.")
-        path, flops, elapsed, error = receiver.recv()
-        if perf_counter() - started > timeout:
-            raise TimeoutError("Contraction planning exceeded maximum_planning_seconds.")
-    except EOFError:
-        process.join(timeout=1.0)
-        raise RuntimeError(
-            f"Contraction planner worker exited with code {process.exitcode}."
-        ) from None
-    finally:
-        receiver.close()
-        if process.is_alive():
-            process.terminate()
-        process.join(timeout=1.0)
-        if process.is_alive():
-            process.kill()
-            process.join()
-    if error is not None:
-        raise RuntimeError(f"Contraction planner failed: {error}")
-    if elapsed > timeout:
-        raise TimeoutError("Contraction planning exceeded maximum_planning_seconds.")
-    return path, flops
+        return contract_path_shapes(equation, shapes, optimize=mode, deadline=deadline)
+    except TimeoutError:
+        raise
+    except Exception as error:
+        raise RuntimeError(f"Contraction planner failed: {error}") from error
 
 
 def _equation(structure: ContractionStructure, /) -> str:
-    symbols = {
-        label: oe.get_symbol(index) for index, label in enumerate(structure.labels)
-    }
+    symbols = {label: get_symbol(index) for index, label in enumerate(structure.labels)}
     inputs = ",".join(
         "".join(symbols[leg.label] for leg in operand.legs)
         for operand in structure.operands
@@ -674,10 +599,11 @@ def execute_schedule(
     for step in schedule.steps:
         positions = tuple(value_ids.index(value_id) for value_id in step.input_value_ids)
         selected = tuple(values[position] for position in positions)
-        result = jnp.einsum(
+        result = contract(
             step.equation,
             *selected,
             optimize=False,
+            backend="jax",
             precision=jax.lax.Precision.HIGHEST,
             preferred_element_type=accumulation_dtype,
         )

@@ -16,20 +16,20 @@ unverified rather than inferred.
 The host interoperability functions load xarray and the selected storage
 providers at call time.
 
-Install `phydrax[geophysical-data]` for xarray, h5netcdf, Zarr, and GRIB support.
-SciPy and h5py are part of the base installation. The alternate `netcdf4` engine
-requires `netCDF4` to be installed separately; the extra does not provide it.
-Select the NetCDF engine with `read_cf` or `write_cf`.
+Install `phydrax[geo]` for xarray, h5netcdf, and Zarr support (or
+`phydrax[xarray]` when only in-memory `xarray` dataset bridging is needed), and
+`phydrax[grib]` for GRIB decoding (requires the system `libeccodes` runtime).
+SciPy and h5py are part of the base installation. Select the NetCDF engine
+(`"scipy"` or `"h5netcdf"`) with `read_cf` or `write_cf`.
 
 | Route | Dependencies | API |
 | --- | --- | --- |
-| Host dataset | `xarray` | `from_cf_dataset`, `to_cf_dataset` |
-| NetCDF3 (default) | `xarray`, `scipy` | `engine="scipy"` |
-| NetCDF4/HDF5 | `xarray`, `h5netcdf`, `h5py` | `engine="h5netcdf"` |
-| NetCDF4 alternate engine | `xarray`, separately installed `netCDF4` | `engine="netcdf4"` |
-| Zarr | `xarray`, `zarr` | `format="zarr"` |
-| GRIB decoding | `xarray`, `cfgrib`, `eccodes` and ecCodes runtime | `read_cf(..., format="grib")` |
-| Native persistence | Existing PHYDRAX dependencies only | `write_geophysical_archive`, `read_geophysical_archive` |
+| Host dataset | `xarray` (`phydrax[xarray]` or `phydrax[geo]`) | `from_cf_dataset`, `to_cf_dataset` |
+| NetCDF3 (default) | `xarray`, core `scipy` (`phydrax[geo]` or `phydrax[xarray]`) | `engine="scipy"` |
+| NetCDF4/HDF5 | `xarray`, `h5netcdf`, core `h5py` (`phydrax[geo]`) | `engine="h5netcdf"` |
+| Zarr | `xarray`, `zarr` (`phydrax[geo]`) | `format="zarr"` |
+| GRIB decoding | `xarray`, `cfgrib`, `eccodes` (`phydrax[geo,grib]`) and ecCodes runtime | `read_cf(..., format="grib")` |
+| Native persistence | Core PHYDRAX dependencies only | `write_geophysical_archive`, `read_geophysical_archive` |
 
 A missing optional module raises `AdapterError` with
 `OPTIONAL_DEPENDENCY_UNAVAILABLE`. Decoding errors remain real errors: there is

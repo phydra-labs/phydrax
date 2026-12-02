@@ -222,8 +222,8 @@ schema-bound executable; `restored.as_trainable().model_ports()` equals `ports`.
 Artifacts written in an earlier manifest format fail closed rather than being
 reinterpreted.
 
-Install `phydrax[sklearn-interop]` to convert selected already-fitted scikit-learn
-estimators. Saved XGBoost artifacts can also cross the one-time fail-closed
+Install `phydrax[ml]` to convert selected already-fitted scikit-learn
+estimators (or use optional Optax optimizers). Saved XGBoost artifacts can also cross the one-time fail-closed
 conversion boundary. The returned model is native;
 prediction does not call the source package. ONNX export is available only when the
 native JAX primitives used by that model are representable.
@@ -264,7 +264,7 @@ committed running mean.
 
 A model that runs in a host runtime instead is loaded as a
 `phx.export.HostInferenceAdapter` (for ONNX, `phx.export.load_onnx` with
-`phydrax[onnx-inference]`). It is called eagerly with concrete arrays; `jit`,
+`phydrax[onnx]`). It is called eagerly with concrete arrays; `jit`,
 `vmap`, and gradients are refused before the runtime runs, and it has no adjoint.
 
 See [Native machine learning](../guides/ml.md),

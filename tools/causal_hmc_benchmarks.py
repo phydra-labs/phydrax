@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import blackjax
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -23,6 +22,7 @@ from benchmarks._runtime import (
     measure_repeated,
     measure_synchronized,
 )
+from phydrax._sampling._hamiltonian_primitives import build_hmc_kernel, hmc_init
 from phydrax.uq._causal_hmc import build_causal_hmc_kernel
 
 
@@ -76,11 +76,11 @@ def benchmark_case(
 ) -> dict[str, Any]:
     logdensity = _target(target_name, dimension)
     position = jnp.linspace(-0.2, 0.3, dimension)
-    state = blackjax.hmc.init(position, logdensity)
+    state = hmc_init(position, logdensity)
     key = jr.key(seed)
     step_size = jnp.asarray(0.02 if target_name == "curved" else 0.08)
     inverse_mass = jnp.ones((dimension,))
-    sequential_kernel = blackjax.hmc.build_kernel()
+    sequential_kernel = build_hmc_kernel()
     config = phx.uq.CausalHMCConfig(
         trajectory_block_size=min(128, leapfrog_steps),
         # ty: ignore[invalid-argument-type]

@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import io
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
 
 import equinox as eqx
@@ -222,6 +222,101 @@ class LazyImageSequence2D(StrictModule, NonTrainableState):
         return mask
 
 
+# Exact-endian NumPy dtypes and materialized bytes per pixel for scalar PIV Pillow modes.
+_PILLOW_SCALAR_MODES: dict[str, tuple[np.dtype[Any], np.dtype[Any], int]] = {
+    "1": (np.dtype(np.bool_), np.dtype(np.bool_), 1),
+    "L": (np.dtype(np.uint8), np.dtype(np.uint8), 1),
+    "F": (np.dtype("=f4"), np.dtype(np.float32), 4),
+    "I": (np.dtype("=i4"), np.dtype(np.int32), 4),
+    "I;16": (np.dtype("<u2"), np.dtype(np.uint16), 2),
+    "I;16L": (np.dtype("<u2"), np.dtype(np.uint16), 2),
+    "I;16B": (np.dtype(">u2"), np.dtype(np.uint16), 2),
+    "I;16N": (np.dtype("=u2"), np.dtype(np.uint16), 2),
+    "I;16S": (np.dtype("<i2"), np.dtype(np.int16), 2),
+    "I;16BS": (np.dtype(">i2"), np.dtype(np.int16), 2),
+}
+
+
+def _decode_pillow_image(data: bytes, /, *, maximum_decoded_bytes: int) -> np.ndarray:
+    if importlib.util.find_spec("PIL") is None:
+        raise AdapterError(
+            AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE,
+            "Reading non-NumPy image files requires optional dependency 'pillow' "
+            "(install the 'phydrax[imaging]' extra).",
+        )
+    try:
+        pil_image = importlib.import_module("PIL.Image")
+    except ImportError as error:
+        raise AdapterError(
+            AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE,
+            "Reading non-NumPy image files requires optional dependency 'pillow' "
+            "(install the 'phydrax[imaging]' extra).",
+        ) from error
+    bomb_error = pil_image.DecompressionBombError
+    try:
+        with pil_image.open(io.BytesIO(data)) as image:
+            n_frames = int(getattr(image, "n_frames", 1))
+            if n_frames > 1:
+                raise AdapterError(
+                    AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                    "Multi-frame image containers are not supported; supply individual "
+                    "scalar frames or a custom loader.",
+                )
+            mode = str(image.mode)
+            mode_spec = _PILLOW_SCALAR_MODES.get(mode)
+            if mode_spec is None:
+                raise AdapterError(
+                    AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                    f"Image ingestion requires a scalar single-channel image; got Pillow "
+                    f"mode {mode!r}. Select a channel explicitly in a custom loader.",
+                )
+            width, height = int(image.size[0]), int(image.size[1])
+            if width < 1 or height < 1:
+                raise AdapterError(
+                    AdapterStatus.INCONSISTENT_SOURCE,
+                    "Image dimensions must be positive.",
+                )
+            file_dtype, native_dtype, bytes_per_pixel = mode_spec
+            expected_bytes = width * height * bytes_per_pixel
+            if expected_bytes > maximum_decoded_bytes:
+                raise AdapterError(
+                    AdapterStatus.INCONSISTENT_SOURCE,
+                    "Decoded image exceeds maximum_decoded_bytes.",
+                )
+            if mode == "1":
+                value = np.array(image, dtype=np.bool_, copy=True)
+            else:
+                raw = image.tobytes()
+                if len(raw) != expected_bytes:
+                    raise AdapterError(
+                        AdapterStatus.INCONSISTENT_SOURCE,
+                        "Decoded Pillow buffer length disagrees with image dimensions.",
+                    )
+                value = (
+                    np.frombuffer(raw, dtype=file_dtype)
+                    .reshape((height, width))
+                    .astype(native_dtype, copy=True)
+                )
+    except AdapterError:
+        raise
+    except bomb_error as error:
+        raise AdapterError(
+            AdapterStatus.INCONSISTENT_SOURCE,
+            "Image exceeds Pillow decompression safety limit.",
+        ) from error
+    except (OSError, SyntaxError, ValueError) as error:
+        raise AdapterError(
+            AdapterStatus.INCONSISTENT_SOURCE,
+            "Image payload could not be decoded by Pillow.",
+        ) from error
+    if value.nbytes > maximum_decoded_bytes:
+        raise AdapterError(
+            AdapterStatus.INCONSISTENT_SOURCE,
+            "Decoded image exceeds maximum_decoded_bytes.",
+        )
+    return value
+
+
 def _read_native_image(
     path: Path,
     /,
@@ -253,7 +348,6 @@ def _read_native_image(
         decoded = decode_npz_resource(
             resource,
             limits=numpy_limits,
-            expected_names=None if array_name is None else (array_name,),
         ).arrays
         if array_name is None:
             if len(decoded) != 1:
@@ -262,23 +356,15 @@ def _read_native_image(
                     "NPZ image sources with multiple arrays require array_name.",
                 )
             return next(iter(decoded.values()))
+        if array_name not in decoded:
+            raise AdapterError(
+                AdapterStatus.INCONSISTENT_SOURCE,
+                f"NPZ image source does not contain array {array_name!r}.",
+            )
         return decoded[array_name]
-    if importlib.util.find_spec("imageio") is None:
-        raise AdapterError(
-            AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE,
-            "Reading non-NumPy image files requires optional dependency 'imageio'.",
-        )
-    imageio = importlib.import_module("imageio.v3")
-    with TemporaryDirectory(prefix="phydrax-image-sequence-") as temporary:
-        staged = Path(temporary) / source.name
-        staged.write_bytes(resource.data)
-        value = np.asarray(imageio.imread(staged))
-    if value.nbytes > maximum_decoded_bytes:
-        raise AdapterError(
-            AdapterStatus.INCONSISTENT_SOURCE,
-            "Decoded image exceeds maximum_decoded_bytes.",
-        )
-    return value
+    return _decode_pillow_image(
+        resource.data, maximum_decoded_bytes=maximum_decoded_bytes
+    )
 
 
 __all__ = ["ImageLoader", "LazyImageSequence2D"]

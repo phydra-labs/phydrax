@@ -147,7 +147,7 @@ require `enable_x64`; with x64 disabled the call is refused before the runtime
 runs instead of silently narrowing. `binding` is the
 `ArtifactBindingIdentity` of the loaded model.
 
-Install `phydrax[onnx-inference]` for the ONNX Runtime loader. `load_onnx`
+Install `phydrax[onnx]` for the ONNX Runtime loader. `load_onnx`
 requires a caller-supplied model SHA-256 pin, reads fixed input and output
 shapes and tensor types from the model as the schemas (symbolic dimensions are
 refused), runs on the CPU execution provider, and binds the model digest,

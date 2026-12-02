@@ -170,21 +170,21 @@ def test_outlier_case_sample_feature_target_axes_masks_and_statistical_weight_po
         effective_weights[None, :, None] * features, axis=1
     ) / jnp.sum(effective_weights)
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.case_shape == (2,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.location.shape == (2, 2)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.precision.shape == (2, 2, 2)
     assert model(features[:, :3]).shape == (2, 3)
     assert model(jnp.array([0.2, -0.1])).shape == (2,)
     assert first.diagnostics.effective_samples.shape == (2,)
     assert jnp.array_equal(first.diagnostics.effective_samples, jnp.array([6, 6]))
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.location, expected_location)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.location, second.as_trainable().location)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.allclose(model.precision, second.as_trainable().precision)
 
 

@@ -954,7 +954,7 @@ def _aot_phase(
     jitted, wrap_seconds = measure_host(lambda: eqx.filter_jit(function))
     stage.name = f"{name}:lower-compile"
     executable, compilation = measure_lower_and_compile(
-        lambda: jitted.lower(*arguments),  # ty: ignore[unresolved-attribute]
+        lambda: jitted.lower(*arguments),  # ty: ignore[missing-attribute]
         lambda lowered: lowered.compile(),
     )
     stage.name = f"{name}:first-execution"

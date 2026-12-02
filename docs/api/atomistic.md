@@ -1098,8 +1098,10 @@ placement. Literal selectors: `AtomisticMixtureDraw` (`"epoch"`,
 
 ## Structure store
 
-Immutable structure sources and the canonical content-addressed Zarr store
-(optional `atomistic-data` extra). Literal selectors: `AtomisticStoreLevelKind`,
+Immutable structure sources and the canonical content-addressed Zarr v3 store
+(built-in native codec with zero optional dependencies for default
+`compression="none"`; `compression="zstd"` uses PEP 784 `compression.zstd` or
+`backports.zstd` from `phydrax[atomistic]`). Literal selectors: `AtomisticStoreLevelKind`,
 `AtomisticStoreFieldRole`, `AtomisticStoreValueKind`, `AtomisticStoreExtensivity`,
 `AtomisticStoreAvailability`, `AtomisticStoreDType`, `AtomisticStoreIndexBasis`,
 `AtomisticStoreCompression`, `AtomisticStoreOperation`, and

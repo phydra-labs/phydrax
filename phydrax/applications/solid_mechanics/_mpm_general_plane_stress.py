@@ -22,6 +22,7 @@ from ...equations import (
     AbstractImplicitMPMConstitutivePlan,
     MPMConstitutiveCapabilities,
     MPMConstitutiveResponse,
+    MPMKinematics,
     MPMLinearizedConstitutiveResponse,
 )
 from ...linalg import SmallLinearSolvePlan, solve_small_linear
@@ -61,7 +62,7 @@ class OrientedMPMConstitutivePlan(AbstractImplicitMPMConstitutivePlan):
     base: AbstractImplicitMPMConstitutivePlan
     orientation: MPMMaterialOrientation
     dimension: int = eqx.field(static=True)
-    kinematics: str = eqx.field(static=True)
+    kinematics: MPMKinematics = eqx.field(static=True)
     state_shape: tuple[int, ...] = eqx.field(static=True)
     capabilities: MPMConstitutiveCapabilities
     plan_id: str = eqx.field(static=True)
@@ -181,7 +182,7 @@ class GeneralPlaneStressMPMConstitutivePlan(AbstractImplicitMPMConstitutivePlan)
     base: AbstractImplicitMPMConstitutivePlan
     root: VectorLocalRootPlan
     dimension: int = eqx.field(static=True)
-    kinematics: str = eqx.field(static=True)
+    kinematics: MPMKinematics = eqx.field(static=True)
     base_state_width: int = eqx.field(static=True)
     state_shape: tuple[int, ...] = eqx.field(static=True)
     capabilities: MPMConstitutiveCapabilities

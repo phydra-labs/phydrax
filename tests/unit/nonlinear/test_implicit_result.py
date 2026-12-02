@@ -625,7 +625,7 @@ class _NetworkResidual(eqx.Module):
     network: eqx.Module
 
     def __call__(self, state: Any, target: Any) -> Any:
-        # ty: ignore[call-non-callable]
+        # ty: ignore[not-callable]
         return state + 0.1 * self.network(state, key=jax.random.key(3)) - target
 
 

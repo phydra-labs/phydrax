@@ -15,11 +15,11 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 from jax import Array
-from jaxtyping import PyTree
 
 from phydrax.optim._adam import adam
+from phydrax.optim._transformation import chain, clip_by_global_norm
+from phydrax.typing import PyTree
 
 from .._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from .._fingerprint import canonical_fingerprint
@@ -426,7 +426,7 @@ def _read_variational_checkpoint(
         )
     if metadata["versions"] != _runtime_versions():
         raise CheckpointCompatibilityError(
-            "Checkpoint PhydraX or BlackJAX version does not match the runtime."
+            "Checkpoint PhydraX version does not match the runtime."
         )
     if metadata["compatibility"] != dict(compatibility):
         raise CheckpointCompatibilityError(
@@ -519,8 +519,8 @@ def fit_variational(
         if destination is not None
         else None
     )
-    optimizer = optax.chain(
-        optax.clip_by_global_norm(config_.gradient_clip),
+    optimizer = chain(
+        clip_by_global_norm(config_.gradient_clip),
         adam(config_.learning_rate),
     )
     kernel = prepare_training_kernel(

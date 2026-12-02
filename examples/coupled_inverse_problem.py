@@ -43,7 +43,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
 
 import phydrax as phx
@@ -670,7 +669,7 @@ def main() -> None:
     result = phx.solver.train_components(
         initial,
         (objective,),
-        optimizer=optax.lbfgs(),
+        optimizer=phx.optim.lbfgs(),
         steps=TRAINING_STEPS,
         key=jr.key(0),
     )

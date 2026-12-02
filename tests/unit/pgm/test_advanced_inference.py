@@ -125,9 +125,9 @@ def test_sparse_enumerated_bp_never_materializes_dense_support() -> None:
     assert result.successful
     assert prepared.factor_tables[0].shape == (1, 3)
     assert prepared.factor_evidence[0].dense_elements == 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.factor_probabilities[0].shape == (1, 3)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(result.factor_probabilities[0][0], supported_probabilities)
 
 
@@ -146,11 +146,11 @@ def test_precision_policy_places_factor_messages_and_outputs_by_stage() -> None:
     assert prepared.factor_tables[0].dtype == jnp.float32
     assert state.messages.dtype == jnp.float64
     assert state.evidence.values.dtype == jnp.float32
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.variable_log_probabilities.values.dtype == jnp.float32
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.factor_probabilities[0].dtype == jnp.float32
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert result.log_normalizer.dtype == jnp.float32
     assert dict(result.provenance.configuration)["accumulation_dtype"] == "float64"
 
@@ -166,7 +166,7 @@ def test_directed_forest_and_native_batches_match_exact_inference() -> None:
     assert result.successful
     assert int(result.diagnostics.iterations) == graph.topology.incidence_edges.shape[0]
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         jnp.exp(result.variable_log_probabilities.values),
         exact.variable_probabilities.values,
     )
@@ -214,9 +214,9 @@ def test_loopy_schedule_acceleration_and_qualified_implicit_root() -> None:
     assert implicit.inference.successful
     assert implicit.implicit_derivative
     assert jnp.allclose(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         synchronous.variable_log_probabilities.values,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         asynchronous.variable_log_probabilities.values,
         atol=1e-7,
     )

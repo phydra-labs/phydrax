@@ -51,7 +51,7 @@ class _EndpointVelocity(eqx.Module):
 def _timings(function: Any, arguments: Any, *, repetitions: int) -> Any:
     jitted = eqx.filter_jit(function)
     compiled, compilation = measure_lower_and_compile(
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         lambda: jitted.lower(*arguments),
         lambda lowered: lowered.compile(),
     )

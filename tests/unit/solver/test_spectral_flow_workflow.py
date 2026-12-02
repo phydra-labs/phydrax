@@ -322,7 +322,7 @@ def test_hermitian_spectral_artifact_uses_minimal_real_storage(tmp_path: Any) ->
     )
 
     np.testing.assert_allclose(restored.state, state)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert restored.coordinate_evidence.evidence_id == coordinates.evidence.evidence_id
     assert restored.stored_state_bytes < restored.full_state_bytes
     assert restored.fixed_coordinate_count == coordinates.fixed_mode_count

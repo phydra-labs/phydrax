@@ -727,7 +727,6 @@ def _polyhedral_face_loops(
             isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], str)
         )
         if not descriptor:
-            # ty: ignore[invalid-assignment]
             explicit[index] = tuple(entry)
             continue
         kind_value, values = entry

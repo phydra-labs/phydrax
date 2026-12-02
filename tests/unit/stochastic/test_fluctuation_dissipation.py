@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -12,7 +12,7 @@ from phydrax._model import AbstractArrayModel
 
 class _QuadraticEnergy1D(AbstractArrayModel):
     in_size: int = 1
-    out_size: str = "scalar"
+    out_size: Literal["scalar"] = "scalar"
 
     def __call__(self, state: Any, /, *, key: Any = None) -> Any:
         del key
@@ -21,7 +21,7 @@ class _QuadraticEnergy1D(AbstractArrayModel):
 
 class _QuadraticEnergy2D(AbstractArrayModel):
     in_size: int = 2
-    out_size: str = "scalar"
+    out_size: Literal["scalar"] = "scalar"
 
     def __call__(self, state: Any, /, *, key: Any = None) -> Any:
         del key

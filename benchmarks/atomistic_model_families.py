@@ -644,7 +644,7 @@ def _finite(value: Any) -> Any:
 def _measure(
     name: str, arguments: tuple[Any, ...], repeats: int
 ) -> tuple[Any, dict[str, Any]]:
-    lowering = _KERNELS[name].lower  # ty: ignore[unresolved-attribute]
+    lowering = _KERNELS[name].lower  # ty: ignore[missing-attribute]
     executable, phases = measure_lower_and_compile(
         partial(lowering, *arguments), methodcaller("compile")
     )

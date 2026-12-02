@@ -71,22 +71,22 @@ ellipsoid, rotation, latitude, longitude, and body-fixed/inertial conventions.
 Host adapters are bounded and provenance-bearing:
 
 - SEG-Y revision 1 fixed IEEE and revision 2 fixed/variable IEEE profiles;
-- genuine miniSEED 3 through `pymseed`, SAC and StationXML through ObsPy;
-- GeoTIFF, CF-NetCDF, consolidated ZIP-Zarr, and qualified geospatial grids;
+- genuine miniSEED 3 through `pymseed`, plus built-in native SAC and StationXML readers;
+- GeoTIFF, built-in native CF-NetCDF, consolidated ZIP-Zarr, and qualified geospatial grids;
 - electrical survey tables, EDI, EMTF XML, ICGEM `gfc`, geomagnetic coefficients,
-  SINEX, RINEX, and LAS well logs;
+  SINEX, plus built-in native RINEX 2/3/4 and CWLS LAS 2.0/3.0 well logs;
 - optional PyGMT rendering.
 
 Unsupported format semantics fail before normalized allocation. Exact source bytes,
 resource limits, preserved fields, assumptions, and declared losses remain in adapter
 reports. Installing a parser dependency does not qualify a scientific dataset.
 
-Install `phydrax[geodesy]` for executed PROJ pipelines, `phydrax[geophysics-io]`
-for GeoTIFF, miniSEED 3, SAC, StationXML, RINEX, and LAS well logs, and
-`phydrax[geospatial-render]` for PyGMT rendering. The
-[geophysical data guide](guides_geophysical_data.md) describes the
-`phydrax[geophysical-data]` extra for CF-NetCDF, Zarr, and GRIB. These providers
-are not imported by numerical kernels.
+Install `phydrax[geo]` for executed PROJ pipelines, GeoTIFF, miniSEED 3, and
+xarray-backed CF-NetCDF/Zarr interchange, `phydrax[grib]` for GRIB decoding, and
+`phydrax[pygmt]` for PyGMT rendering (see also the
+[geophysical data guide](guides_geophysical_data.md)). SAC, StationXML, RINEX,
+CWLS LAS well logs, and direct CF-NetCDF grid reading require no optional extra.
+These providers are not imported by numerical kernels.
 
 ## Electrical models
 

@@ -16,7 +16,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 
 import phydrax as phx
 
@@ -497,7 +496,7 @@ def _solve_neural(configuration: Any, seed: Any, reference: Any) -> Any:
     domain, solver = _neural_problem(configuration, seed)
     trained = solver.solve(
         num_iter=configuration.neural_iterations,
-        optim=optax.lbfgs(learning_rate=1.0),
+        optim=phx.optim.lbfgs(learning_rate=1.0),
         seed=seed + 4000,
         jit=True,
         keep_best=False,

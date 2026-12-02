@@ -8,7 +8,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -41,10 +40,12 @@ def _model() -> Any:
 
 
 def _schedule_free() -> Any:
+    optax = pytest.importorskip("optax")
     return optax.contrib.schedule_free(optax.sgd(1e-3), 1e-3)
 
 
 def _schedule_free_fit(model: Any, dataset: Any, **kwargs: Any) -> Any:
+    optax = pytest.importorskip("optax")
     return phx.nn.operator.training.fit_operator(
         model,
         dataset,
@@ -146,6 +147,7 @@ def test_schedule_free_resume_rejects_changed_or_missing_evaluator_id(
     tmp_path: Any,
     resume_id: Any,
 ) -> None:
+    optax = pytest.importorskip("optax")
     dataset = _dataset()
     model = _model()
     checkpoint = tmp_path / "schedule-free-contract"
@@ -179,6 +181,7 @@ def test_schedule_free_resume_rejects_changed_or_missing_evaluator_id(
 
 
 def test_checkpointed_evaluation_transform_requires_stable_id(tmp_path: Any) -> None:
+    optax = pytest.importorskip("optax")
     with pytest.raises(ValueError, match="stable evaluation_parameters_id"):
         phx.nn.operator.training.fit_operator(
             _model(),

@@ -12,7 +12,7 @@ import os
 import struct
 import sys
 import zipfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +21,7 @@ from typing import Any, BinaryIO, IO
 import jax
 import jax.numpy as jnp
 import numpy as np
-from numpy.lib._format_impl import _write_array_header  # ty: ignore[unresolved-import]
+from numpy.lib._format_impl import _write_array_header  # ty: ignore[missing-module-member]
 
 from ._host_io import open_regular_file
 from ._publication import publish_file
@@ -168,7 +168,9 @@ def _admit_array_for_archive(
 
 
 @contextmanager
-def _open_regular_archive(path: str | os.PathLike[str], /) -> Iterator[BinaryIO]:
+def _open_regular_archive(
+    path: str | os.PathLike[str], /
+) -> Generator[BinaryIO, None, None]:
     try:
         with open_regular_file(path) as stream:
             yield stream
@@ -642,7 +644,7 @@ def _preflight_zip_container(
     source: str | os.PathLike[str],
     limits: ArrayArchiveLimits | None,
     /,
-) -> Iterator[BinaryIO]:
+) -> Generator[BinaryIO, None, None]:
     with _open_regular_archive(source) as stream:
         before = os.fstat(stream.fileno())
         _validate_zip_container(stream, limits)

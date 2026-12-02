@@ -29,7 +29,7 @@ def test_periodic_advection_case_exact_solution_advects_without_shape_loss() -> 
     points = ((jnp.arange(16.0) + 0.5) / 16.0)[:, None]
     # ty: ignore[invalid-argument-type]
     initial = case.initial_state(points, 0.0, None)
-    # ty: ignore[call-non-callable, invalid-argument-type]
+    # ty: ignore[not-callable, invalid-argument-type]
     exact_period = case.exact_state(points, 1.0 / 0.7, None)
 
     np.testing.assert_allclose(exact_period, initial, atol=2e-12)

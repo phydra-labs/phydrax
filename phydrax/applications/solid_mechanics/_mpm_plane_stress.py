@@ -19,6 +19,7 @@ from ...equations import (
     AbstractImplicitMPMConstitutivePlan,
     MPMConstitutiveCapabilities,
     MPMConstitutiveResponse,
+    MPMKinematics,
     MPMLinearizedConstitutiveResponse,
 )
 from ...operators.mechanics import (
@@ -115,7 +116,7 @@ class PlaneStressMPMConstitutivePlan(AbstractImplicitMPMConstitutivePlan):
     base: AbstractImplicitMPMConstitutivePlan
     reduction: BlockDiagonalPlaneStressReductionPlan
     dimension: int = eqx.field(static=True)
-    kinematics: str = eqx.field(static=True)
+    kinematics: MPMKinematics = eqx.field(static=True)
     base_state_width: int = eqx.field(static=True)
     state_shape: tuple[int, ...] = eqx.field(static=True)
     capabilities: MPMConstitutiveCapabilities

@@ -139,7 +139,7 @@ def test_generalized_affine_projection_is_not_stamped_exact() -> None:
     )
 
     assert approximate.successful
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert not approximate.stamp.exact
     assert required.status is RealizationStatus.UNSUPPORTED
     with pytest.raises(ValueError, match="certifies exact semantics"):

@@ -129,10 +129,11 @@ the host boundary.
 
 ### Optional cuEST DF continuation
 
-First install `pip install 'phydrax[cuda13,cuest]'` and follow
-[installation](../installation.md): installing the optional CUDA/cuEST runtime
-wheels is not the same as installing/building the PhydraX native extension or
-qualifying a device/runtime.
+First install `pip install 'phydrax[cuda13]'` together with a locally built
+`phydrax-cuest` wheelhouse runtime (cuEST is parked from public PyPI extras)
+and follow [installation](../installation.md#optional-numerical-cuda-libraries):
+installing the optional CUDA/cuEST runtime wheels is not the same as
+installing/building the PhydraX native extension or qualifying a device/runtime.
 
 This continuation is self-contained after the preceding example. Its explicit
 custom auxiliary basis contains uncontracted normalized spherical s functions

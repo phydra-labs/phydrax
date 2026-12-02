@@ -684,7 +684,7 @@ preconditioner (`ACCELERATOR`):
 result = phx.solver.train_components(
     {"closure": closure, "preconditioner": preconditioner},
     (rollout, work),  # each built with component=lambda tree: tree["closure"], ...
-    optimizer=optax.adam(3e-2),
+    optimizer=phx.optim.adam(3e-2),
     steps=12,
     key=jr.key(6),
 )

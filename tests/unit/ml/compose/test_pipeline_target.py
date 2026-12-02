@@ -4,7 +4,7 @@
 
 
 from dataclasses import FrozenInstanceError
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -158,7 +158,7 @@ class _KeyedShiftRecipe(phx.ml.AbstractRecipe):
 class _MeanModel(AbstractArrayModel):
     mean: jax.Array
     in_size: int = eqx.field(static=True)
-    out_size: str = eqx.field(static=True)
+    out_size: Literal["scalar"] = eqx.field(static=True)
 
     def __init__(self, mean: Any, in_size: Any) -> None:
         self.mean = jnp.asarray(mean).reshape(())
@@ -262,7 +262,7 @@ def test_pipeline_is_leakage_safe_deterministic_and_preserves_batch_metadata() -
     repeated = recipe.fit_batch(batch, key=jax.random.key(17))
     different = recipe.fit_batch(batch, key=jax.random.key(18))
     fitted = first.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     audit = fitted.fit_results[1].diagnostics
 
     assert jnp.allclose(fitted(batch.features), repeated.as_trainable()(batch.features))
@@ -275,9 +275,9 @@ def test_pipeline_is_leakage_safe_deterministic_and_preserves_batch_metadata() -
     assert jnp.array_equal(audit.measure_weight, batch.measure_weight)
     assert jnp.array_equal(audit.groups, batch.groups)
     assert jnp.array_equal(audit.targets, batch.targets)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert fitted.feature_schema.names == ("x", "z")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert fitted.final_feature_schema.names == ("x", "z")
     pipeline_contract = first.derivative_contract
     assert pipeline_contract.level(DerivativeSurface.INPUT) is (
@@ -290,7 +290,7 @@ def test_pipeline_is_leakage_safe_deterministic_and_preserves_batch_metadata() -
     assert pipeline_contract.level(DerivativeSurface.FIT_FEATURES) is (GradientLevel.NONE)
     assert pipeline_contract.route is DerivativeRoute.DIRECT
     assert first.diagnostics.names == ("shift", "audit")
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert len(fitted.fit_results) == 2
     with pytest.raises(FrozenInstanceError, match="cannot assign to field 'steps'"):
         fitted.steps = ()
@@ -325,9 +325,9 @@ def test_pipeline_propagates_feature_masks_and_case_dependent_bindings() -> None
             ("audit", _AuditRecipe()),
         )
     ).fit_batch(masked)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     audit = imputed.as_trainable().fit_results[-1].diagnostics
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     transformed = imputed.as_trainable().transform_batch(masked)
 
     assert jnp.all(audit.feature_mask)
@@ -346,7 +346,7 @@ def test_pipeline_propagates_feature_masks_and_case_dependent_bindings() -> None
         (("scale", StandardScaler()), ("audit", _AuditRecipe()))
     ).fit_batch(case_batch)
     case_model = case_result.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     expected = case_model.steps[0][1](case_batch.features)
 
     assert case_model.input_binding().batch_mode == "blockwise"
@@ -377,9 +377,9 @@ def test_transformed_target_regressor_uses_fitted_inverse_and_composes_contracts
         jax.grad(lambda value: fitted(value))(jnp.array([5.0])),
         jnp.array([0.0]),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert fitted.transformer_result.method == "standard_scaler"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert fitted.regressor_result.method == "mean-regressor"
     assert result.diagnostics.names == ("transformer", "regressor")
     contract = result.derivative_contract

@@ -1316,7 +1316,7 @@ def _adaptation_metric(
     if projection.metric is not None:
         values = np.asarray(projection.metric.values)
     else:
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         sizes = np.asarray(projection.size_field.values, dtype=np.float64)
         dimension = source.mesh.ambient_dimension
         values = np.eye(dimension)[None, :, :] / (sizes**2)[:, None, None]

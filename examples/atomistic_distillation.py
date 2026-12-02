@@ -4,7 +4,8 @@ The teacher is a randomly initialized native MACE model: the example shows the
 mechanics (frozen teacher, typed teacher labels streamed into a bounded
 structure store, replay, the committed ROLLOUT -> LABEL -> TRAIN -> QUALIFY ->
 PROMOTE transaction with complete walker continuation, and restart), never
-pretrained or chemical accuracy. Labeling needs the ``atomistic-data`` extra.
+pretrained or chemical accuracy. Default uncompressed Zarr v3 store labeling
+requires no optional extra; zstd compression uses ``phydrax[atomistic]``.
 """
 
 import tempfile

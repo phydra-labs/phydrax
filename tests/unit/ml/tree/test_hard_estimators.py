@@ -269,16 +269,16 @@ def test_auto_boosting_objective_selects_binary_logistic_and_multiclass_softmax(
             .fit_batch(_classification_batch(3))
             .as_trainable()
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert binary.objective_transform == "sigmoid"
         assert binary(_classification_batch(2).features).shape == (12,)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert multiclass.objective_transform == "softmax"
         assert multiclass(_classification_batch(3).features).shape == (12, 3)
         assert jnp.allclose(
             jnp.sum(multiclass(_classification_batch(3).features), axis=-1), 1.0
         )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-attribute]
         assert multiclass.predict_labels(_classification_batch(3).features).shape == (12,)
 
 
@@ -304,12 +304,12 @@ def test_classical_histogram_second_order_and_adaboost_keep_distinct_semantics()
     assert second_order.diagnostics.method == "xgboost_regressor"
     poisson_model = poisson.as_trainable()
     adaptive_model = adaptive.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert poisson_model.objective_transform == "exponential"
     assert jnp.all(poisson_model(poisson_batch.features) > 0.0)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert adaptive_model.aggregation == "weighted_median"
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.all(adaptive_model.tree_weight >= 0.0)
 
 
@@ -422,16 +422,16 @@ def test_categorical_fit_records_membership_and_routes_unseen_and_missing_rows_o
         )
     )
     model = result.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     root_category = model.category_values[0, 0][model.category_mask[0, 0]][0]
     member = model(jnp.array([[root_category]]))[0]
     nonmember = model(jnp.array([[99.0]]))[0]
     missing = model(jnp.array([[jnp.nan]]))[0]
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert model.split_kind[0, 0] == 1
     assert member != nonmember
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     expected_missing = member if model.default_left[0, 0] else nonmember
     assert missing == expected_missing
 
@@ -445,9 +445,9 @@ def test_exact_split_ties_are_deterministic_and_choose_the_first_feature() -> No
     second = DecisionTreeRegressor(max_depth=1).fit_batch(batch)
     first_model = first.as_trainable()
     second_model = second.as_trainable()
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert first_model.feature_index[0, 0] == 0
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert jnp.array_equal(first_model.threshold, second_model.threshold)
     assert jnp.array_equal(first_model(batch.features), second_model(batch.features))
 
@@ -475,7 +475,7 @@ def test_monotonic_interaction_constraints_and_pairwise_ranking_are_enforced() -
     )
     ranking_model = ranking.as_trainable()
     assert ranking_model(ranking_batch.features).shape == (6,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert ranking_model.target_schema.kind == "ranking"
     isolated_groups = MLBatch(
         ranking_batch.features,
@@ -510,7 +510,7 @@ def test_capacity_exhaustion_and_insufficient_weight_return_structured_failure_v
     assert exhausted.status == ML_CAPACITY_EXHAUSTED
     assert bool(exhausted.diagnostics.capacity_exhausted)
     assert not bool(exhausted.diagnostics.converged)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert bool(exhausted.as_trainable().structure_diagnostics().capacity_exhausted)
 
     batch = _regression_batch()

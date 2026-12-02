@@ -152,7 +152,7 @@ def _cell_ids(mesh: CellMesh) -> np.ndarray:
 
 
 def _edge_keys(mesh: CellMesh) -> np.ndarray:
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     edges = np.asarray(mesh.connectivity.edges)
     return np.sort(np.asarray(mesh.vertex_global_ids)[edges], axis=1)
 

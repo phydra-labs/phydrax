@@ -183,9 +183,9 @@ def test_xxz_qualification_retains_every_step_diagnostic() -> None:
         maximum_purification_dimension=8,
         steady_window=2,
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert result.final_result.raw_trace_history.shape == (6,)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert result.final_result.canonical_residual_history.shape == (3,)
 
 

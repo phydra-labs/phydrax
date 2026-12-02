@@ -8,10 +8,10 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import opt_einsum as oe
 import pytest
 
 import phydrax as phx
+import phydrax.ein as ein
 
 
 def _periodic_nodes(size: Any) -> Any:
@@ -189,7 +189,7 @@ def test_affine_warp_jacobian_and_determinant_are_exact_on_nonuniform_nodes() ->
     y = jnp.array([-1.0, -0.7, 0.15, 0.6, 1.0])
     coordinates = _lattice((x, y))
     gradient = jnp.array([[0.2, -0.1], [0.3, 0.4]])
-    displacement = oe.contract("...j,ij->...i", coordinates, gradient)
+    displacement = ein.contract("...j,ij->...i", coordinates, gradient)
 
     jacobian = phx.nn.layers.warp_jacobian(
         displacement,

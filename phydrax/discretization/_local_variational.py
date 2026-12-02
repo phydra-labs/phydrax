@@ -24,6 +24,7 @@ from ..typing import checked
 from ._integration_domain import IntegrationDomain
 from ._lifecycle import AbstractPreparedDiscretization
 from ._spaces import DiscreteFieldSpace
+from ._support import DiscreteSupport
 from ._topology import EntitySelection
 
 
@@ -837,6 +838,7 @@ class PreparedLocalRegion(StrictModule, NonTrainableState):
 class AbstractPreparedLocalDiscretization(AbstractPreparedDiscretization):
     """Prepared discretization capable of method-neutral local variational work."""
 
+    support: eqx.AbstractVar[DiscreteSupport]
     block_space: eqx.AbstractVar[object]
     precision_policy: eqx.AbstractVar[LocalPrecisionPolicy]
 

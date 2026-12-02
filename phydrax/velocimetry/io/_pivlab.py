@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-import importlib.util
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, TypeAlias
@@ -736,11 +735,6 @@ def _physical_grid(
 
 
 def _h5py() -> Any:
-    if importlib.util.find_spec("h5py") is None:
-        raise AdapterError(
-            AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE,
-            "PIVlab HDF5 interoperability requires optional dependency 'h5py'.",
-        )
     return importlib.import_module("h5py")
 
 

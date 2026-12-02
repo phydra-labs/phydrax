@@ -13,7 +13,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
+
+from phydrax.typing import PyTree
 
 from .._dtype_names import inexact_result_type
 from .._strict import StrictModule
@@ -520,7 +521,7 @@ class LeastSquaresStateSolver(AbstractStateSolver):
         self.termination = termination_
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return f"least-squares-state/{self.method.method_id}"
 
     def solve(
@@ -1204,7 +1205,7 @@ class ReducedAdjoint(AbstractStateDesignMethod):
         self.line_search = search
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "reduced-adjoint"
 
     def solve(
@@ -1239,7 +1240,7 @@ class SimultaneousKKT(AbstractStateDesignMethod):
         self.method = method_
 
     @property
-    def method_id(self) -> str:
+    def method_id(self) -> str:  # ty: ignore[incompatible-property-override]
         return "simultaneous-kkt"
 
     def solve(

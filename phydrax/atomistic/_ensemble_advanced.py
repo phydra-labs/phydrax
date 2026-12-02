@@ -228,7 +228,7 @@ class EulerMaruyamaGeneralizedLangevinPlan(AbstractThermostatPlan):
         )
 
     @property
-    def plan_id(self) -> str:
+    def plan_id(self) -> str:  # ty: ignore[incompatible-property-override]
         """Host decoding of the canonical plan digest."""
         return self.plan_identity.fingerprint()
 
@@ -320,7 +320,7 @@ class NoisyForceLangevinPlan(AbstractThermostatPlan):
         )
 
     @property
-    def plan_id(self) -> str:
+    def plan_id(self) -> str:  # ty: ignore[incompatible-property-override]
         """Host decoding of the canonical plan digest."""
         return self.plan_identity.fingerprint()
 

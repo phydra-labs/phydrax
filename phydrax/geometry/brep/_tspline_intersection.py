@@ -994,7 +994,13 @@ class _LevelSet:
         )
         if float(f_v[0]) <= 0.0 <= float(f_v[1]):
             return None
-        dv_du = interval_divide((-np.asarray(f_u[1]), -np.asarray(f_u[0])), f_v)
+        dv_du = interval_divide(
+            (
+                -np.asarray(f_u[1], dtype=np.float64),
+                -np.asarray(f_u[0], dtype=np.float64),
+            ),
+            f_v,
+        )
         physical_tangent = interval_add(
             (jacobian_lower[:, 0], jacobian_upper[:, 0]),
             interval_multiply((jacobian_lower[:, 1], jacobian_upper[:, 1]), dv_du),

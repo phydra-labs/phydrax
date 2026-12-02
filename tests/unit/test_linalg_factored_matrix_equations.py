@@ -47,7 +47,7 @@ class _NoMaterializeStableOperator(la.AbstractLinearOperator):
     def adjoint_mv(self, vector: Any, /) -> Any:
         return jnp.conj(self.matrix.T) @ vector
 
-    # ty: ignore[invalid-method-override]
+    # ty: ignore[incompatible-method-override]
     def _materialize(self, /) -> None:
         raise AssertionError("The factored path must not materialize the operator.")
 

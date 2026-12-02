@@ -1166,8 +1166,12 @@ class SpectralDecomposition(StrictModule, NonTrainableState):
                 stiffness_times_physical
                 - mass_times_physical * np.asarray(values)[None, :]
             )
-            stiffness_scale = float(np.max(np.asarray(abs(stiffness_sparse).sum(axis=1))))
-            mass_scale = float(np.max(np.asarray(abs(mass_sparse).sum(axis=1))))
+            stiffness_scale = float(
+                np.max(np.asarray(abs(stiffness_sparse).sum(axis=1, dtype=np.float64)))
+            )
+            mass_scale = float(
+                np.max(np.asarray(abs(mass_sparse).sum(axis=1, dtype=np.float64)))
+            )
             vector_norm = np.linalg.norm(physical, axis=0)
             denominator = (
                 stiffness_scale + np.abs(np.asarray(values)) * mass_scale

@@ -56,11 +56,11 @@ def _padded(graph: phx.graph.GraphIR) -> phx.graph.GraphIR:
         receivers=np.concatenate((np.asarray(graph.receivers), receivers)),
         globals=graph.globals,
         n_node=graph.n_node,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         n_edge=[graph.senders.shape[0] + senders.size],
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         edge_mask=np.arange(graph.senders.shape[0] + senders.size)
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         < graph.senders.shape[0],
     )
 

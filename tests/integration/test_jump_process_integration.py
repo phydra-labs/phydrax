@@ -500,7 +500,7 @@ def test_guard_reset_tape_replays_and_is_save_partition_independent() -> None:
     assert jnp.array_equal(coarse.states, replayed.states)
     assert jnp.array_equal(
         coarse_events.event_times,
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         replayed.deterministic_events.event_times,
     )
     assert jnp.allclose(coarse.states[:, 0], fine.states[:, 0])

@@ -172,7 +172,7 @@ including selected coordinate partials, without evaluating the Cartesian
 product support.
 
 `factorized_bilinear_form` pairs each independent axis block locally, contracts
-latent indices with `opt_einsum`, and returns the complete output-channel form
+latent indices with `phydrax.ein.contract`, and returns the complete output-channel form
 matrix. Its evidence records the full product point count and the largest local
 block actually materialized. Coupled weights and masks are rejected rather than
 silently destroying separability; represent such terms as additional declared

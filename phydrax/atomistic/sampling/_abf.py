@@ -709,7 +709,7 @@ class AtomisticABFForcePort(AbstractAtomisticForcePort):
         self.system_identity = abf.system.prepared_identity
 
     @property
-    def port_id(self) -> str:
+    def port_id(self) -> str:  # ty: ignore[incompatible-property-override]
         """Host: the port's exact declared identity (slot and prepared ABF)."""
         return f"abf-force-port:{self.name}:{self.abf.prepared_id}"
 

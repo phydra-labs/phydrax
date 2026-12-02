@@ -178,9 +178,6 @@ from tests._support.atomistic_dynamics_fixtures import (
 from tests._support.atomistic_sampling_fixtures import cv_program
 
 
-pytest.importorskip("zarr")
-
-
 SCALE = AtomisticScaleContract(ANGSTROM, ELECTRONVOLT)
 CUTOFF = 3.0
 EXECUTION = AtomisticGraphExecutionPlan(4, maximum_dense_atoms=3)

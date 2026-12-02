@@ -3,7 +3,6 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 
 import phydrax as phx
 from phydrax.solver._deep_splitting import solve_deep_splitting
@@ -81,7 +80,7 @@ def test_solve_deep_splitting_trains_distinct_slices_and_interpolates_field() ->
         problem,
         value_name="value",
         inner_num_iter=30,
-        optim=optax.sgd(0.25),
+        optim=phx.optim.sgd(0.25),
         sampling_mode="fixed",
         fixed_paths=paths,
         validation_paths=paths,

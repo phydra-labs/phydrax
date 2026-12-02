@@ -14,7 +14,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-from blackjax.mcmc import integrators as blackjax_integrators, nuts as blackjax_nuts
 from jax import Array
 from jax.typing import ArrayLike
 
@@ -50,6 +49,11 @@ from ._adaptation import (
     RobbinsMonroScalePolicy,
 )
 from ._addressing import derive_key, SampleAddress
+from ._hamiltonian_primitives import (
+    IntegratorState,
+    iterative_nuts_proposal,
+    velocity_verlet,
+)
 
 
 _MOMENTUM_ADDRESS = SampleAddress(
@@ -427,22 +431,19 @@ def _one_nuts_transition(
             jnp.vdot(velocity_right, rho).real <= 0.0
         )
 
-    integrator = blackjax_integrators.velocity_verlet(finite_log_target, kinetic_energy)
-    transition = blackjax_nuts.iterative_nuts_proposal(
+    integrator = velocity_verlet(finite_log_target, kinetic_energy)
+    transition = iterative_nuts_proposal(
         integrator,
-        # blackjax protocols take ArrayLikeTree; this kernel only passes flat Arrays.
-        kinetic_energy,  # ty: ignore[invalid-argument-type]
-        # blackjax protocols take ArrayLikeTree; this kernel only passes flat Arrays.
-        check_turning,  # ty: ignore[invalid-argument-type]
+        kinetic_energy,
+        check_turning,
         kernel.maximum_tree_depth,
         kernel.divergence_threshold,
     )
     momentum = _sample_momentum(kernel, momentum_key)
-    initial = blackjax_integrators.IntegratorState(
-        # blackjax types traced log densities as `float`; they are JAX Arrays here.
+    initial = IntegratorState(
         position,
         momentum,
-        log_target,  # ty: ignore[invalid-argument-type]
+        log_target,
         gradient,
     )
     proposal, info = transition(transition_key, initial, kernel.step_size)

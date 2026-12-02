@@ -46,7 +46,7 @@ def test_requested_operator_matches_independent_triangle_integrals(kind: str) ->
     operator = space.mass if kind == "mass" else space.stiffness
     reference = np.zeros((5, 5), dtype=np.float64)
     coordinates = np.asarray(space.vertices)
-    cells = np.asarray([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
+    cells = np.asarray([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]], dtype=np.intp)
     for cell in cells:
         points = coordinates[cell]
         jacobian = (points[1:] - points[0]).T
@@ -186,7 +186,7 @@ def test_auxiliary_evaluator_receives_constraint_expanded_full_state() -> None:
     _, evaluation = compiled.residual_with_auxiliary(reduced)
 
     expected = compiled.expand(reduced)
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-attribute]
     assert evaluation.trial_state.shape == expected.shape
     # ty: ignore[invalid-argument-type]
     assert jnp.allclose(evaluation.trial_state, expected)

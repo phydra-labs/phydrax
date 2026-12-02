@@ -9,7 +9,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-import optax
 import pytest
 
 import phydrax as phx
@@ -229,7 +228,7 @@ def test_quantizer_composes_bounded_parameterization_without_clipping() -> None:
     problem = _uniform_problem([0.2, 0.8], [0.5, 0.5], order=24)
     quantizer = phx.transport.SemidiscreteQuantizer(
         _solver(tolerance=1e-7, iterations=120),
-        optax.adam(2e-2),
+        phx.optim.adam(2e-2),
         num_steps=3,
         support_transform=jax.nn.sigmoid,
     )
@@ -253,7 +252,7 @@ def test_quantizer_rejects_nonconverged_transport_as_a_training_objective() -> N
             max_iterations=1,
             tolerance=0.0,
         ),
-        optax.sgd(1e-2),
+        phx.optim.sgd(1e-2),
         num_steps=1,
     )
 

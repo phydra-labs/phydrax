@@ -18,7 +18,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import optax
 from jax import Array
 
 import phydrax as phx
@@ -133,7 +132,7 @@ def test_functional_solver_keeps_periodic_seams_and_initial_data_exact() -> None
     solver = FunctionalSolver(functions=functions, terms=(term,), enforcement=program)
     _assert_seam_and_initial_exact(solver.ansatz_functions())
 
-    solved = solver.solve(num_iter=3, optim=optax.adam(1e-2), seed=0, keep_best=False)
+    solved = solver.solve(num_iter=3, optim=phx.optim.adam(1e-2), seed=0, keep_best=False)
 
     before = jax.tree.leaves(eqx.filter(solver.functions, eqx.is_inexact_array))
     after = jax.tree.leaves(eqx.filter(solved.functions, eqx.is_inexact_array))
@@ -185,7 +184,7 @@ def test_functional_solver_keeps_coordinate_face_walls_and_seam_exact() -> None:
     )
     solver = FunctionalSolver(functions=functions, terms=(term,), enforcement=program)
 
-    solved = solver.solve(num_iter=2, optim=optax.adam(1e-2), seed=0, keep_best=False)
+    solved = solver.solve(num_iter=2, optim=phx.optim.adam(1e-2), seed=0, keep_best=False)
 
     field = solved.ansatz_functions()["u"]
     s = jnp.asarray([0.0, 0.17, 0.5, 0.91, 1.0])

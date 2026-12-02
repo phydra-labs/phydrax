@@ -42,14 +42,14 @@ def test_graph_domain_contracts() -> None:
 
     batch = component.sample(phx.domain.PointSampling(2, layout=structure), key=jr.key(1))
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert batch.component_kind == "nodes"
     assert jnp.allclose(jnp.asarray(batch["graph"].data), jnp.array([[0.0], [2.0]]))
     assert jnp.allclose(
         jnp.asarray(batch[phx.domain.graph.GRAPH_ENTITY_INDEX_KEY].data),
         jnp.array([0, 2], dtype=jnp.int32),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(component.mass.value, 2.0)
     domain = phx.domain.GraphDomain(_make_graph(), measure="count")
     # ty: ignore[invalid-argument-type]
@@ -58,14 +58,14 @@ def test_graph_domain_contracts() -> None:
 
     batch = component.sample(phx.domain.PointSampling(2, layout=structure), key=jr.key(1))
 
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert batch.component_kind == "edges"
     assert jnp.allclose(jnp.asarray(batch["graph"].data), jnp.array([[2.5], [0.5]]))
     assert jnp.allclose(
         jnp.asarray(batch[phx.domain.graph.GRAPH_ENTITY_INDEX_KEY].data),
         jnp.array([2, 0], dtype=jnp.int32),
     )
-    # ty: ignore[unresolved-attribute]
+    # ty: ignore[missing-union-attribute]
     assert jnp.allclose(component.mass.value, 2.0)
     graph = _make_graph()
     structure = phx.domain.SampleLayout((("graph",),))

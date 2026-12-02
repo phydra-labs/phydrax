@@ -1087,7 +1087,7 @@ def verify_campaign_preflight(
             raise PermissionError(
                 "Reference binding omits a required campaign use right."
             )
-        # ty: ignore[unresolved-attribute]
+        # ty: ignore[missing-union-attribute]
         reference.manifest.require_rights(
             **{right: True for right in entry.required_rights}
         )

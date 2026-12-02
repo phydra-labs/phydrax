@@ -320,8 +320,15 @@ def _feed_canonical(hasher: Any, value: Any) -> None:
         for item in value:
             _feed_canonical(hasher, item)
     elif type(value) is dict:
+        keys: list[str] = []
+        for key in value:
+            if type(key) is not str:
+                raise ConversionError(
+                    "Internal canonicalization encountered a non-string JSON key."
+                )
+            keys.append(key)
         hasher.update(b"o" + struct.pack(">Q", len(value)))
-        for key in sorted(value):
+        for key in sorted(keys):
             _feed_canonical(hasher, key)
             _feed_canonical(hasher, value[key])
     else:

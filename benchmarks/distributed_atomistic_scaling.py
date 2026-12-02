@@ -556,9 +556,9 @@ def structure(
     cell = (atoms / DENSITY) ** (1.0 / 3.0) * SHEAR
     side = math.ceil(atoms ** (1.0 / 3.0))
     rng = np.random.default_rng(seed)
-    grid = np.stack(np.meshgrid(*(np.arange(side),) * 3, indexing="ij"), axis=-1).reshape(
-        (-1, 3)
-    )
+    grid = np.stack(
+        np.meshgrid(*(np.arange(side),) * 3, indexing="ij"), axis=-1, dtype=np.int64
+    ).reshape((-1, 3))
     chosen = grid[rng.permutation(grid.shape[0])[:atoms]]
     jitter = rng.uniform(-0.15, 0.15, chosen.shape)
     fractional = np.mod((chosen + 0.5 + jitter) / side, 1.0)
@@ -935,8 +935,6 @@ def _training_group(runtime: Any, /) -> Any:
 def _training_step(
     runtime: Any, state: Any, evaluation: Any, model: Any, repeats: int, /
 ) -> dict[str, Any]:
-    import optax
-
     from phydrax._differentiation import ComponentAuthority
     from phydrax._training_kernel import (
         OptaxUpdateRule,
@@ -955,6 +953,7 @@ def _training_step(
         AtomisticEnergyObjective,
         AtomisticForceObjective,
     )
+    from phydrax.optim import sgd
 
     ownership = runtime.plan.ownership
     distribution = (
@@ -991,7 +990,7 @@ def _training_step(
             scales=(1.0, 1.0),
         ),
         TrainingKernelSpec(
-            OptaxUpdateRule(optax.sgd(1.0e-4), rule_id=f"sgd:{reduction.reduction_id}"),
+            OptaxUpdateRule(sgd(1.0e-4), rule_id=f"sgd:{reduction.reduction_id}"),
             context="distributed atomistic scaling benchmark",
             rejection_budget=0,
         ),
