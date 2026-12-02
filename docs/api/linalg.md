@@ -197,6 +197,10 @@ does not prove an enclosure. See `examples/certified_compliance_sensitivity.py`.
 bit growth, including intermediate products. An exhausted budget is not
 mathematical evidence against the claim. No automatic densification or fallback
 to a nominal gradient is part of either proof.
+`verify_linear_solve_enclosure` raises `ExactProofResourceError` if the replay
+budget is insufficient; `False` denotes a mismatch or absence of a replayable claim.
+`DecimalInterval` supports integer exponents; only operations needed for the
+requested power can trigger a directed arithmetic overflow.
 
 ## Verified block-forest rank certificates
 

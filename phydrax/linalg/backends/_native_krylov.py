@@ -79,6 +79,15 @@ _Action: TypeAlias = Callable[[Array], Array]
 _Inner: TypeAlias = Callable[[Array, Array], Array]
 _Precondition: TypeAlias = Callable[[Array, Array], Array]
 
+
+class NestedPreconditionerApplication(NamedTuple):
+    value: Array
+    iterations: Array
+    status: Array
+
+
+type _FlexibleAction = Callable[[Array, Array], Array | NestedPreconditionerApplication]
+
 # Least-squares targets pair operator-range and regularizer-range coordinates.
 _TargetPair: TypeAlias = tuple[Array, Array]
 _TargetAction: TypeAlias = Callable[[Array], _TargetPair]
@@ -108,7 +117,7 @@ _PCGBatchedResult: TypeAlias = tuple[
 # `_KrylovAuxiliary` followed by the executed restart cycle count.
 _FGMRESResult: TypeAlias = tuple[
     Array,
-    tuple[Array, Array, Array, Array, Array, Array],
+    tuple[Array, Array, Array, Array, Array, Array, Array, Array],
     IterationRuntimeState | None,
 ]
 # `_KrylovAuxiliary` followed by true-quantity confirmations and the
@@ -185,6 +194,8 @@ _FGMRESCycleCarry: TypeAlias = tuple[
     Array,
     Array,
     IterationRuntimeState | None,
+    Array,
+    Array,
 ]
 # (basis, preconditioned basis, Hessenberg, cosines, sines, reduced RHS,
 # iterations, active, breakdown, best norm, stagnant steps, observed).
@@ -201,6 +212,8 @@ _ArnoldiCarry: TypeAlias = tuple[
     Array,
     Array,
     IterationRuntimeState | None,
+    Array,
+    Array,
 ]
 
 
@@ -2656,7 +2669,7 @@ def _fgmres_raw(
     rhs: Array,
     initial: Array,
     inner: _Inner,
-    precondition: _Precondition,
+    precondition: _FlexibleAction,
     max_steps: int,
     restart: int,
     stagnation_iterations: int,
@@ -2739,6 +2752,8 @@ def _fgmres_raw(
         active,
         jnp.asarray(0, dtype=jnp.int32),
         iteration_state,
+        jnp.zeros((), dtype=jnp.int32),
+        jnp.zeros((), dtype=jnp.int32),
     )
     # A projected convergence nomination can shorten a cycle without satisfying
     # the physical residual. Such a cycle consumes only its actual Arnoldi
@@ -2763,18 +2778,7 @@ def _fgmres_raw(
         return jnp.where(active_columns, coefficients, 0)
 
     def cycle_step(_: None, state: _FGMRESCycleCarry) -> _FGMRESCycleCarry:
-        (
-            x,
-            current_residual,
-            current_norm,
-            iterations,
-            breakdown,
-            best_norm,
-            stagnant_steps,
-            cycle_active,
-            executed_cycles,
-            observed,
-        ) = state
+        iterations, cycle_active = state[3], state[7]
         executing_cycle = (
             cycle_active & (iterations < step_limit) & (iterations < max_steps)
         )
@@ -2791,6 +2795,8 @@ def _fgmres_raw(
                 _,
                 previous_cycles,
                 observed_outer,
+                nested_work,
+                nested_status,
             ) = operand
             stored_basis_dtype = (
                 rhs.dtype if basis_dtype is None else jnp.dtype(basis_dtype)
@@ -2827,6 +2833,8 @@ def _fgmres_raw(
                 previous_best,
                 previous_stagnant,
                 observed_outer,
+                nested_work,
+                nested_status,
             )
 
             def arnoldi_step(local_index: Array, current: _ArnoldiCarry) -> _ArnoldiCarry:
@@ -2843,6 +2851,8 @@ def _fgmres_raw(
                     inner_best,
                     inner_stagnant,
                     observed_inner,
+                    _,
+                    _,
                 ) = current
                 can_execute = (
                     inner_active & (iteration_ < step_limit) & (iteration_ < max_steps)
@@ -2862,13 +2872,21 @@ def _fgmres_raw(
                         best_i,
                         stagnant_i,
                         observed_i,
+                        work_i,
+                        status_i,
                     ) = inner_operand
                     vector = basis_i[local_index].astype(rhs.dtype)
-                    transformed = (
+                    application = (
                         vector
                         if identity_preconditioner
                         else precondition(vector, iteration_i)
                     )
+                    if isinstance(application, NestedPreconditionerApplication):
+                        transformed = application.value
+                        work_i = work_i + application.iterations
+                        status_i = jnp.where(status_i == 0, application.status, status_i)
+                    else:
+                        transformed = application
                     image = action(transformed)
                     orthogonal, projection = _arnoldi_orthogonalize(
                         basis_i,
@@ -2972,6 +2990,7 @@ def _fgmres_raw(
                         & jnp.isfinite(estimated_norm)
                         & jnp.all(jnp.isfinite(image))
                         & jnp.all(jnp.isfinite(transformed))
+                        & (status_i == 0)
                         & jnp.all(jnp.isfinite(column))
                     )
                     # A zero projected pivot adds no solvable direction. In
@@ -3066,6 +3085,8 @@ def _fgmres_raw(
                         next_best,
                         next_stagnant,
                         next_iteration,
+                        work_i,
+                        status_i,
                     )
 
                 return jax.lax.cond(
@@ -3120,6 +3141,8 @@ def _fgmres_raw(
                     inner_best,
                     inner_stagnant,
                     inner_iteration_state,
+                    finished_work,
+                    finished_status,
                 ) = finished_inner
                 update_basis = (
                     basis[:-1] if identity_preconditioner else preconditioned_basis
@@ -3208,6 +3231,7 @@ def _fgmres_raw(
                 next_active = (
                     finite_candidate
                     & ~converged
+                    & (finished_status == 0)
                     & ~blocking_breakdown
                     & (final_iterations < step_limit)
                     & (final_iterations < max_steps)
@@ -3224,6 +3248,8 @@ def _fgmres_raw(
                     next_active,
                     previous_cycles + 1,
                     inner_iteration_state,
+                    finished_work,
+                    finished_status,
                 )
 
             if fixed_trip:
@@ -3285,6 +3311,8 @@ def _fgmres_raw(
         _,
         executed_cycles,
         iteration_state,
+        nested_iterations,
+        nested_status,
     ) = final_state
     final_measure = (
         residual_norm
@@ -3308,6 +3336,8 @@ def _fgmres_raw(
             jnp.asarray(jnp.nan, dtype=final_measure.dtype),
             breakdown,
             executed_cycles,
+            nested_iterations,
+            nested_status,
         ),
         iteration_state,
     )

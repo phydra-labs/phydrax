@@ -1057,8 +1057,8 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
         *,
         preconditioner_id: str | None = None,
     ) -> None:
-        from ._policies import LinearSolvePolicy
-        from ._problems import LinearSystem
+        from ._policies import DenseQR, LinearSolvePolicy
+        from ._problems import LeastSquaresProblem, LinearSystem
         from ._runtime import prepare
         from .backends._jax_dense import DenseMixedPrecisionLUState
 
@@ -1071,7 +1071,14 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
         policy_ = LinearSolvePolicy() if policy is None else policy
         if not isinstance(policy_, LinearSolvePolicy):
             raise TypeError("policy must be a LinearSolvePolicy or None.")
-        prepared = prepare(LinearSystem(operator), policy_)
+        # A full-rank square QR is a stationary inverse, but its native
+        # factorization owns least-squares, not LinearSystem semantics.
+        problem = (
+            LeastSquaresProblem(operator)
+            if isinstance(policy_.method, DenseQR) and policy_.rank.require_full_rank
+            else LinearSystem(operator)
+        )
+        prepared = prepare(problem, policy_)
         match prepared.plan.backend:
             case (
                 "jax-dense"
