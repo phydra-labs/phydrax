@@ -375,7 +375,7 @@ class OVPhysXDLPackTransferPolicy(StrictModule, NonTrainableState):
         match parsed_transport:
             case "dlpack":
                 pass
-            case "copy":
+            case "copy" | "cuda-ipc" | "ucx" | "chunked-stream":
                 raise ValueError(
                     "OVPhysXDLPackTransferPolicy requires zero-copy transport='dlpack'."
                 )
@@ -613,7 +613,7 @@ class OVPhysXStepEvidence(StrictModule, NonTrainableState):
         match parsed_transport:
             case "dlpack":
                 pass
-            case "copy":
+            case "copy" | "cuda-ipc" | "ucx" | "chunked-stream":
                 raise ValueError("OVPhysXStepEvidence requires transport='dlpack'.")
             case _:
                 assert_never(parsed_transport)
