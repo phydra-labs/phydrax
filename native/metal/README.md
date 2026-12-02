@@ -62,6 +62,24 @@ retain the exact build and hardware qualification reports for each artifact.
 - Native source identity, binary asset hashes, and the matched JAX pair are
   verified separately. Installation or successful initialization does not grant
   scientific or performance qualification.
+- Patches `21`–`27` add multi-mode pure device-region compilation
+  (`DataParallelMap`, `LeadingLaneParallel`, `TrailingChannelParallel`,
+  `SegmentGroupParallel`, `DirectSequential`, and SRAM-promoted /
+  batch-parallel `CooperativeSlab` capped at 4,096 elements per slab with
+  256-step `ChunkedDeviceWhilePrimitive` execution), bounded small-loop and
+  pure-case inlining (including skip-branch `CaseOp` predication), single-pass
+  fused threadgroup bitonic sorting (`width <= 1024`), parallel IEEE 754-safe
+  min/max reductions, and MLX `compile_simplify` / `compile_fuse` graph
+  invariant fixes (dead-node scrubbing across CSE passes and `split_one`
+  rollback on `>31`-buffer fusion aborts). All device-region paths reject host
+  callbacks, tokens, unsupported custom calls, and unsupported precision before
+  kernel emission, and preserve exact signed-zero, NaN, and full-width 64-bit
+  integer semantics.
+- Developer-only Apple Silicon `libIOReport` profiling lives in the unshipped
+  checkout tools (`tools/metal_ioreport_probe.cpp` and
+  `tools/profile_metal_ioreport.py`). `libIOReport` is never linked into or
+  shipped with `phydrax-metal`, and its counters are system-wide (not
+  process-isolated).
 
 ## Build inputs
 

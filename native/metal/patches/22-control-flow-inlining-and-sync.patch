@@ -1,0 +1,503 @@
+diff --git a/src/pjrt_plugin/ops/control_flow.cc b/src/pjrt_plugin/ops/control_flow.cc
+index ac17c46..84df2b4 100644
+--- a/src/pjrt_plugin/ops/control_flow.cc
++++ b/src/pjrt_plugin/ops/control_flow.cc
+@@ -201,6 +201,8 @@ struct CountedLoopInfo {
+     size_t counterIdx = 0;
+     int64_t step = 1;
+     bool isUnsigned = false;
++    bool inclusive = false;
++    bool isNotEqual = false;
+     std::optional<int64_t> staticLimit;
+     std::optional<size_t> limitLoopVarIdx;
+     mlir::Value limitExternal;
+@@ -230,12 +232,17 @@ std::optional<CountedLoopInfo> DetectCountedLoop(mlir::stablehlo::WhileOp whileO
+     auto& condBlock = condRegion.front();
+     auto& bodyBlock = bodyRegion.front();
+ 
+-    // cond must be: return(compare(LT, blockArg[k], limit))
++    // cond must be: return(compare(LT|LE|NE, blockArg[k], limit))
+     auto retOp = mlir::dyn_cast<mlir::stablehlo::ReturnOp>(condBlock.getTerminator());
+     if (!retOp || retOp.getNumOperands() != 1)
+         return std::nullopt;
+     auto cmp = retOp.getOperand(0).getDefiningOp<mlir::stablehlo::CompareOp>();
+-    if (!cmp || cmp.getComparisonDirection() != mlir::stablehlo::ComparisonDirection::LT)
++    if (!cmp)
++        return std::nullopt;
++    auto dir = cmp.getComparisonDirection();
++    if (dir != mlir::stablehlo::ComparisonDirection::LT &&
++        dir != mlir::stablehlo::ComparisonDirection::LE &&
++        dir != mlir::stablehlo::ComparisonDirection::NE)
+         return std::nullopt;
+ 
+     auto counterArg = mlir::dyn_cast<mlir::BlockArgument>(cmp.getLhs());
+@@ -252,6 +259,8 @@ std::optional<CountedLoopInfo> DetectCountedLoop(mlir::stablehlo::WhileOp whileO
+ 
+     CountedLoopInfo info;
+     info.counterIdx = counterArg.getArgNumber();
++    info.inclusive = (dir == mlir::stablehlo::ComparisonDirection::LE);
++    info.isNotEqual = (dir == mlir::stablehlo::ComparisonDirection::NE);
+ 
+     // Comparison signedness: explicit SIGNED/UNSIGNED, or inferred from the
+     // element type when absent/NOTYPE. FLOAT/TOTALORDER cannot apply to ints.
+@@ -286,6 +295,8 @@ std::optional<CountedLoopInfo> DetectCountedLoop(mlir::stablehlo::WhileOp whileO
+         step = matchCounterPlusConst(add.getRhs(), add.getLhs());
+     if (!step || *step <= 0)
+         return std::nullopt;
++    if (dir == mlir::stablehlo::ComparisonDirection::NE && *step != 1)
++        return std::nullopt;
+     info.step = *step;
+ 
+     // Classify the limit: constant, pass-through loop var, or external value.
+@@ -356,6 +367,8 @@ struct CountedExec {
+     size_t counterInputIdx = 0;
+     int64_t step = 1;
+     bool isUnsigned = false;
++    bool inclusive = false;
++    bool isNotEqual = false;
+     std::optional<int64_t> staticLimit;   // set iff the limit is an IR constant
+     std::optional<size_t> limitInputIdx;  // otherwise: index into inputs
+ };
+@@ -576,13 +589,17 @@ private:
+             limit = ReadIntScalar(inputs[*counted_->limitInputIdx], counted_->isUnsigned);
+         if (!limit)
+             return std::nullopt;
+-        if (*limit <= *init)
++        if (counted_->isNotEqual && *limit < *init)
++            return std::nullopt;
++        if (counted_->inclusive ? (*limit < *init) : (*limit <= *init))
+             return 0;
+         // Unsigned arithmetic: limit - init in signed int64 could overflow for
+         // extreme int64 counters, but the wrapped difference is exact in uint64.
+         uint64_t diff = static_cast<uint64_t>(*limit) - static_cast<uint64_t>(*init);
+         auto step = static_cast<uint64_t>(counted_->step);
+-        uint64_t count = diff / step + (diff % step != 0 ? 1 : 0);
++        uint64_t count = counted_->inclusive
++                             ? (diff / step + 1)
++                             : (diff / step + (diff % step != 0 ? 1 : 0));
+         // A trip count beyond int64 (possible only for extreme int64 bounds)
+         // would wrap negative and silently skip the loop — fall back to the
+         // dynamic path instead.
+@@ -723,6 +740,361 @@ private:
+     std::vector<mlx::core::Shape> outShapes_;
+ };
+ 
++// ---------------------------------------------------------------------------
++// Bounded small-loop inlining & pure case predication (Track 2A)
++// ---------------------------------------------------------------------------
++namespace {
++
++bool RegionHasDisallowedInliningOp(mlir::Region& region, bool allowNestedWhile,
++                                   bool allowIntDivRem, size_t& opCount,
++                                   int64_t* estBytes = nullptr) {
++    bool disallowed = false;
++    region.walk([&](mlir::Operation* op) {
++        if (disallowed)
++            return;
++        auto name = op->getName().getStringRef();
++        if (name == "stablehlo.custom_call" || name == "stablehlo.create_token" ||
++            name == "stablehlo.after_all" || name == "stablehlo.sort" ||
++            name == "stablehlo.fft" || name == "func.call") {
++            disallowed = true;
++            return;
++        }
++        if (!allowNestedWhile && name == "stablehlo.while") {
++            disallowed = true;
++            return;
++        }
++        if (!allowIntDivRem && (name == "stablehlo.divide" || name == "stablehlo.remainder")) {
++            auto rt = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
++            if (rt && mlir::isa<mlir::IntegerType>(rt.getElementType())) {
++                disallowed = true;
++                return;
++            }
++        }
++        for (auto ty : op->getResultTypes()) {
++            if (mlir::isa<mlir::stablehlo::TokenType>(ty)) {
++                disallowed = true;
++                return;
++            }
++            if (estBytes) {
++                if (auto rt = mlir::dyn_cast<mlir::RankedTensorType>(ty); rt && rt.hasStaticShape()) {
++                    int64_t elems = 1;
++                    for (int64_t d : rt.getShape()) {
++                        if (d <= 0 || elems > (1LL << 26) / d) {
++                            disallowed = true;
++                            return;
++                        }
++                        elems *= d;
++                    }
++                    int64_t width = rt.getElementType().isInteger(1)
++                                        ? 1
++                                        : std::max<int64_t>(1, rt.getElementType().getIntOrFloatBitWidth() / 8);
++                    *estBytes += elems * width;
++                }
++            }
++        }
++        ++opCount;
++    });
++    return disallowed;
++}
++
++mlir::Value StripBoolWrappers(mlir::Value v) {
++    for (int depth = 0; depth < 6; ++depth) {
++        if (auto conv = v.getDefiningOp<mlir::stablehlo::ConvertOp>()) {
++            auto srcTy = mlir::dyn_cast<mlir::RankedTensorType>(conv.getOperand().getType());
++            if (srcTy && srcTy.getElementType().isInteger(1)) {
++                v = conv.getOperand();
++                continue;
++            }
++        }
++        if (auto cmp = v.getDefiningOp<mlir::stablehlo::CompareOp>()) {
++            if (cmp.getComparisonDirection() == mlir::stablehlo::ComparisonDirection::NE) {
++                auto zL = MatchIntSplatConstant(cmp.getLhs(), true);
++                auto zR = MatchIntSplatConstant(cmp.getRhs(), true);
++                if (zR && *zR == 0) {
++                    v = cmp.getLhs();
++                    continue;
++                }
++                if (zL && *zL == 0) {
++                    v = cmp.getRhs();
++                    continue;
++                }
++            }
++        }
++        break;
++    }
++    return v;
++}
++
++// Detects a pure bounded conditional while (e.g. Equinox/Diffrax max_steps=2):
++// cond = and(..., counter < K) where counter advances by +1 each step.
++std::optional<int64_t> DetectSmallConditionalBound(mlir::stablehlo::WhileOp whileOp) {
++    if (!whileOp.getCond().hasOneBlock() || !whileOp.getBody().hasOneBlock())
++        return std::nullopt;
++    auto& condBlock = whileOp.getCond().front();
++    auto& bodyBlock = whileOp.getBody().front();
++    auto retOp = mlir::dyn_cast<mlir::stablehlo::ReturnOp>(condBlock.getTerminator());
++    if (!retOp || retOp.getNumOperands() != 1)
++        return std::nullopt;
++    auto* bodyRet = bodyBlock.getTerminator();
++    if (!bodyRet || bodyRet->getNumOperands() != whileOp.getNumOperands())
++        return std::nullopt;
++
++    std::vector<mlir::Value> terms;
++    std::vector<mlir::Value> stack{retOp.getOperand(0)};
++    while (!stack.empty()) {
++        mlir::Value cur = StripBoolWrappers(stack.back());
++        stack.pop_back();
++        if (auto andOp = cur.getDefiningOp<mlir::stablehlo::AndOp>()) {
++            stack.push_back(andOp.getLhs());
++            stack.push_back(andOp.getRhs());
++        } else {
++            terms.push_back(cur);
++        }
++    }
++    for (mlir::Value term : terms) {
++        auto cmp = term.getDefiningOp<mlir::stablehlo::CompareOp>();
++        if (!cmp || cmp.getComparisonDirection() != mlir::stablehlo::ComparisonDirection::LT)
++            continue;
++        auto arg = mlir::dyn_cast<mlir::BlockArgument>(cmp.getLhs());
++        if (!arg || arg.getOwner() != &condBlock)
++            continue;
++        auto limit = MatchIntSplatConstant(cmp.getRhs(), false);
++        if (!limit || *limit < 0 || *limit > 2)
++            continue;
++        size_t idx = arg.getArgNumber();
++        auto init = MatchIntSplatConstant(whileOp->getOperand(idx), false);
++        if (!init || *init < 0 || *init > *limit)
++            continue;
++        auto add = bodyRet->getOperand(idx).getDefiningOp<mlir::stablehlo::AddOp>();
++        if (!add)
++            continue;
++        auto stepOne = [&](mlir::Value a, mlir::Value b) {
++            auto ba = mlir::dyn_cast<mlir::BlockArgument>(a);
++            if (!ba || ba.getOwner() != &bodyBlock || ba.getArgNumber() != idx)
++                return false;
++            auto c = MatchIntSplatConstant(b, false);
++            return c && *c == 1;
++        };
++        if (stepOne(add.getLhs(), add.getRhs()) || stepOne(add.getRhs(), add.getLhs()))
++            return *limit - *init;
++    }
++    return std::nullopt;
++}
++
++bool TryInlineSmallWhile(mlir::stablehlo::WhileOp whileOp, ValueMap& values, ExecContext& ctx) {
++    if (!ctx.inside_compile)
++        return false;
++    auto& condRegion = whileOp.getCond();
++    auto& bodyRegion = whileOp.getBody();
++    if (!condRegion.hasOneBlock() || !bodyRegion.hasOneBlock())
++        return false;
++    if (RegionHasHostEffects(condRegion) || RegionHasHostEffects(bodyRegion))
++        return false;
++
++    std::vector<mlx::core::array> loopVars;
++    loopVars.reserve(whileOp.getNumOperands());
++    for (auto operand : whileOp.getOperands()) {
++        auto* val = RequireValue(values, operand, "stablehlo.while");
++        if (!val)
++            return false;
++        loopVars.push_back(*val);
++    }
++
++    // Case 1: Unconditional static counted loop with trips in [0, 4].
++    if (auto counted = DetectCountedLoop(whileOp); counted && counted->staticLimit) {
++        auto init =
++            MatchIntSplatConstant(whileOp->getOperand(counted->counterIdx), counted->isUnsigned);
++        if (init) {
++            int64_t trips = 0;
++            bool validTrips = false;
++            if (counted->inclusive) {
++                if (*counted->staticLimit < *init) {
++                    trips = 0;
++                    validTrips = true;
++                } else {
++                    uint64_t diff =
++                        static_cast<uint64_t>(*counted->staticLimit) - static_cast<uint64_t>(*init);
++                    uint64_t cnt = diff / static_cast<uint64_t>(counted->step) + 1;
++                    if (cnt <= 4) {
++                        trips = static_cast<int64_t>(cnt);
++                        validTrips = true;
++                    }
++                }
++            } else if (!counted->isNotEqual || *counted->staticLimit >= *init) {
++                if (*counted->staticLimit <= *init) {
++                    trips = 0;
++                    validTrips = true;
++                } else {
++                    uint64_t diff =
++                        static_cast<uint64_t>(*counted->staticLimit) - static_cast<uint64_t>(*init);
++                    uint64_t s = static_cast<uint64_t>(counted->step);
++                    uint64_t cnt = diff / s + (diff % s != 0 ? 1 : 0);
++                    if (cnt <= 4) {
++                        trips = static_cast<int64_t>(cnt);
++                        validTrips = true;
++                    }
++                }
++            }
++            if (validTrips) {
++                size_t condOps = 0, bodyOps = 0;
++                bool condBad = RegionHasDisallowedInliningOp(condRegion, false, true, condOps);
++                if (trips == 0 && !condBad) {
++                    for (size_t i = 0; i < loopVars.size(); ++i)
++                        values.insert_or_assign(ToKey(whileOp.getResult(i)), loopVars[i]);
++                    return true;
++                }
++                // trips == 1 has zero code duplication so a small body with a nested loop
++                // is safe, while still capping bodyOps to avoid merging huge regions into
++                // mlx::core::compile. For trips in [2, 4], disallow nested while (avoiding
++                // multiplicative compile/runtime bloat on nested spatial/model loops).
++                const bool allowNested = (trips <= 1);
++                bool bodyBad =
++                    RegionHasDisallowedInliningOp(bodyRegion, allowNested, true, bodyOps);
++                if (!condBad && !bodyBad && static_cast<size_t>(trips) * bodyOps <= 192) {
++                    ExecContext subCtx;
++                    subCtx.module = ctx.module;
++                    subCtx.inside_compile = ctx.inside_compile;
++                    auto cur = loopVars;
++                    for (int64_t iter = 0; iter < trips; ++iter) {
++                        std::vector<mlx::core::array> next;
++                        if (!ExecuteRegion(bodyRegion, cur, next, subCtx, &values) ||
++                            next.size() != cur.size() || !subCtx.side_effects.empty())
++                            return false;
++                        cur = std::move(next);
++                    }
++                    ctx.produced_control_flow =
++                        ctx.produced_control_flow || subCtx.produced_control_flow;
++                    for (size_t i = 0; i < cur.size(); ++i)
++                        values.insert_or_assign(ToKey(whileOp.getResult(i)), std::move(cur[i]));
++                    return true;
++                }
++            }
++        }
++    }
++
++    // Case 2: Bounded conditional while with max_trips <= 2 (e.g. Diffrax Heun.step / save_ts_impl).
++    if (auto maxTrips = DetectSmallConditionalBound(whileOp); maxTrips && *maxTrips <= 2) {
++        size_t condOps = 0, bodyOps = 0;
++        if (RegionHasDisallowedInliningOp(condRegion, false, /*allowIntDivRem=*/false, condOps) ||
++            RegionHasDisallowedInliningOp(bodyRegion, false, /*allowIntDivRem=*/false, bodyOps))
++            return false;
++        if (static_cast<size_t>(*maxTrips) * (condOps + bodyOps) > 128)
++            return false;
++        auto cur = loopVars;
++        auto active = mlx::core::array(true);
++        for (int64_t iter = 0; iter < *maxTrips; ++iter) {
++            std::vector<mlx::core::array> condRes;
++            ExecContext subCtx;
++            subCtx.module = ctx.module;
++            subCtx.inside_compile = true;
++            if (!ExecuteRegion(condRegion, cur, condRes, subCtx, &values) || condRes.size() != 1 ||
++                subCtx.produced_control_flow || !subCtx.side_effects.empty())
++                return false;
++            active = mlx::core::logical_and(active, condRes[0]);
++            std::vector<mlx::core::array> next;
++            if (!ExecuteRegion(bodyRegion, cur, next, subCtx, &values) ||
++                next.size() != cur.size() || subCtx.produced_control_flow ||
++                !subCtx.side_effects.empty())
++                return false;
++            for (size_t i = 0; i < cur.size(); ++i)
++                cur[i] = mlx::core::where(active, next[i], cur[i]);
++        }
++        for (size_t i = 0; i < cur.size(); ++i)
++            values.insert_or_assign(ToKey(whileOp.getResult(i)), std::move(cur[i]));
++        return true;
++    }
++
++    return false;
++}
++
++bool TryInlinePureCase(mlir::stablehlo::CaseOp caseOp, const mlx::core::array& indexArr,
++                       ValueMap& values, ExecContext& ctx) {
++    auto branches = caseOp.getBranches();
++    const size_t numBranches = branches.size();
++    const size_t nOutputs = caseOp.getNumResults();
++    if (numBranches == 0 || numBranches > 8)
++        return false;
++
++    // Constant branch index: execute ONLY the selected branch directly when bounded
++    // (or outside compile), avoiding merging giant multi-thousand-op branches into
++    // an enclosing mlx::core::compile graph.
++    if (auto constIdx = MatchIntSplatConstant(caseOp.getIndex(), false)) {
++        int64_t b = *constIdx;
++        if (b < 0 || b >= static_cast<int64_t>(numBranches))
++            b = static_cast<int64_t>(numBranches) - 1;
++        bool canInlineConst = !ctx.inside_compile;
++        if (!canInlineConst) {
++            size_t branchOps = 0;
++            canInlineConst =
++                !RegionHasDisallowedInliningOp(branches[b], /*allowNestedWhile=*/false,
++                                               /*allowIntDivRem=*/true, branchOps) &&
++                branchOps <= 128;
++        }
++        if (canInlineConst) {
++            std::vector<mlx::core::array> branchArgs, branchResults;
++            if (!ExecuteRegion(branches[b], branchArgs, branchResults, ctx, &values) ||
++                branchResults.size() != nOutputs)
++                return false;
++            for (size_t i = 0; i < nOutputs; ++i)
++                values.insert_or_assign(ToKey(caseOp.getResult(i)), std::move(branchResults[i]));
++            return true;
++        }
++    }
++
++    if (!ctx.inside_compile)
++        return false;
++
++    // Check every branch is pure, side-effect free, bounded in ops (<= 128) & bytes (<= 1 MiB),
++    // and contains no nested while/sort/fft/custom_call/tokens/int-div-rem.
++    constexpr size_t kMaxCaseOps = 128;
++    constexpr int64_t kMaxCaseBytes = 1024 * 1024;
++    size_t totalOps = 0;
++    int64_t totalBytes = 0;
++    for (size_t i = 0; i < nOutputs; ++i) {
++        if (mlir::isa<mlir::stablehlo::TokenType>(caseOp.getResult(i).getType()))
++            return false;
++    }
++    for (size_t b = 0; b < numBranches; ++b) {
++        if (RegionHasHostEffects(branches[b]))
++            return false;
++        if (RegionHasDisallowedInliningOp(branches[b], /*allowNestedWhile=*/false,
++                                          /*allowIntDivRem=*/false, totalOps, &totalBytes))
++            return false;
++        if (totalOps > kMaxCaseOps || totalBytes > kMaxCaseBytes)
++            return false;
++    }
++
++    // Tentatively trace all branches purely into lazy MLX arrays. If any branch
++    // creates a nested control-flow primitive (WhileLoopPrimitive / CasePrimitive),
++    // discard the lazy trace and fall back to CasePrimitive.
++    std::vector<std::vector<mlx::core::array>> allBranchResults(numBranches);
++    for (size_t b = 0; b < numBranches; ++b) {
++        std::vector<mlx::core::array> branchArgs;
++        ExecContext branchCtx;
++        branchCtx.module = ctx.module;
++        branchCtx.inside_compile = true;
++        if (!ExecuteRegion(branches[b], branchArgs, allBranchResults[b], branchCtx, &values) ||
++            allBranchResults[b].size() != nOutputs || branchCtx.produced_control_flow ||
++            !branchCtx.side_effects.empty())
++            return false;
++    }
++
++    // Select outputs with StableHLO semantics (out-of-range index selects last branch).
++    // Compare in indexArr's full native integer width so 64-bit values like 2**32 never truncate.
++    for (size_t i = 0; i < nOutputs; ++i) {
++        mlx::core::array selected = allBranchResults[numBranches - 1][i];
++        for (size_t b = numBranches - 1; b-- > 0;) {
++            auto target = mlx::core::astype(mlx::core::array(static_cast<int32_t>(b)), indexArr.dtype());
++            auto match = mlx::core::equal(indexArr, target);
++            selected = mlx::core::where(match, allBranchResults[b][i], selected);
++        }
++        values.insert_or_assign(ToKey(caseOp.getResult(i)), std::move(selected));
++    }
++    return true;
++}
++
++}  // namespace
++
+ // Handler for stablehlo.while
+ bool HandleWhile(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::array>& outputs,
+                  ExecContext& ctx) {
+@@ -730,19 +1102,21 @@ bool HandleWhile(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::a
+     if (!whileOp)
+         return false;
+ 
+-    // A deliberately bounded pure indexed recurrence/map can own all of its
+-    // loop-carried state inside one GPU invocation. Admission walks every op
+-    // (and called function/branch), including dead callback results. The general
+-    // CPU-orchestrated GPU path below remains authoritative for all other IR.
++    // Fast path 1: tiny pure loops (trips <= 4 unconditional or <= 2 bounded conditional).
++    if (TryInlineSmallWhile(whileOp, values, ctx))
++        return true;
++
++    // Fast path 2: pure counted device regions (DataParallelMap, LaneParallel, CooperativeSlab).
+     if (auto counted = DetectCountedLoop(whileOp);
+-        counted && counted->staticLimit && counted->step == 1) {
++        counted && counted->staticLimit && counted->step == 1 && !counted->inclusive &&
++        !counted->isNotEqual) {
+         auto initial =
+             MatchIntSplatConstant(op->getOperand(counted->counterIdx), counted->isUnsigned);
+         auto counterType =
+             mlir::cast<mlir::RankedTensorType>(op->getOperand(counted->counterIdx).getType())
+                 .getElementType();
+         if (initial && *initial >= 0 && *counted->staticLimit >= 0 &&
+-            *counted->staticLimit <= 4096 &&
++            *counted->staticLimit <= 65536 &&
+             (counterType.isInteger(32) || counterType.isInteger(64))) {
+             int64_t trips = std::max<int64_t>(0, *counted->staticLimit - *initial);
+             if (auto result = TryDeviceCountedRegion(whileOp, counted->counterIdx, trips, values,
+@@ -754,6 +1128,13 @@ bool HandleWhile(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::a
+         }
+     }
+ 
++    // Fast path 3: pure dynamic device while loops executed in 256-step GPU chunks.
++    if (auto result = TryDeviceDynamicRegion(whileOp, values, ctx)) {
++        for (size_t i = 0; i < result->size(); ++i)
++            values.insert_or_assign(ToKey(op->getResult(i)), (*result)[i]);
++        return true;
++    }
++
+     if (ctx.inside_compile) {
+         // --- Custom primitive approach ---
+         // Create a WhileLoopPrimitive that is opaque to mx::compile but runs
+@@ -798,6 +1179,8 @@ bool HandleWhile(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::a
+             ce.counterInputIdx = detected->counterIdx;
+             ce.step = detected->step;
+             ce.isUnsigned = detected->isUnsigned;
++            ce.inclusive = detected->inclusive;
++            ce.isNotEqual = detected->isNotEqual;
+             bool resolved = true;
+             if (detected->staticLimit) {
+                 ce.staticLimit = detected->staticLimit;
+@@ -1066,6 +1449,9 @@ bool HandleCase(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::ar
+     if (!index)
+         return false;
+ 
++    if (TryInlinePureCase(caseOp, *index, values, ctx))
++        return true;
++
+     if (ctx.inside_compile) {
+         // --- Custom primitive approach ---
+         // Create a CasePrimitive that is opaque to mx::compile but executes

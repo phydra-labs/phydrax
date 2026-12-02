@@ -1,0 +1,1892 @@
+diff --git a/src/pjrt_plugin/ops/control_flow.cc b/src/pjrt_plugin/ops/control_flow.cc
+index 84df2b4..bde4138 100644
+--- a/src/pjrt_plugin/ops/control_flow.cc
++++ b/src/pjrt_plugin/ops/control_flow.cc
+@@ -649,13 +649,19 @@ public:
+     //   Branch functions return their results followed by their effect markers;
+     //   all of them are evaluated, only the results are copied out.
+     CasePrimitive(mlx::core::Stream stream, CompiledFn indexFn, std::vector<CompiledFn> branches,
+-                  size_t nOutputs, size_t nExt, std::vector<mlx::core::Shape> outShapes)
++                  size_t nOutputs, size_t nExt, std::vector<mlx::core::Shape> outShapes,
++                  size_t indexArgPos = SIZE_MAX, bool needsClamp = false, int clampMin = 0,
++                  int clampMax = 0)
+         : Primitive(stream),
+           indexFn_(std::move(indexFn)),
+           branches_(std::move(branches)),
+           nOutputs_(nOutputs),
+           nExt_(nExt),
+-          outShapes_(std::move(outShapes)) {
++          outShapes_(std::move(outShapes)),
++          indexArgPos_(indexArgPos),
++          needsClamp_(needsClamp),
++          clampMin_(clampMin),
++          clampMax_(clampMax) {
+         if (stream.device.type != mlx::core::Device::cpu) {
+             throw std::runtime_error(
+                 "CasePrimitive must be on the CPU stream — GPU stream "
+@@ -687,6 +693,32 @@ public:
+     }
+ 
+ private:
++    static std::optional<int> ReadDirectCaseIndex(const mlx::core::array& arr) {
++        if (arr.size() != 1)
++            return std::nullopt;
++        auto a = arr;
++        auto d = a.dtype();
++        if (d == mlx::core::bool_)
++            return a.item<bool>() ? 1 : 0;
++        if (d == mlx::core::int32)
++            return static_cast<int>(a.item<int32_t>());
++        if (d == mlx::core::int64)
++            return static_cast<int>(static_cast<int32_t>(a.item<int64_t>()));
++        if (d == mlx::core::uint32)
++            return static_cast<int>(static_cast<int32_t>(a.item<uint32_t>()));
++        if (d == mlx::core::uint64)
++            return static_cast<int>(static_cast<int32_t>(a.item<uint64_t>()));
++        if (d == mlx::core::int16)
++            return static_cast<int>(a.item<int16_t>());
++        if (d == mlx::core::uint16)
++            return static_cast<int>(a.item<uint16_t>());
++        if (d == mlx::core::int8)
++            return static_cast<int>(a.item<int8_t>());
++        if (d == mlx::core::uint8)
++            return static_cast<int>(a.item<uint8_t>());
++        return std::nullopt;
++    }
++
+     void eval_impl(const std::vector<mlx::core::array>& inputs,
+                    std::vector<mlx::core::array>& outputs) {
+         // inputs = external values (nExt_)
+@@ -698,14 +730,27 @@ private:
+         // work (see SyncGpuStream): both read this primitive's inputs, which
+         // the enclosing eval pass may still be producing (jax-mps#195).
+         SyncGpuStream();
+-        // Evaluate the index via the compiled index function.
+-        // This correctly re-computes the index from function arguments at
+-        // runtime, avoiding stale values from mx::compile's graph caching.
+-        auto indexResult = indexFn_(inputs);
+-        if (indexResult.size() != 1 || indexResult[0].size() != 1)
+-            throw std::runtime_error("CasePrimitive: indexFn must return a single scalar");
+-        mlx::core::eval(indexResult[0]);
+-        int branchIdx = indexResult[0].item<int>();
++
++        // Read the branch selector directly from unified memory after SyncGpuStream(),
++        // avoiding a redundant compiled GPU cast/clamp launch and second eval() sync.
++        int branchIdx = 0;
++        if (indexArgPos_ < inputs.size()) {
++            if (auto direct = ReadDirectCaseIndex(inputs[indexArgPos_])) {
++                branchIdx = needsClamp_ ? std::clamp(*direct, clampMin_, clampMax_) : *direct;
++            } else {
++                auto indexResult = indexFn_(inputs);
++                if (indexResult.size() != 1 || indexResult[0].size() != 1)
++                    throw std::runtime_error("CasePrimitive: indexFn must return a single scalar");
++                mlx::core::eval(indexResult[0]);
++                branchIdx = indexResult[0].item<int>();
++            }
++        } else {
++            auto indexResult = indexFn_(inputs);
++            if (indexResult.size() != 1 || indexResult[0].size() != 1)
++                throw std::runtime_error("CasePrimitive: indexFn must return a single scalar");
++            mlx::core::eval(indexResult[0]);
++            branchIdx = indexResult[0].item<int>();
++        }
+ 
+         // Out-of-range index selects the last branch per StableHLO spec.
+         int numBranches = static_cast<int>(branches_.size());
+@@ -738,6 +783,10 @@ private:
+     size_t nOutputs_;
+     size_t nExt_;
+     std::vector<mlx::core::Shape> outShapes_;
++    size_t indexArgPos_;
++    bool needsClamp_;
++    int clampMin_;
++    int clampMax_;
+ };
+ 
+ // ---------------------------------------------------------------------------
+@@ -747,7 +796,9 @@ namespace {
+ 
+ bool RegionHasDisallowedInliningOp(mlir::Region& region, bool allowNestedWhile,
+                                    bool allowIntDivRem, size_t& opCount,
+-                                   int64_t* estBytes = nullptr) {
++                                   int64_t* estBytes = nullptr, mlir::ModuleOp module = nullptr,
++                                   bool allowPureCalls = false, bool allowNestedCase = false,
++                                   size_t callDepth = 0) {
+     bool disallowed = false;
+     region.walk([&](mlir::Operation* op) {
+         if (disallowed)
+@@ -755,14 +806,58 @@ bool RegionHasDisallowedInliningOp(mlir::Region& region, bool allowNestedWhile,
+         auto name = op->getName().getStringRef();
+         if (name == "stablehlo.custom_call" || name == "stablehlo.create_token" ||
+             name == "stablehlo.after_all" || name == "stablehlo.sort" ||
+-            name == "stablehlo.fft" || name == "func.call") {
++            name == "stablehlo.fft") {
+             disallowed = true;
+             return;
+         }
+-        if (!allowNestedWhile && name == "stablehlo.while") {
+-            disallowed = true;
++        if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op)) {
++            if (!allowPureCalls || !module || callDepth >= 4) {
++                disallowed = true;
++                return;
++            }
++            auto fn = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
++            if (!fn || fn.isExternal() || !fn.getBody().hasOneBlock() ||
++                RegionHasHostEffects(fn.getBody())) {
++                disallowed = true;
++                return;
++            }
++            if (RegionHasDisallowedInliningOp(fn.getBody(), allowNestedWhile, allowIntDivRem,
++                                              opCount, estBytes, module, allowPureCalls,
++                                              allowNestedCase, callDepth + 1)) {
++                disallowed = true;
++                return;
++            }
++            ++opCount;
+             return;
+         }
++        if (auto caseOp = mlir::dyn_cast<mlir::stablehlo::CaseOp>(op)) {
++            if (!allowNestedCase || caseOp.getBranches().size() != 2) {
++                disallowed = true;
++                return;
++            }
++        }
++        if (auto whileOp = mlir::dyn_cast<mlir::stablehlo::WhileOp>(op)) {
++            if (!allowNestedWhile) {
++                disallowed = true;
++                return;
++            }
++            // When nested while is allowed inside a predicated case branch, admit only
++            // static counted loops (trips <= 8192) so unbounded dynamic loops never run
++            // speculatively on an unselected branch.
++            auto counted = DetectCountedLoop(whileOp);
++            if (!counted || !counted->staticLimit || counted->step != 1 || counted->inclusive ||
++                counted->isNotEqual) {
++                disallowed = true;
++                return;
++            }
++            auto init = MatchIntSplatConstant(whileOp->getOperand(counted->counterIdx),
++                                              counted->isUnsigned);
++            if (!init || *init < 0 || *counted->staticLimit < *init ||
++                (*counted->staticLimit - *init) > 8192) {
++                disallowed = true;
++                return;
++            }
++        }
+         if (!allowIntDivRem && (name == "stablehlo.divide" || name == "stablehlo.remainder")) {
+             auto rt = mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+             if (rt && mlir::isa<mlir::IntegerType>(rt.getElementType())) {
+@@ -1027,8 +1122,9 @@ bool TryInlinePureCase(mlir::stablehlo::CaseOp caseOp, const mlx::core::array& i
+             size_t branchOps = 0;
+             canInlineConst =
+                 !RegionHasDisallowedInliningOp(branches[b], /*allowNestedWhile=*/false,
+-                                               /*allowIntDivRem=*/true, branchOps) &&
+-                branchOps <= 128;
++                                               /*allowIntDivRem=*/true, branchOps, nullptr,
++                                               ctx.module, /*allowPureCalls=*/true) &&
++                branchOps <= 256;
+         }
+         if (canInlineConst) {
+             std::vector<mlx::core::array> branchArgs, branchResults;
+@@ -1044,12 +1140,6 @@ bool TryInlinePureCase(mlir::stablehlo::CaseOp caseOp, const mlx::core::array& i
+     if (!ctx.inside_compile)
+         return false;
+ 
+-    // Check every branch is pure, side-effect free, bounded in ops (<= 128) & bytes (<= 1 MiB),
+-    // and contains no nested while/sort/fft/custom_call/tokens/int-div-rem.
+-    constexpr size_t kMaxCaseOps = 128;
+-    constexpr int64_t kMaxCaseBytes = 1024 * 1024;
+-    size_t totalOps = 0;
+-    int64_t totalBytes = 0;
+     for (size_t i = 0; i < nOutputs; ++i) {
+         if (mlir::isa<mlir::stablehlo::TokenType>(caseOp.getResult(i).getType()))
+             return false;
+@@ -1057,28 +1147,94 @@ bool TryInlinePureCase(mlir::stablehlo::CaseOp caseOp, const mlx::core::array& i
+     for (size_t b = 0; b < numBranches; ++b) {
+         if (RegionHasHostEffects(branches[b]))
+             return false;
++    }
++
++    // Fast Path 1: General pure multi-branch case (no while/case, pure func.call allowed),
++    // bounded to <= 256 ops, <= 2 MiB, and cumulative <= 1024 inlined ops per compile unit.
++    constexpr size_t kMaxCaseOps = 256;
++    constexpr int64_t kMaxCaseBytes = 2 * 1024 * 1024;
++    constexpr size_t kMaxInlinedOpsPerCompile = 1024;
++    bool admitGeneral = true;
++    size_t totalOps = 0;
++    int64_t totalBytes = 0;
++    for (size_t b = 0; b < numBranches; ++b) {
+         if (RegionHasDisallowedInliningOp(branches[b], /*allowNestedWhile=*/false,
+-                                          /*allowIntDivRem=*/false, totalOps, &totalBytes))
+-            return false;
+-        if (totalOps > kMaxCaseOps || totalBytes > kMaxCaseBytes)
+-            return false;
++                                          /*allowIntDivRem=*/false, totalOps, &totalBytes,
++                                          ctx.module, /*allowPureCalls=*/true,
++                                          /*allowNestedCase=*/false)) {
++            admitGeneral = false;
++            break;
++        }
++        if (totalOps > kMaxCaseOps || totalBytes > kMaxCaseBytes) {
++            admitGeneral = false;
++            break;
++        }
++    }
++    if (admitGeneral && ctx.inlined_ops + totalOps > kMaxInlinedOpsPerCompile)
++        admitGeneral = false;
++
++    // Fast Path 2: 2-branch skip-branch predication (e.g. StreamedRelation tile lax.cond):
++    // one small pure skip branch (<= 96 ops, no while/case) + one pure active branch
++    // (<= 768 ops, <= 32 MiB) whose counted inner whiles lower to pure GPU device regions
++    // (verified by branchCtx.produced_control_flow == false). Preserves outer counted
++    // WhileLoopPrimitive async_eval pipelining with zero CasePrimitive GPU syncs.
++    bool admitSkipPredication = false;
++    size_t skipCaseOps = 0;
++    constexpr size_t kMaxSkipBranchOps = 96;
++    constexpr size_t kMaxActiveBranchOps = 768;
++    constexpr int64_t kMaxSkipCaseBytes = 32LL * 1024 * 1024;
++    constexpr size_t kMaxPredicatedSkipCases = 12;
++    constexpr size_t kMaxPredicatedInlinedOps = 3072;
++    if (!admitGeneral && numBranches == 2 &&
++        ctx.predicated_device_cases < kMaxPredicatedSkipCases) {
++        auto checkPair = [&](size_t skipIdx, size_t activeIdx) -> bool {
++            size_t sOps = 0, aOps = 0;
++            int64_t sBytes = 0, aBytes = 0;
++            if (RegionHasDisallowedInliningOp(branches[skipIdx], /*allowNestedWhile=*/false,
++                                              /*allowIntDivRem=*/false, sOps, &sBytes, ctx.module,
++                                              /*allowPureCalls=*/true, /*allowNestedCase=*/false) ||
++                sOps > kMaxSkipBranchOps || sBytes > kMaxSkipCaseBytes)
++                return false;
++            if (RegionHasDisallowedInliningOp(branches[activeIdx], /*allowNestedWhile=*/true,
++                                              /*allowIntDivRem=*/false, aOps, &aBytes, ctx.module,
++                                              /*allowPureCalls=*/true, /*allowNestedCase=*/true) ||
++                aOps > kMaxActiveBranchOps || sBytes + aBytes > kMaxSkipCaseBytes)
++                return false;
++            if (ctx.inlined_ops + sOps + aOps > kMaxPredicatedInlinedOps)
++                return false;
++            skipCaseOps = sOps + aOps;
++            return true;
++        };
++        admitSkipPredication = checkPair(0, 1) || checkPair(1, 0);
+     }
+ 
++    if (!admitGeneral && !admitSkipPredication)
++        return false;
++
+     // Tentatively trace all branches purely into lazy MLX arrays. If any branch
+     // creates a nested control-flow primitive (WhileLoopPrimitive / CasePrimitive),
+     // discard the lazy trace and fall back to CasePrimitive.
+     std::vector<std::vector<mlx::core::array>> allBranchResults(numBranches);
++    size_t accInlinedOps = ctx.inlined_ops;
++    size_t accPredicated = ctx.predicated_device_cases + (admitSkipPredication ? 1 : 0);
+     for (size_t b = 0; b < numBranches; ++b) {
+         std::vector<mlx::core::array> branchArgs;
+         ExecContext branchCtx;
+         branchCtx.module = ctx.module;
+         branchCtx.inside_compile = true;
++        branchCtx.inlined_ops = accInlinedOps;
++        branchCtx.predicated_device_cases = accPredicated;
+         if (!ExecuteRegion(branches[b], branchArgs, allBranchResults[b], branchCtx, &values) ||
+             allBranchResults[b].size() != nOutputs || branchCtx.produced_control_flow ||
+             !branchCtx.side_effects.empty())
+             return false;
++        accInlinedOps = branchCtx.inlined_ops;
++        accPredicated = branchCtx.predicated_device_cases;
+     }
+ 
++    ctx.inlined_ops = accInlinedOps + (admitGeneral ? totalOps : skipCaseOps);
++    ctx.predicated_device_cases = accPredicated;
++
+     // Select outputs with StableHLO semantics (out-of-range index selects last branch).
+     // Compare in indexArr's full native integer width so 64-bit values like 2**32 never truncate.
+     for (size_t i = 0; i < nOutputs; ++i) {
+@@ -1713,7 +1869,8 @@ bool HandleCase(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::ar
+         auto primShapes = outShapes;
+         auto prim = std::make_shared<CasePrimitive>(cpuStream, std::move(compiledIndexFn),
+                                                     std::move(compiledBranches), nOutputs, nExt,
+-                                                    std::move(primShapes));
++                                                    std::move(primShapes), indexArgPos, needsClamp,
++                                                    clampMin, clampMax);
+ 
+         auto outputArrays =
+             mlx::core::array::make_arrays(std::move(outShapes), outDtypes, prim, primInputs);
+diff --git a/src/pjrt_plugin/ops/device_region_codegen.cc b/src/pjrt_plugin/ops/device_region_codegen.cc
+index 71be21d..cab54b6 100644
+--- a/src/pjrt_plugin/ops/device_region_codegen.cc
++++ b/src/pjrt_plugin/ops/device_region_codegen.cc
+@@ -684,7 +684,8 @@ std::optional<Tensor> RegionCodegen::captureInput(mlir::Value value, bool forceL
+     }
+ 
+     tensor->name = "input" + std::to_string(directInputs.size());
+-    bool strided = tensor->type.getRank() != 0;
++    bool strided =
++        (tensor->type.getRank() != 0) && (mode_ != RegionMode::SegmentGroupParallel);
+     tensor->storage = strided ? StorageKind::InputStrided : StorageKind::InputFlat;
+     if (strided) {
+         tensor->stridedShape.assign(tensor->type.getShape().begin(),
+@@ -708,7 +709,7 @@ std::optional<Tensor> RegionCodegen::captureInput(mlir::Value value, bool forceL
+                     tensor->laneStride = tensor->size;
+                 }
+             }
+-        } else if (mode_ == RegionMode::TrailingChannelParallel) {
++        } else if (isTrailingMode()) {
+             int rank = tensor->type.getRank();
+             if (rank > 0 && tensor->type.getDimSize(rank - 1) == trailingChannels_) {
+                 tensor->laneKind = LaneSliceKind::Trailing;
+@@ -720,7 +721,13 @@ std::optional<Tensor> RegionCodegen::captureInput(mlir::Value value, bool forceL
+             }
+         }
+     }
+-    directInputs.push_back(strided ? it->second : mlx::core::reshape(it->second, {1}));
++    if (mode_ == RegionMode::SegmentGroupParallel) {
++        directInputs.push_back(tensor->type.getRank() == 0
++                                   ? mlx::core::contiguous(mlx::core::reshape(it->second, {1}))
++                                   : mlx::core::contiguous(it->second));
++    } else {
++        directInputs.push_back(strided ? it->second : mlx::core::reshape(it->second, {1}));
++    }
+     directInputNames.push_back(tensor->name);
+     maxTensorSize = std::max(maxTensorSize, tensor->size);
+     captures_.emplace(ToKey(value), *tensor);
+@@ -802,7 +809,7 @@ std::optional<Tensor> RegionCodegen::allocateTemp(mlir::Type type, bool laneSlic
+             t->localShape.assign(t->localShape.begin() + lRank, t->localShape.end());
+             t->size = t->fullSize / laneCount_;
+             t->laneStride = t->size;
+-        } else if (mode_ == RegionMode::TrailingChannelParallel) {
++        } else if (isTrailingMode()) {
+             if (t->type.getRank() == 0 ||
+                 t->type.getDimSize(t->type.getRank() - 1) != trailingChannels_)
+                 return std::nullopt;
+@@ -970,7 +977,7 @@ bool RegionCodegen::canElideSameLaneBarrier(mlir::Operation& op, const std::vect
+ }
+ 
+ bool RegionCodegen::isResultLaneSliced(mlir::Operation& op, const std::vector<Tensor>& args) const {
+-    if (mode_ != RegionMode::LeadingLaneParallel && mode_ != RegionMode::TrailingChannelParallel &&
++    if (mode_ != RegionMode::LeadingLaneParallel && !isTrailingMode() &&
+         mode_ != RegionMode::BatchedCooperativeSlab)
+         return false;
+     auto resTy = mlir::dyn_cast<mlir::RankedTensorType>(op.getResult(0).getType());
+@@ -994,9 +1001,15 @@ bool RegionCodegen::isResultLaneSliced(mlir::Operation& op, const std::vector<Te
+         return anyArgSliced || op.getName().getStringRef() == "stablehlo.broadcast_in_dim" ||
+                op.getName().getStringRef() == "stablehlo.constant";
+     }
+-    // TrailingChannelParallel
++    // TrailingChannelParallel / SegmentGroupParallel (trailingChannels_ > 1)
+     if (resTy.getRank() == 0 || resTy.getDimSize(resTy.getRank() - 1) != trailingChannels_)
+         return false;
++    if (mode_ == RegionMode::SegmentGroupParallel && !anyArgSliced &&
++        op.getName().getStringRef() == "stablehlo.constant") {
++        auto c = mlir::cast<mlir::stablehlo::ConstantOp>(op);
++        auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(c.getValue());
++        return dense && dense.isSplat();
++    }
+     return anyArgSliced || op.getName().getStringRef() == "stablehlo.broadcast_in_dim" ||
+            op.getName().getStringRef() == "stablehlo.constant";
+ }
+@@ -1297,16 +1310,66 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             auto getOrCapture = [&](mlir::Value v) -> std::optional<Tensor> {
+                 if (auto it = env.find(ToKey(v)); it != env.end())
+                     return it->second;
+-                bool capSliced = (mode_ == RegionMode::TrailingChannelParallel ||
++                bool capSliced = (isTrailingMode() ||
+                                   mode_ == RegionMode::LeadingLaneParallel) ||
+                                  (mode_ == RegionMode::BatchedCooperativeSlab &&
+                                   forceBatched.count(ToKey(v)) > 0);
++                if (mode_ == RegionMode::SegmentGroupParallel && capSliced) {
++                    auto vt = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
++                    capSliced = vt && vt.getRank() >= 2;
++                }
+                 return captureInput(v, capSliced);
+             };
+             auto carry = getOrCapture(fused.carry);
+             auto window = getOrCapture(fused.dus.getUpdate());
+             if (!carry || !window)
+                 return std::nullopt;
++            if (mode_ == RegionMode::SegmentGroupParallel &&
++                segEdgeOutputs.count(ToKey(fused.carry)) > 0) {
++                if (window->size != 1)
++                    return std::nullopt;
++                consumeOperands(*fused.dus.getOperation());
++                consumeOperands(op);
++                const Tensor& outT = segEdgeOutputs.at(ToKey(fused.carry));
++                source << outT.at(segEdgeIndexExpr) << " = " << window->at("0u") << ";\n";
++                segEdgeOutputs.insert_or_assign(ToKey(op.getResult(0)), outT);
++                env.insert_or_assign(ToKey(op.getResult(0)), outT);
++                continue;
++            }
++            if (mode_ == RegionMode::SegmentGroupParallel &&
++                segAccKeys.count(ToKey(fused.carry)) > 0) {
++                if (window->size != 1)
++                    return std::nullopt;
++                consumeOperands(*fused.dus.getOperation());
++                consumeOperands(op);
++                auto elemTy = carry->type.getElementType();
++                bool isF32 = elemTy.isF32();
++                if (!isF32 && (!mlir::isa<mlir::IntegerType>(elemTy) || elemTy.isInteger(1)))
++                    return std::nullopt;
++                bool inPlace = ownedBuffers.count(ToKey(fused.carry)) > 0 &&
++                               remainingUses[ToKey(fused.carry)] == 0;
++                Tensor res;
++                if (inPlace) {
++                    res = *carry;
++                    ownedBuffers.erase(ToKey(fused.carry));
++                    ownedBuffers.insert(ToKey(op.getResult(0)));
++                } else {
++                    res = *carry;
++                    res.name = "v" + std::to_string(next_++);
++                    res.storage = StorageKind::LocalPrivate;
++                    source << MetalType(elemTy) << " " << res.name << "[1];\n";
++                    ownedBuffers.insert(ToKey(op.getResult(0)));
++                }
++                if (isF32)
++                    source << res.at("0u") << " = " << carry->at("0u") << " + " << window->at("0u")
++                           << ";\n";
++                else
++                    source << res.at("0u") << " = " << MetalType(elemTy) << "(ulong("
++                           << carry->at("0u") << ") + ulong(" << window->at("0u") << "));\n";
++                segAccKeys.insert(ToKey(op.getResult(0)));
++                env.insert_or_assign(ToKey(op.getResult(0)), res);
++                continue;
++            }
+             std::vector<Tensor> starts;
+             for (auto s : fused.dus.getStartIndices()) {
+                 auto st = getOrCapture(s);
+@@ -1348,8 +1411,7 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+         // Resolve operands.
+         std::vector<Tensor> args;
+         args.reserve(op.getNumOperands());
+-        bool allowLaneCapture = (mode_ == RegionMode::LeadingLaneParallel ||
+-                                 mode_ == RegionMode::TrailingChannelParallel);
++        bool allowLaneCapture = (mode_ == RegionMode::LeadingLaneParallel || isTrailingMode());
+         for (auto value : op.getOperands()) {
+             auto it = env.find(ToKey(value));
+             if (it != env.end()) {
+@@ -1358,6 +1420,10 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             }
+             // In LeadingLaneParallel, gather's operand 0 (haystack) must NOT be lane-sliced.
+             bool captureSliced = allowLaneCapture;
++            if (mode_ == RegionMode::SegmentGroupParallel && captureSliced) {
++                auto vt = mlir::dyn_cast<mlir::RankedTensorType>(value.getType());
++                captureSliced = vt && vt.getRank() >= 2;
++            }
+             if (mode_ == RegionMode::BatchedCooperativeSlab)
+                 captureSliced = forceBatched.count(ToKey(value)) > 0;
+             if (mode_ == RegionMode::LeadingLaneParallel && name == "stablehlo.gather" &&
+@@ -1434,7 +1500,7 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             for (size_t ri = 0; ri < op.getNumResults(); ++ri) {
+                 auto type = op.getResult(ri).getType();
+                 bool sliced = false;
+-                if (mode_ == RegionMode::TrailingChannelParallel) {
++                if (isTrailingMode()) {
+                     auto rt = mlir::dyn_cast<mlir::RankedTensorType>(type);
+                     sliced = rt && rt.getRank() > 0 &&
+                              rt.getDimSize(rt.getRank() - 1) == trailingChannels_;
+@@ -1571,6 +1637,93 @@ std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
+             continue;
+         }
+ 
++        // SegmentGroupParallel direct write for per-edge map/tape output carries
++        // (including inside called @dynamic_update_index_in_dim helpers).
++        if (mode_ == RegionMode::SegmentGroupParallel && name == "stablehlo.dynamic_update_slice" &&
++            !args.empty() && args[0].storage == StorageKind::OutputDirect) {
++            consumeOperands(op);
++            const Tensor& outT = args[0];
++            const Tensor& win = args[1];
++            if (win.size != 1)
++                return std::nullopt;
++            if (!outT.laneSliced && isTrailingMode())
++                source << "if (lane_id == 0u) " << outT.at(segEdgeIndexExpr) << " = "
++                       << win.at("0u") << ";\n";
++            else
++                source << outT.at(segEdgeIndexExpr) << " = " << win.at("0u") << ";\n";
++            env.insert_or_assign(ToKey(op.getResult(0)), outT);
++            continue;
++        }
++
++        // SegmentGroupParallel register-accumulator reads & updates (zero DRAM traffic!).
++        if (mode_ == RegionMode::SegmentGroupParallel && !args.empty() &&
++            segAccKeys.count(ToKey(op.getOperand(0))) > 0) {
++            if (name == "stablehlo.dynamic_slice" || name == "stablehlo.gather") {
++                consumeOperands(op);
++                auto desc = DescribeTensor(op.getResult(0).getType(), args[0].name);
++                if (!desc)
++                    return std::nullopt;
++                Tensor view = *desc;
++                view.storage = StorageKind::LocalPrivate;
++                if (isTrailingMode()) {
++                    view.laneKind = LaneSliceKind::Trailing;
++                    view.laneSliced = true;
++                    view.laneCount = trailingChannels_;
++                    view.laneStride = trailingChannels_;
++                    if (!view.localShape.empty())
++                        view.localShape.pop_back();
++                }
++                view.size = 1;
++                env.insert_or_assign(ToKey(op.getResult(0)), std::move(view));
++                continue;
++            }
++            if (name == "stablehlo.scatter" || name == "stablehlo.dynamic_update_slice") {
++                consumeOperands(op);
++                bool isScatter = (name == "stablehlo.scatter");
++                const Tensor& upd = isScatter ? args[2] : args[1];
++                if (upd.size != 1)
++                    return std::nullopt;
++                ScatterType skind = ScatterType::Update;
++                if (isScatter) {
++                    skind = DetectScatterType(
++                        mlir::cast<mlir::stablehlo::ScatterOp>(op).getUpdateComputation());
++                    if (skind != ScatterType::Update && skind != ScatterType::Add)
++                        return std::nullopt;
++                }
++                auto elemTy = args[0].type.getElementType();
++                bool isF32 = elemTy.isF32();
++                if (skind == ScatterType::Add && !isF32 &&
++                    (!mlir::isa<mlir::IntegerType>(elemTy) || elemTy.isInteger(1)))
++                    return std::nullopt;
++                bool inPlace = ownedBuffers.count(ToKey(op.getOperand(0))) > 0 &&
++                               remainingUses[ToKey(op.getOperand(0))] == 0;
++                Tensor res;
++                if (inPlace) {
++                    res = args[0];
++                    ownedBuffers.erase(ToKey(op.getOperand(0)));
++                    ownedBuffers.insert(ToKey(op.getResult(0)));
++                } else {
++                    res = args[0];
++                    res.name = "v" + std::to_string(next_++);
++                    res.storage = StorageKind::LocalPrivate;
++                    source << MetalType(elemTy) << " " << res.name << "[1];\n";
++                    ownedBuffers.insert(ToKey(op.getResult(0)));
++                }
++                if (skind == ScatterType::Update) {
++                    source << res.at("0u") << " = " << upd.at("0u") << ";\n";
++                } else if (isF32) {
++                    source << res.at("0u") << " = " << args[0].at("0u") << " + " << upd.at("0u")
++                           << ";\n";
++                } else {
++                    source << res.at("0u") << " = " << MetalType(elemTy) << "(ulong("
++                           << args[0].at("0u") << ") + ulong(" << upd.at("0u") << "));\n";
++                }
++                segAccKeys.insert(ToKey(op.getResult(0)));
++                env.insert_or_assign(ToKey(op.getResult(0)), std::move(res));
++                continue;
++            }
++        }
++
+         // Multi-result stablehlo.reduce (2-input argmax/argmin) and single-result reduce.
+         if (auto redOp = mlir::dyn_cast<mlir::stablehlo::ReduceOp>(op)) {
+             consumeOperands(op);
+@@ -1928,7 +2081,7 @@ bool RegionCodegen::emitBroadcast(mlir::stablehlo::BroadcastInDimOp op,
+         return true;
+     }
+ 
+-    if (mode_ == RegionMode::TrailingChannelParallel && r.laneSliced) {
++    if (isTrailingMode() && r.laneSliced) {
+         int outLast = r.type.getRank() - 1;
+         if (a[0].laneSliced) {
+             int inLast = a[0].type.getRank() - 1;
+@@ -1994,20 +2147,26 @@ bool RegionCodegen::emitDynamicSliceOrUpdate(mlir::Operation& op, const std::vec
+     int startDim = 0;
+     int activeRank = fullRank;
+     if (a[0].laneSliced) {
+-        if (mode_ == RegionMode::TrailingChannelParallel) {
+-            // Trailing channel axis must be sliced in full from start 0.
+-            if (window.type.getDimSize(fullRank - 1) != trailingChannels_)
++        if (isTrailingMode()) {
++            // Trailing channel axis is sliced in full (operand_dim == window_dim == C), so
++            // StableHLO clamping to [0, C - C] forces the effective start index to 0 for any
++            // valid scalar integer start operand (including non-constant VJP loop arguments).
++            if (window.type.getDimSize(fullRank - 1) != trailingChannels_ ||
++                a[0].type.getDimSize(fullRank - 1) != trailingChannels_)
+                 return false;
+-            auto lastStart = MatchStaticIntConst(op.getOperand(fullRank - 1 + (update ? 2 : 1)));
+-            if (!lastStart || *lastStart != 0)
++            const auto& lastSt = a[fullRank - 1 + (update ? 2 : 1)];
++            auto lastInt = mlir::dyn_cast<mlir::IntegerType>(lastSt.type.getElementType());
++            if (lastSt.size != 1 || lastSt.laneSliced || !lastInt || lastInt.getWidth() == 1)
+                 return false;
+             activeRank = fullRank - 1;
+         } else if (mode_ == RegionMode::BatchedCooperativeSlab) {
+-            // Leading batch axis must be sliced in full from start 0.
+-            if (window.type.getDimSize(0) != laneCount_)
++            // Leading batch axis is sliced in full (operand_dim == window_dim == B), so
++            // StableHLO clamping to [0, B - B] forces the effective start index to 0.
++            if (window.type.getDimSize(0) != laneCount_ || a[0].type.getDimSize(0) != laneCount_)
+                 return false;
+-            auto firstStart = MatchStaticIntConst(op.getOperand(update ? 2 : 1));
+-            if (!firstStart || *firstStart != 0)
++            const auto& firstSt = a[update ? 2 : 1];
++            auto firstInt = mlir::dyn_cast<mlir::IntegerType>(firstSt.type.getElementType());
++            if (firstSt.size != 1 || !firstInt || firstInt.getWidth() == 1)
+                 return false;
+             startDim = 1;
+         } else {
+@@ -2094,7 +2253,7 @@ bool RegionCodegen::emitFusedAddDus(FusedAddDus& fused, const Tensor& carry,
+     int startDim = 0;
+     int activeRank = fullRank;
+     if (carry.laneSliced) {
+-        if (mode_ == RegionMode::TrailingChannelParallel) {
++        if (isTrailingMode()) {
+             if (window.type.getDimSize(fullRank - 1) != trailingChannels_)
+                 return false;
+             auto lastStart = MatchStaticIntConst(fused.dus.getStartIndices()[fullRank - 1]);
+@@ -2222,7 +2381,7 @@ bool RegionCodegen::emitGather(mlir::stablehlo::GatherOp op, const std::vector<T
+         int lRank = static_cast<int>(leadingLaneShape_.size());
+         if (idxVecDim < lRank)
+             return false;
+-    } else if (mode_ == RegionMode::TrailingChannelParallel && r.laneSliced) {
++    } else if (isTrailingMode() && r.laneSliced) {
+         // Operand is trailing-channel-sliced, startIdx is uniform, last axis of operand maps to last axis of r.
+         if (!operand.laneSliced || startIdx.laneSliced)
+             return false;
+@@ -2290,7 +2449,7 @@ bool RegionCodegen::emitGather(mlir::stablehlo::GatherOp op, const std::vector<T
+                 return CoordinateExpr(leadingLaneShape_, outDim, "lane_id");
+             return CoordinateExpr(r.localShape, outDim - lRank, e);
+         }
+-        if (mode_ == RegionMode::TrailingChannelParallel && r.laneSliced) {
++        if (isTrailingMode() && r.laneSliced) {
+             if (outDim == outRank - 1)
+                 return "lane_id";
+             return CoordinateExpr(r.localShape, outDim, e);
+@@ -2329,7 +2488,7 @@ bool RegionCodegen::emitGather(mlir::stablehlo::GatherOp op, const std::vector<T
+ 
+         int opStartDim = batchedOpGather ? 1 : 0;
+         int opActiveRank =
+-            (mode_ == RegionMode::TrailingChannelParallel && operand.laneSliced) ? opRank - 1 : opRank;
++            (isTrailingMode() && operand.laneSliced) ? opRank - 1 : opRank;
+         std::string opLin = "0l";
+         for (int d = opStartDim; d < opActiveRank; ++d) {
+             std::string coord = "0l";
+@@ -2417,7 +2576,7 @@ bool RegionCodegen::emitScatter(mlir::stablehlo::ScatterOp op, const std::vector
+     int opActiveRank = opRank;
+     int updShift = 0;
+     if (operand.laneSliced) {
+-        if (mode_ == RegionMode::TrailingChannelParallel) {
++        if (isTrailingMode()) {
+             if (opToWinDim[opRank - 1] != updRank - 1 || opDimToComp.count(opRank - 1) > 0 ||
+                 updates.type.getDimSize(updRank - 1) != trailingChannels_)
+                 return false;
+diff --git a/src/pjrt_plugin/ops/device_region_codegen.h b/src/pjrt_plugin/ops/device_region_codegen.h
+index 32b9011..b546cbc 100644
+--- a/src/pjrt_plugin/ops/device_region_codegen.h
++++ b/src/pjrt_plugin/ops/device_region_codegen.h
+@@ -53,6 +53,7 @@ enum class RegionMode {
+     DataParallelMap,
+     LeadingLaneParallel,
+     TrailingChannelParallel,
++    SegmentGroupParallel,
+     CooperativeSlab,
+     BatchedCooperativeSlab,
+ };
+@@ -162,6 +163,10 @@ public:
+     bool isCoopMode() const {
+         return mode_ == RegionMode::CooperativeSlab || mode_ == RegionMode::BatchedCooperativeSlab;
+     }
++    bool isTrailingMode() const {
++        return mode_ == RegionMode::TrailingChannelParallel ||
++               (mode_ == RegionMode::SegmentGroupParallel && trailingChannels_ > 1);
++    }
+ 
+     // Emit an MLIR block, returning the Tensor handles for its terminator operands.
+     // `inPlaceAllowed` lists values whose underlying buffer may be mutated in place
+@@ -197,6 +202,14 @@ public:
+     // For DataParallelMap: maps each output-carry block arg key -> direct output Tensor.
+     std::unordered_map<void*, Tensor> mapOutputs;
+ 
++    // For SegmentGroupParallel:
++    // - segAccKeys: SSA keys of [G, C] (or [G]) segment accumulators held in 1-element registers.
++    // - segEdgeOutputs: SSA keys of [F, C] (or [F]) write-only edge output buffers.
++    // - segEdgeIndexExpr: MSL expression for the active edge index (`e` forward, `rev_e` reverse).
++    std::unordered_set<void*> segAccKeys;
++    std::unordered_map<void*, Tensor> segEdgeOutputs;
++    std::string segEdgeIndexExpr = "iteration";
++
+     RegionMode mode() const { return mode_; }
+     size_t nextId() { return next_++; }
+ 
+diff --git a/src/pjrt_plugin/ops/device_regions.cc b/src/pjrt_plugin/ops/device_regions.cc
+index 1efba62..854767e 100644
+--- a/src/pjrt_plugin/ops/device_regions.cc
++++ b/src/pjrt_plugin/ops/device_regions.cc
+@@ -205,6 +205,48 @@ std::string MakeKernelName(const char* prefix, const std::string& source,
+     return std::string(prefix) + "_" + Sha256Hex32(key);
+ }
+ 
++// Forward declaration for structural DAG equivalence across blocks.
++bool ValuesEquivalentUnderArgs(mlir::Value a, mlir::Block& blockA, mlir::Value b,
++                               mlir::Block& blockB, int depth = 0);
++
++// Check if carry `i` is a mirror counter: rank-0 integer initialized to a static
++// constant `outInit`, unread in `cond`, and incremented unconditionally by +1 in `body`.
++std::optional<int64_t> MatchMirrorCounterCarry(mlir::stablehlo::WhileOp op, mlir::Block& cond,
++                                               mlir::Block& body, size_t carryIndex) {
++    if (!cond.getArgument(carryIndex).use_empty())
++        return std::nullopt;
++    auto ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(carryIndex).getType());
++    if (!ty || ty.getRank() != 0)
++        return std::nullopt;
++    auto intTy = mlir::dyn_cast<mlir::IntegerType>(ty.getElementType());
++    if (!intTy || intTy.getWidth() == 1)
++        return std::nullopt;
++    auto initVal = MatchIntConst(op->getOperand(carryIndex));
++    if (!initVal)
++        return std::nullopt;
++    auto* ret = body.getTerminator();
++    auto add = ret->getOperand(carryIndex).getDefiningOp<mlir::stablehlo::AddOp>();
++    if (!add)
++        return std::nullopt;
++    auto arg = body.getArgument(carryIndex);
++    auto cR = MatchIntConst(add.getRhs());
++    auto cL = MatchIntConst(add.getLhs());
++    if ((add.getLhs() == arg && cR && *cR == 1) || (add.getRhs() == arg && cL && *cL == 1))
++        return *initVal;
++    return std::nullopt;
++}
++
++mlx::core::array MakeScalarInt(mlir::Type elemType, int64_t value) {
++    auto dt = MlirTypeToMlxDtype(elemType);
++    if (dt == mlx::core::int64)
++        return mlx::core::array(value, dt);
++    if (dt == mlx::core::uint64)
++        return mlx::core::array(static_cast<uint64_t>(value), dt);
++    if (dt == mlx::core::uint32)
++        return mlx::core::array(static_cast<uint32_t>(value), dt);
++    return mlx::core::array(static_cast<int32_t>(value), dt);
++}
++
+ // ============================================================================
+ // Mode 1: DataParallelMap (grid = {trips, 1, 1})
+ // ============================================================================
+@@ -220,11 +262,16 @@ std::optional<std::vector<mlx::core::array>> TryEmitDataParallelMap(
+         return std::nullopt;
+ 
+     std::vector<size_t> mapCarryIndices;
++    std::unordered_map<size_t, int64_t> mirrorCounters;
+     for (size_t i = 0; i < op.getNumOperands(); ++i) {
+         if (i == counterIndex)
+             continue;
+         if (ret->getOperand(i) == body.getArgument(i))
+             continue;
++        if (auto initM = MatchMirrorCounterCarry(op, cond, body, i)) {
++            mirrorCounters.emplace(i, *initM);
++            continue;
++        }
+         if (!IsMapOutputCarry(cond, body, module, counterIndex, i, trips))
+             return std::nullopt;
+         mapCarryIndices.push_back(i);
+@@ -262,7 +309,23 @@ std::optional<std::vector<mlx::core::array>> TryEmitDataParallelMap(
+     for (size_t i = 0; i < op.getNumOperands(); ++i) {
+         if (i == counterIndex)
+             continue;
+-        if (mapSet.count(i)) {
++        if (auto mit = mirrorCounters.find(i); mit != mirrorCounters.end()) {
++            auto mTy = mlir::cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++            std::string mcty = MetalType(mTy.getElementType());
++            if (mcty.empty())
++                return std::nullopt;
++            std::string mname = "map_mirror_" + std::to_string(i);
++            cg.source << mcty << " " << mname << "[1];\n";
++            cg.source << mname << "[0] = " << mcty << "(" << mit->second
++                      << "l + long(iteration));\n";
++            Tensor mTensor;
++            mTensor.name = mname;
++            mTensor.type = mTy;
++            mTensor.size = 1;
++            mTensor.fullSize = 1;
++            mTensor.storage = StorageKind::LocalPrivate;
++            bodyEnv.emplace(ToKey(body.getArgument(i)), std::move(mTensor));
++        } else if (mapSet.count(i)) {
+             auto t = DescribeTensor(op->getOperand(i).getType(),
+                                     "output" + std::to_string(outNames.size()));
+             if (!t)
+@@ -303,15 +366,11 @@ std::optional<std::vector<mlx::core::array>> TryEmitDataParallelMap(
+     size_t outCursor = 0;
+     for (size_t i = 0; i < op.getNumOperands(); ++i) {
+         if (i == counterIndex) {
+-            auto dt = MlirTypeToMlxDtype(counterType.getElementType());
+-            if (dt == mlx::core::int64)
+-                results.push_back(mlx::core::array(initialCounter + trips, dt));
+-            else if (dt == mlx::core::uint64)
+-                results.push_back(mlx::core::array(static_cast<uint64_t>(initialCounter + trips), dt));
+-            else if (dt == mlx::core::uint32)
+-                results.push_back(mlx::core::array(static_cast<uint32_t>(initialCounter + trips), dt));
+-            else
+-                results.push_back(mlx::core::array(static_cast<int32_t>(initialCounter + trips), dt));
++            results.push_back(
++                MakeScalarInt(counterType.getElementType(), initialCounter + trips));
++        } else if (auto mit = mirrorCounters.find(i); mit != mirrorCounters.end()) {
++            auto mTy = mlir::cast<mlir::RankedTensorType>(op.getResult(i).getType());
++            results.push_back(MakeScalarInt(mTy.getElementType(), mit->second + trips));
+         } else if (mapSet.count(i)) {
+             auto rTy = mlir::cast<mlir::RankedTensorType>(op.getResult(i).getType());
+             results.push_back(mlx::core::reshape(kernelOut[outCursor++], GetShape(rTy)));
+@@ -483,6 +542,1037 @@ std::optional<std::vector<mlx::core::array>> TryEmitLeadingLaneParallel(
+     return results;
+ }
+ 
++// ============================================================================
++// Mode 2B-Fast: SegmentGroupParallel (grid = {G*C, 1, 1} or {(G+1)*C, 1, 1})
++// Parallelizes ordered segment reductions across independent (group g, channel c)
++// pairs in registers, using O(log F) binary search when seg_idx is sorted and
++// exact O(F) filtered scan when unsorted. Supports forward & reverse scans.
++// ============================================================================
++bool TracesToCounterSet(mlir::Value v, const std::unordered_set<void*>& counters, int64_t trips) {
++    for (int step = 0; step < 10; ++step) {
++        if (counters.count(ToKey(v)) > 0)
++            return true;
++        if (auto conv = v.getDefiningOp<mlir::stablehlo::ConvertOp>()) {
++            auto srcTy = mlir::dyn_cast<mlir::RankedTensorType>(conv.getOperand().getType());
++            if (srcTy && mlir::isa<mlir::IntegerType>(srcTy.getElementType())) {
++                v = conv.getOperand();
++                continue;
++            }
++        }
++        if (auto minOp = v.getDefiningOp<mlir::stablehlo::MinOp>()) {
++            auto cR = MatchIntConst(minOp.getRhs());
++            auto cL = MatchIntConst(minOp.getLhs());
++            if (cR && *cR >= trips - 1) {
++                v = minOp.getLhs();
++                continue;
++            }
++            if (cL && *cL >= trips - 1) {
++                v = minOp.getRhs();
++                continue;
++            }
++        }
++        if (auto maxOp = v.getDefiningOp<mlir::stablehlo::MaxOp>()) {
++            auto cR = MatchIntConst(maxOp.getRhs());
++            auto cL = MatchIntConst(maxOp.getLhs());
++            if (cR && *cR <= 0) {
++                v = maxOp.getLhs();
++                continue;
++            }
++            if (cL && *cL <= 0) {
++                v = maxOp.getRhs();
++                continue;
++            }
++        }
++        if (auto sel = v.getDefiningOp<mlir::stablehlo::SelectOp>()) {
++            auto cmp = sel.getPred().getDefiningOp<mlir::stablehlo::CompareOp>();
++            if (cmp && cmp.getComparisonDirection() == mlir::stablehlo::ComparisonDirection::LT) {
++                auto z = MatchIntConst(cmp.getRhs());
++                if (z && *z == 0 && cmp.getLhs() == sel.getOnFalse()) {
++                    if (auto add = sel.getOnTrue().getDefiningOp<mlir::stablehlo::AddOp>()) {
++                        auto c1 = MatchIntConst(add.getRhs());
++                        auto c2 = MatchIntConst(add.getLhs());
++                        bool matchesBase =
++                            (add.getLhs() == sel.getOnFalse() ||
++                             (add.getLhs().getDefiningOp<mlir::stablehlo::ConvertOp>() &&
++                              add.getLhs().getDefiningOp<mlir::stablehlo::ConvertOp>().getOperand() ==
++                                  sel.getOnFalse()));
++                        bool matchesBaseR =
++                            (add.getRhs() == sel.getOnFalse() ||
++                             (add.getRhs().getDefiningOp<mlir::stablehlo::ConvertOp>() &&
++                              add.getRhs().getDefiningOp<mlir::stablehlo::ConvertOp>().getOperand() ==
++                                  sel.getOnFalse()));
++                        if ((matchesBase && c1 && *c1 == trips) ||
++                            (matchesBaseR && c2 && *c2 == trips)) {
++                            v = sel.getOnFalse();
++                            continue;
++                        }
++                    }
++                }
++            }
++        }
++        break;
++    }
++    return false;
++}
++
++bool TracesToReverseCounterSet(mlir::Value v, const std::unordered_set<void*>& counters,
++                               int64_t trips) {
++    // Strip integer convert/wrap around `F - 1 - c` or `(F - c) - 1`.
++    for (int step = 0; step < 6; ++step) {
++        if (auto conv = v.getDefiningOp<mlir::stablehlo::ConvertOp>()) {
++            auto srcTy = mlir::dyn_cast<mlir::RankedTensorType>(conv.getOperand().getType());
++            if (srcTy && mlir::isa<mlir::IntegerType>(srcTy.getElementType())) {
++                v = conv.getOperand();
++                continue;
++            }
++        }
++        if (auto sel = v.getDefiningOp<mlir::stablehlo::SelectOp>()) {
++            auto cmp = sel.getPred().getDefiningOp<mlir::stablehlo::CompareOp>();
++            if (cmp && cmp.getComparisonDirection() == mlir::stablehlo::ComparisonDirection::LT) {
++                auto z = MatchIntConst(cmp.getRhs());
++                if (z && *z == 0 && cmp.getLhs() == sel.getOnFalse()) {
++                    v = sel.getOnFalse();
++                    continue;
++                }
++            }
++        }
++        break;
++    }
++    auto sub = v.getDefiningOp<mlir::stablehlo::SubtractOp>();
++    if (!sub)
++        return false;
++    auto cL = MatchIntConst(sub.getLhs());
++    auto cR = MatchIntConst(sub.getRhs());
++    if (cL && *cL == trips - 1 && TracesToCounterSet(sub.getRhs(), counters, trips))
++        return true;
++    if (cR && *cR == 1) {
++        if (auto innerSub = sub.getLhs().getDefiningOp<mlir::stablehlo::SubtractOp>()) {
++            auto cInner = MatchIntConst(innerSub.getLhs());
++            if (cInner && *cInner == trips &&
++                TracesToCounterSet(innerSub.getRhs(), counters, trips))
++                return true;
++        }
++    }
++    return false;
++}
++
++mlir::Value StripUnitShapeOpsAndWrapG(mlir::Value v, int64_t groups) {
++    for (int step = 0; step < 8; ++step) {
++        if (auto r = v.getDefiningOp<mlir::stablehlo::ReshapeOp>()) {
++            auto inTy = mlir::dyn_cast<mlir::RankedTensorType>(r.getOperand().getType());
++            auto outTy = mlir::dyn_cast<mlir::RankedTensorType>(r.getType());
++            if (inTy && outTy && inTy.getNumElements() == 1 && outTy.getNumElements() == 1) {
++                v = r.getOperand();
++                continue;
++            }
++        }
++        if (auto b = v.getDefiningOp<mlir::stablehlo::BroadcastInDimOp>()) {
++            auto inTy = mlir::dyn_cast<mlir::RankedTensorType>(b.getOperand().getType());
++            auto outTy = mlir::dyn_cast<mlir::RankedTensorType>(b.getType());
++            if (inTy && outTy && inTy.getNumElements() == 1 && outTy.getNumElements() == 1) {
++                v = b.getOperand();
++                continue;
++            }
++        }
++        if (auto sel = v.getDefiningOp<mlir::stablehlo::SelectOp>()) {
++            auto cmp = sel.getPred().getDefiningOp<mlir::stablehlo::CompareOp>();
++            if (cmp && cmp.getComparisonDirection() == mlir::stablehlo::ComparisonDirection::LT) {
++                auto z = MatchIntConst(cmp.getRhs());
++                if (z && *z == 0 && cmp.getLhs() == sel.getOnFalse()) {
++                    if (auto add = sel.getOnTrue().getDefiningOp<mlir::stablehlo::AddOp>()) {
++                        auto c1 = MatchIntConst(add.getRhs());
++                        auto c2 = MatchIntConst(add.getLhs());
++                        if ((add.getLhs() == sel.getOnFalse() && c1 && *c1 == groups) ||
++                            (add.getRhs() == sel.getOnFalse() && c2 && *c2 == groups)) {
++                            v = sel.getOnFalse();
++                            continue;
++                        }
++                    }
++                }
++            }
++        }
++        break;
++    }
++    return v;
++}
++
++// Match `reshape?(dynamic_slice(arr, idx, sizes=[1(,1)]))` or `func.call @dynamic_index_in_dim*(arr, idx)`.
++bool MatchEdgeIndexedScalar(mlir::Value v, mlir::Block& body, mlir::ModuleOp module, int64_t trips,
++                            mlir::Value& outArr, mlir::Value& outPosIdx) {
++    v = StripUnitShapeOpsAndWrapG(v, 0);
++    if (auto ds = v.getDefiningOp<mlir::stablehlo::DynamicSliceOp>()) {
++        if (ds->getBlock() != &body)
++            return false;
++        auto arrTy = mlir::dyn_cast<mlir::RankedTensorType>(ds.getOperand().getType());
++        if (!arrTy || !arrTy.hasStaticShape() || arrTy.getDimSize(0) != trips)
++            return false;
++        if (arrTy.getRank() == 1 && ds.getSliceSizes()[0] == 1) {
++            outArr = ds.getOperand();
++            outPosIdx = ds.getStartIndices()[0];
++            return true;
++        }
++        if (arrTy.getRank() == 2 && arrTy.getDimSize(1) == 1 && ds.getSliceSizes()[0] == 1 &&
++            ds.getSliceSizes()[1] == 1) {
++            outArr = ds.getOperand();
++            outPosIdx = ds.getStartIndices()[0];
++            return true;
++        }
++        return false;
++    }
++    if (auto call = v.getDefiningOp<mlir::func::CallOp>()) {
++        if (call->getBlock() != &body || call.getNumResults() != 1)
++            return false;
++        auto fn = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
++        if (!fn || fn.isExternal() || !fn.getBody().hasOneBlock())
++            return false;
++        auto& fnBlock = fn.getBody().front();
++        auto* fnRet = fnBlock.getTerminator();
++        if (!fnRet || fnRet->getNumOperands() != 1)
++            return false;
++        mlir::Value rv = StripUnitShapeOpsAndWrapG(fnRet->getOperand(0), 0);
++        auto ds = rv.getDefiningOp<mlir::stablehlo::DynamicSliceOp>();
++        if (!ds)
++            return false;
++        auto arrArg = mlir::dyn_cast<mlir::BlockArgument>(ds.getOperand());
++        if (!arrArg || arrArg.getOwner() != &fnBlock)
++            return false;
++        mlir::Value actualArr = call.getOperand(arrArg.getArgNumber());
++        auto arrTy = mlir::dyn_cast<mlir::RankedTensorType>(actualArr.getType());
++        if (!arrTy || !arrTy.hasStaticShape() || arrTy.getDimSize(0) != trips)
++            return false;
++        if (!((arrTy.getRank() == 1 && ds.getSliceSizes()[0] == 1) ||
++              (arrTy.getRank() == 2 && arrTy.getDimSize(1) == 1 && ds.getSliceSizes()[0] == 1 &&
++               ds.getSliceSizes()[1] == 1)))
++            return false;
++        // Trace start index 0 back to a call argument.
++        mlir::Value s0 = ds.getStartIndices()[0];
++        for (int step = 0; step < 6; ++step) {
++            if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(s0); ba && ba.getOwner() == &fnBlock) {
++                outArr = actualArr;
++                outPosIdx = call.getOperand(ba.getArgNumber());
++                return true;
++            }
++            if (auto conv = s0.getDefiningOp<mlir::stablehlo::ConvertOp>()) {
++                s0 = conv.getOperand();
++                continue;
++            }
++            if (auto sel = s0.getDefiningOp<mlir::stablehlo::SelectOp>()) {
++                auto cmp = sel.getPred().getDefiningOp<mlir::stablehlo::CompareOp>();
++                if (cmp && cmp.getComparisonDirection() == mlir::stablehlo::ComparisonDirection::LT) {
++                    auto z = MatchIntConst(cmp.getRhs());
++                    if (z && *z == 0 && cmp.getLhs() == sel.getOnFalse()) {
++                        s0 = sel.getOnFalse();
++                        continue;
++                    }
++                }
++            }
++            break;
++        }
++    }
++    return false;
++}
++
++// Resolve a loop-invariant block argument of `body` to its outer WhileOp operand, or return `v`.
++mlir::Value ResolveOuterInvariant(mlir::Value v, mlir::stablehlo::WhileOp op, mlir::Block& body) {
++    if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(v); ba && ba.getOwner() == &body) {
++        size_t idx = ba.getArgNumber();
++        if (body.getTerminator()->getOperand(idx) == ba)
++            return op->getOperand(idx);
++    }
++    return v;
++}
++
++// Extract the per-iteration element value written into a `DataParallelMap` tape carry of `prevWhile`.
++std::optional<mlir::Value> ExtractTapeCarryElement(mlir::stablehlo::WhileOp prevWhile,
++                                                   size_t resultIdx, mlir::ModuleOp module) {
++    if (!prevWhile.getBody().hasOneBlock())
++        return std::nullopt;
++    auto& pBody = prevWhile.getBody().front();
++    auto* pRet = pBody.getTerminator();
++    if (!pRet || resultIdx >= pRet->getNumOperands())
++        return std::nullopt;
++    mlir::Value rv = pRet->getOperand(resultIdx);
++    mlir::Value carryArg = pBody.getArgument(resultIdx);
++    if (auto dus = rv.getDefiningOp<mlir::stablehlo::DynamicUpdateSliceOp>()) {
++        if (dus.getOperand() == carryArg)
++            return dus.getUpdate();
++        return std::nullopt;
++    }
++    if (auto call = rv.getDefiningOp<mlir::func::CallOp>()) {
++        auto fn = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
++        if (!fn || fn.isExternal() || !fn.getBody().hasOneBlock() || call.getNumResults() != 1)
++            return std::nullopt;
++        auto& fnBlock = fn.getBody().front();
++        auto* fnRet = fnBlock.getTerminator();
++        if (!fnRet || fnRet->getNumOperands() != 1)
++            return std::nullopt;
++        auto dus = fnRet->getOperand(0).getDefiningOp<mlir::stablehlo::DynamicUpdateSliceOp>();
++        if (!dus)
++            return std::nullopt;
++        auto opArg = mlir::dyn_cast<mlir::BlockArgument>(dus.getOperand());
++        if (!opArg || opArg.getOwner() != &fnBlock ||
++            call.getOperand(opArg.getArgNumber()) != carryArg)
++            return std::nullopt;
++        mlir::Value upd = dus.getUpdate();
++        for (int step = 0; step < 4; ++step) {
++            if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(upd); ba && ba.getOwner() == &fnBlock)
++                return call.getOperand(ba.getArgNumber());
++            if (auto r = upd.getDefiningOp<mlir::stablehlo::ReshapeOp>()) {
++                upd = r.getOperand();
++                continue;
++            }
++            if (auto b = upd.getDefiningOp<mlir::stablehlo::BroadcastInDimOp>()) {
++                upd = b.getOperand();
++                continue;
++            }
++            break;
++        }
++    }
++    return std::nullopt;
++}
++
++bool AreIdenticalForwardTapeArrays(mlir::Value arrA, mlir::Value arrB, mlir::ModuleOp module,
++                                   int depth = 0) {
++    if (depth > 4)
++        return false;
++    if (arrA == arrB)
++        return true;
++    auto resA = mlir::dyn_cast<mlir::OpResult>(arrA);
++    auto resB = mlir::dyn_cast<mlir::OpResult>(arrB);
++    if (!resA || !resB || resA.getOwner() != resB.getOwner())
++        return false;
++    if (auto prevCase = mlir::dyn_cast<mlir::stablehlo::CaseOp>(resA.getOwner())) {
++        auto branches = prevCase.getBranches();
++        if (branches.empty())
++            return false;
++        for (size_t b = 0; b < branches.size(); ++b) {
++            if (!branches[b].hasOneBlock())
++                return false;
++            auto* bRet = branches[b].front().getTerminator();
++            if (!bRet || resA.getResultNumber() >= bRet->getNumOperands() ||
++                resB.getResultNumber() >= bRet->getNumOperands())
++                return false;
++            mlir::Value vA = bRet->getOperand(resA.getResultNumber());
++            mlir::Value vB = bRet->getOperand(resB.getResultNumber());
++            if (IsZeroSplatConstant(vA) && IsZeroSplatConstant(vB))
++                continue;
++            if (!AreIdenticalForwardTapeArrays(vA, vB, module, depth + 1))
++                return false;
++        }
++        return true;
++    }
++    auto prevWhile = mlir::dyn_cast<mlir::stablehlo::WhileOp>(resA.getOwner());
++    if (!prevWhile || !prevWhile.getBody().hasOneBlock())
++        return false;
++    auto elemA = ExtractTapeCarryElement(prevWhile, resA.getResultNumber(), module);
++    auto elemB = ExtractTapeCarryElement(prevWhile, resB.getResultNumber(), module);
++    if (!elemA || !elemB)
++        return false;
++    mlir::Value vA = StripUnitShapeOpsAndWrapG(*elemA, 0);
++    mlir::Value vB = StripUnitShapeOpsAndWrapG(*elemB, 0);
++    auto& pBody = prevWhile.getBody().front();
++    return ValuesEquivalentUnderArgs(vA, pBody, vB, pBody);
++}
++
++bool IsIdentityCounterTape(mlir::Value arr, int64_t trips, mlir::ModuleOp module,
++                           mlir::Operation* consumerOp = nullptr, int depth = 0) {
++    if (depth > 4)
++        return false;
++    auto res = mlir::dyn_cast<mlir::OpResult>(arr);
++    if (!res)
++        return false;
++    if (auto prevCase = mlir::dyn_cast<mlir::stablehlo::CaseOp>(res.getOwner())) {
++        // Soundness: look through a CaseOp only when consumerOp is enclosed inside
++        // a CaseOp with the EXACT same branch index and branch count, and check the
++        // exact corresponding branch of prevCase.
++        if (!consumerOp)
++            return false;
++        auto enclosingCase = consumerOp->getParentOfType<mlir::stablehlo::CaseOp>();
++        if (!enclosingCase || enclosingCase.getIndex() != prevCase.getIndex() ||
++            enclosingCase.getBranches().size() != prevCase.getBranches().size())
++            return false;
++        size_t activeBranch = prevCase.getBranches().size();
++        for (size_t b = 0; b < enclosingCase.getBranches().size(); ++b) {
++            if (enclosingCase.getBranches()[b].isAncestor(consumerOp->getParentRegion())) {
++                activeBranch = b;
++                break;
++            }
++        }
++        if (activeBranch >= prevCase.getBranches().size())
++            return false;
++        auto& activePrevBranch = prevCase.getBranches()[activeBranch];
++        if (!activePrevBranch.hasOneBlock())
++            return false;
++        auto* rActive = activePrevBranch.front().getTerminator();
++        if (!rActive || res.getResultNumber() >= rActive->getNumOperands())
++            return false;
++        return IsIdentityCounterTape(rActive->getOperand(res.getResultNumber()), trips, module,
++                                     consumerOp, depth + 1);
++    }
++    auto prevWhile = mlir::dyn_cast<mlir::stablehlo::WhileOp>(res.getOwner());
++    if (!prevWhile || !prevWhile.getBody().hasOneBlock() || !prevWhile.getCond().hasOneBlock())
++        return false;
++    auto& pCond = prevWhile.getCond().front();
++    auto& pBody = prevWhile.getBody().front();
++    // Locate all counters initialized to 0 stepping by +1 in prevWhile.
++    std::unordered_set<void*> pCounters;
++    for (size_t i = 0; i < prevWhile.getNumOperands(); ++i) {
++        auto initC = MatchIntConst(prevWhile->getOperand(i));
++        if (!initC || *initC != 0)
++            continue;
++        auto* pRet = pBody.getTerminator();
++        if (auto add = pRet->getOperand(i).getDefiningOp<mlir::stablehlo::AddOp>()) {
++            auto arg = pBody.getArgument(i);
++            auto cR = MatchIntConst(add.getRhs());
++            auto cL = MatchIntConst(add.getLhs());
++            if ((add.getLhs() == arg && cR && *cR == 1) ||
++                (add.getRhs() == arg && cL && *cL == 1)) {
++                pCounters.insert(ToKey(arg));
++            }
++        }
++    }
++    if (pCounters.empty())
++        return false;
++    // Verify the tape carry itself writes at a 0-based +1 counter with trips elements.
++    bool validMap = false;
++    for (size_t i = 0; i < prevWhile.getNumOperands(); ++i) {
++        if (pCounters.count(ToKey(pBody.getArgument(i))) && IsSimpleCounterCond(pCond, i) &&
++            IsMapOutputCarry(pCond, pBody, module, i, res.getResultNumber(), trips)) {
++            validMap = true;
++            break;
++        }
++    }
++    if (!validMap)
++        return false;
++    auto elem = ExtractTapeCarryElement(prevWhile, res.getResultNumber(), module);
++    if (!elem)
++        return false;
++    return TracesToCounterSet(StripUnitShapeOpsAndWrapG(*elem, 0), pCounters, trips);
++}
++
++std::optional<std::vector<mlx::core::array>> TryEmitSegmentGroupParallel(
++    mlir::stablehlo::WhileOp op, size_t counterIndex, int64_t trips, const ValueMap& values,
++    mlir::ModuleOp module) {
++    if (trips < 32 || trips > kMaxCountedTrips || op.getNumOperands() > 24)
++        return std::nullopt;
++    auto& cond = op.getCond().front();
++    auto& body = op.getBody().front();
++    auto* ret = body.getTerminator();
++    if (!IsSimpleCounterCond(cond, counterIndex))
++        return std::nullopt;
++    auto initCounter = MatchIntConst(op->getOperand(counterIndex));
++    if (!initCounter || *initCounter != 0)
++        return std::nullopt;
++
++    // 1. Identify counters (primary + mirror) and classify remaining mutated carries.
++    std::unordered_set<void*> counterKeys{ToKey(body.getArgument(counterIndex))};
++    std::unordered_map<size_t, int64_t> mirrorCounters;
++    std::vector<size_t> candidateMutated;
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (i == counterIndex || ret->getOperand(i) == body.getArgument(i))
++            continue;
++        if (auto initM = MatchMirrorCounterCarry(op, cond, body, i); initM && *initM == 0) {
++            mirrorCounters.emplace(i, *initM);
++            counterKeys.insert(ToKey(body.getArgument(i)));
++            continue;
++        }
++        if (!cond.getArgument(i).use_empty())
++            return std::nullopt;
++        candidateMutated.push_back(i);
++    }
++    if (candidateMutated.empty())
++        return std::nullopt;
++
++    // Separate edge-indexed write-only output carries:
++    //  (a) FusedAddDus carries ([F, C] or [F] initialized to 0, as in reverse grad_edge,
++    //      whose start index traces to the loop counter or an identity counter tape — NOT
++    //      an arbitrary segment-index array when G == F),
++    //  (b) IsMapOutputCarry forward tape carries ([F], [F, 1], or [F, C], as in rematerialized
++    //      forward _sum_segments)
++    // from segment accumulators ([G, C] / [G]).
++    auto isEdgeSlotIndex = [&](mlir::Value s0) -> bool {
++        mlir::Value rawS0 = StripUnitShapeOpsAndWrapG(s0, trips);
++        if (TracesToCounterSet(rawS0, counterKeys, trips) ||
++            TracesToReverseCounterSet(rawS0, counterKeys, trips))
++            return true;
++        mlir::Value tapeArr, posIdx;
++        if (MatchEdgeIndexedScalar(rawS0, body, module, trips, tapeArr, posIdx)) {
++            mlir::Value outerTape = ResolveOuterInvariant(tapeArr, op, body);
++            bool idxMatches = TracesToCounterSet(posIdx, counterKeys, trips) ||
++                              TracesToReverseCounterSet(posIdx, counterKeys, trips);
++            if (idxMatches && IsIdentityCounterTape(outerTape, trips, module, op.getOperation()))
++                return true;
++        }
++        return false;
++    };
++    std::vector<size_t> accIndices;
++    std::vector<size_t> edgeOutputIndices;
++    std::vector<size_t> mapTapeOutputIndices;
++    std::vector<mlir::Value> edgeOutStart0s;
++    bool hasMapTapeOutputs = false;
++    for (size_t i : candidateMutated) {
++        auto ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++        if (!ty || !ty.hasStaticShape() || ty.getRank() < 1 || ty.getRank() > 2)
++            return std::nullopt;
++        auto arg = body.getArgument(i);
++        if (ty.getDimSize(0) == trips && arg.hasOneUse() &&
++            IsZeroSplatConstant(op->getOperand(i))) {
++            if (auto* retOp = ret->getOperand(i).getDefiningOp()) {
++                if (auto fused = MatchFusedAddDus(*retOp); fused && fused->carry == arg) {
++                    auto winTy =
++                        mlir::dyn_cast<mlir::RankedTensorType>(fused->dus.getUpdate().getType());
++                    if (winTy && winTy.getRank() == ty.getRank() && winTy.getDimSize(0) == 1 &&
++                        (ty.getRank() == 1 || winTy.getDimSize(1) == ty.getDimSize(1)) &&
++                        isEdgeSlotIndex(fused->dus.getStartIndices()[0])) {
++                        edgeOutputIndices.push_back(i);
++                        edgeOutStart0s.push_back(fused->dus.getStartIndices()[0]);
++                        continue;
++                    }
++                }
++            }
++        }
++        if (ty.getDimSize(0) == trips &&
++            IsMapOutputCarry(cond, body, module, counterIndex, i, trips)) {
++            edgeOutputIndices.push_back(i);
++            mapTapeOutputIndices.push_back(i);
++            hasMapTapeOutputs = true;
++            continue;
++        }
++        accIndices.push_back(i);
++    }
++    if (accIndices.empty())
++        return std::nullopt;
++    // Soundness for out-of-bounds segment IDs: map-tape outputs run in sentinel
++    // group `seg_g == G` with dummy zeroed accumulator registers, so they must not
++    // depend on any accumulator carry.
++    if (hasMapTapeOutputs) {
++        std::unordered_set<void*> accArgKeys;
++        for (size_t a : accIndices)
++            accArgKeys.insert(ToKey(body.getArgument(a)));
++        for (size_t mIdx : mapTapeOutputIndices) {
++            std::unordered_set<void*> visited{ToKey(body.getArgument(mIdx))};
++            std::vector<mlir::Value> wl{ret->getOperand(mIdx)};
++            while (!wl.empty()) {
++                mlir::Value v = wl.back();
++                wl.pop_back();
++                if (!visited.insert(ToKey(v)).second)
++                    continue;
++                if (accArgKeys.count(ToKey(v)) > 0)
++                    return std::nullopt;
++                if (auto* def = v.getDefiningOp(); def && def->getBlock() == &body) {
++                    for (mlir::Value operand : def->getOperands())
++                        wl.push_back(operand);
++                }
++            }
++        }
++    }
++
++    // Verify all segment accumulators share [G, C] (rank 2) or [G] (rank 1, C = 1).
++    auto firstAccTy = mlir::cast<mlir::RankedTensorType>(op->getOperand(accIndices[0]).getType());
++    int accRank = firstAccTy.getRank();
++    int64_t groups = firstAccTy.getDimSize(0);
++    int64_t channels = (accRank == 2) ? firstAccTy.getDimSize(1) : 1;
++    if (groups < 8 || groups > 65536 || channels < 1 || channels > 1024 ||
++        groups * channels < 32)
++        return std::nullopt;
++    for (size_t i : accIndices) {
++        auto ty = mlir::cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++        if (ty.getRank() != accRank || ty.getDimSize(0) != groups ||
++            (accRank == 2 && ty.getDimSize(1) != channels))
++            return std::nullopt;
++    }
++    for (size_t i : edgeOutputIndices) {
++        auto ty = mlir::cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++        bool validRank1 = (ty.getRank() == 1);
++        bool validRank2 =
++            (ty.getRank() == 2 && (ty.getDimSize(1) == channels || ty.getDimSize(1) == 1));
++        if (!validRank1 && !validRank2)
++            return std::nullopt;
++    }
++
++    // 2. Verify segment-group isolation: every read/write on every accumulator carry
++    // accesses ONLY row wrapped(seg_idx[e]) (forward) or wrapped(seg_idx[rev_e]) (reverse).
++    mlir::Value canonicalSegArr;
++    std::optional<bool> isReverse;
++    auto checkSegIndex = [&](mlir::Value idxVal) -> bool {
++        mlir::Value raw = StripUnitShapeOpsAndWrapG(idxVal, groups);
++        mlir::Value arr, posIdx;
++        if (!MatchEdgeIndexedScalar(raw, body, module, trips, arr, posIdx))
++            return false;
++        mlir::Value outerArr = ResolveOuterInvariant(arr, op, body);
++        if (values.find(ToKey(outerArr)) == values.end())
++            return false;
++        auto arrTy = mlir::dyn_cast<mlir::RankedTensorType>(outerArr.getType());
++        if (!arrTy || !mlir::isa<mlir::IntegerType>(arrTy.getElementType()) ||
++            arrTy.getElementType().isInteger(1))
++            return false;
++        bool fwd = TracesToCounterSet(posIdx, counterKeys, trips);
++        bool rev = !fwd && TracesToReverseCounterSet(posIdx, counterKeys, trips);
++        if (!fwd && !rev)
++            return false;
++        if (!isReverse)
++            isReverse = rev;
++        else if (*isReverse != rev)
++            return false;
++        if (!canonicalSegArr) {
++            canonicalSegArr = outerArr;
++        } else if (!AreIdenticalForwardTapeArrays(outerArr, canonicalSegArr, module)) {
++            return false;
++        }
++        return true;
++    };
++
++    for (size_t accIdx : accIndices) {
++        std::unordered_set<void*> chain{ToKey(body.getArgument(accIdx))};
++        std::vector<mlir::Value> worklist{body.getArgument(accIdx)};
++        while (!worklist.empty()) {
++            mlir::Value cur = worklist.back();
++            worklist.pop_back();
++            for (auto& use : cur.getUses()) {
++                mlir::Operation* user = use.getOwner();
++                if (user == ret) {
++                    if (use.getOperandNumber() != accIdx)
++                        return std::nullopt;
++                    continue;
++                }
++                if (user->getBlock() != &body)
++                    return std::nullopt;
++                if (auto ds = mlir::dyn_cast<mlir::stablehlo::DynamicSliceOp>(user)) {
++                    if (use.getOperandNumber() != 0)
++                        return std::nullopt;
++                    auto sz = ds.getSliceSizes();
++                    if (sz[0] != 1 || (accRank == 2 && sz[1] != channels))
++                        return std::nullopt;
++                    if (!checkSegIndex(ds.getStartIndices()[0]))
++                        return std::nullopt;
++                    continue;
++                }
++                if (auto g = mlir::dyn_cast<mlir::stablehlo::GatherOp>(user)) {
++                    if (use.getOperandNumber() != 0)
++                        return std::nullopt;
++                    auto dn = g.getDimensionNumbers();
++                    auto cs = dn.getCollapsedSliceDims();
++                    auto sm = dn.getStartIndexMap();
++                    if (cs.size() != 1 || cs[0] != 0 || sm.size() != 1 || sm[0] != 0)
++                        return std::nullopt;
++                    if (accRank == 2 && g.getSliceSizes()[1] != channels)
++                        return std::nullopt;
++                    if (!checkSegIndex(g.getStartIndices()))
++                        return std::nullopt;
++                    continue;
++                }
++                if (auto sc = mlir::dyn_cast<mlir::stablehlo::ScatterOp>(user)) {
++                    if (use.getOperandNumber() != 0 || sc.getInputs().size() != 1 ||
++                        sc.getUpdates().size() != 1)
++                        return std::nullopt;
++                    auto kind = DetectScatterType(sc.getUpdateComputation());
++                    if (kind != ScatterType::Update && kind != ScatterType::Add)
++                        return std::nullopt;
++                    auto dn = sc.getScatterDimensionNumbers();
++                    auto ins = dn.getInsertedWindowDims();
++                    auto s2o = dn.getScatterDimsToOperandDims();
++                    if (ins.size() != 1 || ins[0] != 0 || s2o.size() != 1 || s2o[0] != 0)
++                        return std::nullopt;
++                    if (!checkSegIndex(sc.getScatterIndices()))
++                        return std::nullopt;
++                    if (chain.insert(ToKey(sc.getResult(0))).second)
++                        worklist.push_back(sc.getResult(0));
++                    continue;
++                }
++                if (auto fused = MatchFusedAddDus(*user); fused && fused->carry == cur) {
++                    auto winTy =
++                        mlir::dyn_cast<mlir::RankedTensorType>(fused->dus.getUpdate().getType());
++                    if (!winTy || winTy.getRank() != accRank || winTy.getDimSize(0) != 1 ||
++                        (accRank == 2 && winTy.getDimSize(1) != channels))
++                        return std::nullopt;
++                    if (!checkSegIndex(fused->dus.getStartIndices()[0]))
++                        return std::nullopt;
++                    if (chain.insert(ToKey(user->getResult(0))).second)
++                        worklist.push_back(user->getResult(0));
++                    continue;
++                }
++                // Any other use of an accumulator carry breaks segment-group isolation.
++                return std::nullopt;
++            }
++        }
++        if (chain.count(ToKey(ret->getOperand(accIdx))) == 0)
++            return std::nullopt;
++    }
++    if (!canonicalSegArr || !isReverse)
++        return std::nullopt;
++    // Map tape carries write at `counterIndex` (forward order `e`), not reverse.
++    if (hasMapTapeOutputs && *isReverse)
++        return std::nullopt;
++
++    // Verify edge-indexed write-only output carries write to unique per-edge slot `e`/`rev_e`.
++    for (mlir::Value s0 : edgeOutStart0s) {
++        mlir::Value rawS0 = StripUnitShapeOpsAndWrapG(s0, trips);
++        bool ok = false;
++        if (!*isReverse && TracesToCounterSet(rawS0, counterKeys, trips)) {
++            ok = true;
++        } else if (*isReverse && TracesToReverseCounterSet(rawS0, counterKeys, trips)) {
++            ok = true;
++        } else {
++            mlir::Value tapeArr, posIdx;
++            if (MatchEdgeIndexedScalar(rawS0, body, module, trips, tapeArr, posIdx)) {
++                mlir::Value outerTape = ResolveOuterInvariant(tapeArr, op, body);
++                bool idxMatches = *isReverse ? TracesToReverseCounterSet(posIdx, counterKeys, trips)
++                                             : TracesToCounterSet(posIdx, counterKeys, trips);
++                if (idxMatches && IsIdentityCounterTape(outerTape, trips, module, op.getOperation()))
++                    ok = true;
++            }
++        }
++        if (!ok)
++            return std::nullopt;
++    }
++
++    // 3. Prepare GPU-side sortedness check (0 host syncs!).
++    auto segIt = values.find(ToKey(canonicalSegArr));
++    if (segIt == values.end())
++        return std::nullopt;
++    auto segFlat = FlattenTo1D(segIt->second, trips);
++    auto segI64 = mlx::core::astype(segFlat, mlx::core::int64);
++    auto wrappedSeg = mlx::core::where(
++        mlx::core::less(segI64, mlx::core::array(int64_t{0}, mlx::core::int64)),
++        mlx::core::add(segI64, mlx::core::array(groups, mlx::core::int64)), segI64);
++    auto isSortedArr = mlx::core::reshape(
++        mlx::core::all(mlx::core::less_equal(
++            mlx::core::slice(wrappedSeg, {0}, {static_cast<int32_t>(trips - 1)}),
++            mlx::core::slice(wrappedSeg, {1}, {static_cast<int32_t>(trips)}))),
++        {1});
++
++    // 4. Emit SegmentGroupParallel Metal kernel (`grid = {activeGroups * C, 1, 1}`).
++    const bool hasEdgeOutputs = !edgeOutputIndices.empty();
++    const int64_t activeGroups = hasEdgeOutputs ? (groups + 1) : groups;
++    const int64_t totalThreads = activeGroups * channels;
++    if (totalThreads > std::numeric_limits<int>::max())
++        return std::nullopt;
++
++    RegionCodegen cg(values, module, RegionMode::SegmentGroupParallel, trips, totalThreads, {},
++                     channels);
++    cg.segEdgeIndexExpr = *isReverse ? "seg_rev_e" : "seg_e";
++
++    cg.source << "uint seg_gid = thread_position_in_grid.x;\n";
++    cg.source << "if (seg_gid >= " << totalThreads << "u) return;\n";
++    if (channels > 1) {
++        cg.source << "uint seg_g = seg_gid / " << channels << "u;\n";
++        cg.source << "uint lane_id = seg_gid % " << channels << "u;\n";
++    } else {
++        cg.source << "uint seg_g = seg_gid;\n";
++        cg.source << "uint lane_id = 0u;\n";
++    }
++
++    // Dedicated flat segment-index & sortedness kernel inputs.
++    std::string segFlatName = "seg_idx_flat";
++    std::string segSortedName = "seg_is_sorted";
++    cg.directInputs.push_back(segFlat);
++    cg.directInputNames.push_back(segFlatName);
++    cg.directInputs.push_back(isSortedArr);
++    cg.directInputNames.push_back(segSortedName);
++
++    // Pre-capture canonicalSegArr (unsliced 1D) so body accesses never slice it if F == C.
++    cg.captureInput(canonicalSegArr, false);
++
++    Bindings bodyEnv;
++    std::unordered_set<void*> inPlace;
++    std::vector<Tensor> accRegs(accIndices.size());
++    std::vector<Tensor> accOutTensors(accIndices.size());
++    std::vector<Tensor> edgeOutTensors(edgeOutputIndices.size());
++    std::vector<size_t> accOutSlots(accIndices.size(), 0);
++    std::vector<size_t> edgeOutSlots(edgeOutputIndices.size(), 0);
++    std::unordered_map<size_t, size_t> accCarryPos;
++    std::unordered_map<size_t, size_t> edgeCarryPos;
++    for (size_t k = 0; k < accIndices.size(); ++k)
++        accCarryPos[accIndices[k]] = k;
++    for (size_t k = 0; k < edgeOutputIndices.size(); ++k)
++        edgeCarryPos[edgeOutputIndices[k]] = k;
++
++    // Prepare counter variables declared before loop.
++    auto counterType =
++        mlir::cast<mlir::RankedTensorType>(op->getOperand(counterIndex).getType());
++    std::string cty = MetalType(counterType.getElementType());
++    if (cty.empty())
++        return std::nullopt;
++    cg.source << cty << " seg_counter[1];\n";
++    Tensor counterTensor;
++    counterTensor.name = "seg_counter";
++    counterTensor.type = counterType;
++    counterTensor.size = 1;
++    counterTensor.fullSize = 1;
++    counterTensor.storage = StorageKind::LocalPrivate;
++    bodyEnv.emplace(ToKey(body.getArgument(counterIndex)), counterTensor);
++
++    std::vector<std::pair<std::string, std::string>> mirrorDecls;
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (i == counterIndex)
++            continue;
++        if (auto mit = mirrorCounters.find(i); mit != mirrorCounters.end()) {
++            auto mTy = mlir::cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++            std::string mcty = MetalType(mTy.getElementType());
++            if (mcty.empty())
++                return std::nullopt;
++            std::string mname = "seg_mirror_" + std::to_string(i);
++            cg.source << mcty << " " << mname << "[1];\n";
++            mirrorDecls.emplace_back(mname, mcty);
++            Tensor mT;
++            mT.name = mname;
++            mT.type = mTy;
++            mT.size = 1;
++            mT.fullSize = 1;
++            mT.storage = StorageKind::LocalPrivate;
++            bodyEnv.emplace(ToKey(body.getArgument(i)), std::move(mT));
++        } else if (auto ait = accCarryPos.find(i); ait != accCarryPos.end()) {
++            size_t k = ait->second;
++            auto initIn = cg.captureInput(op->getOperand(i), channels > 1);
++            if (!initIn)
++                return std::nullopt;
++            auto elemTy = initIn->type.getElementType();
++            std::string ety = MetalType(elemTy);
++            std::string rname = "seg_acc_" + std::to_string(k);
++            cg.source << ety << " " << rname << "[1];\n";
++            Tensor regT;
++            regT.name = rname;
++            regT.type = initIn->type;
++            regT.size = 1;
++            regT.fullSize = initIn->fullSize;
++            regT.storage = StorageKind::LocalPrivate;
++            if (channels > 1) {
++                regT.laneKind = LaneSliceKind::Trailing;
++                regT.laneSliced = true;
++                regT.laneCount = channels;
++                regT.laneStride = channels;
++            }
++            accRegs[k] = regT;
++            cg.segAccKeys.insert(ToKey(body.getArgument(i)));
++            inPlace.insert(ToKey(body.getArgument(i)));
++            bodyEnv.emplace(ToKey(body.getArgument(i)), regT);
++
++            accOutSlots[k] = cg.directOutputNames.size();
++            std::string oname = "output" + std::to_string(accOutSlots[k]);
++            auto outT = DescribeTensor(op->getOperand(i).getType(), oname);
++            if (!outT)
++                return std::nullopt;
++            outT->storage = StorageKind::OutputDirect;
++            if (channels > 1) {
++                outT->laneKind = LaneSliceKind::Trailing;
++                outT->laneSliced = true;
++                outT->laneCount = channels;
++                outT->laneStride = channels;
++                outT->localShape.pop_back();
++                outT->size = outT->fullSize / channels;
++            }
++            cg.directOutputNames.push_back(oname);
++            cg.directOutputShapes.push_back({static_cast<int32_t>(outT->fullSize)});
++            cg.directOutputDtypes.push_back(MlirTypeToMlxDtype(elemTy));
++            accOutTensors[k] = *outT;
++
++            // Load initial value for seg_g < G before loop; sentinel seg_g == G uses 0.
++            cg.source << "if (seg_g < " << groups << "u) " << rname << "[0] = "
++                      << initIn->at("seg_g") << "; else " << rname << "[0] = " << ety
++                      << "(0);\n";
++        } else if (auto eit = edgeCarryPos.find(i); eit != edgeCarryPos.end()) {
++            size_t k = eit->second;
++            edgeOutSlots[k] = cg.directOutputNames.size();
++            std::string oname = "output" + std::to_string(edgeOutSlots[k]);
++            auto outT = DescribeTensor(op->getOperand(i).getType(), oname);
++            if (!outT)
++                return std::nullopt;
++            outT->storage = StorageKind::OutputDirect;
++            bool sliceEdgeOut =
++                channels > 1 && outT->type.getRank() == 2 && outT->type.getDimSize(1) == channels;
++            if (sliceEdgeOut) {
++                outT->laneKind = LaneSliceKind::Trailing;
++                outT->laneSliced = true;
++                outT->laneCount = channels;
++                outT->laneStride = channels;
++                outT->localShape.pop_back();
++                outT->size = outT->fullSize / channels;
++            }
++            cg.directOutputNames.push_back(oname);
++            cg.directOutputShapes.push_back({static_cast<int32_t>(outT->fullSize)});
++            cg.directOutputDtypes.push_back(MlirTypeToMlxDtype(outT->type.getElementType()));
++            edgeOutTensors[k] = *outT;
++            cg.segEdgeOutputs.emplace(ToKey(body.getArgument(i)), *outT);
++            bodyEnv.emplace(ToKey(body.getArgument(i)), *outT);
++        } else {
++            auto ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++            bool sliceIn = false;
++            if (channels > 1 && ty) {
++                if (ty.getRank() >= 2 && ty.getDimSize(ty.getRank() - 1) == channels) {
++                    sliceIn = true;
++                } else if (ty.getRank() == 1 && ty.getDimSize(0) == channels &&
++                           op->getOperand(i) != canonicalSegArr) {
++                    bool usedAsEdgeIdx = false;
++                    for (auto& use : body.getArgument(i).getUses()) {
++                        mlir::Operation* u = use.getOwner();
++                        if (mlir::isa<mlir::stablehlo::DynamicSliceOp, mlir::stablehlo::GatherOp>(
++                                u)) {
++                            usedAsEdgeIdx = true;
++                            break;
++                        }
++                        if (auto call = mlir::dyn_cast<mlir::func::CallOp>(u)) {
++                            auto fn = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
++                            if (fn && !fn.isExternal() && fn.getBody().hasOneBlock() &&
++                                use.getOperandNumber() < fn.getBody().front().getNumArguments()) {
++                                auto pArg =
++                                    fn.getBody().front().getArgument(use.getOperandNumber());
++                                for (auto& innerUse : pArg.getUses()) {
++                                    if (mlir::isa<mlir::stablehlo::DynamicSliceOp,
++                                                  mlir::stablehlo::GatherOp>(
++                                            innerUse.getOwner())) {
++                                        usedAsEdgeIdx = true;
++                                        break;
++                                    }
++                                }
++                            }
++                            if (usedAsEdgeIdx)
++                                break;
++                        }
++                    }
++                    sliceIn = !usedAsEdgeIdx;
++                }
++            }
++            auto cap = cg.captureInput(op->getOperand(i), sliceIn);
++            if (!cap)
++                return std::nullopt;
++            bodyEnv.emplace(ToKey(body.getArgument(i)), *cap);
++        }
++    }
++
++    // Compute per-thread edge range(s). When hasEdgeOutputs is true, sentinel group
++    // seg_g == G runs the loop body for out-of-bounds edges (wm < 0 || wm >= G) so both
++    // FusedAddDus reverse carries and IsMapOutputCarry forward tapes match sequential
++    // semantics without touching accumulator outputs.
++    if (hasEdgeOutputs) {
++        cg.source << "uint r0_b = 0u, r0_e = " << trips << "u, r1_b = 0u, r1_e = 0u;\n";
++        cg.source << "if (" << segSortedName << "[0]) {\n";
++        cg.source << "if (seg_g == " << groups << "u) {\n";
++        cg.source << "uint lo0 = 0u, hi0 = " << trips << "u;\n";
++        cg.source << "while (lo0 < hi0) { uint mid = lo0 + ((hi0 - lo0) >> 1u); long rm = long("
++                  << segFlatName << "[mid]); long wm = rm < 0l ? (rm + " << groups
++                  << "l) : rm; if (wm < 0l) lo0 = mid + 1u; else hi0 = mid; }\n";
++        cg.source << "uint lo1 = lo0, hi1 = " << trips << "u;\n";
++        cg.source << "while (lo1 < hi1) { uint mid = lo1 + ((hi1 - lo1) >> 1u); long rm = long("
++                  << segFlatName << "[mid]); long wm = rm < 0l ? (rm + " << groups
++                  << "l) : rm; if (wm < " << groups
++                  << "l) lo1 = mid + 1u; else hi1 = mid; }\n";
++        cg.source << "r0_b = 0u; r0_e = lo0; r1_b = lo1; r1_e = " << trips << "u;\n";
++        cg.source << "} else {\n";
++        cg.source << "uint lo = 0u, hi = " << trips << "u;\n";
++        cg.source << "while (lo < hi) { uint mid = lo + ((hi - lo) >> 1u); long rm = long("
++                  << segFlatName << "[mid]); long wm = rm < 0l ? (rm + " << groups
++                  << "l) : rm; if (wm < long(seg_g)) lo = mid + 1u; else hi = mid; }\n";
++        cg.source << "r0_b = lo; hi = " << trips << "u;\n";
++        cg.source << "while (lo < hi) { uint mid = lo + ((hi - lo) >> 1u); long rm = long("
++                  << segFlatName << "[mid]); long wm = rm < 0l ? (rm + " << groups
++                  << "l) : rm; if (wm <= long(seg_g)) lo = mid + 1u; else hi = mid; }\n";
++        cg.source << "r0_e = lo;\n}\n}\n";
++        cg.source << "for (uint seg_pass = 0u; seg_pass < 2u; ++seg_pass) {\n";
++        cg.source << "uint e_begin = (seg_pass == 0u) ? r0_b : r1_b;\n";
++        cg.source << "uint e_end = (seg_pass == 0u) ? r0_e : r1_e;\n";
++    } else {
++        // Binary search [e_begin, e_end) when sorted; full [0, trips) scan otherwise.
++        cg.source << "uint e_begin = 0u;\n";
++        cg.source << "uint e_end = " << trips << "u;\n";
++        cg.source << "if (" << segSortedName << "[0]) {\n";
++        cg.source << "uint lo = 0u, hi = " << trips << "u;\n";
++        cg.source << "while (lo < hi) { uint mid = lo + ((hi - lo) >> 1u); long rm = long("
++                  << segFlatName << "[mid]); long wm = rm < 0l ? (rm + " << groups
++                  << "l) : rm; if (wm < long(seg_g)) lo = mid + 1u; else hi = mid; }\n";
++        cg.source << "e_begin = lo; hi = " << trips << "u;\n";
++        cg.source << "while (lo < hi) { uint mid = lo + ((hi - lo) >> 1u); long rm = long("
++                  << segFlatName << "[mid]); long wm = rm < 0l ? (rm + " << groups
++                  << "l) : rm; if (wm <= long(seg_g)) lo = mid + 1u; else hi = mid; }\n";
++        cg.source << "e_end = lo;\n}\n";
++    }
++
++    auto emitUnsortedFilter = [&](const char* edgeExpr) {
++        cg.source << "if (!" << segSortedName << "[0]) { long rm = long(" << segFlatName << "["
++                  << edgeExpr << "]); long wm = rm < 0l ? (rm + " << groups << "l) : rm; ";
++        if (hasEdgeOutputs)
++            cg.source << "bool seg_match = (seg_g < " << groups
++                      << "u) ? (wm == long(seg_g)) : (wm < 0l || wm >= " << groups
++                      << "l); if (!seg_match) continue; }\n";
++        else
++            cg.source << "if (wm != long(seg_g)) continue; }\n";
++    };
++
++    if (!*isReverse) {
++        cg.source << "for (uint seg_e = e_begin; seg_e < e_end; ++seg_e) {\n";
++        emitUnsortedFilter("seg_e");
++        cg.source << "seg_counter[0] = " << cty << "(seg_e);\n";
++        for (const auto& [mname, mcty] : mirrorDecls)
++            cg.source << mname << "[0] = " << mcty << "(seg_e);\n";
++    } else {
++        cg.source << "for (uint seg_rev_i = e_end; seg_rev_i > e_begin; --seg_rev_i) {\n";
++        cg.source << "uint seg_rev_e = seg_rev_i - 1u;\n";
++        emitUnsortedFilter("seg_rev_e");
++        cg.source << "uint seg_iter = " << (trips - 1) << "u - seg_rev_e;\n";
++        cg.source << "seg_counter[0] = " << cty << "(seg_iter);\n";
++        for (const auto& [mname, mcty] : mirrorDecls)
++            cg.source << mname << "[0] = " << mcty << "(seg_iter);\n";
++    }
++
++    auto next = cg.emitBlock(body, std::move(bodyEnv), inPlace);
++    if (!next || next->size() != op.getNumOperands())
++        return std::nullopt;
++
++    // Write updated register accumulators back to seg_acc_k for the next edge in this group.
++    for (size_t k = 0; k < accIndices.size(); ++k) {
++        const auto& val = (*next)[accIndices[k]];
++        if (val.size != 1)
++            return std::nullopt;
++        if (val.name != accRegs[k].name)
++            cg.source << accRegs[k].at("0u") << " = " << val.at("0u") << ";\n";
++    }
++    cg.source << "}\n";
++    if (hasEdgeOutputs)
++        cg.source << "}\n";
++
++    // Write final register accumulators ONCE to device memory!
++    if (hasEdgeOutputs)
++        cg.source << "if (seg_g < " << groups << "u) {\n";
++    for (size_t k = 0; k < accIndices.size(); ++k)
++        cg.source << accOutTensors[k].at("seg_g") << " = " << accRegs[k].at("0u") << ";\n";
++    if (hasEdgeOutputs)
++        cg.source << "}\n";
++
++    if (cg.directInputs.size() + cg.directOutputNames.size() > 29)
++        return std::nullopt;
++
++    std::string src = cg.source.str();
++    std::string kname =
++        MakeKernelName("phydrax_region_seg", src, cg.directInputs, cg.directOutputDtypes);
++    auto kernel = mlx::core::fast::metal_kernel(kname, cg.directInputNames, cg.directOutputNames,
++                                                src, RegionMslHeader(), true, false, {});
++    int gridX = static_cast<int>(totalThreads);
++    auto kernelOut = kernel(cg.directInputs, cg.directOutputShapes, cg.directOutputDtypes,
++                            {gridX, 1, 1}, {std::min(gridX, 256), 1, 1}, {}, std::nullopt, false,
++                            mlx::core::Device::gpu);
++
++    std::vector<mlx::core::array> results;
++    results.reserve(op.getNumOperands());
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (i == counterIndex) {
++            results.push_back(MakeScalarInt(counterType.getElementType(), trips));
++        } else if (auto mit = mirrorCounters.find(i); mit != mirrorCounters.end()) {
++            auto mTy = mlir::cast<mlir::RankedTensorType>(op.getResult(i).getType());
++            results.push_back(MakeScalarInt(mTy.getElementType(), mit->second + trips));
++        } else if (auto ait = accCarryPos.find(i); ait != accCarryPos.end()) {
++            size_t slot = accOutSlots[ait->second];
++            auto rTy = mlir::cast<mlir::RankedTensorType>(op.getResult(i).getType());
++            results.push_back(mlx::core::reshape(kernelOut[slot], GetShape(rTy)));
++        } else if (auto eit = edgeCarryPos.find(i); eit != edgeCarryPos.end()) {
++            size_t slot = edgeOutSlots[eit->second];
++            auto rTy = mlir::cast<mlir::RankedTensorType>(op.getResult(i).getType());
++            results.push_back(mlx::core::reshape(kernelOut[slot], GetShape(rTy)));
++        } else {
++            results.push_back(values.at(ToKey(op->getOperand(i))));
++        }
++    }
++    return results;
++}
++
+ // ============================================================================
+ // Mode 2B: TrailingChannelParallel (e.g. _sum_segments det/comp & rev _gather)
+ // ============================================================================
+@@ -775,7 +1865,7 @@ const char* SlabMetalType(SlabDtype d) {
+ // used to certify that per-trajectory early exit in BatchedCooperativeSlab matches JAX's
+ // `vmap(while_loop)` select-masking semantics bit-for-bit.
+ bool ValuesEquivalentUnderArgs(mlir::Value a, mlir::Block& blockA, mlir::Value b,
+-                               mlir::Block& blockB, int depth = 0) {
++                               mlir::Block& blockB, int depth) {
+     if (depth > 32)
+         return false;
+     if (a == b)
+@@ -1802,6 +2892,8 @@ std::optional<std::vector<mlx::core::array>> TryDeviceCountedRegion(mlir::stable
+     }
+     if (auto res = TryEmitLeadingLaneParallel(op, counterIndex, trips, values, module))
+         return res;
++    if (auto res = TryEmitSegmentGroupParallel(op, counterIndex, trips, values, module))
++        return res;
+     if (auto res = TryEmitTrailingChannelParallel(op, counterIndex, trips, values, module))
+         return res;
+     if (auto res = TryEmitDirectSequential(op, counterIndex, trips, values, module))
+diff --git a/src/pjrt_plugin/ops/handler_utils.h b/src/pjrt_plugin/ops/handler_utils.h
+index 085b3f9..3314bca 100644
+--- a/src/pjrt_plugin/ops/handler_utils.h
++++ b/src/pjrt_plugin/ops/handler_utils.h
+@@ -46,6 +46,9 @@ struct ExecContext {
+     // evaluated together with the outputs so an effect runs even when none of
+     // its results is consumed.
+     std::vector<mlx::core::array> side_effects;
++    // Cumulative compile-unit budgets for pure loop/case inlining & predication.
++    size_t inlined_ops = 0;
++    size_t predicated_device_cases = 0;
+ };
+ 
+ // Op handler function type

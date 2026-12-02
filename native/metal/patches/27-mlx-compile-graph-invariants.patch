@@ -1,0 +1,225 @@
+--- a/mlx/compile.cpp
++++ b/mlx/compile.cpp
+@@ -229,14 +229,21 @@
+ // Helper like below but only merges the two provided arrays. If the src has
+ // siblings then these won't be merged to the dst.
+ void merge_one(array& dst, array& src, ParentsMap& parents_map) {
++  if (dst.id() == src.id()) {
++    return;
++  }
+   auto src_parents = parents_map.find(src.id());
+   if (src_parents == parents_map.end()) {
+     return;
+   }
++  auto moved_parents = std::move(src_parents->second);
++  // Remove the source before touching dst so rehashes cannot invalidate
++  // src_parents.
++  parents_map.erase(src_parents);
+   auto& pairs = parents_map[dst.id()];
+-  for (auto& parent : src_parents->second) {
++  for (auto& parent : moved_parents) {
+     parent.first.inputs()[parent.second] = dst;
+-    pairs.push_back(parent);
++    pairs.push_back(std::move(parent));
+   }
+ 
+   // If src is a parent of dst, remove it from dst's parents
+@@ -247,8 +254,6 @@
+       it++;
+     }
+   }
+-  // Remove the source from the map to avoid fusing with it again
+-  parents_map.erase(src_parents);
+ }
+ 
+ // Helper that merges two arrays in the graph by setting the parents of the
+@@ -672,6 +677,8 @@
+   }
+   tape = std::move(new_tape);
+ 
++  std::unordered_set<uintptr_t> merged_away;
++
+   // Remove no-ops
+   {
+     for (auto& arr : tape) {
+@@ -680,6 +687,7 @@
+         continue;
+       }
+       merge_one(arr.inputs()[0], arr, parents_map);
++      merged_away.insert(arr.id());
+       if (auto it = output_map.find(arr.id()); it != output_map.end()) {
+         it->second = arr.inputs()[0];
+       }
+@@ -693,6 +701,9 @@
+   std::unordered_map<std::uintptr_t, uint32_t> tape_order;
+   for (uint32_t i = 0; i < tape.size(); ++i) {
+     tape_order.insert({tape[i].id(), i});
++    for (auto& s : tape[i].siblings()) {
++      tape_order.insert({s.id(), i});
++    }
+   }
+ 
+   std::unordered_set<uintptr_t> output_set;
+@@ -708,19 +719,55 @@
+       auto maybe_merge_parents = [&](auto& a) {
+         auto parents = parents_map.find(a.id());
+         if (parents != parents_map.end()) {
+-          auto N = parents->second.size();
++          auto& parent_vec = parents->second;
++          auto N = parent_vec.size();
+           std::vector<bool> mask(N, false);
++          for (int i = 0; i < N; ++i) {
++            if (merged_away.find(parent_vec[i].first.id()) !=
++                merged_away.end()) {
++              mask[i] = true;
++            }
++          }
++
++          auto has_output = [&](const array& x) {
++            if (output_set.find(x.id()) != output_set.end()) {
++              return true;
++            }
++            for (auto& s : x.siblings()) {
++              if (output_set.find(s.id()) != output_set.end()) {
++                return true;
++              }
++            }
++            return false;
++          };
+ 
+           auto try_merge = [&](int dst_idx, int src_idx) {
+-            if (tape_order[parents->second[src_idx].first.id()] <
+-                tape_order[parents->second[dst_idx].first.id()]) {
++            if (mask[dst_idx] || mask[src_idx]) {
++              return;
++            }
++            if (merged_away.find(parent_vec[dst_idx].first.id()) !=
++                merged_away.end()) {
++              mask[dst_idx] = true;
++              return;
++            }
++            if (merged_away.find(parent_vec[src_idx].first.id()) !=
++                merged_away.end()) {
++              mask[src_idx] = true;
++              return;
++            }
++            if (tape_order[parent_vec[src_idx].first.id()] <
++                tape_order[parent_vec[dst_idx].first.id()]) {
+               std::swap(src_idx, dst_idx);
+             }
+-            auto& src = parents->second[src_idx].first;
+-            auto& dst = parents->second[dst_idx].first;
++            auto& src = parent_vec[src_idx].first;
++            auto& dst = parent_vec[dst_idx].first;
+             if (src.id() != dst.id() && array_equivalent(src, dst) &&
+-                output_set.find(src.id()) == output_set.end()) {
++                !has_output(src)) {
+               merge(dst, src, parents_map);
++              merged_away.insert(src.id());
++              for (auto& s : src.siblings()) {
++                merged_away.insert(s.id());
++              }
+               mask[src_idx] = true;
+             }
+           };
+@@ -733,9 +780,12 @@
+                 dst_map;
+             // Find possibly mergeable groups
+             for (int i = 0; i < N; i++) {
++              if (mask[i]) {
++                continue;
++              }
+               // Make the hash key
+               std::vector<uint64_t> key;
+-              auto& curr = parents->second[i].first;
++              auto& curr = parent_vec[i].first;
+               key.reserve(curr.inputs().size() + 2);
+               for (auto& in : curr.inputs()) {
+                 key.push_back(in.id());
+@@ -779,8 +829,10 @@
+ 
+           // Erase orphaned parents so we don't keep fusing with them
+           for (int i = N - 1; i >= 0; --i) {
+-            if (mask[i]) {
+-              parents->second.erase(parents->second.begin() + i);
++            if (mask[i] ||
++                merged_away.find(parent_vec[i].first.id()) !=
++                    merged_away.end()) {
++              parent_vec.erase(parent_vec.begin() + i);
+             }
+           }
+           return false;
+@@ -796,6 +848,11 @@
+       // outputs, it is safe to remove it from the tape
+       if (!discard) {
+         new_tape.push_back(std::move(arr));
++      } else {
++        merged_away.insert(arr.id());
++        for (auto& s : arr.siblings()) {
++          merged_away.insert(s.id());
++        }
+       }
+     }
+     tape = std::move(new_tape);
+@@ -846,6 +903,27 @@
+     std::function<void(const array&, int, const Stream&, const Shape&)> recurse;
+     std::unordered_set<uintptr_t> cache;
+     std::unordered_set<uintptr_t> input_set;
++    std::vector<std::pair<array, array>> split_records;
++    auto undo_split = [&](array& orig_a, array& split_b) {
++      merge_one(orig_a, split_b, parents_map);
++      for (auto& in : split_b.inputs()) {
++        if (auto pit = parents_map.find(in.id()); pit != parents_map.end()) {
++          auto& vec = pit->second;
++          vec.erase(
++              std::remove_if(
++                  vec.begin(),
++                  vec.end(),
++                  [&](const auto& p) { return p.first.id() == split_b.id(); }),
++              vec.end());
++        }
++      }
++    };
++    auto undo_all_splits = [&]() {
++      for (auto it = split_records.rbegin(); it != split_records.rend(); ++it) {
++        undo_split(it->first, it->second);
++      }
++      split_records.clear();
++    };
+     recurse = [&](const array& a,
+                   int depth,
+                   const Stream& s,
+@@ -888,8 +966,16 @@
+       if (!all_parents_in) {
+         if (a.has_primitive() && is_broadcast(a.primitive()) &&
+             input_set.size() < max_compile_arrays) {
+-          array b = split_one(a, parents_map, cache);
++          array orig_a = a;
++          array b = split_one(orig_a, parents_map, cache);
++          split_records.emplace_back(orig_a, b);
+           recurse(b, depth, s, shape);
++          if (cache.find(b.id()) == cache.end()) {
++            auto rec = split_records.back();
++            split_records.pop_back();
++            undo_split(rec.first, rec.second);
++            input_set.insert(orig_a.id());
++          }
+         } else {
+           // Possible input
+           input_set.insert(a.id());
+@@ -924,6 +1010,7 @@
+ 
+     // Not worth fusing a single primitive
+     if (cache.size() <= 1) {
++      undo_all_splits();
+       new_tape.push_back(arr);
+       continue;
+     }
+@@ -981,6 +1068,7 @@
+         }
+       }
+       if (n_buffers > 31) {
++        undo_all_splits();
+         new_tape.push_back(arr);
+         continue;
+       }

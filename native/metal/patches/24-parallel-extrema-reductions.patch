@@ -1,0 +1,326 @@
+diff --git a/src/pjrt_plugin/ops/reduction.cc b/src/pjrt_plugin/ops/reduction.cc
+index b94e1cb..f77e164 100644
+--- a/src/pjrt_plugin/ops/reduction.cc
++++ b/src/pjrt_plugin/ops/reduction.cc
+@@ -5,9 +5,11 @@
+ #include <algorithm>
+ #include <functional>
+ #include <limits>
++#include <optional>
+ #include <sstream>
+ #include <tuple>
+ 
++#include "pjrt_plugin/ops/device_region_codegen.h"
+ #include "pjrt_plugin/ops/handler_utils.h"
+ #include "stablehlo/dialect/StablehloOps.h"
+ 
+@@ -209,33 +211,51 @@ std::string ReductionOffsets(const mlx::core::Shape& shape, const std::vector<in
+ 
+ // MLX 0.32's row-contiguous reduction plans never copy the input: arbitrary
+ // axes use its all/row/column kernels. Other layouts stay on the existing GPU
+-// route instead of admitting MLX's GeneralReduce contiguous materialization.
++// route unless explicitly materialized within the bounded budget below.
+ // The pinned kernels use at most 4096 accumulators for an all-reduce, no
+ // device workspace for a row-reduce, and 128 accumulators per output for a
+ // column-reduce. Apply the conservative column bound to every admitted shape:
+ // singleton reduced axes can disappear during planning, exposing a column plan.
+-bool AdmitParallelReduction(const mlx::core::array& input, const std::vector<int>& axes,
+-                            int64_t reducedSize, int64_t outputSize, ReduceType type) {
+-    if (axes.empty() || reducedSize <= 1 || !input.flags().row_contiguous)
++bool CanAdmitParallelReduction(mlx::core::Dtype dtype, const std::vector<int>& axes,
++                               int64_t reducedSize, int64_t outputSize, ReduceType type) {
++    if (axes.empty() || reducedSize <= 1)
+         return false;
+-    auto dtype = input.dtype();
+     bool integer = mlx::core::issubdtype(dtype, mlx::core::integer);
+     bool sum = type == ReduceType::Sum && (dtype == mlx::core::float32 || integer);
+     bool product = type == ReduceType::Prod && integer;
+-    bool logical = dtype == mlx::core::bool_ && (type == ReduceType::And || type == ReduceType::Or);
+-    if (!sum && !product && !logical)
++    bool extrema = (type == ReduceType::Max || type == ReduceType::Min) &&
++                   (integer || dtype == mlx::core::bool_);
++    bool logical =
++        dtype == mlx::core::bool_ && (type == ReduceType::And || type == ReduceType::Or);
++    if (!sum && !product && !extrema && !logical)
+         return false;
+     constexpr int64_t kMaxWorkspaceBytes = 64 * 1024 * 1024;
+     int64_t accumulatorBytes = std::max<int64_t>(dtype.size(), 4);
+     return outputSize <= kMaxWorkspaceBytes / (128 * accumulatorBytes);
+ }
+ 
++bool AdmitParallelReduction(const mlx::core::array& input, const std::vector<int>& axes,
++                            int64_t reducedSize, int64_t outputSize, ReduceType type) {
++    return input.flags().row_contiguous &&
++           CanAdmitParallelReduction(input.dtype(), axes, reducedSize, outputSize, type);
++}
++
+ mlx::core::array ParallelReduction(const mlx::core::array& input, const mlx::core::array& init,
+                                    const std::vector<int>& axes, ReduceType type) {
+-    if (type == ReduceType::And)
++    if (type == ReduceType::And ||
++        (type == ReduceType::Min && input.dtype() == mlx::core::bool_))
+         return mlx::core::logical_and(init, mlx::core::all(input, axes));
+-    if (type == ReduceType::Or)
++    if (type == ReduceType::Or ||
++        (type == ReduceType::Max && input.dtype() == mlx::core::bool_))
+         return mlx::core::logical_or(init, mlx::core::any(input, axes));
++    if (type == ReduceType::Max) {
++        auto result = mlx::core::astype(mlx::core::max(input, axes), input.dtype());
++        return mlx::core::maximum(init, result);
++    }
++    if (type == ReduceType::Min) {
++        auto result = mlx::core::astype(mlx::core::min(input, axes), input.dtype());
++        return mlx::core::minimum(init, result);
++    }
+     auto result =
+         type == ReduceType::Sum ? mlx::core::sum(input, axes) : mlx::core::prod(input, axes);
+     // MLX promotes 8/16-bit integer accumulators to 32 bits. Narrowing back
+@@ -246,6 +266,208 @@ mlx::core::array ParallelReduction(const mlx::core::array& input, const mlx::cor
+                                    : mlx::core::multiply(init, result);
+ }
+ 
++int NextPow2Clamped(int64_t n, int maxThreads) {
++    int p = 1;
++    while (p < maxThreads && p < n)
++        p <<= 1;
++    return p;
++}
++
++bool IsTrailingContiguousAxes(const mlx::core::Shape& shape, const std::vector<int>& axes) {
++    int firstReduced = static_cast<int>(shape.size());
++    int lastKept = -1;
++    for (int i = 0; i < static_cast<int>(shape.size()); ++i) {
++        if (shape[i] <= 1) continue;
++        if (std::find(axes.begin(), axes.end(), i) != axes.end())
++            firstReduced = std::min(firstReduced, i);
++        else
++            lastKept = i;
++    }
++    return lastKept < firstReduced;
++}
++
++void EmitExtremaTreeReduce(std::ostringstream& code, ReduceType type, const std::string& tgExpr) {
++    // Track valid lanes explicitly instead of fabricating -inf/+inf sentinels,
++    // preserving signed zeros and arbitrary non-identity init semantics.
++    code << "threadgroup T sh_val[" << tgExpr << "];\n"
++         << "threadgroup uchar sh_ok[" << tgExpr << "];\n"
++         << "sh_val[tid] = acc;\n"
++         << "sh_ok[tid] = has_val ? uchar(1) : uchar(0);\n"
++         << "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++         << "for (uint s = uint(" << tgExpr << ") >> 1u; s > 0u; s >>= 1u) {\n"
++         << "    if (tid < s) {\n"
++         << "        if (sh_ok[tid + s] != uchar(0)) {\n"
++         << "            sh_val[tid] = (sh_ok[tid] != uchar(0)) ? "
++         << Combine(type, "sh_val[tid]", "sh_val[tid + s]") << " : sh_val[tid + s];\n"
++         << "            sh_ok[tid] = uchar(1);\n"
++         << "        }\n"
++         << "    }\n"
++         << "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++         << "}\n";
++}
++
++bool CanAdmitParallelFloatExtrema(mlx::core::Dtype dtype, const std::vector<int>& axes,
++                                  int64_t reducedSize, int64_t outputSize, ReduceType type) {
++    if (axes.empty() || (type != ReduceType::Max && type != ReduceType::Min))
++        return false;
++    if (dtype != mlx::core::float32 && dtype != mlx::core::float16)
++        return false;
++    if (outputSize == 1)
++        return reducedSize >= 256;
++    return reducedSize >= 64 && outputSize <= 131072;
++}
++
++// IEEE-754-exact parallel float32/float16 max/min tree reductions preserving
++// StableHLO hlo_max/hlo_min NaN propagation, signed-zero tie breaking, and
++// single-application init semantics without sentinel contamination.
++std::optional<mlx::core::array> TryParallelFloatExtrema(
++    const mlx::core::array& input, const mlx::core::array& init, const std::vector<int>& axes,
++    const mlx::core::Shape& outputShape, int64_t reducedSize, int64_t outputSize, ReduceType type) {
++    if (!input.flags().row_contiguous ||
++        !CanAdmitParallelFloatExtrema(input.dtype(), axes, reducedSize, outputSize, type))
++        return std::nullopt;
++    auto dtype = input.dtype();
++    auto init1d = mlx::core::reshape(init, {1});
++
++    // Case 1 (multi-block all-reduce): two-pass tree reduction over up to 256 blocks.
++    if (outputSize == 1) {
++        int64_t numBlocks = std::clamp<int64_t>((reducedSize + 1023) / 1024, 1, 256);
++        if (numBlocks > 1) {
++            std::ostringstream p1;
++            p1 << "const uint tid = thread_position_in_threadgroup.x;\n"
++               << "const ulong block_id = ulong(threadgroup_position_in_grid.x);\n"
++               << "const ulong n = ulong(uint(input_shape[0]));\n"
++               << "const ulong stride = ulong(threadgroups_per_grid.x) * 256ul;\n"
++               << "bool has_val = false;\n"
++               << "T acc = T(0);\n"
++               << "for (ulong i = block_id * 256ul + ulong(tid); i < n; i += stride) {\n"
++               << "    T v = input[i];\n"
++               << "    acc = has_val ? " << Combine(type, "acc", "v") << " : v;\n"
++               << "    has_val = true;\n"
++               << "}\n";
++            EmitExtremaTreeReduce(p1, type, "256");
++            p1 << "if (tid == 0u && sh_ok[0] != uchar(0)) {\n"
++               << "    partial[block_id] = sh_val[0];\n"
++               << "}\n";
++            std::string p1Src = p1.str();
++            auto p1Kernel = mlx::core::fast::metal_kernel(
++                "phydrax_extrema_p1_" + device_regions_detail::Sha256Hex32(p1Src), {"input"},
++                {"partial"}, p1Src, kReductionHeader, true, false, {});
++            auto partial =
++                p1Kernel({mlx::core::reshape(input, {-1})},
++                         {mlx::core::Shape{static_cast<int>(numBlocks)}}, {dtype},
++                         {static_cast<int>(numBlocks * 256), 1, 1}, {256, 1, 1}, {{"T", dtype}},
++                         std::nullopt, false, {})[0];
++
++            int tg2 = NextPow2Clamped(numBlocks, 256);
++            std::ostringstream p2;
++            p2 << "const uint tid = thread_position_in_threadgroup.x;\n"
++               << "const uint count = uint(partial_shape[0]);\n"
++               << "bool has_val = tid < count;\n"
++               << "T acc = has_val ? partial[tid] : T(0);\n";
++            EmitExtremaTreeReduce(p2, type, "TG");
++            p2 << "if (tid == 0u) {\n"
++               << "    result[0] = (sh_ok[0] != uchar(0)) ? "
++               << Combine(type, "initial[0]", "sh_val[0]") << " : initial[0];\n"
++               << "}\n";
++            std::string p2Src = p2.str();
++            auto p2Kernel = mlx::core::fast::metal_kernel(
++                "phydrax_extrema_p2_" + device_regions_detail::Sha256Hex32(p2Src),
++                {"partial", "initial"}, {"result"}, p2Src, kReductionHeader, true, false, {});
++            auto out = p2Kernel({partial, init1d}, {mlx::core::Shape{1}}, {dtype}, {tg2, 1, 1},
++                                {tg2, 1, 1}, {{"T", dtype}, {"TG", tg2}}, std::nullopt, false,
++                                {})[0];
++            return mlx::core::reshape(out, outputShape);
++        }
++    }
++
++    // Case 2 (and single-block Case 1): one cooperative threadgroup per output.
++    int tg = NextPow2Clamped(reducedSize, 256);
++    if (outputSize == 1 || IsTrailingContiguousAxes(input.shape(), axes)) {
++        std::ostringstream code;
++        code << "const uint tid = thread_position_in_threadgroup.x;\n"
++             << "const ulong out_idx = ulong(threadgroup_position_in_grid.x);\n"
++             << "const ulong row_len = ulong(uint(input_shape[1]));\n"
++             << "const ulong base = out_idx * row_len;\n"
++             << "bool has_val = false;\n"
++             << "T acc = T(0);\n"
++             << "for (ulong r = ulong(tid); r < row_len; r += ulong(TG)) {\n"
++             << "    T v = input[base + r];\n"
++             << "    acc = has_val ? " << Combine(type, "acc", "v") << " : v;\n"
++             << "    has_val = true;\n"
++             << "}\n";
++        EmitExtremaTreeReduce(code, type, "TG");
++        code << "if (tid == 0u) {\n"
++             << "    result[out_idx] = (sh_ok[0] != uchar(0)) ? "
++             << Combine(type, "initial[0]", "sh_val[0]") << " : initial[0];\n"
++             << "}\n";
++        std::string src = code.str();
++        auto kernel = mlx::core::fast::metal_kernel(
++            "phydrax_extrema_row_" + device_regions_detail::Sha256Hex32(src), {"input", "initial"},
++            {"result"}, src, kReductionHeader, true, false, {});
++        auto input2d = mlx::core::reshape(
++            input, {static_cast<int>(outputSize), static_cast<int>(reducedSize)});
++        auto out = kernel({input2d, init1d}, {mlx::core::Shape{static_cast<int>(outputSize)}},
++                          {dtype}, {static_cast<int>(outputSize * tg), 1, 1}, {tg, 1, 1},
++                          {{"T", dtype}, {"TG", tg}}, std::nullopt, false, {})[0];
++        return mlx::core::reshape(out, outputShape);
++    }
++
++    const auto& shape = input.shape();
++    std::vector<int64_t> strides(shape.size(), 1);
++    for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i)
++        strides[i] = strides[i + 1] * shape[i + 1];
++    std::vector<int> activeAxes;
++    for (int axis : axes)
++        if (shape[axis] > 1) activeAxes.push_back(axis);
++
++    std::ostringstream code;
++    code << "const uint tid = thread_position_in_threadgroup.x;\n"
++         << "const ulong out_idx = ulong(threadgroup_position_in_grid.x);\n"
++         << "ulong base = 0, q = out_idx;\n";
++    for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
++        if (shape[i] <= 1 || std::find(axes.begin(), axes.end(), i) != axes.end())
++            continue;
++        code << "base += (q % " << shape[i] << "ul) * " << strides[i] << "ul; q /= " << shape[i]
++             << "ul;\n";
++    }
++    code << "bool has_val = false;\n"
++         << "T acc = T(0);\n"
++         << "for (ulong r = ulong(tid); r < " << reducedSize << "ul; r += ulong(TG)) {\n";
++    if (activeAxes.size() == 1) {
++        code << "    ulong offset = base + r * " << strides[activeAxes[0]] << "ul;\n";
++    } else {
++        code << "    ulong offset = base, k = r;\n";
++        for (auto it = activeAxes.rbegin(); it != activeAxes.rend(); ++it) {
++            int i = *it;
++            if (it + 1 == activeAxes.rend()) {
++                code << "    offset += k * " << strides[i] << "ul;\n";
++            } else {
++                code << "    offset += (k % " << shape[i] << "ul) * " << strides[i]
++                     << "ul; k /= " << shape[i] << "ul;\n";
++            }
++        }
++    }
++    code << "    T v = input[offset];\n"
++         << "    acc = has_val ? " << Combine(type, "acc", "v") << " : v;\n"
++         << "    has_val = true;\n"
++         << "}\n";
++    EmitExtremaTreeReduce(code, type, "TG");
++    code << "if (tid == 0u) {\n"
++         << "    result[out_idx] = (sh_ok[0] != uchar(0)) ? "
++         << Combine(type, "initial[0]", "sh_val[0]") << " : initial[0];\n"
++         << "}\n";
++    std::string src = code.str();
++    auto kernel = mlx::core::fast::metal_kernel(
++        "phydrax_extrema_coop_" + device_regions_detail::Sha256Hex32(src), {"input", "initial"},
++        {"result"}, src, kReductionHeader, true, false, {});
++    auto out = kernel({mlx::core::reshape(input, {-1}), init1d},
++                      {mlx::core::Shape{static_cast<int>(outputSize)}}, {dtype},
++                      {static_cast<int>(outputSize * tg), 1, 1}, {tg, 1, 1},
++                      {{"T", dtype}, {"TG", tg}}, std::nullopt, false, {})[0];
++    return mlx::core::reshape(out, outputShape);
++}
++
+ bool HandleReduce(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::array>&,
+                   ExecContext&) {
+     auto reduce = CastOp<mlir::stablehlo::ReduceOp>(op, "stablehlo.reduce");
+@@ -297,7 +519,8 @@ bool HandleReduce(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::
+     auto type = DetectReduceType(reduce.getBody());
+     if (type == ReduceType::Unknown)
+         throw std::runtime_error("unsupported stablehlo.reduce body/wiring");
+-    if (!ShapeSize(outputShape) || !reducedSize) {
++    int64_t outputSize = ShapeSize(outputShape);
++    if (!outputSize || !reducedSize) {
+         values.emplace(ToKey(op->getResult(0)), mlx::core::full(outputShape, *init, input->dtype()));
+         return true;
+     }
+@@ -310,8 +533,27 @@ bool HandleReduce(mlir::Operation* op, ValueMap& values, std::vector<mlx::core::
+             mlx::core::add(*init, result) : mlx::core::multiply(*init, result));
+         return true;
+     }
+-    if (AdmitParallelReduction(*input, axes, reducedSize, ShapeSize(outputShape), type)) {
+-        values.emplace(ToKey(op->getResult(0)), ParallelReduction(*input, *init, axes, type));
++    constexpr size_t kMaxMaterializeBytes = 64 * 1024 * 1024;
++    const mlx::core::array* effectiveInput = input;
++    std::optional<mlx::core::array> contiguousInput;
++    const bool parallelCandidate =
++        CanAdmitParallelReduction(input->dtype(), axes, reducedSize, outputSize, type) ||
++        CanAdmitParallelFloatExtrema(input->dtype(), axes, reducedSize, outputSize, type);
++    if (!input->flags().row_contiguous && parallelCandidate && reducedSize >= 1024 &&
++        input->nbytes() <= kMaxMaterializeBytes && type != ReduceType::Xor &&
++        (type == ReduceType::Sum || type == ReduceType::Prod || type == ReduceType::Max ||
++         type == ReduceType::Min || type == ReduceType::And || type == ReduceType::Or)) {
++        contiguousInput.emplace(mlx::core::contiguous(*input));
++        effectiveInput = &*contiguousInput;
++    }
++    if (AdmitParallelReduction(*effectiveInput, axes, reducedSize, outputSize, type)) {
++        values.emplace(ToKey(op->getResult(0)),
++                       ParallelReduction(*effectiveInput, *init, axes, type));
++        return true;
++    }
++    if (auto parallel = TryParallelFloatExtrema(*effectiveInput, *init, axes, outputShape,
++                                                reducedSize, outputSize, type)) {
++        values.emplace(ToKey(op->getResult(0)), std::move(*parallel));
+         return true;
+     }
+     auto source = std::string("T a = initial[0];\n") +

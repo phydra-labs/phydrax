@@ -1,0 +1,4334 @@
+diff --git a/src/pjrt_plugin/ops/device_region_codegen.cc b/src/pjrt_plugin/ops/device_region_codegen.cc
+new file mode 100644
+index 0000000..b1da856
+--- /dev/null
++++ b/src/pjrt_plugin/ops/device_region_codegen.cc
+@@ -0,0 +1,2453 @@
++// MSL codegen and op emitters for multi-mode device regions.
++#include "pjrt_plugin/ops/device_region_codegen.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <set>
++
++#include "mlir/IR/Matchers.h"
++
++namespace jax_mps::device_regions_detail {
++
++namespace {
++
++constexpr uint32_t kSha256K[64] = {
++    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
++    0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
++    0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
++    0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
++    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
++    0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
++    0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
++    0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
++    0xc67178f2u};
++
++inline uint32_t Rotr(uint32_t x, uint32_t n) {
++    return (x >> n) | (x << (32u - n));
++}
++
++bool HasNoUsesOutside(mlir::Value value, mlir::Operation* onlyUser) {
++    for (auto& use : value.getUses()) {
++        if (use.getOwner() != onlyUser)
++            return false;
++    }
++    return true;
++}
++
++std::optional<int64_t> MatchStaticIntConst(mlir::Value v) {
++    for (int depth = 0; depth < 4; ++depth) {
++        if (auto bcast = v.getDefiningOp<mlir::stablehlo::BroadcastInDimOp>()) {
++            v = bcast.getOperand();
++            continue;
++        }
++        if (auto conv = v.getDefiningOp<mlir::stablehlo::ConvertOp>()) {
++            auto srcTy = mlir::dyn_cast<mlir::RankedTensorType>(conv.getOperand().getType());
++            if (srcTy && mlir::isa<mlir::IntegerType>(srcTy.getElementType())) {
++                v = conv.getOperand();
++                continue;
++            }
++        }
++        break;
++    }
++    mlir::DenseIntElementsAttr attr;
++    if (!mlir::matchPattern(v, mlir::m_Constant(&attr)) || !attr.isSplat())
++        return std::nullopt;
++    auto ap = attr.getSplatValue<llvm::APInt>();
++    auto elemTy = mlir::dyn_cast<mlir::IntegerType>(
++        mlir::cast<mlir::RankedTensorType>(v.getType()).getElementType());
++    if (!elemTy)
++        return std::nullopt;
++    if (elemTy.isUnsigned()) {
++        if (ap.ugt(std::numeric_limits<int64_t>::max()))
++            return std::nullopt;
++        return static_cast<int64_t>(ap.getZExtValue());
++    }
++    return ap.getSExtValue();
++}
++
++mlir::Value UnwrapBoolWrappers(mlir::Value v) {
++    for (int depth = 0; depth < 6; ++depth) {
++        if (auto conv = v.getDefiningOp<mlir::stablehlo::ConvertOp>()) {
++            auto srcTy = mlir::dyn_cast<mlir::RankedTensorType>(conv.getOperand().getType());
++            if (srcTy && srcTy.getElementType().isInteger(1)) {
++                v = conv.getOperand();
++                continue;
++            }
++        }
++        if (auto cmp = v.getDefiningOp<mlir::stablehlo::CompareOp>()) {
++            if (cmp.getComparisonDirection() == mlir::stablehlo::ComparisonDirection::NE) {
++                auto lhsZero = MatchStaticIntConst(cmp.getLhs());
++                auto rhsZero = MatchStaticIntConst(cmp.getRhs());
++                if (rhsZero && *rhsZero == 0) {
++                    v = cmp.getLhs();
++                    continue;
++                }
++                if (lhsZero && *lhsZero == 0) {
++                    v = cmp.getRhs();
++                    continue;
++                }
++            }
++        }
++        break;
++    }
++    return v;
++}
++
++// Detect a bounded inner while loop (e.g. Diffrax Heun.step / save_ts_impl max_steps=2).
++std::optional<int64_t> DetectSmallBoundedTrips(mlir::stablehlo::WhileOp whileOp) {
++    if (!whileOp.getCond().hasOneBlock() || !whileOp.getBody().hasOneBlock())
++        return std::nullopt;
++    auto& condBlock = whileOp.getCond().front();
++    auto& bodyBlock = whileOp.getBody().front();
++    auto retOp = mlir::dyn_cast<mlir::stablehlo::ReturnOp>(condBlock.getTerminator());
++    if (!retOp || retOp.getNumOperands() != 1)
++        return std::nullopt;
++    auto* bodyRet = bodyBlock.getTerminator();
++    if (!bodyRet || bodyRet->getNumOperands() != whileOp.getNumOperands())
++        return std::nullopt;
++
++    std::vector<mlir::Value> conjuncts;
++    std::vector<mlir::Value> stack{retOp.getOperand(0)};
++    while (!stack.empty()) {
++        mlir::Value cur = UnwrapBoolWrappers(stack.back());
++        stack.pop_back();
++        if (auto andOp = cur.getDefiningOp<mlir::stablehlo::AndOp>()) {
++            stack.push_back(andOp.getLhs());
++            stack.push_back(andOp.getRhs());
++        } else {
++            conjuncts.push_back(cur);
++        }
++    }
++
++    for (mlir::Value term : conjuncts) {
++        auto cmp = term.getDefiningOp<mlir::stablehlo::CompareOp>();
++        if (!cmp || cmp.getComparisonDirection() != mlir::stablehlo::ComparisonDirection::LT)
++            continue;
++        auto arg = mlir::dyn_cast<mlir::BlockArgument>(cmp.getLhs());
++        if (!arg || arg.getOwner() != &condBlock)
++            continue;
++        auto limit = MatchStaticIntConst(cmp.getRhs());
++        if (!limit || *limit < 0 || *limit > 64)
++            continue;
++        size_t idx = arg.getArgNumber();
++        auto initVal = MatchStaticIntConst(whileOp->getOperand(idx));
++        if (!initVal || *initVal < 0 || *initVal > *limit)
++            continue;
++        // Verify counter advances strictly by +1 (directly or via add(arg, 1)).
++        auto add = bodyRet->getOperand(idx).getDefiningOp<mlir::stablehlo::AddOp>();
++        if (!add)
++            continue;
++        auto isStepOne = [&](mlir::Value a, mlir::Value b) {
++            auto ba = mlir::dyn_cast<mlir::BlockArgument>(a);
++            if (!ba || ba.getOwner() != &bodyBlock || ba.getArgNumber() != idx)
++                return false;
++            auto c = MatchStaticIntConst(b);
++            return c && *c == 1;
++        };
++        if (isStepOne(add.getLhs(), add.getRhs()) || isStepOne(add.getRhs(), add.getLhs()))
++            return *limit - *initVal;
++    }
++    return std::nullopt;
++}
++
++// Detect a provably terminating signed countdown inner while loop
++// (e.g. Diffrax backward Revolve inner adjoint loops: cond `n > low`, body `n = n - step`
++// with low >= 0 and step >= 1).
++bool IsProvablyTerminatingCountdown(mlir::stablehlo::WhileOp whileOp) {
++    if (!whileOp.getCond().hasOneBlock() || !whileOp.getBody().hasOneBlock())
++        return false;
++    auto& condBlock = whileOp.getCond().front();
++    auto& bodyBlock = whileOp.getBody().front();
++    auto retOp = mlir::dyn_cast<mlir::stablehlo::ReturnOp>(condBlock.getTerminator());
++    if (!retOp || retOp.getNumOperands() != 1)
++        return false;
++    auto* bodyRet = bodyBlock.getTerminator();
++    if (!bodyRet || bodyRet->getNumOperands() != whileOp.getNumOperands())
++        return false;
++
++    mlir::Value condVal = UnwrapBoolWrappers(retOp.getOperand(0));
++    auto cmp = condVal.getDefiningOp<mlir::stablehlo::CompareOp>();
++    if (!cmp || cmp.getComparisonDirection() != mlir::stablehlo::ComparisonDirection::GT)
++        return false;
++    auto arg = mlir::dyn_cast<mlir::BlockArgument>(cmp.getLhs());
++    if (!arg || arg.getOwner() != &condBlock)
++        return false;
++    auto argTy = mlir::dyn_cast<mlir::RankedTensorType>(arg.getType());
++    if (!argTy || argTy.getRank() != 0)
++        return false;
++    auto intTy = mlir::dyn_cast<mlir::IntegerType>(argTy.getElementType());
++    if (!intTy || intTy.getWidth() == 1 || intTy.isUnsigned())
++        return false;
++    auto low = MatchStaticIntConst(cmp.getRhs());
++    if (!low || *low < 0)
++        return false;
++    size_t idx = arg.getArgNumber();
++    auto sub = bodyRet->getOperand(idx).getDefiningOp<mlir::stablehlo::SubtractOp>();
++    if (!sub)
++        return false;
++    auto bodyArg = mlir::dyn_cast<mlir::BlockArgument>(sub.getLhs());
++    if (!bodyArg || bodyArg.getOwner() != &bodyBlock || bodyArg.getArgNumber() != idx)
++        return false;
++    auto step = MatchStaticIntConst(sub.getRhs());
++    return step && *step >= 1;
++}
++
++std::string FloatLiteral(const llvm::APFloat& value) {
++    return "as_type<float>(uint(" + std::to_string(value.bitcastToAPInt().getZExtValue()) + "u))";
++}
++
++std::string IntLiteral(mlir::Type elemType, const llvm::APInt& value) {
++    return MetalType(elemType) + "(" + std::to_string(value.getZExtValue()) + "ul)";
++}
++
++}  // namespace
++
++std::string Sha256Hex32(std::string_view input) {
++    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
++                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
++    const uint64_t bitLen = static_cast<uint64_t>(input.size()) * 8u;
++    std::vector<uint8_t> msg(input.begin(), input.end());
++    msg.push_back(0x80u);
++    while ((msg.size() % 64u) != 56u)
++        msg.push_back(0u);
++    for (int i = 7; i >= 0; --i)
++        msg.push_back(static_cast<uint8_t>((bitLen >> (i * 8)) & 0xffu));
++
++    for (size_t off = 0; off < msg.size(); off += 64u) {
++        uint32_t w[64];
++        for (int i = 0; i < 16; ++i) {
++            w[i] = (uint32_t(msg[off + i * 4]) << 24) | (uint32_t(msg[off + i * 4 + 1]) << 16) |
++                   (uint32_t(msg[off + i * 4 + 2]) << 8) | uint32_t(msg[off + i * 4 + 3]);
++        }
++        for (int i = 16; i < 64; ++i) {
++            uint32_t s0 = Rotr(w[i - 15], 7) ^ Rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
++            uint32_t s1 = Rotr(w[i - 2], 17) ^ Rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++        }
++        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
++        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
++        for (int i = 0; i < 64; ++i) {
++            uint32_t s1 = Rotr(e, 6) ^ Rotr(e, 11) ^ Rotr(e, 25);
++            uint32_t ch = (e & f) ^ ((~e) & g);
++            uint32_t t1 = hh + s1 + ch + kSha256K[i] + w[i];
++            uint32_t s0 = Rotr(a, 2) ^ Rotr(a, 13) ^ Rotr(a, 22);
++            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
++            uint32_t t2 = s0 + maj;
++            hh = g;
++            g = f;
++            f = e;
++            e = d + t1;
++            d = c;
++            c = b;
++            b = a;
++            a = t1 + t2;
++        }
++        h[0] += a;
++        h[1] += b;
++        h[2] += c;
++        h[3] += d;
++        h[4] += e;
++        h[5] += f;
++        h[6] += g;
++        h[7] += hh;
++    }
++    char out[33];
++    for (int i = 0; i < 4; ++i)
++        std::snprintf(out + i * 8, 9, "%08x", h[i]);
++    return std::string(out, 32);
++}
++
++std::string MetalType(mlir::Type t) {
++    if (t.isF32())
++        return "float";
++    auto i = mlir::dyn_cast<mlir::IntegerType>(t);
++    if (!i)
++        return {};
++    if (i.getWidth() == 1)
++        return "bool";
++    if (i.getWidth() == 8)
++        return i.isUnsigned() ? "uchar" : "char";
++    if (i.getWidth() == 16)
++        return i.isUnsigned() ? "ushort" : "short";
++    if (i.getWidth() == 32)
++        return i.isUnsigned() ? "uint" : "int";
++    if (i.getWidth() == 64)
++        return i.isUnsigned() ? "ulong" : "long";
++    return {};
++}
++
++std::optional<SlabDtype> ClassifySlabDtype(mlir::Type t) {
++    if (t.isF32())
++        return SlabDtype::F32;
++    auto i = mlir::dyn_cast<mlir::IntegerType>(t);
++    if (!i)
++        return std::nullopt;
++    switch (i.getWidth()) {
++        case 1:
++            return SlabDtype::Bool;
++        case 8:
++            return i.isUnsigned() ? SlabDtype::U8 : SlabDtype::I8;
++        case 16:
++            return i.isUnsigned() ? SlabDtype::U16 : SlabDtype::I16;
++        case 32:
++            return i.isUnsigned() ? SlabDtype::U32 : SlabDtype::I32;
++        case 64:
++            return i.isUnsigned() ? SlabDtype::U64 : SlabDtype::I64;
++        default:
++            return std::nullopt;
++    }
++}
++
++mlx::core::Dtype SlabMlxDtype(SlabDtype d) {
++    switch (d) {
++        case SlabDtype::F32:
++            return mlx::core::float32;
++        case SlabDtype::I32:
++            return mlx::core::int32;
++        case SlabDtype::U32:
++            return mlx::core::uint32;
++        case SlabDtype::I64:
++            return mlx::core::int64;
++        case SlabDtype::U64:
++            return mlx::core::uint64;
++        case SlabDtype::I8:
++            return mlx::core::int8;
++        case SlabDtype::U8:
++            return mlx::core::uint8;
++        case SlabDtype::I16:
++            return mlx::core::int16;
++        case SlabDtype::U16:
++            return mlx::core::uint16;
++        case SlabDtype::Bool:
++            return mlx::core::bool_;
++        default:
++            return mlx::core::float32;
++    }
++}
++
++const char* SlabSuffix(SlabDtype d) {
++    switch (d) {
++        case SlabDtype::F32:
++            return "f32";
++        case SlabDtype::I32:
++            return "i32";
++        case SlabDtype::U32:
++            return "u32";
++        case SlabDtype::I64:
++            return "i64";
++        case SlabDtype::U64:
++            return "u64";
++        case SlabDtype::I8:
++            return "i8";
++        case SlabDtype::U8:
++            return "u8";
++        case SlabDtype::I16:
++            return "i16";
++        case SlabDtype::U16:
++            return "u16";
++        case SlabDtype::Bool:
++            return "b";
++        default:
++            return "x";
++    }
++}
++
++int64_t TypeByteWidth(mlir::Type t) {
++    if (t.isInteger(1))
++        return 1;
++    return t.getIntOrFloatBitWidth() / 8;
++}
++
++const char* RegionMslHeader() {
++    return R"(
++#pragma clang fp contract(off)
++template <typename T> inline T hlo_max(T a, T b) { return a > b ? a : b; }
++template <typename T> inline T hlo_min(T a, T b) { return a < b ? a : b; }
++template <> inline float hlo_max(float a, float b) {
++    if (isnan(a)) return a;
++    if (isnan(b)) return b;
++    if (a == 0.0f && b == 0.0f)
++        return as_type<float>(as_type<uint>(a) & as_type<uint>(b));
++    return a > b ? a : b;
++}
++template <> inline float hlo_min(float a, float b) {
++    if (isnan(a)) return a;
++    if (isnan(b)) return b;
++    if (a == 0.0f && b == 0.0f)
++        return as_type<float>(as_type<uint>(a) | as_type<uint>(b));
++    return a < b ? a : b;
++}
++inline float hlo_fsign(float x) {
++    if (isnan(x)) return x;
++    if (x > 0.0f) return 1.0f;
++    if (x < 0.0f) return -1.0f;
++    return x;
++}
++template <typename T> inline T hlo_isign(T x) {
++    return x > T(0) ? T(1) : (x < T(0) ? T(-1) : T(0));
++}
++inline int hlo_sdiv32(int a, int b) {
++    if (b == 0) return 0;
++    if (a == (-2147483647 - 1) && b == -1) return a;
++    return a / b;
++}
++inline long hlo_sdiv64(long a, long b) {
++    if (b == 0l) return 0l;
++    if (a == (-9223372036854775807l - 1l) && b == -1l) return a;
++    return a / b;
++}
++inline int hlo_srem32(int a, int b) {
++    if (b == 0) return 0;
++    if (a == (-2147483647 - 1) && b == -1) return 0;
++    return a % b;
++}
++inline long hlo_srem64(long a, long b) {
++    if (b == 0l) return 0l;
++    if (a == (-9223372036854775807l - 1l) && b == -1l) return 0l;
++    return a % b;
++}
++inline uint hlo_f32_total_bits(float x) {
++    uint b = as_type<uint>(x);
++    return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
++}
++inline float hlo_tanh(float x) {
++    if (isnan(x) || x == 0.0f) return x;
++    if (x > 15.0f) return 1.0f;
++    if (x < -15.0f) return -1.0f;
++    return tanh(x);
++}
++)";
++}
++
++mlx::core::array FlattenTo1D(const mlx::core::array& arr, int64_t fullSize) {
++    if (arr.ndim() == 0) {
++        return mlx::core::contiguous(mlx::core::reshape(arr, {1}));
++    }
++    return mlx::core::reshape(mlx::core::contiguous(arr), {static_cast<int32_t>(fullSize)});
++}
++
++std::optional<Tensor> DescribeTensor(mlir::Type t, std::string name) {
++    auto type = mlir::dyn_cast<mlir::RankedTensorType>(t);
++    if (!type || !type.hasStaticShape() || type.getRank() > 5 ||
++        MetalType(type.getElementType()).empty())
++        return std::nullopt;
++    int64_t size = 1;
++    std::vector<int64_t> dims;
++    dims.reserve(type.getRank());
++    for (int64_t dim : type.getShape()) {
++        if (dim <= 0 || dim > (1 << 22) || size > (1 << 24) / dim)
++            return std::nullopt;
++        size *= dim;
++        dims.push_back(dim);
++    }
++    Tensor res;
++    res.name = std::move(name);
++    res.type = type;
++    res.size = size;
++    res.fullSize = size;
++    res.localShape = std::move(dims);
++    return res;
++}
++
++std::string CoordinateExpr(const std::vector<int64_t>& shape, int axis, const std::string& index) {
++    int64_t stride = 1;
++    for (int d = axis + 1; d < static_cast<int>(shape.size()); ++d)
++        stride *= shape[d];
++    return "((" + index + "/" + std::to_string(stride) + "u)%" + std::to_string(shape[axis]) + "u)";
++}
++
++std::string Tensor::at(const std::string& index) const {
++    switch (storage) {
++        case StorageKind::LocalPrivate:
++            return name + "[" + index + "]";
++        case StorageKind::ThreadgroupScalar:
++            return name + "[0]";
++        case StorageKind::SlabInput:
++        case StorageKind::SlabOutput:
++        case StorageKind::SlabScratch:
++            return name + "[" + std::to_string(slabOffset) + "u+(" + index + ")]";
++        case StorageKind::InputFlat:
++        case StorageKind::OutputDirect:
++            if (laneKind == LaneSliceKind::None)
++                return name + "[" + index + "]";
++            if (laneKind == LaneSliceKind::Trailing)
++                return name + "[(" + index + ")*" + std::to_string(laneCount) + "u+lane_id]";
++            return name + "[lane_id*" + std::to_string(size) + "u+(" + index + ")]";
++        case StorageKind::InputStrided: {
++            std::string offset = "0l";
++            const auto& origShape = stridedShape;
++            int rank = static_cast<int>(origShape.size());
++            if (laneKind == LaneSliceKind::None) {
++                int64_t stride = fullSize;
++                for (int d = 0; d < rank; ++d) {
++                    stride /= origShape[d];
++                    offset += "+long(((" + index + ")/" + std::to_string(stride) + "u)%" +
++                              std::to_string(origShape[d]) + "u)*" + name + "_strides[" +
++                              std::to_string(d) + "]";
++                }
++                return name + "[" + offset + "]";
++            }
++            if (laneKind == LaneSliceKind::Trailing) {
++                int64_t stride = size;
++                for (int d = 0; d < rank - 1; ++d) {
++                    stride /= origShape[d];
++                    offset += "+long(((" + index + ")/" + std::to_string(stride) + "u)%" +
++                              std::to_string(origShape[d]) + "u)*" + name + "_strides[" +
++                              std::to_string(d) + "]";
++                }
++                offset += "+long(lane_id)*" + name + "_strides[" + std::to_string(rank - 1) + "]";
++                return name + "[" + offset + "]";
++            }
++            int leadingRank = rank - static_cast<int>(localShape.size());
++            int64_t lStride = laneCount;
++            for (int d = 0; d < leadingRank; ++d) {
++                lStride /= origShape[d];
++                offset += "+long((lane_id/" + std::to_string(lStride) + "u)%" +
++                          std::to_string(origShape[d]) + "u)*" + name + "_strides[" +
++                          std::to_string(d) + "]";
++            }
++            int64_t tStride = size;
++            for (int d = leadingRank; d < rank; ++d) {
++                tStride /= origShape[d];
++                offset += "+long(((" + index + ")/" + std::to_string(tStride) + "u)%" +
++                          std::to_string(origShape[d]) + "u)*" + name + "_strides[" +
++                          std::to_string(d) + "]";
++            }
++            return name + "[" + offset + "]";
++        }
++    }
++    return name + "[" + index + "]";
++}
++
++bool IsZeroSplatConstant(mlir::Value v) {
++    auto constant = v.getDefiningOp<mlir::stablehlo::ConstantOp>();
++    if (!constant) {
++        if (auto bcast = v.getDefiningOp<mlir::stablehlo::BroadcastInDimOp>())
++            return IsZeroSplatConstant(bcast.getOperand());
++        return false;
++    }
++    auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(constant.getValue());
++    if (!dense || !dense.isSplat())
++        return false;
++    auto elemTy = dense.getElementType();
++    if (elemTy.isF32()) {
++        auto f = dense.getSplatValue<llvm::APFloat>();
++        return f.isPosZero();
++    }
++    if (mlir::isa<mlir::IntegerType>(elemTy))
++        return dense.getSplatValue<llvm::APInt>().isZero();
++    return false;
++}
++
++std::optional<FusedAddDus> MatchFusedAddDus(mlir::Operation& op) {
++    auto add = mlir::dyn_cast<mlir::stablehlo::AddOp>(op);
++    if (!add)
++        return std::nullopt;
++    auto checkSide = [&](mlir::Value dusVal, mlir::Value carryVal) -> std::optional<FusedAddDus> {
++        auto dus = dusVal.getDefiningOp<mlir::stablehlo::DynamicUpdateSliceOp>();
++        if (!dus || !IsZeroSplatConstant(dus.getOperand()))
++            return std::nullopt;
++        if (!HasNoUsesOutside(dusVal, &op))
++            return std::nullopt;
++        return FusedAddDus{dus, carryVal};
++    };
++    if (auto m = checkSide(add.getRhs(), add.getLhs()))
++        return m;
++    return checkSide(add.getLhs(), add.getRhs());
++}
++
++std::unordered_map<void*, int> CountBlockUses(mlir::Block& block) {
++    std::unordered_map<void*, int> counts;
++    block.walk([&](mlir::Operation* op) {
++        for (auto operand : op->getOperands())
++            counts[ToKey(operand)] += 1;
++    });
++    return counts;
++}
++
++bool SlabAllocation::allocate(mlir::Type elemType, int64_t elements, int64_t& outOffset) {
++    auto cls = ClassifySlabDtype(elemType);
++    if (!cls || elements <= 0)
++        return false;
++    int64_t elemBytes = TypeByteWidth(elemType);
++    if (elements > kMaxSlabBytes / elemBytes || totalBytes + elements * elemBytes > kMaxSlabBytes)
++        return false;
++    size_t idx = static_cast<size_t>(*cls);
++    outOffset = sizes[idx];
++    sizes[idx] += elements;
++    totalBytes += elements * elemBytes;
++    return true;
++}
++
++RegionCodegen::RegionCodegen(const ValueMap& values, mlir::ModuleOp module, RegionMode mode,
++                             int64_t trips, int64_t laneCount,
++                             std::vector<int64_t> leadingLaneShape, int64_t trailingChannels)
++    : values_(values),
++      module_(module),
++      mode_(mode),
++      trips_(trips),
++      laneCount_(laneCount),
++      leadingLaneShape_(std::move(leadingLaneShape)),
++      trailingChannels_(trailingChannels) {}
++
++std::optional<Tensor> RegionCodegen::captureInput(mlir::Value value, bool forceLaneSliced) {
++    auto existing = captures_.find(ToKey(value));
++    if (existing != captures_.end())
++        return existing->second;
++    auto it = values_.find(ToKey(value));
++    if (it == values_.end())
++        return std::nullopt;
++    auto tensor = DescribeTensor(value.getType(), "");
++    if (!tensor || it->second.size() != static_cast<size_t>(tensor->fullSize) ||
++        it->second.dtype() != MlirTypeToMlxDtype(tensor->type.getElementType()) ||
++        it->second.ndim() != static_cast<size_t>(tensor->type.getRank()))
++        return std::nullopt;
++    for (int d = 0; d < tensor->type.getRank(); ++d) {
++        if (it->second.shape(d) != tensor->type.getDimSize(d))
++            return std::nullopt;
++    }
++
++    if (mode_ == RegionMode::CooperativeSlab) {
++        auto cls = ClassifySlabDtype(tensor->type.getElementType());
++        if (!cls)
++            return std::nullopt;
++        int64_t off = 0;
++        if (!inputSlabs.allocate(tensor->type.getElementType(), tensor->fullSize, off))
++            return std::nullopt;
++        tensor->name = std::string("in_slab_") + SlabSuffix(*cls);
++        tensor->storage = StorageKind::SlabInput;
++        tensor->slabOffset = off;
++        slabInputs[static_cast<size_t>(*cls)].push_back(FlattenTo1D(it->second, tensor->fullSize));
++        maxTensorSize = std::max(maxTensorSize, tensor->fullSize);
++        captures_.emplace(ToKey(value), *tensor);
++        return tensor;
++    }
++
++    tensor->name = "input" + std::to_string(directInputs.size());
++    bool strided = tensor->type.getRank() != 0;
++    tensor->storage = strided ? StorageKind::InputStrided : StorageKind::InputFlat;
++    if (strided) {
++        tensor->stridedShape.assign(tensor->type.getShape().begin(),
++                                    tensor->type.getShape().end());
++    }
++    if (forceLaneSliced) {
++        if (mode_ == RegionMode::LeadingLaneParallel) {
++            int lRank = static_cast<int>(leadingLaneShape_.size());
++            if (tensor->type.getRank() >= lRank) {
++                bool match = true;
++                for (int d = 0; d < lRank; ++d)
++                    if (tensor->type.getDimSize(d) != leadingLaneShape_[d])
++                        match = false;
++                if (match) {
++                    tensor->laneKind = LaneSliceKind::Leading;
++                    tensor->laneSliced = true;
++                    tensor->laneCount = laneCount_;
++                    tensor->localShape.assign(tensor->localShape.begin() + lRank,
++                                              tensor->localShape.end());
++                    tensor->size = tensor->fullSize / laneCount_;
++                    tensor->laneStride = tensor->size;
++                }
++            }
++        } else if (mode_ == RegionMode::TrailingChannelParallel) {
++            int rank = tensor->type.getRank();
++            if (rank > 0 && tensor->type.getDimSize(rank - 1) == trailingChannels_) {
++                tensor->laneKind = LaneSliceKind::Trailing;
++                tensor->laneSliced = true;
++                tensor->laneCount = trailingChannels_;
++                tensor->laneStride = trailingChannels_;
++                tensor->localShape.pop_back();
++                tensor->size = tensor->fullSize / trailingChannels_;
++            }
++        }
++    }
++    directInputs.push_back(strided ? it->second : mlx::core::reshape(it->second, {1}));
++    directInputNames.push_back(tensor->name);
++    maxTensorSize = std::max(maxTensorSize, tensor->size);
++    captures_.emplace(ToKey(value), *tensor);
++    return tensor;
++}
++
++std::optional<Tensor> RegionCodegen::allocateState(mlir::Type type, const Tensor& initial,
++                                                   bool mutableState) {
++    if (!mutableState)
++        return initial;
++    if (mode_ == RegionMode::CooperativeSlab) {
++        auto t = DescribeTensor(type, "");
++        if (!t)
++            return std::nullopt;
++        auto cls = ClassifySlabDtype(t->type.getElementType());
++        if (!cls)
++            return std::nullopt;
++        int64_t off = 0;
++        if (!outputSlabs.allocate(t->type.getElementType(), t->fullSize, off))
++            return std::nullopt;
++        t->name = std::string("out_slab_") + SlabSuffix(*cls);
++        t->storage = StorageKind::SlabOutput;
++        t->slabOffset = off;
++        maxTensorSize = std::max(maxTensorSize, t->fullSize);
++        emitCopy(*t, initial);
++        return t;
++    }
++    if (mode_ == RegionMode::TrailingChannelParallel && initial.laneSliced) {
++        // Store mutated channel-sliced state directly in a dedicated MLX output buffer
++        // so large tables (e.g. grad_x[512, 8]) never spill thread-private stack memory.
++        auto t = DescribeTensor(type, "output" + std::to_string(directOutputNames.size()));
++        if (!t)
++            return std::nullopt;
++        t->storage = StorageKind::OutputDirect;
++        t->laneKind = LaneSliceKind::Trailing;
++        t->laneSliced = true;
++        t->laneCount = trailingChannels_;
++        t->laneStride = trailingChannels_;
++        t->localShape.pop_back();
++        t->size = t->fullSize / trailingChannels_;
++        directOutputNames.push_back(t->name);
++        directOutputShapes.push_back({static_cast<int32_t>(t->fullSize)});
++        directOutputDtypes.push_back(MlirTypeToMlxDtype(t->type.getElementType()));
++        emitCopy(*t, initial);
++        return t;
++    }
++    auto local = allocateTemp(type, initial.laneSliced);
++    if (!local)
++        return std::nullopt;
++    emitCopy(*local, initial);
++    return local;
++}
++
++std::optional<Tensor> RegionCodegen::allocateTemp(mlir::Type type, bool laneSliced) {
++    auto t = DescribeTensor(type, "v" + std::to_string(next_++));
++    if (!t)
++        return std::nullopt;
++    if (laneSliced) {
++        if (mode_ == RegionMode::LeadingLaneParallel) {
++            int lRank = static_cast<int>(leadingLaneShape_.size());
++            if (t->type.getRank() < lRank)
++                return std::nullopt;
++            for (int d = 0; d < lRank; ++d)
++                if (t->type.getDimSize(d) != leadingLaneShape_[d])
++                    return std::nullopt;
++            t->laneKind = LaneSliceKind::Leading;
++            t->laneSliced = true;
++            t->laneCount = laneCount_;
++            t->localShape.assign(t->localShape.begin() + lRank, t->localShape.end());
++            t->size = t->fullSize / laneCount_;
++            t->laneStride = t->size;
++        } else if (mode_ == RegionMode::TrailingChannelParallel) {
++            if (t->type.getRank() == 0 ||
++                t->type.getDimSize(t->type.getRank() - 1) != trailingChannels_)
++                return std::nullopt;
++            t->laneKind = LaneSliceKind::Trailing;
++            t->laneSliced = true;
++            t->laneCount = trailingChannels_;
++            t->laneStride = trailingChannels_;
++            t->localShape.pop_back();
++            t->size = t->fullSize / trailingChannels_;
++        }
++    }
++    maxTensorSize = std::max(maxTensorSize, t->size);
++
++    if (mode_ == RegionMode::CooperativeSlab) {
++        if (t->fullSize == 1) {
++            // Keep scalar temporaries in uniform per-thread private registers so
++            // every thread computes identical scalar control/index values without
++            // emitting hundreds of threadgroup variables and barriers.
++            t->storage = StorageKind::LocalPrivate;
++            source << MetalType(t->type.getElementType()) << " " << t->name << "[1];\n";
++            return t;
++        }
++        auto cls = ClassifySlabDtype(t->type.getElementType());
++        if (!cls)
++            return std::nullopt;
++        int64_t off = 0;
++        if (!scratchSlabs.allocate(t->type.getElementType(), t->fullSize, off))
++            return std::nullopt;
++        t->name = std::string("scratch_slab_") + SlabSuffix(*cls);
++        t->storage = StorageKind::SlabScratch;
++        t->slabOffset = off;
++        return t;
++    }
++
++    int64_t bytes = t->size * TypeByteWidth(t->type.getElementType());
++    privateBytes_ += bytes;
++    work_ += t->size;
++    int64_t effectiveTrips = (mode_ == RegionMode::DataParallelMap) ? 1 : std::max<int64_t>(1, trips_);
++    if (privateBytes_ > kMaxDirectTempBytes || work_ > kMaxDirectElementWork / effectiveTrips)
++        return std::nullopt;
++    t->storage = StorageKind::LocalPrivate;
++    source << MetalType(t->type.getElementType()) << " " << t->name << "[" << t->size << "];\n";
++    return t;
++}
++
++void RegionCodegen::emitBarrierIfCoop(bool deviceMem) {
++    if (mode_ == RegionMode::CooperativeSlab) {
++        source << (deviceMem ? "threadgroup_barrier(mem_flags::mem_device);\n"
++                             : "threadgroup_barrier(mem_flags::mem_threadgroup);\n");
++    }
++}
++
++void RegionCodegen::emitElementLoop(const Tensor& target,
++                                    const std::function<void(const std::string&)>& body) {
++    if (mode_ == RegionMode::CooperativeSlab) {
++        if (target.storage == StorageKind::LocalPrivate) {
++            if (target.size == 1) {
++                body("0u");
++            } else {
++                source << "for (uint e = 0u; e < " << target.size << "u; ++e) {\n";
++                body("e");
++                source << "}\n";
++            }
++            return;
++        }
++        if (target.size == 1) {
++            source << "if (tid == 0u) {\n";
++            body("0u");
++            source << "}\n";
++            emitBarrierIfCoop(true);
++        } else {
++            source << "for (uint e = tid; e < " << target.size << "u; e += tg_size) {\n";
++            body("e");
++            source << "}\n";
++            emitBarrierIfCoop(true);
++        }
++        return;
++    }
++    if (target.size == 1) {
++        body("0u");
++    } else {
++        source << "for (uint e = 0u; e < " << target.size << "u; ++e) {\n";
++        body("e");
++        source << "}\n";
++    }
++}
++
++void RegionCodegen::emitCopy(const Tensor& dst, const Tensor& src) {
++    emitElementLoop(dst, [&](const std::string& e) {
++        source << dst.at(e) << " = " << src.at(e) << ";\n";
++    });
++}
++
++bool RegionCodegen::isResultLaneSliced(mlir::Operation& op, const std::vector<Tensor>& args) const {
++    if (mode_ != RegionMode::LeadingLaneParallel && mode_ != RegionMode::TrailingChannelParallel)
++        return false;
++    auto resTy = mlir::dyn_cast<mlir::RankedTensorType>(op.getResult(0).getType());
++    if (!resTy)
++        return false;
++    bool anyArgSliced = false;
++    for (const auto& a : args)
++        anyArgSliced = anyArgSliced || a.laneSliced;
++    if (mode_ == RegionMode::LeadingLaneParallel) {
++        int lRank = static_cast<int>(leadingLaneShape_.size());
++        if (resTy.getRank() < lRank)
++            return false;
++        for (int d = 0; d < lRank; ++d)
++            if (resTy.getDimSize(d) != leadingLaneShape_[d])
++                return false;
++        return anyArgSliced || op.getName().getStringRef() == "stablehlo.broadcast_in_dim" ||
++               op.getName().getStringRef() == "stablehlo.constant";
++    }
++    // TrailingChannelParallel
++    if (resTy.getRank() == 0 || resTy.getDimSize(resTy.getRank() - 1) != trailingChannels_)
++        return false;
++    return anyArgSliced || op.getName().getStringRef() == "stablehlo.broadcast_in_dim" ||
++           op.getName().getStringRef() == "stablehlo.constant";
++}
++
++std::optional<std::vector<Tensor>> RegionCodegen::emitBlock(
++    mlir::Block& block, Bindings env, const std::unordered_set<void*>& inPlaceAllowed, size_t depth,
++    size_t whileDepth) {
++    if (depth > kMaxCallDepth)
++        return std::nullopt;
++    auto remainingUses = CountBlockUses(block);
++    std::unordered_set<void*> ownedBuffers = inPlaceAllowed;
++    std::unordered_set<mlir::Operation*> fusedDusSkipped;
++
++    // Pre-scan for add(carry, dynamic_update_slice(0, w, starts)) pairs so we skip
++    // emitting the dead zero-base dynamic_update_slice temporary and its dead zero-splat
++    // producer when unused elsewhere.
++    std::unordered_map<mlir::Operation*, FusedAddDus> fusedMap;
++    for (auto& op : block) {
++        if (auto fused = MatchFusedAddDus(op)) {
++            fusedMap.emplace(&op, *fused);
++            fusedDusSkipped.insert(fused->dus.getOperation());
++            mlir::Value zeroBase = fused->dus.getOperand();
++            if (auto* zeroOp = zeroBase.getDefiningOp();
++                zeroOp && zeroOp->getBlock() == &block &&
++                HasNoUsesOutside(zeroBase, fused->dus.getOperation())) {
++                fusedDusSkipped.insert(zeroOp);
++            }
++        }
++    }
++
++    auto consumeOperands = [&](mlir::Operation& op) {
++        for (auto operand : op.getOperands())
++            remainingUses[ToKey(operand)] -= 1;
++    };
++
++    for (auto& op : block) {
++        if (++operations > kMaxOperations)
++            return std::nullopt;
++        if (fusedDusSkipped.count(&op))
++            continue;
++
++        auto name = op.getName().getStringRef();
++
++        // Handle fused add(carry, dynamic_update_slice(zeros, window, starts)).
++        if (auto fit = fusedMap.find(&op); fit != fusedMap.end()) {
++            auto& fused = fit->second;
++            auto getOrCapture = [&](mlir::Value v) -> std::optional<Tensor> {
++                if (auto it = env.find(ToKey(v)); it != env.end())
++                    return it->second;
++                return captureInput(v, mode_ == RegionMode::TrailingChannelParallel ||
++                                           mode_ == RegionMode::LeadingLaneParallel);
++            };
++            auto carry = getOrCapture(fused.carry);
++            auto window = getOrCapture(fused.dus.getUpdate());
++            if (!carry || !window)
++                return std::nullopt;
++            std::vector<Tensor> starts;
++            for (auto s : fused.dus.getStartIndices()) {
++                auto st = getOrCapture(s);
++                if (!st)
++                    return std::nullopt;
++                starts.push_back(*st);
++            }
++            consumeOperands(*fused.dus.getOperation());
++            consumeOperands(op);
++            bool carryAliasesWin =
++                carry->name == window->name && carry->slabOffset == window->slabOffset;
++            bool inPlace = !carryAliasesWin && ownedBuffers.count(ToKey(fused.carry)) > 0 &&
++                           remainingUses[ToKey(fused.carry)] == 0;
++            std::optional<Tensor> res;
++            if (inPlace) {
++                res = *carry;
++                ownedBuffers.erase(ToKey(fused.carry));
++                ownedBuffers.insert(ToKey(op.getResult(0)));
++            } else {
++                res = allocateTemp(op.getResult(0).getType(), carry->laneSliced);
++                if (!res)
++                    return std::nullopt;
++            }
++            if (!emitFusedAddDus(fused, *carry, *window, starts, *res, inPlace))
++                return std::nullopt;
++            env.insert_or_assign(ToKey(op.getResult(0)), *res);
++            continue;
++        }
++
++        // Resolve operands.
++        std::vector<Tensor> args;
++        args.reserve(op.getNumOperands());
++        bool allowLaneCapture = (mode_ == RegionMode::LeadingLaneParallel ||
++                                 mode_ == RegionMode::TrailingChannelParallel);
++        for (auto value : op.getOperands()) {
++            auto it = env.find(ToKey(value));
++            if (it != env.end()) {
++                args.push_back(it->second);
++                continue;
++            }
++            // In LeadingLaneParallel, gather's operand 0 (haystack) must NOT be lane-sliced.
++            bool captureSliced = allowLaneCapture;
++            if (mode_ == RegionMode::LeadingLaneParallel && name == "stablehlo.gather" &&
++                value == op.getOperand(0))
++                captureSliced = false;
++            auto t = captureInput(value, captureSliced);
++            if (!t)
++                return std::nullopt;
++            args.push_back(*t);
++        }
++
++        if (name == "stablehlo.return" || name == "func.return")
++            return args;
++
++        if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op)) {
++            consumeOperands(op);
++            auto fn = module_.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
++            if (!fn || fn.isExternal() || !fn.getBody().hasOneBlock() ||
++                fn.getNumArguments() != args.size() || activeCalls_.count(fn.getOperation()))
++                return std::nullopt;
++            Bindings local = env;
++            for (size_t i = 0; i < args.size(); ++i)
++                local.insert_or_assign(ToKey(fn.getArgument(i)), args[i]);
++            activeCalls_.insert(fn.getOperation());
++            auto results = emitBlock(fn.getBody().front(), std::move(local), {}, depth + 1,
++                                     whileDepth);
++            activeCalls_.erase(fn.getOperation());
++            if (!results || results->size() != op.getNumResults())
++                return std::nullopt;
++            for (size_t i = 0; i < results->size(); ++i)
++                env.insert_or_assign(ToKey(op.getResult(i)), (*results)[i]);
++            continue;
++        }
++
++        if (auto caseOp = mlir::dyn_cast<mlir::stablehlo::CaseOp>(op)) {
++            consumeOperands(op);
++            if (args.size() != 1 || args[0].size != 1 || args[0].laneSliced ||
++                !mlir::isa<mlir::IntegerType>(args[0].type.getElementType()))
++                return std::nullopt;
++            auto branches = caseOp.getBranches();
++            if (branches.empty() || branches.size() > 8)
++                return std::nullopt;
++
++            // Constant-index case: emit only the selected branch directly.
++            if (auto constIdx = MatchStaticIntConst(caseOp.getIndex())) {
++                int64_t b = *constIdx;
++                if (b < 0 || b >= static_cast<int64_t>(branches.size()))
++                    b = static_cast<int64_t>(branches.size()) - 1;
++                if (!branches[b].hasOneBlock())
++                    return std::nullopt;
++                auto bVals = emitBlock(branches[b].front(), env, {}, depth + 1, whileDepth);
++                if (!bVals || bVals->size() != op.getNumResults())
++                    return std::nullopt;
++                for (size_t i = 0; i < bVals->size(); ++i)
++                    env.insert_or_assign(ToKey(op.getResult(i)), (*bVals)[i]);
++                continue;
++            }
++
++            std::vector<Tensor> results;
++            for (auto type : op.getResultTypes()) {
++                bool sliced = false;
++                if (mode_ == RegionMode::TrailingChannelParallel) {
++                    auto rt = mlir::dyn_cast<mlir::RankedTensorType>(type);
++                    sliced = rt && rt.getRank() > 0 &&
++                             rt.getDimSize(rt.getRank() - 1) == trailingChannels_;
++                }
++                auto t = allocateTemp(type, sliced);
++                if (!t)
++                    return std::nullopt;
++                results.push_back(*t);
++            }
++            source << "switch (" << args[0].at("0u") << ") {\n";
++            for (size_t b = 0; b < branches.size(); ++b) {
++                if (!branches[b].hasOneBlock())
++                    return std::nullopt;
++                if (b + 1 == branches.size())
++                    source << "default: {\n";
++                else
++                    source << "case " << b << ": {\n";
++                auto bVals = emitBlock(branches[b].front(), env, {}, depth + 1, whileDepth);
++                if (!bVals || bVals->size() != results.size())
++                    return std::nullopt;
++                for (size_t i = 0; i < results.size(); ++i)
++                    emitCopy(results[i], (*bVals)[i]);
++                source << "break; }\n";
++            }
++            source << "}\n";
++            for (size_t i = 0; i < results.size(); ++i)
++                env.insert_or_assign(ToKey(op.getResult(i)), results[i]);
++            continue;
++        }
++
++        if (auto innerWhile = mlir::dyn_cast<mlir::stablehlo::WhileOp>(op)) {
++            consumeOperands(op);
++            if (mode_ != RegionMode::CooperativeSlab || whileDepth >= kMaxNestedWhileDepth)
++                return std::nullopt;
++            if (RegionHasHostEffects(innerWhile.getCond()) ||
++                RegionHasHostEffects(innerWhile.getBody()))
++                return std::nullopt;
++            auto maxTrips = DetectSmallBoundedTrips(innerWhile);
++            bool bounded = maxTrips && *maxTrips >= 0 && *maxTrips <= 64;
++            bool countdown = !bounded && IsProvablyTerminatingCountdown(innerWhile);
++            if (!bounded && !countdown)
++                return std::nullopt;
++            auto& iCond = innerWhile.getCond().front();
++            auto& iBody = innerWhile.getBody().front();
++            auto* iRet = iBody.getTerminator();
++            if (!iRet || iRet->getNumOperands() != innerWhile.getNumOperands())
++                return std::nullopt;
++
++            std::vector<Tensor> iState;
++            std::vector<size_t> iChanged;
++            Bindings iBodyEnv = env, iCondEnv = env;
++            std::unordered_set<void*> iInPlace;
++            for (size_t i = 0; i < args.size(); ++i) {
++                bool inv = (iRet->getOperand(i) == iBody.getArgument(i));
++                Tensor cur = args[i];
++                if (!inv) {
++                    auto loc = allocateTemp(args[i].type, false);
++                    if (!loc)
++                        return std::nullopt;
++                    emitCopy(*loc, args[i]);
++                    cur = *loc;
++                    iChanged.push_back(i);
++                    iInPlace.insert(ToKey(iBody.getArgument(i)));
++                }
++                iState.push_back(cur);
++                iBodyEnv.insert_or_assign(ToKey(iBody.getArgument(i)), cur);
++                iCondEnv.insert_or_assign(ToKey(iCond.getArgument(i)), cur);
++            }
++            if (bounded) {
++                std::string iterVar = "in_iter_" + std::to_string(next_++);
++                source << "for (uint " << iterVar << " = 0u; " << iterVar << " < " << *maxTrips
++                       << "u; ++" << iterVar << ") {\n";
++            } else {
++                source << "while (true) {\n";
++            }
++            auto condRes = emitBlock(iCond, iCondEnv, {}, depth + 1, whileDepth + 1);
++            if (!condRes || condRes->size() != 1 || (*condRes)[0].size != 1)
++                return std::nullopt;
++            source << "if (!" << (*condRes)[0].at("0u") << ") break;\n";
++            auto nextRes = emitBlock(iBody, iBodyEnv, iInPlace, depth + 1, whileDepth + 1);
++            if (!nextRes || nextRes->size() != iState.size())
++                return std::nullopt;
++            std::vector<Tensor> assigned;
++            for (size_t i : iChanged) {
++                const auto& val = (*nextRes)[i];
++                bool aliases = std::any_of(iChanged.begin(), iChanged.end(), [&](size_t j) {
++                    return j != i && val.name == iState[j].name &&
++                           val.slabOffset == iState[j].slabOffset;
++                });
++                if (aliases) {
++                    auto snap = allocateTemp(iState[i].type, false);
++                    if (!snap)
++                        return std::nullopt;
++                    emitCopy(*snap, val);
++                    assigned.push_back(*snap);
++                } else {
++                    assigned.push_back(val);
++                }
++            }
++            emitBarrierIfCoop(true);
++            for (size_t j = 0; j < iChanged.size(); ++j) {
++                const auto& dst = iState[iChanged[j]];
++                const auto& src = assigned[j];
++                if (dst.name != src.name || dst.slabOffset != src.slabOffset)
++                    emitCopy(dst, src);
++            }
++            emitBarrierIfCoop(true);
++            source << "}\n";
++            for (size_t i = 0; i < iState.size(); ++i)
++                env.insert_or_assign(ToKey(op.getResult(i)), iState[i]);
++            continue;
++        }
++
++        // DataParallelMap direct write: if this is dynamic_update_slice writing into a
++        // mapOutput carry (even inside an inlined/called helper), write straight to output!
++        if (mode_ == RegionMode::DataParallelMap && name == "stablehlo.dynamic_update_slice" &&
++            !args.empty() && args[0].storage == StorageKind::OutputDirect) {
++            consumeOperands(op);
++            const Tensor& outT = args[0];
++            const Tensor& win = args[1];
++            int64_t itemSize = win.size;
++            source << "for (uint e = 0u; e < " << itemSize << "u; ++e) " << outT.name
++                   << "[iteration * " << itemSize << "u + e] = " << win.at("e") << ";\n";
++            env.insert_or_assign(ToKey(op.getResult(0)), outT);
++            continue;
++        }
++
++        // Multi-result stablehlo.reduce (2-input argmax/argmin).
++        if (auto redOp = mlir::dyn_cast<mlir::stablehlo::ReduceOp>(op)) {
++            consumeOperands(op);
++            if (redOp.getInputs().size() == 2 && op.getNumResults() == 2) {
++                if (mode_ != RegionMode::CooperativeSlab && mode_ != RegionMode::DirectSequential)
++                    return std::nullopt;
++                auto dims = redOp.getDimensions();
++                if (dims.size() != 1 || args.size() != 4)
++                    return std::nullopt;
++                const auto& in0 = args[0];
++                const auto& in1 = args[1];
++                const auto& init0 = args[2];
++                const auto& init1 = args[3];
++                if (in0.type.getRank() != 1 || in1.type.getRank() != 1 ||
++                    in0.fullSize != in1.fullSize || in0.fullSize > 256)
++                    return std::nullopt;
++                auto res0 = allocateTemp(op.getResult(0).getType(), false);
++                auto res1 = allocateTemp(op.getResult(1).getType(), false);
++                if (!res0 || !res1)
++                    return std::nullopt;
++                auto& body = redOp.getBody();
++                if (!body.hasOneBlock() || body.front().getNumArguments() != 4)
++                    return std::nullopt;
++                // Execute scalar paired reduction on tid == 0 (tiny 1D array <= 256).
++                auto acc0 = allocateTemp(op.getResult(0).getType(), false);
++                auto acc1 = allocateTemp(op.getResult(1).getType(), false);
++                auto cur0 = allocateTemp(op.getResult(0).getType(), false);
++                auto cur1 = allocateTemp(op.getResult(1).getType(), false);
++                if (!acc0 || !acc1 || !cur0 || !cur1)
++                    return std::nullopt;
++                emitCopy(*acc0, init0);
++                emitCopy(*acc1, init1);
++                std::string ri = "ri_" + std::to_string(next_++);
++                source << "for (uint " << ri << " = 0u; " << ri << " < " << in0.fullSize
++                       << "u; ++" << ri << ") {\n";
++                emitElementLoop(*cur0, [&](const std::string&) {
++                    source << cur0->at("0u") << " = " << in0.at(ri) << ";\n";
++                });
++                emitElementLoop(*cur1, [&](const std::string&) {
++                    source << cur1->at("0u") << " = " << in1.at(ri) << ";\n";
++                });
++                Bindings rEnv;
++                rEnv.emplace(ToKey(body.front().getArgument(0)), *acc0);
++                rEnv.emplace(ToKey(body.front().getArgument(1)), *acc1);
++                rEnv.emplace(ToKey(body.front().getArgument(2)), *cur0);
++                rEnv.emplace(ToKey(body.front().getArgument(3)), *cur1);
++                auto rNext = emitBlock(body.front(), std::move(rEnv), {}, depth + 1, whileDepth);
++                if (!rNext || rNext->size() != 2)
++                    return std::nullopt;
++                emitCopy(*acc0, (*rNext)[0]);
++                emitCopy(*acc1, (*rNext)[1]);
++                source << "}\n";
++                emitCopy(*res0, *acc0);
++                emitCopy(*res1, *acc1);
++                env.insert_or_assign(ToKey(op.getResult(0)), *res0);
++                env.insert_or_assign(ToKey(op.getResult(1)), *res1);
++                continue;
++            }
++            if (redOp.getInputs().size() != 1 || op.getNumResults() != 1)
++                return std::nullopt;
++            auto res = allocateTemp(op.getResult(0).getType(), false);
++            if (!res || !emitReduce(redOp, args, *res))
++                return std::nullopt;
++            env.insert_or_assign(ToKey(op.getResult(0)), *res);
++            continue;
++        }
++
++        // Single-result whitelisted ops (strictly rejects all custom_call, tokens, unknown ops).
++        if (op.getNumRegions() && name != "stablehlo.scatter")
++            return std::nullopt;
++        if (op.getNumResults() != 1)
++            return std::nullopt;
++
++        consumeOperands(op);
++
++        // Determine if this op can mutate operand 0 in place (dynamic_update_slice or scatter).
++        const Tensor* inPlaceTarget = nullptr;
++        if ((name == "stablehlo.dynamic_update_slice" || name == "stablehlo.scatter") &&
++            !args.empty() && ownedBuffers.count(ToKey(op.getOperand(0))) > 0 &&
++            remainingUses[ToKey(op.getOperand(0))] == 0) {
++            bool aliasesOther = false;
++            for (size_t k = 1; k < args.size(); ++k) {
++                if (args[k].name == args[0].name && args[k].slabOffset == args[0].slabOffset) {
++                    aliasesOther = true;
++                    break;
++                }
++            }
++            if (!aliasesOther) {
++                inPlaceTarget = &args[0];
++                ownedBuffers.erase(ToKey(op.getOperand(0)));
++                ownedBuffers.insert(ToKey(op.getResult(0)));
++            }
++        }
++
++        bool resSliced = inPlaceTarget ? inPlaceTarget->laneSliced : isResultLaneSliced(op, args);
++
++        // Zero-copy view for pure rank/shape-reinterpreting broadcast_in_dim (inserting
++        // size-1 axes in order) or reshape on read-only non-lane-sliced inputs. Avoids
++        // per-thread private copies such as tensor<512xi32> -> tensor<1x512xi32> before
++        // lane-sliced broadcasts in batched searchsorted.
++        if (!inPlaceTarget && !resSliced && args.size() == 1 && !args[0].laneSliced &&
++            (args[0].storage == StorageKind::InputStrided ||
++             args[0].storage == StorageKind::InputFlat ||
++             args[0].storage == StorageKind::SlabInput)) {
++            bool canAlias = false;
++            if (auto bcast = mlir::dyn_cast<mlir::stablehlo::BroadcastInDimOp>(op)) {
++                auto dims = bcast.getBroadcastDimensions();
++                bool strictlyIncreasing = true;
++                for (size_t d = 1; d < dims.size(); ++d) {
++                    if (dims[d] <= dims[d - 1])
++                        strictlyIncreasing = false;
++                }
++                canAlias = strictlyIncreasing;
++            } else if (name == "stablehlo.reshape") {
++                canAlias = true;
++            }
++            if (canAlias) {
++                if (auto desc = DescribeTensor(op.getResult(0).getType(), args[0].name);
++                    desc && desc->fullSize == args[0].fullSize) {
++                    Tensor view = args[0];
++                    view.type = desc->type;
++                    view.size = desc->size;
++                    view.fullSize = desc->fullSize;
++                    view.localShape = std::move(desc->localShape);
++                    env.insert_or_assign(ToKey(op.getResult(0)), std::move(view));
++                    continue;
++                }
++            }
++        }
++
++        auto result = emitOp(op, args, resSliced, inPlaceTarget);
++        if (!result)
++            return std::nullopt;
++        env.insert_or_assign(ToKey(op.getResult(0)), *result);
++    }
++    return std::nullopt;
++}
++
++std::optional<Tensor> RegionCodegen::emitOp(mlir::Operation& op, const std::vector<Tensor>& args,
++                                            bool resultLaneSliced, const Tensor* inPlaceTarget) {
++    Tensor r;
++    if (inPlaceTarget) {
++        r = *inPlaceTarget;
++    } else {
++        auto allocated = allocateTemp(op.getResult(0).getType(), resultLaneSliced);
++        if (!allocated)
++            return std::nullopt;
++        r = *allocated;
++    }
++    auto name = op.getName().getStringRef();
++    bool ok = false;
++    if (auto c = mlir::dyn_cast<mlir::stablehlo::ConstantOp>(op))
++        ok = emitConstant(c, r);
++    else if (name == "stablehlo.reshape")
++        ok = emitReshape(args, r);
++    else if (auto b = mlir::dyn_cast<mlir::stablehlo::BroadcastInDimOp>(op))
++        ok = emitBroadcast(b, args, r);
++    else if (name == "stablehlo.dynamic_slice" || name == "stablehlo.dynamic_update_slice")
++        ok = emitDynamicSliceOrUpdate(op, args, r, inPlaceTarget);
++    else if (auto g = mlir::dyn_cast<mlir::stablehlo::GatherOp>(op))
++        ok = emitGather(g, args, r);
++    else if (auto sc = mlir::dyn_cast<mlir::stablehlo::ScatterOp>(op))
++        ok = emitScatter(sc, args, r, inPlaceTarget);
++    else if (auto sl = mlir::dyn_cast<mlir::stablehlo::SliceOp>(op))
++        ok = emitSlice(sl, args, r);
++    else if (auto p = mlir::dyn_cast<mlir::stablehlo::PadOp>(op))
++        ok = emitPad(p, args, r);
++    else if (auto cc = mlir::dyn_cast<mlir::stablehlo::ConcatenateOp>(op))
++        ok = emitConcatenate(cc, args, r);
++    else if (auto tr = mlir::dyn_cast<mlir::stablehlo::TransposeOp>(op))
++        ok = emitTranspose(tr, args, r);
++    else if (auto io = mlir::dyn_cast<mlir::stablehlo::IotaOp>(op))
++        ok = emitIota(io, r);
++    else if (auto dot = mlir::dyn_cast<mlir::stablehlo::DotGeneralOp>(op))
++        ok = emitDotGeneral(dot, args, r);
++    else
++        ok = emitPointwise(op, args, r);
++
++    if (!ok)
++        return std::nullopt;
++    return r;
++}
++
++bool RegionCodegen::emitConstant(mlir::stablehlo::ConstantOp op, const Tensor& r) {
++    auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(op.getValue());
++    if (!dense)
++        return false;
++    auto elemTy = r.type.getElementType();
++    if (dense.isSplat()) {
++        std::string lit = elemTy.isF32() ? FloatLiteral(dense.getSplatValue<llvm::APFloat>())
++                                         : IntLiteral(elemTy, dense.getSplatValue<llvm::APInt>());
++        emitElementLoop(r, [&](const std::string& e) { source << r.at(e) << " = " << lit << ";\n"; });
++        return true;
++    }
++    if (r.laneSliced || r.fullSize > 512)
++        return false;
++    std::vector<std::string> lits;
++    lits.reserve(r.fullSize);
++    if (elemTy.isF32()) {
++        for (auto v : dense.getValues<llvm::APFloat>())
++            lits.push_back(FloatLiteral(v));
++    } else {
++        for (auto v : dense.getValues<llvm::APInt>())
++            lits.push_back(IntLiteral(elemTy, v));
++    }
++    if (mode_ == RegionMode::CooperativeSlab && r.storage != StorageKind::LocalPrivate)
++        source << "if (tid == 0u) {\n";
++    for (size_t i = 0; i < lits.size(); ++i)
++        source << r.at(std::to_string(i) + "u") << " = " << lits[i] << ";\n";
++    if (mode_ == RegionMode::CooperativeSlab && r.storage != StorageKind::LocalPrivate) {
++        source << "}\n";
++        emitBarrierIfCoop(true);
++    }
++    return true;
++}
++
++bool RegionCodegen::emitReshape(const std::vector<Tensor>& a, const Tensor& r) {
++    if (a.size() != 1 || a[0].size != r.size || a[0].laneSliced != r.laneSliced)
++        return false;
++    emitCopy(r, a[0]);
++    return true;
++}
++
++bool RegionCodegen::emitBroadcast(mlir::stablehlo::BroadcastInDimOp op,
++                                  const std::vector<Tensor>& a, const Tensor& r) {
++    if (a.size() != 1)
++        return false;
++    auto dims = op.getBroadcastDimensions();
++    if (dims.size() != static_cast<size_t>(a[0].type.getRank()))
++        return false;
++
++    // Validate lane slicing consistency.
++    if (mode_ == RegionMode::LeadingLaneParallel && r.laneSliced) {
++        int lRank = static_cast<int>(leadingLaneShape_.size());
++        if (a[0].laneSliced) {
++            for (int d = 0; d < lRank; ++d)
++                if (static_cast<int>(dims[d]) != d)
++                    return false;
++            emitElementLoop(r, [&](const std::string& e) {
++                std::string idx = "0u";
++                for (size_t d = lRank; d < dims.size(); ++d) {
++                    int64_t sz = a[0].type.getDimSize(d);
++                    idx = "(" + idx + "*" + std::to_string(sz) + "u+" +
++                          (sz == 1 ? "0u" : CoordinateExpr(r.localShape, dims[d] - lRank, e)) + ")";
++                }
++                source << r.at(e) << " = " << a[0].at(idx) << ";\n";
++            });
++            return true;
++        }
++        // Uniform scalar/non-lane tensor broadcast across lanes:
++        if (a[0].size == 1) {
++            emitElementLoop(r, [&](const std::string& e) {
++                source << r.at(e) << " = " << a[0].at("0u") << ";\n";
++            });
++            return true;
++        }
++        // Uniform tensor broadcast onto a subset of leading lane dims (e.g. queries[512] -> [128, 512]).
++        emitElementLoop(r, [&](const std::string& e) {
++            std::string idx = "0u";
++            for (size_t d = 0; d < dims.size(); ++d) {
++                int64_t sz = a[0].type.getDimSize(d);
++                std::string coord;
++                if (sz == 1)
++                    coord = "0u";
++                else if (dims[d] < lRank)
++                    coord = CoordinateExpr(leadingLaneShape_, dims[d], "lane_id");
++                else
++                    coord = CoordinateExpr(r.localShape, dims[d] - lRank, e);
++                idx = "(" + idx + "*" + std::to_string(sz) + "u+" + coord + ")";
++            }
++            source << r.at(e) << " = " << a[0].at(idx) << ";\n";
++        });
++        return true;
++    }
++
++    if (mode_ == RegionMode::TrailingChannelParallel && r.laneSliced) {
++        int outLast = r.type.getRank() - 1;
++        if (a[0].laneSliced) {
++            int inLast = a[0].type.getRank() - 1;
++            if (dims[inLast] != outLast)
++                return false;
++            emitElementLoop(r, [&](const std::string& e) {
++                std::string idx = "0u";
++                for (int d = 0; d < inLast; ++d) {
++                    int64_t sz = a[0].type.getDimSize(d);
++                    idx = "(" + idx + "*" + std::to_string(sz) + "u+" +
++                          (sz == 1 ? "0u" : CoordinateExpr(r.localShape, dims[d], e)) + ")";
++                }
++                source << r.at(e) << " = " << a[0].at(idx) << ";\n";
++            });
++            return true;
++        }
++        // Uniform tensor broadcast onto trailing channel axis (no input dim maps to outLast).
++        for (auto targetDim : dims)
++            if (targetDim == outLast)
++                return false;
++        emitElementLoop(r, [&](const std::string& e) {
++            std::string idx = "0u";
++            for (size_t d = 0; d < dims.size(); ++d) {
++                int64_t sz = a[0].type.getDimSize(d);
++                idx = "(" + idx + "*" + std::to_string(sz) + "u+" +
++                      (sz == 1 ? "0u" : CoordinateExpr(r.localShape, dims[d], e)) + ")";
++            }
++            source << r.at(e) << " = " << a[0].at(idx) << ";\n";
++        });
++        return true;
++    }
++
++    if (a[0].laneSliced != r.laneSliced)
++        return false;
++    emitElementLoop(r, [&](const std::string& e) {
++        std::string idx = "0u";
++        for (size_t d = 0; d < dims.size(); ++d) {
++            int64_t sz = a[0].type.getDimSize(d);
++            idx = "(" + idx + "*" + std::to_string(sz) + "u+" +
++                  (sz == 1 ? "0u" : CoordinateExpr(r.localShape, dims[d], e)) + ")";
++        }
++        source << r.at(e) << " = " << a[0].at(idx) << ";\n";
++    });
++    return true;
++}
++
++bool RegionCodegen::emitDynamicSliceOrUpdate(mlir::Operation& op, const std::vector<Tensor>& a,
++                                             const Tensor& r, const Tensor* inPlaceTarget) {
++    bool update = op.getName().getStringRef() == "stablehlo.dynamic_update_slice";
++    if (a.empty())
++        return false;
++    int fullRank = a[0].type.getRank();
++    if (a.size() != static_cast<size_t>(fullRank + (update ? 2 : 1)))
++        return false;
++    const Tensor& window = update ? a[1] : r;
++    if (window.type.getRank() != fullRank || a[0].laneSliced != window.laneSliced ||
++        a[0].laneSliced != r.laneSliced)
++        return false;
++
++    int activeRank = fullRank;
++    if (a[0].laneSliced) {
++        if (mode_ != RegionMode::TrailingChannelParallel)
++            return false;
++        // Trailing channel axis must be sliced in full from start 0.
++        if (window.type.getDimSize(fullRank - 1) != trailingChannels_)
++            return false;
++        auto lastStart = MatchStaticIntConst(op.getOperand(fullRank - 1 + (update ? 2 : 1)));
++        if (!lastStart || *lastStart != 0)
++            return false;
++        activeRank = fullRank - 1;
++    }
++
++    std::vector<std::string> starts;
++    starts.reserve(activeRank);
++    for (int d = 0; d < activeRank; ++d) {
++        const auto& st = a[d + (update ? 2 : 1)];
++        auto integer = mlir::dyn_cast<mlir::IntegerType>(st.type.getElementType());
++        if (st.size != 1 || st.laneSliced || !integer || integer.getWidth() == 1)
++            return false;
++        int64_t bound = a[0].type.getDimSize(d) - window.type.getDimSize(d);
++        if (bound < 0)
++            return false;
++        std::string s = "s" + std::to_string(next_++);
++        source << "long " << s << " = ";
++        if (integer.isUnsigned())
++            source << "long(min(ulong(" << st.at("0u") << "), ulong(" << bound << "ul)))";
++        else
++            source << "clamp(long(" << st.at("0u") << "), 0l, " << bound << "l)";
++        source << ";\n";
++        starts.push_back(s);
++    }
++
++    if (update && !inPlaceTarget)
++        emitCopy(r, a[0]);
++
++    auto buildOffset = [&](const std::string& e) {
++        std::string idx = "0l";
++        for (int d = 0; d < activeRank; ++d) {
++            idx = "(" + idx + "*" + std::to_string(a[0].localShape[d]) + "l+" + starts[d] +
++                  "+long(" + CoordinateExpr(window.localShape, d, e) + "))";
++        }
++        return "uint(" + idx + ")";
++    };
++
++    if (!update) {
++        emitElementLoop(r, [&](const std::string& e) {
++            source << r.at(e) << " = " << a[0].at(buildOffset(e)) << ";\n";
++        });
++    } else {
++        // Guard WAR hazards when mutating a shared device buffer in place, and always
++        // synchronize on the destination's storage class (not window's, which may be
++        // a uniform LocalPrivate scalar in CooperativeSlab).
++        if (inPlaceTarget && r.storage != StorageKind::LocalPrivate)
++            emitBarrierIfCoop(true);
++        if (mode_ == RegionMode::CooperativeSlab && r.storage != StorageKind::LocalPrivate) {
++            if (window.size == 1) {
++                source << "if (tid == 0u) {\n";
++                source << r.at(buildOffset("0u")) << " = " << window.at("0u") << ";\n";
++                source << "}\n";
++            } else {
++                source << "for (uint e = tid; e < " << window.size << "u; e += tg_size) {\n";
++                source << r.at(buildOffset("e")) << " = " << window.at("e") << ";\n";
++                source << "}\n";
++            }
++            emitBarrierIfCoop(true);
++        } else {
++            emitElementLoop(window, [&](const std::string& e) {
++                source << r.at(buildOffset(e)) << " = " << window.at(e) << ";\n";
++            });
++        }
++    }
++    return true;
++}
++
++bool RegionCodegen::emitFusedAddDus(FusedAddDus& fused, const Tensor& carry,
++                                    const Tensor& window, const std::vector<Tensor>& starts,
++                                    const Tensor& r, bool inPlace) {
++    int fullRank = carry.type.getRank();
++    if (static_cast<int>(starts.size()) != fullRank || window.type.getRank() != fullRank ||
++        carry.laneSliced != window.laneSliced || carry.laneSliced != r.laneSliced)
++        return false;
++    auto elemTy = r.type.getElementType();
++    bool isF32 = elemTy.isF32();
++    if (!isF32 && (!mlir::isa<mlir::IntegerType>(elemTy) || elemTy.isInteger(1)))
++        return false;
++
++    int activeRank = fullRank;
++    if (carry.laneSliced) {
++        if (mode_ != RegionMode::TrailingChannelParallel)
++            return false;
++        if (window.type.getDimSize(fullRank - 1) != trailingChannels_)
++            return false;
++        auto lastStart = MatchStaticIntConst(fused.dus.getStartIndices()[fullRank - 1]);
++        if (!lastStart || *lastStart != 0)
++            return false;
++        activeRank = fullRank - 1;
++    }
++
++    std::vector<std::string> startVars;
++    startVars.reserve(activeRank);
++    for (int d = 0; d < activeRank; ++d) {
++        const auto& st = starts[d];
++        auto integer = mlir::dyn_cast<mlir::IntegerType>(st.type.getElementType());
++        if (st.size != 1 || st.laneSliced || !integer || integer.getWidth() == 1)
++            return false;
++        int64_t bound = carry.type.getDimSize(d) - window.type.getDimSize(d);
++        if (bound < 0)
++            return false;
++        std::string s = "fs" + std::to_string(next_++);
++        source << "long " << s << " = ";
++        if (integer.isUnsigned())
++            source << "long(min(ulong(" << st.at("0u") << "), ulong(" << bound << "ul)))";
++        else
++            source << "clamp(long(" << st.at("0u") << "), 0l, " << bound << "l)";
++        source << ";\n";
++        startVars.push_back(s);
++    }
++
++    if (!inPlace)
++        emitCopy(r, carry);
++
++    auto buildOffset = [&](const std::string& e) {
++        std::string idx = "0l";
++        for (int d = 0; d < activeRank; ++d) {
++            idx = "(" + idx + "*" + std::to_string(carry.localShape[d]) + "l+" + startVars[d] +
++                  "+long(" + CoordinateExpr(window.localShape, d, e) + "))";
++        }
++        return "uint(" + idx + ")";
++    };
++
++    auto emitAccum = [&](const std::string& e) {
++        std::string dst = r.at(buildOffset(e));
++        if (isF32)
++            source << dst << " = " << dst << " + " << window.at(e) << ";\n";
++        else
++            source << dst << " = " << MetalType(elemTy) << "(ulong(" << dst << ") + ulong("
++                   << window.at(e) << "));\n";
++    };
++
++    if (inPlace && r.storage != StorageKind::LocalPrivate)
++        emitBarrierIfCoop(true);
++    if (mode_ == RegionMode::CooperativeSlab && r.storage != StorageKind::LocalPrivate) {
++        if (window.size == 1) {
++            source << "if (tid == 0u) {\n";
++            emitAccum("0u");
++            source << "}\n";
++        } else {
++            source << "for (uint e = tid; e < " << window.size << "u; e += tg_size) {\n";
++            emitAccum("e");
++            source << "}\n";
++        }
++        emitBarrierIfCoop(true);
++    } else {
++        emitElementLoop(window, emitAccum);
++    }
++    return true;
++}
++
++bool RegionCodegen::emitGather(mlir::stablehlo::GatherOp op, const std::vector<Tensor>& a,
++                               const Tensor& r) {
++    if (a.size() != 2)
++        return false;
++    const Tensor& operand = a[0];
++    const Tensor& startIdx = a[1];
++    auto idxElem = mlir::dyn_cast<mlir::IntegerType>(startIdx.type.getElementType());
++    if (!idxElem || idxElem.getWidth() == 1)
++        return false;
++
++    auto dn = op.getDimensionNumbers();
++    auto offsetDims = dn.getOffsetDims();
++    auto collapsedDims = dn.getCollapsedSliceDims();
++    auto opBatchDims = dn.getOperandBatchingDims();
++    auto idxBatchDims = dn.getStartIndicesBatchingDims();
++    auto startMap = dn.getStartIndexMap();
++    int64_t idxVecDim = dn.getIndexVectorDim();
++    auto sliceSizes = op.getSliceSizes();
++
++    int opRank = operand.type.getRank();
++    int idxRank = startIdx.type.getRank();
++    int outRank = r.type.getRank();
++
++    // Map each full output dim -> either an offset index or a batch index.
++    std::set<int64_t> offsetSet(offsetDims.begin(), offsetDims.end());
++    std::vector<int64_t> outBatchAxes;
++    for (int d = 0; d < outRank; ++d)
++        if (!offsetSet.count(d))
++            outBatchAxes.push_back(d);
++
++    // Map each start_indices non-idxVecDim axis -> position in outBatchAxes.
++    std::vector<int64_t> idxNonVecAxes;
++    for (int d = 0; d < idxRank; ++d)
++        if (d != idxVecDim)
++            idxNonVecAxes.push_back(d);
++    if (idxNonVecAxes.size() != outBatchAxes.size())
++        return false;
++
++    // LeadingLaneParallel check: operand must NOT be lane-sliced; startIdx and r ARE lane-sliced.
++    if (mode_ == RegionMode::LeadingLaneParallel && r.laneSliced) {
++        if (operand.laneSliced || !startIdx.laneSliced)
++            return false;
++        int lRank = static_cast<int>(leadingLaneShape_.size());
++        if (idxVecDim < lRank)
++            return false;
++    } else if (mode_ == RegionMode::TrailingChannelParallel && r.laneSliced) {
++        // Operand is trailing-channel-sliced, startIdx is uniform, last axis of operand maps to last axis of r.
++        if (!operand.laneSliced || startIdx.laneSliced)
++            return false;
++        if (offsetDims.empty() || offsetDims.back() != outRank - 1 ||
++            sliceSizes[opRank - 1] != trailingChannels_)
++            return false;
++    } else if (operand.laneSliced || startIdx.laneSliced || r.laneSliced) {
++        return false;
++    }
++
++    // Build mapping from operand dim -> offset_dims position (for non-collapsed, non-batching dims).
++    std::set<int64_t> collapsedSet(collapsedDims.begin(), collapsedDims.end());
++    std::unordered_map<int64_t, int64_t> opBatchToIdxBatchPos;
++    for (size_t i = 0; i < opBatchDims.size(); ++i) {
++        int64_t ib = idxBatchDims[i];
++        int64_t pos = 0;
++        for (int64_t ax : idxNonVecAxes) {
++            if (ax == ib)
++                break;
++            ++pos;
++        }
++        opBatchToIdxBatchPos[opBatchDims[i]] = pos;
++    }
++    std::vector<int64_t> opOffsetToOutDim(opRank, -1);
++    size_t offCursor = 0;
++    for (int d = 0; d < opRank; ++d) {
++        if (!collapsedSet.count(d) && !opBatchToIdxBatchPos.count(d)) {
++            if (offCursor >= offsetDims.size())
++                return false;
++            opOffsetToOutDim[d] = offsetDims[offCursor++];
++        }
++    }
++    std::unordered_map<int64_t, int64_t> opDimToStartComp;
++    for (size_t i = 0; i < startMap.size(); ++i)
++        opDimToStartComp[startMap[i]] = static_cast<int64_t>(i);
++
++    std::vector<int64_t> fullOutShape(r.type.getShape().begin(), r.type.getShape().end());
++    int lRank = static_cast<int>(leadingLaneShape_.size());
++
++    auto outCoordExpr = [&](int outDim, const std::string& e) -> std::string {
++        if (mode_ == RegionMode::LeadingLaneParallel && r.laneSliced) {
++            if (outDim < lRank)
++                return CoordinateExpr(leadingLaneShape_, outDim, "lane_id");
++            return CoordinateExpr(r.localShape, outDim - lRank, e);
++        }
++        if (mode_ == RegionMode::TrailingChannelParallel && r.laneSliced) {
++            if (outDim == outRank - 1)
++                return "lane_id";
++            return CoordinateExpr(r.localShape, outDim, e);
++        }
++        return CoordinateExpr(fullOutShape, outDim, e);
++    };
++
++    emitElementLoop(r, [&](const std::string& e) {
++        // Compute linear index into startIdx for each component.
++        auto startIdxAt = [&](int64_t comp) -> std::string {
++            std::string lin = "0u";
++            int firstAxis = (mode_ == RegionMode::LeadingLaneParallel && startIdx.laneSliced) ? lRank : 0;
++            size_t bPos = 0;
++            for (int d = 0; d < idxRank; ++d) {
++                std::string cExpr;
++                if (d == idxVecDim) {
++                    cExpr = std::to_string(comp) + "u";
++                } else {
++                    cExpr = outCoordExpr(outBatchAxes[bPos++], e);
++                }
++                if (d >= firstAxis)
++                    lin = "(" + lin + "*" + std::to_string(startIdx.type.getDimSize(d)) + "u+" +
++                          cExpr + ")";
++            }
++            return startIdx.at(lin);
++        };
++
++        int opActiveRank =
++            (mode_ == RegionMode::TrailingChannelParallel && operand.laneSliced) ? opRank - 1 : opRank;
++        std::string opLin = "0l";
++        for (int d = 0; d < opActiveRank; ++d) {
++            std::string coord = "0l";
++            if (auto bit = opBatchToIdxBatchPos.find(d); bit != opBatchToIdxBatchPos.end()) {
++                coord = "long(" + outCoordExpr(outBatchAxes[bit->second], e) + ")";
++            } else {
++                if (opOffsetToOutDim[d] >= 0)
++                    coord = "long(" + outCoordExpr(opOffsetToOutDim[d], e) + ")";
++                if (auto sit = opDimToStartComp.find(d); sit != opDimToStartComp.end()) {
++                    int64_t bound = operand.type.getDimSize(d) - sliceSizes[d];
++                    std::string raw = startIdxAt(sit->second);
++                    std::string clamped =
++                        idxElem.isUnsigned()
++                            ? ("long(min(ulong(" + raw + "), ulong(" + std::to_string(bound) + "ul)))")
++                            : ("clamp(long(" + raw + "), 0l, " + std::to_string(bound) + "l)");
++                    coord = "(" + coord + "+" + clamped + ")";
++                }
++            }
++            opLin = "(" + opLin + "*" + std::to_string(operand.type.getDimSize(d)) + "l+" + coord +
++                    ")";
++        }
++        source << r.at(e) << " = " << operand.at("uint(" + opLin + ")") << ";\n";
++    });
++    return true;
++}
++
++bool RegionCodegen::emitScatter(mlir::stablehlo::ScatterOp op, const std::vector<Tensor>& a,
++                                const Tensor& r, const Tensor* inPlaceTarget) {
++    if (op.getInputs().size() != 1 || op.getUpdates().size() != 1 || a.size() != 3)
++        return false;
++    auto kind = DetectScatterType(op.getUpdateComputation());
++    if (kind != ScatterType::Update && kind != ScatterType::Add)
++        return false;
++    auto elemTy = r.type.getElementType();
++    if (kind == ScatterType::Add && !elemTy.isF32() &&
++        (!mlir::isa<mlir::IntegerType>(elemTy) || elemTy.isInteger(1)))
++        return false;
++
++    const Tensor& operand = a[0];
++    const Tensor& indices = a[1];
++    const Tensor& updates = a[2];
++    auto idxElem = mlir::dyn_cast<mlir::IntegerType>(indices.type.getElementType());
++    if (!idxElem || idxElem.getWidth() == 1 || indices.laneSliced)
++        return false;
++    if (operand.laneSliced != updates.laneSliced || operand.laneSliced != r.laneSliced)
++        return false;
++
++    auto dn = op.getScatterDimensionNumbers();
++    if (!dn.getInputBatchingDims().empty() || !dn.getScatterIndicesBatchingDims().empty())
++        return false;
++
++    auto winDims = dn.getUpdateWindowDims();
++    auto insDims = dn.getInsertedWindowDims();
++    auto scatterToOp = dn.getScatterDimsToOperandDims();
++    int64_t idxVecDim = dn.getIndexVectorDim();
++    int opRank = operand.type.getRank();
++    int updRank = updates.type.getRank();
++    int idxRank = indices.type.getRank();
++
++    // Require single-window scatter (all non-window batch dims of updates & indices have extent 1).
++    std::set<int64_t> winSet(winDims.begin(), winDims.end());
++    for (int d = 0; d < updRank; ++d)
++        if (!winSet.count(d) && updates.type.getDimSize(d) != 1)
++            return false;
++    for (int d = 0; d < idxRank; ++d)
++        if (d != idxVecDim && indices.type.getDimSize(d) != 1)
++            return false;
++
++    // Map operand dim -> update window dim (or -1 if inserted).
++    std::set<int64_t> insSet(insDims.begin(), insDims.end());
++    std::vector<int64_t> opToWinDim(opRank, -1);
++    size_t wCursor = 0;
++    for (int d = 0; d < opRank; ++d) {
++        if (!insSet.count(d)) {
++            if (wCursor >= winDims.size())
++                return false;
++            opToWinDim[d] = winDims[wCursor++];
++        }
++    }
++    std::unordered_map<int64_t, int64_t> opDimToComp;
++    for (size_t i = 0; i < scatterToOp.size(); ++i)
++        opDimToComp[scatterToOp[i]] = static_cast<int64_t>(i);
++
++    int opActiveRank = opRank;
++    if (operand.laneSliced) {
++        if (mode_ != RegionMode::TrailingChannelParallel)
++            return false;
++        if (opToWinDim[opRank - 1] != updRank - 1 || opDimToComp.count(opRank - 1) > 0 ||
++            updates.type.getDimSize(updRank - 1) != trailingChannels_)
++            return false;
++        opActiveRank = opRank - 1;
++    }
++
++    if (!inPlaceTarget)
++        emitCopy(r, operand);
++
++    // Whole-window 64-bit bounds check matching gather_scatter.cc.
++    std::string okVar = "sc_ok_" + std::to_string(next_++);
++    source << "bool " << okVar << " = true;\n";
++    std::vector<std::string> starts(opActiveRank, "0l");
++    for (int d = 0; d < opActiveRank; ++d) {
++        int64_t winExt = (opToWinDim[d] < 0) ? 1 : updates.type.getDimSize(opToWinDim[d]);
++        int64_t maxStart = operand.type.getDimSize(d) - winExt;
++        if (maxStart < 0) {
++            source << okVar << " = false;\n";
++            continue;
++        }
++        if (auto cit = opDimToComp.find(d); cit != opDimToComp.end()) {
++            std::string sv = "sc_s_" + std::to_string(next_++);
++            std::string raw = indices.at(std::to_string(cit->second) + "u");
++            if (idxElem.isUnsigned()) {
++                source << "ulong " << sv << "_u = ulong(" << raw << ");\n";
++                source << "if (" << sv << "_u > " << maxStart << "ul) " << okVar << " = false;\n";
++                source << "long " << sv << " = long(" << sv << "_u);\n";
++            } else {
++                source << "long " << sv << " = long(" << raw << ");\n";
++                source << "if (" << sv << " < 0l || " << sv << " > " << maxStart << "l) " << okVar
++                       << " = false;\n";
++            }
++            starts[d] = sv;
++        }
++    }
++
++    auto emitWrite = [&](const std::string& e) {
++        std::string dest = "0l";
++        for (int d = 0; d < opActiveRank; ++d) {
++            std::string c = (opToWinDim[d] < 0)
++                                ? "0l"
++                                : ("long(" + CoordinateExpr(updates.localShape, opToWinDim[d], e) + ")");
++            dest = "(" + dest + "*" + std::to_string(operand.type.getDimSize(d)) + "l+" +
++                   starts[d] + "+" + c + ")";
++        }
++        std::string target = r.at("uint(" + dest + ")");
++        if (kind == ScatterType::Update) {
++            source << target << " = " << updates.at(e) << ";\n";
++        } else if (elemTy.isF32()) {
++            source << target << " = " << target << " + " << updates.at(e) << ";\n";
++        } else {
++            source << target << " = " << MetalType(elemTy) << "(ulong(" << target << ") + ulong("
++                   << updates.at(e) << "));\n";
++        }
++    };
++
++    if (inPlaceTarget && r.storage != StorageKind::LocalPrivate)
++        emitBarrierIfCoop(true);
++    source << "if (" << okVar << ") {\n";
++    if (mode_ == RegionMode::CooperativeSlab && r.storage != StorageKind::LocalPrivate) {
++        if (updates.size == 1) {
++            source << "if (tid == 0u) {\n";
++            emitWrite("0u");
++            source << "}\n";
++        } else {
++            source << "for (uint e = tid; e < " << updates.size << "u; e += tg_size) {\n";
++            emitWrite("e");
++            source << "}\n";
++        }
++    } else if (updates.size == 1) {
++        emitWrite("0u");
++    } else {
++        source << "for (uint e = 0u; e < " << updates.size << "u; ++e) {\n";
++        emitWrite("e");
++        source << "}\n";
++    }
++    source << "}\n";
++    if (r.storage != StorageKind::LocalPrivate)
++        emitBarrierIfCoop(true);
++    return true;
++}
++
++bool RegionCodegen::emitSlice(mlir::stablehlo::SliceOp op, const std::vector<Tensor>& a,
++                              const Tensor& r) {
++    if (a.size() != 1 || a[0].laneSliced || r.laneSliced)
++        return false;
++    auto starts = op.getStartIndices();
++    auto strides = op.getStrides();
++    int rank = r.type.getRank();
++    emitElementLoop(r, [&](const std::string& e) {
++        std::string idx = "0u";
++        for (int d = 0; d < rank; ++d) {
++            std::string c = CoordinateExpr(r.localShape, d, e);
++            idx = "(" + idx + "*" + std::to_string(a[0].type.getDimSize(d)) + "u+" +
++                  std::to_string(starts[d]) + "u+" + c + "*" + std::to_string(strides[d]) + "u)";
++        }
++        source << r.at(e) << " = " << a[0].at(idx) << ";\n";
++    });
++    return true;
++}
++
++bool RegionCodegen::emitPad(mlir::stablehlo::PadOp op, const std::vector<Tensor>& a,
++                            const Tensor& r) {
++    if (a.size() != 2 || a[0].laneSliced || a[1].laneSliced || r.laneSliced || a[1].size != 1)
++        return false;
++    auto low = op.getEdgePaddingLow();
++    auto interior = op.getInteriorPadding();
++    for (int64_t ip : interior)
++        if (ip != 0)
++            return false;
++    int rank = r.type.getRank();
++    emitElementLoop(r, [&](const std::string& e) {
++        source << "bool inb = true;\n";
++        std::string idx = "0l";
++        for (int d = 0; d < rank; ++d) {
++            std::string c = "c_" + std::to_string(d);
++            source << "long " << c << " = long(" << CoordinateExpr(r.localShape, d, e) << ") - ("
++                   << low[d] << "l);\n";
++            source << "if (" << c << " < 0l || " << c << " >= " << a[0].type.getDimSize(d)
++                   << "l) inb = false;\n";
++            idx = "(" + idx + "*" + std::to_string(a[0].type.getDimSize(d)) + "l+" + c + ")";
++        }
++        source << r.at(e) << " = inb ? " << a[0].at("uint(" + idx + ")") << " : " << a[1].at("0u")
++               << ";\n";
++    });
++    return true;
++}
++
++bool RegionCodegen::emitConcatenate(mlir::stablehlo::ConcatenateOp op, const std::vector<Tensor>& a,
++                                    const Tensor& r) {
++    if (a.empty() || r.laneSliced)
++        return false;
++    for (const auto& x : a)
++        if (x.laneSliced)
++            return false;
++    int axis = static_cast<int>(op.getDimension());
++    int rank = r.type.getRank();
++    emitElementLoop(r, [&](const std::string& e) {
++        source << "uint ax = " << CoordinateExpr(r.localShape, axis, e) << ";\n";
++        int64_t offset = 0;
++        for (size_t k = 0; k < a.size(); ++k) {
++            int64_t dimK = a[k].type.getDimSize(axis);
++            if (k == 0)
++                source << "if (ax < " << (offset + dimK) << "u) {\n";
++            else if (k + 1 == a.size())
++                source << "else {\n";
++            else
++                source << "else if (ax < " << (offset + dimK) << "u) {\n";
++            std::string idx = "0u";
++            for (int d = 0; d < rank; ++d) {
++                std::string c = (d == axis) ? ("(ax - " + std::to_string(offset) + "u)")
++                                            : CoordinateExpr(r.localShape, d, e);
++                idx = "(" + idx + "*" + std::to_string(a[k].type.getDimSize(d)) + "u+" + c + ")";
++            }
++            source << r.at(e) << " = " << a[k].at(idx) << ";\n}\n";
++            offset += dimK;
++        }
++    });
++    return true;
++}
++
++bool RegionCodegen::emitTranspose(mlir::stablehlo::TransposeOp op, const std::vector<Tensor>& a,
++                                  const Tensor& r) {
++    if (a.size() != 1 || a[0].laneSliced || r.laneSliced)
++        return false;
++    auto perm = op.getPermutation();
++    int rank = r.type.getRank();
++    std::vector<int> inv(rank);
++    for (int d = 0; d < rank; ++d)
++        inv[perm[d]] = d;
++    emitElementLoop(r, [&](const std::string& e) {
++        std::string idx = "0u";
++        for (int d = 0; d < rank; ++d) {
++            idx = "(" + idx + "*" + std::to_string(a[0].type.getDimSize(d)) + "u+" +
++                  CoordinateExpr(r.localShape, inv[d], e) + ")";
++        }
++        source << r.at(e) << " = " << a[0].at(idx) << ";\n";
++    });
++    return true;
++}
++
++bool RegionCodegen::emitIota(mlir::stablehlo::IotaOp op, const Tensor& r) {
++    if (r.laneSliced)
++        return false;
++    int axis = static_cast<int>(op.getIotaDimension());
++    std::string ty = MetalType(r.type.getElementType());
++    emitElementLoop(r, [&](const std::string& e) {
++        source << r.at(e) << " = " << ty << "(" << CoordinateExpr(r.localShape, axis, e) << ");\n";
++    });
++    return true;
++}
++
++bool RegionCodegen::emitReduce(mlir::stablehlo::ReduceOp op, const std::vector<Tensor>& a,
++                               const Tensor& r) {
++    if (a.size() != 2 || a[0].laneSliced || a[1].laneSliced || r.laneSliced)
++        return false;
++    auto& body = op.getBody();
++    if (!body.hasOneBlock())
++        return false;
++    auto& block = body.front();
++    if (block.getNumArguments() != 2 || block.getOperations().size() != 2)
++        return false;
++    auto& bin = block.front();
++    auto& ret = block.back();
++    if (bin.getNumOperands() != 2 || bin.getNumResults() != 1 ||
++        ret.getName().getStringRef() != "stablehlo.return" || ret.getNumOperands() != 1 ||
++        ret.getOperand(0) != bin.getResult(0))
++        return false;
++
++    auto combine = [&](const std::string& x, const std::string& y) -> std::string {
++        auto bname = bin.getName().getStringRef();
++        bool flt = r.type.getElementType().isF32();
++        std::string ty = MetalType(r.type.getElementType());
++        if (bname == "stablehlo.add")
++            return flt ? ("(" + x + "+" + y + ")") : (ty + "(ulong(" + x + ")+ulong(" + y + "))");
++        if (bname == "stablehlo.multiply")
++            return flt ? ("(" + x + "*" + y + ")") : (ty + "(ulong(" + x + ")*ulong(" + y + "))");
++        if (bname == "stablehlo.maximum")
++            return "hlo_max(" + x + "," + y + ")";
++        if (bname == "stablehlo.minimum")
++            return "hlo_min(" + x + "," + y + ")";
++        if (bname == "stablehlo.and")
++            return ty + "(ulong(" + x + ")&ulong(" + y + "))";
++        if (bname == "stablehlo.or")
++            return ty + "(ulong(" + x + ")|ulong(" + y + "))";
++        if (bname == "stablehlo.xor")
++            return ty + "(ulong(" + x + ")^ulong(" + y + "))";
++        return {};
++    };
++    if (combine("x", "y").empty())
++        return false;
++
++    auto dims = op.getDimensions();
++    if (dims.empty()) {
++        emitElementLoop(r, [&](const std::string& e) {
++            source << r.at(e) << " = " << combine(a[1].at("0u"), a[0].at(e)) << ";\n";
++        });
++        return true;
++    }
++    if (a[0].fullSize > 4096)
++        return false;
++
++    std::set<int64_t> redSet(dims.begin(), dims.end());
++    std::vector<int64_t> redAxes(redSet.begin(), redSet.end());
++    std::vector<int64_t> keepAxes;
++    for (int d = 0; d < a[0].type.getRank(); ++d)
++        if (!redSet.count(d))
++            keepAxes.push_back(d);
++    int64_t redSize = 1;
++    std::vector<int64_t> redShape;
++    for (int64_t ax : redAxes) {
++        redSize *= a[0].type.getDimSize(ax);
++        redShape.push_back(a[0].type.getDimSize(ax));
++    }
++
++    emitElementLoop(r, [&](const std::string& e) {
++        std::string acc = "racc_" + std::to_string(next_++);
++        source << MetalType(r.type.getElementType()) << " " << acc << " = " << a[1].at("0u")
++               << ";\n";
++        source << "for (uint ri = 0u; ri < " << redSize << "u; ++ri) {\n";
++        std::string inIdx = "0u";
++        size_t kPos = 0, rPos = 0;
++        for (int d = 0; d < a[0].type.getRank(); ++d) {
++            std::string c = redSet.count(d) ? CoordinateExpr(redShape, rPos++, "ri")
++                                            : CoordinateExpr(r.localShape, kPos++, e);
++            inIdx = "(" + inIdx + "*" + std::to_string(a[0].type.getDimSize(d)) + "u+" + c + ")";
++        }
++        source << acc << " = " << combine(acc, a[0].at(inIdx)) << ";\n}\n";
++        source << r.at(e) << " = " << acc << ";\n";
++    });
++    return true;
++}
++
++bool RegionCodegen::emitDotGeneral(mlir::stablehlo::DotGeneralOp op, const std::vector<Tensor>& a,
++                                   const Tensor& r) {
++    if (a.size() != 2 || a[0].laneSliced || a[1].laneSliced || r.laneSliced)
++        return false;
++    if (!a[0].type.getElementType().isF32() || !a[1].type.getElementType().isF32() ||
++        !r.type.getElementType().isF32())
++        return false;
++    if (r.fullSize > 4096)
++        return false;
++    auto dn = op.getDotDimensionNumbers();
++    auto lhsBatch = dn.getLhsBatchingDimensions();
++    auto rhsBatch = dn.getRhsBatchingDimensions();
++    auto lhsContract = dn.getLhsContractingDimensions();
++    auto rhsContract = dn.getRhsContractingDimensions();
++    if (lhsBatch.size() != rhsBatch.size() || lhsContract.size() != rhsContract.size())
++        return false;
++
++    int64_t contractSize = 1;
++    std::vector<int64_t> contractShape;
++    for (int64_t d : lhsContract) {
++        contractSize *= a[0].type.getDimSize(d);
++        contractShape.push_back(a[0].type.getDimSize(d));
++    }
++    if (contractSize > 64)
++        return false;
++
++    std::set<int64_t> lhsBSet(lhsBatch.begin(), lhsBatch.end());
++    std::set<int64_t> lhsCSet(lhsContract.begin(), lhsContract.end());
++    std::set<int64_t> rhsBSet(rhsBatch.begin(), rhsBatch.end());
++    std::set<int64_t> rhsCSet(rhsContract.begin(), rhsContract.end());
++
++    // Output axes order in StableHLO: [batch..., lhsFree..., rhsFree...].
++    std::unordered_map<int64_t, int> lhsDimToOut, rhsDimToOut;
++    int outCursor = 0;
++    for (size_t i = 0; i < lhsBatch.size(); ++i) {
++        lhsDimToOut[lhsBatch[i]] = outCursor;
++        rhsDimToOut[rhsBatch[i]] = outCursor++;
++    }
++    for (int d = 0; d < a[0].type.getRank(); ++d)
++        if (!lhsBSet.count(d) && !lhsCSet.count(d))
++            lhsDimToOut[d] = outCursor++;
++    for (int d = 0; d < a[1].type.getRank(); ++d)
++        if (!rhsBSet.count(d) && !rhsCSet.count(d))
++            rhsDimToOut[d] = outCursor++;
++
++    std::unordered_map<int64_t, int> lhsContractPos, rhsContractPos;
++    for (size_t i = 0; i < lhsContract.size(); ++i) {
++        lhsContractPos[lhsContract[i]] = static_cast<int>(i);
++        rhsContractPos[rhsContract[i]] = static_cast<int>(i);
++    }
++
++    emitElementLoop(r, [&](const std::string& e) {
++        std::string acc = "dacc_" + std::to_string(next_++);
++        source << "float " << acc << " = 0.0f;\n";
++        source << "for (uint ci = 0u; ci < " << contractSize << "u; ++ci) {\n";
++        auto buildSide = [&](const Tensor& side, const std::unordered_map<int64_t, int>& outMap,
++                             const std::unordered_map<int64_t, int>& cMap) {
++            std::string idx = "0u";
++            for (int d = 0; d < side.type.getRank(); ++d) {
++                std::string c = cMap.count(d)
++                                    ? CoordinateExpr(contractShape, cMap.at(d), "ci")
++                                    : CoordinateExpr(r.localShape, outMap.at(d), e);
++                idx = "(" + idx + "*" + std::to_string(side.type.getDimSize(d)) + "u+" + c + ")";
++            }
++            return side.at(idx);
++        };
++        source << acc << " = " << acc << " + ("
++               << buildSide(a[0], lhsDimToOut, lhsContractPos) << " * "
++               << buildSide(a[1], rhsDimToOut, rhsContractPos) << ");\n}\n";
++        source << r.at(e) << " = " << acc << ";\n";
++    });
++    return true;
++}
++
++bool RegionCodegen::emitPointwise(mlir::Operation& op, const std::vector<Tensor>& a,
++                                  const Tensor& r) {
++    auto name = op.getName().getStringRef();
++    auto each = [&](const std::string& expr) {
++        emitElementLoop(r, [&](const std::string& e) {
++            std::string replaced = expr;
++            if (e != "e") {
++                size_t pos = 0;
++                while ((pos = replaced.find("$$E$$", pos)) != std::string::npos) {
++                    replaced.replace(pos, 5, e);
++                    pos += e.size();
++                }
++            } else {
++                size_t pos = 0;
++                while ((pos = replaced.find("$$E$$", pos)) != std::string::npos) {
++                    replaced.replace(pos, 5, "e");
++                    pos += 1;
++                }
++            }
++            source << r.at(e) << " = " << replaced << ";\n";
++        });
++        return true;
++    };
++
++    if (name == "stablehlo.select") {
++        if (a.size() != 3 || !a[0].type.getElementType().isInteger(1))
++            return false;
++        bool scalarPred = (a[0].fullSize == 1);
++        if (!scalarPred && (a[0].size != r.size || a[0].laneSliced != r.laneSliced))
++            return false;
++        if (a[1].size != r.size || a[2].size != r.size || a[1].laneSliced != r.laneSliced ||
++            a[2].laneSliced != r.laneSliced)
++            return false;
++        return each("(" + a[0].at(scalarPred ? "0u" : "$$E$$") + " ? " + a[1].at("$$E$$") + " : " +
++                    a[2].at("$$E$$") + ")");
++    }
++
++    for (const auto& arg : a)
++        if (arg.size != r.size || arg.laneSliced != r.laneSliced)
++            return false;
++
++    auto elemTy = r.type.getElementType();
++    bool flt = elemTy.isF32();
++    std::string ty = MetalType(elemTy);
++
++    if (name == "stablehlo.convert") {
++        if (a.size() != 1)
++            return false;
++        auto srcTy = a[0].type.getElementType();
++        // Allow same-family (f32->f32, int->int) and exact IEEE int->f32; refuse f32->int.
++        if (srcTy.isF32() && !flt)
++            return false;
++        return each(ty + "(" + a[0].at("$$E$$") + ")");
++    }
++    if (name == "stablehlo.bitcast_convert") {
++        if (a.size() != 1)
++            return false;
++        auto srcTy = a[0].type.getElementType();
++        if (srcTy.isInteger(1) || elemTy.isInteger(1) ||
++            TypeByteWidth(srcTy) != TypeByteWidth(elemTy))
++            return false;
++        return each("as_type<" + ty + ">(" + a[0].at("$$E$$") + ")");
++    }
++    if (name == "stablehlo.clamp") {
++        if (a.size() != 3)
++            return false;
++        return each("hlo_min(hlo_max(" + a[1].at("$$E$$") + "," + a[0].at("$$E$$") + ")," +
++                    a[2].at("$$E$$") + ")");
++    }
++    if (name == "stablehlo.is_finite") {
++        if (a.size() != 1 || !a[0].type.getElementType().isF32())
++            return false;
++        return each("isfinite(" + a[0].at("$$E$$") + ")");
++    }
++    if (name == "stablehlo.negate") {
++        if (a.size() != 1 || elemTy.isInteger(1))
++            return false;
++        if (flt)
++            return each("(-" + a[0].at("$$E$$") + ")");
++        return each(ty + "(0ul - ulong(" + a[0].at("$$E$$") + "))");
++    }
++    if (name == "stablehlo.abs") {
++        if (a.size() != 1 || elemTy.isInteger(1))
++            return false;
++        if (flt)
++            return each("fabs(" + a[0].at("$$E$$") + ")");
++        auto intTy = mlir::cast<mlir::IntegerType>(elemTy);
++        if (intTy.isUnsigned())
++            return each(a[0].at("$$E$$"));
++        return each("(" + a[0].at("$$E$$") + " < " + ty + "(0) ? " + ty + "(0ul - ulong(" +
++                    a[0].at("$$E$$") + ")) : " + a[0].at("$$E$$") + ")");
++    }
++    if (name == "stablehlo.not") {
++        if (a.size() != 1 || flt)
++            return false;
++        if (elemTy.isInteger(1))
++            return each("(!" + a[0].at("$$E$$") + ")");
++        return each(ty + "(~ulong(" + a[0].at("$$E$$") + "))");
++    }
++    if (name == "stablehlo.sign") {
++        if (a.size() != 1 || elemTy.isInteger(1))
++            return false;
++        return each(flt ? ("hlo_fsign(" + a[0].at("$$E$$") + ")")
++                        : ("hlo_isign(" + a[0].at("$$E$$") + ")"));
++    }
++    if (flt && a.size() == 1) {
++        if (name == "stablehlo.exponential")
++            return each("exp(" + a[0].at("$$E$$") + ")");
++        if (name == "stablehlo.log")
++            return each("log(" + a[0].at("$$E$$") + ")");
++        if (name == "stablehlo.sine")
++            return each("sin(" + a[0].at("$$E$$") + ")");
++        if (name == "stablehlo.cosine")
++            return each("cos(" + a[0].at("$$E$$") + ")");
++        if (name == "stablehlo.sqrt")
++            return each("sqrt(" + a[0].at("$$E$$") + ")");
++        if (name == "stablehlo.rsqrt")
++            return each("rsqrt(" + a[0].at("$$E$$") + ")");
++        if (name == "stablehlo.tanh")
++            return each("hlo_tanh(" + a[0].at("$$E$$") + ")");
++        if (name == "stablehlo.ceil")
++            return each("ceil(" + a[0].at("$$E$$") + ")");
++        if (name == "stablehlo.floor")
++            return each("floor(" + a[0].at("$$E$$") + ")");
++    }
++    if (auto compare = mlir::dyn_cast<mlir::stablehlo::CompareOp>(op)) {
++        if (a.size() != 2)
++            return false;
++        auto ctype = compare.getCompareType();
++        std::string sym;
++        switch (compare.getComparisonDirection()) {
++            case mlir::stablehlo::ComparisonDirection::EQ:
++                sym = "==";
++                break;
++            case mlir::stablehlo::ComparisonDirection::NE:
++                sym = "!=";
++                break;
++            case mlir::stablehlo::ComparisonDirection::LT:
++                sym = "<";
++                break;
++            case mlir::stablehlo::ComparisonDirection::LE:
++                sym = "<=";
++                break;
++            case mlir::stablehlo::ComparisonDirection::GT:
++                sym = ">";
++                break;
++            case mlir::stablehlo::ComparisonDirection::GE:
++                sym = ">=";
++                break;
++        }
++        auto inElem = a[0].type.getElementType();
++        if (ctype && *ctype == mlir::stablehlo::ComparisonType::TOTALORDER) {
++            if (!inElem.isF32())
++                return false;
++            return each("(hlo_f32_total_bits(" + a[0].at("$$E$$") + ")" + sym +
++                        "hlo_f32_total_bits(" + a[1].at("$$E$$") + "))");
++        }
++        std::string cast;
++        if (auto intTy = mlir::dyn_cast<mlir::IntegerType>(inElem)) {
++            bool unsign =
++                (ctype && *ctype == mlir::stablehlo::ComparisonType::UNSIGNED) ||
++                ((!ctype || *ctype == mlir::stablehlo::ComparisonType::NOTYPE) &&
++                 (intTy.isUnsigned() || intTy.getWidth() == 1));
++            if (intTy.getWidth() == 64)
++                cast = unsign ? "ulong" : "long";
++            else if (intTy.getWidth() == 32)
++                cast = unsign ? "uint" : "int";
++            else if (intTy.getWidth() == 16)
++                cast = unsign ? "ushort" : "short";
++            else if (intTy.getWidth() == 8)
++                cast = unsign ? "uchar" : "char";
++            else
++                cast = "uint";
++        }
++        return each("(" + cast + "(" + a[0].at("$$E$$") + ")" + sym + cast + "(" +
++                    a[1].at("$$E$$") + "))");
++    }
++    if (a.size() != 2)
++        return false;
++    if (name == "stablehlo.power" && flt)
++        return each("pow(" + a[0].at("$$E$$") + "," + a[1].at("$$E$$") + ")");
++    if (name == "stablehlo.maximum")
++        return each("hlo_max(" + a[0].at("$$E$$") + "," + a[1].at("$$E$$") + ")");
++    if (name == "stablehlo.minimum")
++        return each("hlo_min(" + a[0].at("$$E$$") + "," + a[1].at("$$E$$") + ")");
++    if (name == "stablehlo.divide") {
++        if (flt)
++            return each("(" + a[0].at("$$E$$") + "/" + a[1].at("$$E$$") + ")");
++        auto intTy = mlir::dyn_cast<mlir::IntegerType>(elemTy);
++        if (!intTy || intTy.getWidth() == 1)
++            return false;
++        if (intTy.isUnsigned()) {
++            return each("(" + a[1].at("$$E$$") + "==" + ty + "(0)?" + ty + "(0):(" +
++                        a[0].at("$$E$$") + "/" + a[1].at("$$E$$") + "))");
++        }
++        if (intTy.getWidth() == 32)
++            return each("hlo_sdiv32(" + a[0].at("$$E$$") + "," + a[1].at("$$E$$") + ")");
++        if (intTy.getWidth() == 64)
++            return each("hlo_sdiv64(" + a[0].at("$$E$$") + "," + a[1].at("$$E$$") + ")");
++        return false;
++    }
++    if (name == "stablehlo.remainder") {
++        auto intTy = mlir::dyn_cast<mlir::IntegerType>(elemTy);
++        if (!intTy || intTy.getWidth() == 1)
++            return false;
++        if (intTy.isUnsigned()) {
++            return each("(" + a[1].at("$$E$$") + "==" + ty + "(0)?" + ty + "(0):(" +
++                        a[0].at("$$E$$") + "%" + a[1].at("$$E$$") + "))");
++        }
++        if (intTy.getWidth() == 32)
++            return each("hlo_srem32(" + a[0].at("$$E$$") + "," + a[1].at("$$E$$") + ")");
++        if (intTy.getWidth() == 64)
++            return each("hlo_srem64(" + a[0].at("$$E$$") + "," + a[1].at("$$E$$") + ")");
++        return false;
++    }
++    if (name == "stablehlo.shift_left" || name == "stablehlo.shift_right_logical" ||
++        name == "stablehlo.shift_right_arithmetic") {
++        auto intTy = mlir::dyn_cast<mlir::IntegerType>(elemTy);
++        if (!intTy || intTy.getWidth() == 1)
++            return false;
++        unsigned w = intTy.getWidth();
++        std::string sh = "ulong(" + a[1].at("$$E$$") + ")";
++        if (name == "stablehlo.shift_left")
++            return each("(" + sh + ">=" + std::to_string(w) + "ul?" + ty + "(0):" + ty + "(ulong(" +
++                        a[0].at("$$E$$") + ")<<uint(" + sh + ")))");
++        if (name == "stablehlo.shift_right_logical") {
++            std::string uCast = (w == 64) ? "ulong" : (w == 32 ? "uint" : (w == 16 ? "ushort" : "uchar"));
++            return each("(" + sh + ">=" + std::to_string(w) + "ul?" + ty + "(0):" + ty + "(" +
++                        uCast + "(" + a[0].at("$$E$$") + ")>>uint(" + sh + ")))");
++        }
++        std::string sCast = (w == 64) ? "long" : (w == 32 ? "int" : (w == 16 ? "short" : "char"));
++        return each("(" + sh + ">=" + std::to_string(w) + "ul?(" + sCast + "(" + a[0].at("$$E$$") +
++                    ")<0?" + ty + "(-1):" + ty + "(0)):" + ty + "(" + sCast + "(" +
++                    a[0].at("$$E$$") + ")>>uint(" + sh + ")))");
++    }
++
++    std::string sym;
++    if (name == "stablehlo.add")
++        sym = "+";
++    else if (name == "stablehlo.subtract")
++        sym = "-";
++    else if (name == "stablehlo.multiply")
++        sym = "*";
++    else if (name == "stablehlo.and")
++        sym = "&";
++    else if (name == "stablehlo.or")
++        sym = "|";
++    else if (name == "stablehlo.xor")
++        sym = "^";
++    else
++        return false;
++
++    if (flt && (sym == "&" || sym == "|" || sym == "^"))
++        return false;
++    if (elemTy.isInteger(1) && (sym == "+" || sym == "-" || sym == "*"))
++        return false;
++    std::string l = a[0].at("$$E$$"), rr = a[1].at("$$E$$");
++    if (!flt) {
++        l = "ulong(" + l + ")";
++        rr = "ulong(" + rr + ")";
++    }
++    return each(ty + "(" + l + sym + rr + ")");
++}
++
++}  // namespace jax_mps::device_regions_detail
+diff --git a/src/pjrt_plugin/ops/device_region_codegen.h b/src/pjrt_plugin/ops/device_region_codegen.h
+new file mode 100644
+index 0000000..a18f6af
+--- /dev/null
++++ b/src/pjrt_plugin/ops/device_region_codegen.h
+@@ -0,0 +1,226 @@
++// Internal MSL codegen, slab-packing, and structural utilities for device regions.
++#pragma once
++
++#include <mlx/fast.h>
++#include <mlx/ops.h>
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include "pjrt_plugin/ops/handler_utils.h"
++#include "stablehlo/dialect/StablehloOps.h"
++
++namespace jax_mps::device_regions_detail {
++
++constexpr int64_t kMaxCountedTrips = 65536;
++constexpr int64_t kMaxSequentialTrips = 4096;
++constexpr int64_t kMaxDirectStateElements = 2048;
++constexpr int64_t kMaxDirectTempBytes = 32768;
++constexpr int64_t kMaxDirectElementWork = 4 * 1024 * 1024;
++constexpr int64_t kMaxSlabBytes = 64 * 1024 * 1024;
++constexpr int64_t kMaxThreadgroupScalarBytes = 16384;
++constexpr size_t kMaxOperations = 2500;
++constexpr size_t kMaxCallDepth = 12;
++constexpr size_t kMaxNestedWhileDepth = 2;
++constexpr int64_t kDynamicChunkTrips = 256;
++
++enum class SlabDtype : size_t {
++    F32 = 0,
++    I32 = 1,
++    U32 = 2,
++    I64 = 3,
++    U64 = 4,
++    I8 = 5,
++    U8 = 6,
++    I16 = 7,
++    U16 = 8,
++    Bool = 9,
++    Count = 10,
++};
++
++enum class RegionMode {
++    DirectSequential,
++    DataParallelMap,
++    LeadingLaneParallel,
++    TrailingChannelParallel,
++    CooperativeSlab,
++};
++
++enum class StorageKind {
++    LocalPrivate,
++    InputStrided,
++    InputFlat,
++    OutputDirect,
++    SlabInput,
++    SlabOutput,
++    SlabScratch,
++    ThreadgroupScalar,
++};
++
++enum class LaneSliceKind : uint8_t {
++    None = 0,
++    Leading = 1,
++    Trailing = 2,
++};
++
++struct Tensor {
++    std::string name;
++    mlir::RankedTensorType type;
++    int64_t size = 1;       // logical element count in this execution mode
++    int64_t fullSize = 1;   // full MLIR tensor element count
++    StorageKind storage = StorageKind::LocalPrivate;
++    int64_t slabOffset = 0;
++    // When sliced along leading or trailing lane axes:
++    LaneSliceKind laneKind = LaneSliceKind::None;
++    bool laneSliced = false;
++    int64_t laneStride = 1;
++    int64_t laneCount = 1;
++    // Shape dims visible to the thread (stripped of sliced lane dims when laneSliced).
++    std::vector<int64_t> localShape;
++    // Original MLX input shape matching `<name>_strides` when storage == InputStrided.
++    std::vector<int64_t> stridedShape;
++
++    std::string at(const std::string& index) const;
++    int localRank() const { return static_cast<int>(localShape.size()); }
++};
++
++using Bindings = std::unordered_map<void*, Tensor>;
++
++// Flatten an MLX array (including 0-D scalars) into a contiguous 1-D vector
++// without invoking MLX's missing 0-D `g0_copy` kernel.
++mlx::core::array FlattenTo1D(const mlx::core::array& arr, int64_t fullSize);
++
++// Deterministic 128-bit (32 hex chars) SHA-256 digest for kernel identifiers.
++std::string Sha256Hex32(std::string_view input);
++
++std::string MetalType(mlir::Type t);
++std::optional<SlabDtype> ClassifySlabDtype(mlir::Type t);
++mlx::core::Dtype SlabMlxDtype(SlabDtype d);
++const char* SlabSuffix(SlabDtype d);
++int64_t TypeByteWidth(mlir::Type t);
++
++// Exact StableHLO float max/min + guarded int div/rem/shift helpers prepended to kernels.
++const char* RegionMslHeader();
++
++std::optional<Tensor> DescribeTensor(mlir::Type t, std::string name);
++std::string CoordinateExpr(const std::vector<int64_t>& shape, int axis, const std::string& index);
++
++// Checks whether a value is a splat zero constant of matching shape/type.
++bool IsZeroSplatConstant(mlir::Value v);
++
++// Checks if an op is add(lhs, dynamic_update_slice(zero_splat, window, starts...))
++// where the dus has a single user (this add). Returns the dus op and carry operand.
++struct FusedAddDus {
++    mlir::stablehlo::DynamicUpdateSliceOp dus;
++    mlir::Value carry;
++};
++std::optional<FusedAddDus> MatchFusedAddDus(mlir::Operation& op);
++
++// Count uses of each SSA value in a single block (including nested regions) so
++// in-place updates only fire when the prior buffer is dead after the update.
++std::unordered_map<void*, int> CountBlockUses(mlir::Block& block);
++
++struct SlabAllocation {
++    std::array<int64_t, static_cast<size_t>(SlabDtype::Count)> sizes{};
++    int64_t totalBytes = 0;
++    bool allocate(mlir::Type elemType, int64_t elements, int64_t& outOffset);
++};
++
++class RegionCodegen {
++public:
++    RegionCodegen(const ValueMap& values, mlir::ModuleOp module, RegionMode mode, int64_t trips,
++                  int64_t laneCount = 1, std::vector<int64_t> leadingLaneShape = {},
++                  int64_t trailingChannels = 1);
++
++    std::optional<Tensor> captureInput(mlir::Value value, bool forceLaneSliced = false);
++    std::optional<Tensor> allocateState(mlir::Type type, const Tensor& initial, bool mutableState);
++    std::optional<Tensor> allocateTemp(mlir::Type type, bool laneSliced);
++
++    void emitCopy(const Tensor& dst, const Tensor& src);
++    void emitBarrierIfCoop(bool deviceMem = true);
++
++    // Emit an MLIR block, returning the Tensor handles for its terminator operands.
++    // `inPlaceAllowed` lists values whose underlying buffer may be mutated in place
++    // when consumed by their final use in the block.
++    std::optional<std::vector<Tensor>> emitBlock(mlir::Block& block, Bindings env,
++                                                 const std::unordered_set<void*>& inPlaceAllowed,
++                                                 size_t depth = 0, size_t whileDepth = 0);
++
++    std::ostringstream tgDecls;
++    std::ostringstream source;
++    std::vector<mlx::core::array> directInputs;
++    std::vector<std::string> directInputNames;
++
++    // Slab-mode input/output/scratch bookkeeping.
++    std::array<std::vector<mlx::core::array>, static_cast<size_t>(SlabDtype::Count)> slabInputs;
++    SlabAllocation inputSlabs;
++    SlabAllocation outputSlabs;
++    SlabAllocation scratchSlabs;
++    int64_t tgScalarBytes = 0;
++
++    int64_t maxTensorSize = 1;
++    size_t operations = 0;
++
++    // Direct-mode output buffers (for TrailingChannelParallel direct in-place outputs).
++    std::vector<std::string> directOutputNames;
++    std::vector<mlx::core::Shape> directOutputShapes;
++    std::vector<mlx::core::Dtype> directOutputDtypes;
++
++    // For DataParallelMap: maps each output-carry block arg key -> direct output Tensor.
++    std::unordered_map<void*, Tensor> mapOutputs;
++
++    RegionMode mode() const { return mode_; }
++    size_t nextId() { return next_++; }
++
++private:
++    std::optional<Tensor> emitOp(mlir::Operation& op, const std::vector<Tensor>& args,
++                                 bool resultLaneSliced, const Tensor* inPlaceTarget);
++    bool emitConstant(mlir::stablehlo::ConstantOp op, const Tensor& r);
++    bool emitReshape(const std::vector<Tensor>& a, const Tensor& r);
++    bool emitBroadcast(mlir::stablehlo::BroadcastInDimOp op, const std::vector<Tensor>& a,
++                       const Tensor& r);
++    bool emitDynamicSliceOrUpdate(mlir::Operation& op, const std::vector<Tensor>& a,
++                                  const Tensor& r, const Tensor* inPlaceTarget);
++    bool emitFusedAddDus(FusedAddDus& fused, const Tensor& carry, const Tensor& window,
++                         const std::vector<Tensor>& starts, const Tensor& r, bool inPlace);
++    bool emitGather(mlir::stablehlo::GatherOp op, const std::vector<Tensor>& a, const Tensor& r);
++    bool emitScatter(mlir::stablehlo::ScatterOp op, const std::vector<Tensor>& a, const Tensor& r,
++                     const Tensor* inPlaceTarget);
++    bool emitSlice(mlir::stablehlo::SliceOp op, const std::vector<Tensor>& a, const Tensor& r);
++    bool emitPad(mlir::stablehlo::PadOp op, const std::vector<Tensor>& a, const Tensor& r);
++    bool emitConcatenate(mlir::stablehlo::ConcatenateOp op, const std::vector<Tensor>& a,
++                         const Tensor& r);
++    bool emitTranspose(mlir::stablehlo::TransposeOp op, const std::vector<Tensor>& a,
++                       const Tensor& r);
++    bool emitIota(mlir::stablehlo::IotaOp op, const Tensor& r);
++    bool emitReduce(mlir::stablehlo::ReduceOp op, const std::vector<Tensor>& a, const Tensor& r);
++    bool emitDotGeneral(mlir::stablehlo::DotGeneralOp op, const std::vector<Tensor>& a,
++                        const Tensor& r);
++    bool emitPointwise(mlir::Operation& op, const std::vector<Tensor>& a, const Tensor& r);
++
++    // Emit element loop header/footer adapting automatically to CooperativeSlab vs thread-local.
++    void emitElementLoop(const Tensor& target, const std::function<void(const std::string&)>& body);
++    bool isResultLaneSliced(mlir::Operation& op, const std::vector<Tensor>& args) const;
++
++    const ValueMap& values_;
++    mlir::ModuleOp module_;
++    RegionMode mode_;
++    int64_t trips_;
++    int64_t laneCount_;
++    std::vector<int64_t> leadingLaneShape_;
++    int64_t trailingChannels_;
++    int64_t privateBytes_ = 0;
++    int64_t work_ = 0;
++    size_t next_ = 0;
++    Bindings captures_;
++    std::unordered_set<mlir::Operation*> activeCalls_;
++};
++
++}  // namespace jax_mps::device_regions_detail
+diff --git a/src/pjrt_plugin/ops/device_regions.cc b/src/pjrt_plugin/ops/device_regions.cc
+index a08509e..50b066f 100644
+--- a/src/pjrt_plugin/ops/device_regions.cc
++++ b/src/pjrt_plugin/ops/device_regions.cc
+@@ -1,537 +1,1136 @@
+-// Deliberately small device-region dialect: fixed-trip, small-state indexed
+-// maps/recurrences. No reductions, scatter, dot, nested while, custom calls or
+-// general function lowering. A single GPU thread owns event order and state.
++// Multi-mode GPU device-region analysis, slab packing, and execution drivers.
+ #include "pjrt_plugin/ops/device_regions.h"
+ 
+-#include <mlx/fast.h>
++#include <mlx/allocator.h>
+ #include <mlx/ops.h>
++#include <mlx/primitives.h>
++#include <mlx/scheduler.h>
++#include <mlx/transforms.h>
+ 
+ #include <algorithm>
+-#include <sstream>
++#include <cstring>
++#include <limits>
++#include <memory>
+ #include <unordered_set>
+ 
++#include "mlir/IR/Matchers.h"
++#include "pjrt_plugin/ops/device_region_codegen.h"
++
+ namespace jax_mps {
+ namespace {
+-constexpr int64_t kMaxTrips = 4096;
+-constexpr int64_t kMaxStateElements = 2048;
+-constexpr int64_t kMaxTemporaryBytes = 32768;
+-constexpr int64_t kMaxElementWork = 4 * 1024 * 1024;
+-constexpr size_t kMaxOperations = 512;
+-constexpr size_t kMaxCallDepth = 8;
+-
+-struct Tensor {
+-    std::string name;
+-    mlir::RankedTensorType type;
+-    int64_t size;
+-    bool strided = false;
+-    std::string at(const std::string& index) const {
+-        if (!strided)
+-            return name + "[" + index + "]";
+-        std::string offset = "0l";
+-        int64_t stride = size;
+-        for (int d = 0; d < type.getRank(); ++d) {
+-            stride /= type.getDimSize(d);
+-            offset += "+long(((" + index + ")/" + std::to_string(stride) + ")%" +
+-                      std::to_string(type.getDimSize(d)) + ")*" + name + "_strides[" +
+-                      std::to_string(d) + "]";
+-        }
+-        return name + "[" + offset + "]";
+-    }
+-};
+-using Bindings = std::unordered_map<void*, Tensor>;
+-
+-std::string MetalType(mlir::Type t) {
+-    if (t.isF32())
+-        return "float";
+-    auto i = mlir::dyn_cast<mlir::IntegerType>(t);
+-    if (!i)
+-        return {};
+-    if (i.getWidth() == 1)
+-        return "bool";
+-    if (i.getWidth() == 32)
+-        return i.isUnsigned() ? "uint" : "int";
+-    if (i.getWidth() == 64)
+-        return i.isUnsigned() ? "ulong" : "long";
+-    return {};
+-}
+ 
+-std::optional<Tensor> Describe(mlir::Type t, std::string name) {
+-    auto type = mlir::dyn_cast<mlir::RankedTensorType>(t);
+-    if (!type || !type.hasStaticShape() || type.getRank() > 4 ||
+-        MetalType(type.getElementType()).empty())
++using namespace device_regions_detail;
++
++std::optional<int64_t> MatchIntConst(mlir::Value v) {
++    mlir::DenseIntElementsAttr attr;
++    if (!mlir::matchPattern(v, mlir::m_Constant(&attr)) || !attr.isSplat())
+         return std::nullopt;
+-    int64_t size = 1;
+-    for (int64_t dim : type.getShape()) {
+-        if (dim <= 0 || dim > (1 << 20) || size > (1 << 20) / dim)
++    auto ap = attr.getSplatValue<llvm::APInt>();
++    auto intTy = mlir::dyn_cast<mlir::IntegerType>(
++        mlir::cast<mlir::RankedTensorType>(v.getType()).getElementType());
++    if (!intTy)
++        return std::nullopt;
++    if (intTy.isUnsigned()) {
++        if (ap.ugt(std::numeric_limits<int64_t>::max()))
+             return std::nullopt;
+-        size *= dim;
++        return static_cast<int64_t>(ap.getZExtValue());
+     }
+-    return Tensor{std::move(name), type, size};
++    return ap.getSExtValue();
+ }
+ 
+-std::string Coordinate(const Tensor& t, int axis, const std::string& index) {
+-    int64_t stride = 1;
+-    for (int d = axis + 1; d < t.type.getRank(); ++d)
+-        stride *= t.type.getDimSize(d);
+-    return "((" + index + "/" + std::to_string(stride) + ")%" +
+-           std::to_string(t.type.getDimSize(axis)) + ")";
++// Trace whether `v` equals `counterArg` (allowing integer convert and JAX's
++// non-negative wrap guard `select(c < 0, c + trips, c)` when counter >= 0).
++bool TracesToCounter(mlir::Value v, mlir::BlockArgument counterArg, int64_t trips) {
++    for (int step = 0; step < 6; ++step) {
++        if (v == counterArg)
++            return true;
++        if (auto conv = v.getDefiningOp<mlir::stablehlo::ConvertOp>()) {
++            if (mlir::isa<mlir::IntegerType>(
++                    mlir::cast<mlir::RankedTensorType>(conv.getOperand().getType())
++                        .getElementType())) {
++                v = conv.getOperand();
++                continue;
++            }
++        }
++        if (auto sel = v.getDefiningOp<mlir::stablehlo::SelectOp>()) {
++            auto cmp = sel.getPred().getDefiningOp<mlir::stablehlo::CompareOp>();
++            if (cmp && cmp.getComparisonDirection() == mlir::stablehlo::ComparisonDirection::LT) {
++                auto z = MatchIntConst(cmp.getRhs());
++                if (z && *z == 0 && cmp.getLhs() == sel.getOnFalse()) {
++                    if (auto add = sel.getOnTrue().getDefiningOp<mlir::stablehlo::AddOp>()) {
++                        auto c1 = MatchIntConst(add.getRhs());
++                        auto c2 = MatchIntConst(add.getLhs());
++                        if ((add.getLhs() == sel.getOnFalse() && c1 && *c1 == trips) ||
++                            (add.getRhs() == sel.getOnFalse() && c2 && *c2 == trips)) {
++                            v = sel.getOnFalse();
++                            continue;
++                        }
++                    }
++                }
++            }
++        }
++        break;
++    }
++    return false;
+ }
+ 
+-// All admission is structural, before constructing any MLX kernel. Never read
+-// dynamic numerical arrays on the host, and never convert a failed dispatch into
+-// an optimization miss. Explicit inputs remain graph edges across compile replay.
+-class RegionEmitter {
+-public:
+-    RegionEmitter(const ValueMap& values, mlir::ModuleOp module, int64_t trips)
+-        : values_(values), module_(module), trips_(trips) {}
+-
+-    std::optional<Tensor> input(mlir::Value value) {
+-        auto existing = captures_.find(ToKey(value));
+-        if (existing != captures_.end())
+-            return existing->second;
+-        auto it = values_.find(ToKey(value));
+-        if (it == values_.end())
+-            return std::nullopt;
+-        auto tensor = Describe(value.getType(), "input" + std::to_string(inputs.size()));
+-        if (!tensor || it->second.size() != tensor->size ||
+-            it->second.dtype() != MlirTypeToMlxDtype(tensor->type.getElementType()))
+-            return std::nullopt;
+-        if (it->second.ndim() != tensor->type.getRank())
+-            return std::nullopt;
+-        for (int d = 0; d < tensor->type.getRank(); ++d)
+-            if (it->second.shape(d) != tensor->type.getDimSize(d))
+-                return std::nullopt;
+-        tensor->strided = tensor->type.getRank() != 0;
+-        // Read real strides in the device kernel: broadcasts/transposes are not
+-        // secretly materialized just to make this optimization admissible.
+-        inputs.push_back(tensor->strided ? it->second : mlx::core::reshape(it->second, {1}));
+-        inputNames.push_back(tensor->name);
+-        captures_.emplace(ToKey(value), *tensor);
+-        return tensor;
+-    }
+-
+-    std::optional<Tensor> temporary(mlir::Type type) {
+-        auto t = Describe(type, "v" + std::to_string(next_++));
+-        if (!t)
+-            return std::nullopt;
+-        int64_t bytes = t->size * (t->type.getElementType().isInteger(1)
+-                                       ? 1
+-                                       : t->type.getElementType().getIntOrFloatBitWidth() / 8);
+-        bytes_ += bytes;
+-        work_ += t->size;
+-        if (bytes_ > kMaxTemporaryBytes || work_ > kMaxElementWork / std::max<int64_t>(1, trips_))
+-            return std::nullopt;
+-        source << MetalType(t->type.getElementType()) << " " << t->name << "[" << t->size << "];\n";
+-        return t;
++bool IsSimpleCounterCond(mlir::Block& cond, size_t counterIndex) {
++    auto ret = mlir::dyn_cast<mlir::stablehlo::ReturnOp>(cond.getTerminator());
++    if (!ret || ret.getNumOperands() != 1)
++        return false;
++    // Reject any extra/dead ops (including callbacks) hiding in cond.
++    for (auto& op : cond) {
++        if (!mlir::isa<mlir::stablehlo::ConstantOp, mlir::stablehlo::CompareOp,
++                       mlir::stablehlo::ReturnOp>(op))
++            return false;
+     }
++    auto cmp = ret.getOperand(0).getDefiningOp<mlir::stablehlo::CompareOp>();
++    if (!cmp || cmp.getComparisonDirection() != mlir::stablehlo::ComparisonDirection::LT)
++        return false;
++    auto arg = mlir::dyn_cast<mlir::BlockArgument>(cmp.getLhs());
++    if (!arg || arg.getOwner() != &cond || arg.getArgNumber() != counterIndex)
++        return false;
++    return MatchIntConst(cmp.getRhs()).has_value();
++}
+ 
+-    void copy(const Tensor& to, const Tensor& from) {
+-        source << "for (uint e=0; e<" << to.size << "; ++e) " << to.at("e") << "=" << from.at("e")
+-               << ";\n";
+-    }
++// Check if carry `i` is a pure map output: unread in cond, single write via
++// dynamic_update_slice(carry, item, [counter, 0, ...]) returned directly.
++bool IsMapOutputCarry(mlir::Block& cond, mlir::Block& body, mlir::ModuleOp module,
++                      size_t counterIndex, size_t carryIndex, int64_t trips) {
++    if (!cond.getArgument(carryIndex).use_empty())
++        return false;
++    auto arg = body.getArgument(carryIndex);
++    if (!arg.hasOneUse())
++        return false;
++    auto* ret = body.getTerminator();
++    mlir::Value retVal = ret->getOperand(carryIndex);
++    auto carryTy = mlir::dyn_cast<mlir::RankedTensorType>(arg.getType());
++    if (!carryTy || !carryTy.hasStaticShape() || carryTy.getRank() < 1 ||
++        carryTy.getDimSize(0) != trips)
++        return false;
+ 
+-    std::optional<std::vector<Tensor>> block(mlir::Block& block, Bindings env, size_t depth = 0) {
+-        if (depth > kMaxCallDepth)
+-            return std::nullopt;
+-        for (auto& op : block) {
+-            if (++operations_ > kMaxOperations)
+-                return std::nullopt;
+-            auto name = op.getName().getStringRef();
+-            std::vector<Tensor> args;
+-            for (auto value : op.getOperands()) {
+-                auto it = env.find(ToKey(value));
+-                if (it != env.end()) {
+-                    args.push_back(it->second);
+-                    continue;
+-                }
+-                auto t = input(value);
+-                if (!t)
+-                    return std::nullopt;
+-                args.push_back(*t);
+-            }
+-            if (name == "stablehlo.return" || name == "func.return")
+-                return args;
+-            if (auto call = mlir::dyn_cast<mlir::func::CallOp>(op)) {
+-                auto fn = module_.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+-                if (!fn || fn.isExternal() || !fn.getBody().hasOneBlock() ||
+-                    fn.getNumArguments() != args.size() || activeCalls_.count(fn.getOperation()))
+-                    return std::nullopt;
+-                Bindings local = env;
+-                for (size_t i = 0; i < args.size(); ++i)
+-                    local.insert_or_assign(ToKey(fn.getArgument(i)), args[i]);
+-                activeCalls_.insert(fn.getOperation());
+-                auto results = this->block(fn.getBody().front(), std::move(local), depth + 1);
+-                activeCalls_.erase(fn.getOperation());
+-                if (!results || results->size() != op.getNumResults())
+-                    return std::nullopt;
+-                for (size_t i = 0; i < results->size(); ++i)
+-                    env.insert_or_assign(ToKey(op.getResult(i)), (*results)[i]);
+-                continue;
+-            }
+-            if (auto caseOp = mlir::dyn_cast<mlir::stablehlo::CaseOp>(op)) {
+-                if (args.size() != 1 || args[0].size != 1 ||
+-                    !mlir::isa<mlir::IntegerType>(args[0].type.getElementType()))
+-                    return std::nullopt;
+-                std::vector<Tensor> results;
+-                for (auto type : op.getResultTypes()) {
+-                    auto t = temporary(type);
+-                    if (!t)
+-                        return std::nullopt;
+-                    results.push_back(*t);
++    mlir::stablehlo::DynamicUpdateSliceOp dus;
++    mlir::Value start0;
++    std::vector<mlir::Value> restStarts;
++    if (auto directDus = retVal.getDefiningOp<mlir::stablehlo::DynamicUpdateSliceOp>()) {
++        if (directDus.getOperand() != arg)
++            return false;
++        dus = directDus;
++        auto starts = dus.getStartIndices();
++        start0 = starts[0];
++        for (size_t d = 1; d < starts.size(); ++d)
++            restStarts.push_back(starts[d]);
++    } else if (auto call = retVal.getDefiningOp<mlir::func::CallOp>()) {
++        // Handle uninlined @dynamic_update_index_in_dim(carry, item, counter).
++        auto fn = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
++        if (!fn || fn.isExternal() || !fn.getBody().hasOneBlock() || call.getNumResults() != 1)
++            return false;
++        auto& fnBlock = fn.getBody().front();
++        auto* fnRet = fnBlock.getTerminator();
++        if (!fnRet || fnRet->getNumOperands() != 1)
++            return false;
++        auto innerDus = fnRet->getOperand(0).getDefiningOp<mlir::stablehlo::DynamicUpdateSliceOp>();
++        if (!innerDus)
++            return false;
++        auto opArg = mlir::dyn_cast<mlir::BlockArgument>(innerDus.getOperand());
++        if (!opArg || opArg.getOwner() != &fnBlock ||
++            call.getOperand(opArg.getArgNumber()) != arg)
++            return false;
++        dus = innerDus;
++        auto starts = dus.getStartIndices();
++        auto resolveFnArg = [&](mlir::Value v) -> mlir::Value {
++            for (int step = 0; step < 6; ++step) {
++                if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(v);
++                    ba && ba.getOwner() == &fnBlock)
++                    return call.getOperand(ba.getArgNumber());
++                if (auto conv = v.getDefiningOp<mlir::stablehlo::ConvertOp>()) {
++                    if (mlir::isa<mlir::IntegerType>(
++                            mlir::cast<mlir::RankedTensorType>(conv.getOperand().getType())
++                                .getElementType())) {
++                        v = conv.getOperand();
++                        continue;
++                    }
+                 }
+-                auto branches = caseOp.getBranches();
+-                if (branches.empty() || branches.size() > 8)
+-                    return std::nullopt;
+-                source << "switch (" << args[0].at("0") << ") {\n";
+-                for (size_t b = 0; b < branches.size(); ++b) {
+-                    if (!branches[b].hasOneBlock())
+-                        return std::nullopt;
+-                    // StableHLO's out-of-range case index selects the last branch.
+-                    if (b + 1 == branches.size())
+-                        source << "default: {\n";
+-                    else
+-                        source << "case " << b << ": {\n";
+-                    auto values = this->block(branches[b].front(), env, depth + 1);
+-                    if (!values || values->size() != results.size())
+-                        return std::nullopt;
+-                    for (size_t i = 0; i < results.size(); ++i)
+-                        copy(results[i], (*values)[i]);
+-                    source << "break; }\n";
++                if (auto sel = v.getDefiningOp<mlir::stablehlo::SelectOp>()) {
++                    auto cmp = sel.getPred().getDefiningOp<mlir::stablehlo::CompareOp>();
++                    if (cmp && cmp.getComparisonDirection() == mlir::stablehlo::ComparisonDirection::LT) {
++                        auto z = MatchIntConst(cmp.getRhs());
++                        if (z && *z == 0 && cmp.getLhs() == sel.getOnFalse()) {
++                            if (auto add = sel.getOnTrue().getDefiningOp<mlir::stablehlo::AddOp>()) {
++                                auto c1 = MatchIntConst(add.getRhs());
++                                auto c2 = MatchIntConst(add.getLhs());
++                                if ((add.getLhs() == sel.getOnFalse() && c1 && *c1 == trips) ||
++                                    (add.getRhs() == sel.getOnFalse() && c2 && *c2 == trips)) {
++                                    v = sel.getOnFalse();
++                                    continue;
++                                }
++                            }
++                        }
++                    }
+                 }
+-                source << "}\n";
+-                for (size_t i = 0; i < results.size(); ++i)
+-                    env.insert_or_assign(ToKey(op.getResult(i)), results[i]);
+-                continue;
++                break;
+             }
+-            // The whitelist, not a side-effect annotation, is authoritative.
+-            // This rejects EVERY custom call (including pure host callbacks),
+-            // token/effect op and unsupported region, even when results are dead.
+-            if (op.getNumRegions() || op.getNumResults() != 1)
++            return v;
++        };
++        start0 = resolveFnArg(starts[0]);
++        for (size_t d = 1; d < starts.size(); ++d)
++            restStarts.push_back(resolveFnArg(starts[d]));
++    } else {
++        return false;
++    }
++
++    auto winTy = mlir::dyn_cast<mlir::RankedTensorType>(dus.getUpdate().getType());
++    if (!winTy || winTy.getRank() != carryTy.getRank() || winTy.getDimSize(0) != 1)
++        return false;
++    for (int d = 1; d < carryTy.getRank(); ++d) {
++        if (winTy.getDimSize(d) != carryTy.getDimSize(d))
++            return false;
++        auto z = MatchIntConst(restStarts[d - 1]);
++        if (!z || *z != 0)
++            return false;
++    }
++    return TracesToCounter(start0, body.getArgument(counterIndex), trips);
++}
++
++std::string MakeKernelName(const char* prefix, const std::string& source,
++                           const std::vector<mlx::core::array>& inputs,
++                           const std::vector<mlx::core::Dtype>& outDtypes) {
++    std::string key(prefix);
++    key += "|";
++    key += source;
++    for (const auto& in : inputs)
++        key += ":i" + std::to_string(static_cast<int>(in.dtype().val()));
++    for (const auto& dt : outDtypes)
++        key += ":o" + std::to_string(static_cast<int>(dt.val()));
++    return std::string(prefix) + "_" + Sha256Hex32(key);
++}
++
++// ============================================================================
++// Mode 1: DataParallelMap (grid = {trips, 1, 1})
++// ============================================================================
++std::optional<std::vector<mlx::core::array>> TryEmitDataParallelMap(
++    mlir::stablehlo::WhileOp op, size_t counterIndex, int64_t trips, int64_t initialCounter,
++    const ValueMap& values, mlir::ModuleOp module) {
++    if (initialCounter != 0 || trips <= 0 || trips > kMaxCountedTrips || op.getNumOperands() > 32)
++        return std::nullopt;
++    auto& cond = op.getCond().front();
++    auto& body = op.getBody().front();
++    auto* ret = body.getTerminator();
++    if (!IsSimpleCounterCond(cond, counterIndex))
++        return std::nullopt;
++
++    std::vector<size_t> mapCarryIndices;
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (i == counterIndex)
++            continue;
++        if (ret->getOperand(i) == body.getArgument(i))
++            continue;
++        if (!IsMapOutputCarry(cond, body, module, counterIndex, i, trips))
++            return std::nullopt;
++        mapCarryIndices.push_back(i);
++    }
++    if (mapCarryIndices.empty())
++        return std::nullopt;
++
++    RegionCodegen cg(values, module, RegionMode::DataParallelMap, trips);
++    auto counterType =
++        mlir::cast<mlir::RankedTensorType>(op->getOperand(counterIndex).getType());
++    if (MetalType(counterType.getElementType()).empty())
++        return std::nullopt;
++
++    cg.source << "uint iteration = thread_position_in_grid.x;\n";
++    cg.source << "if (iteration >= " << trips << "u) return;\n";
++    std::string cty = MetalType(counterType.getElementType());
++    cg.source << cty << " map_counter[1];\n";
++    cg.source << "map_counter[0] = " << cty << "(" << initialCounter << "l + long(iteration));\n";
++
++    Tensor counterTensor;
++    counterTensor.name = "map_counter";
++    counterTensor.type = counterType;
++    counterTensor.size = 1;
++    counterTensor.fullSize = 1;
++    counterTensor.storage = StorageKind::LocalPrivate;
++
++    Bindings bodyEnv;
++    bodyEnv.emplace(ToKey(body.getArgument(counterIndex)), counterTensor);
++
++    std::vector<std::string> outNames;
++    std::vector<mlx::core::Shape> outShapes;
++    std::vector<mlx::core::Dtype> outDtypes;
++    std::unordered_set<size_t> mapSet(mapCarryIndices.begin(), mapCarryIndices.end());
++
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (i == counterIndex)
++            continue;
++        if (mapSet.count(i)) {
++            auto t = DescribeTensor(op->getOperand(i).getType(),
++                                    "output" + std::to_string(outNames.size()));
++            if (!t)
+                 return std::nullopt;
+-            auto result = temporary(op.getResult(0).getType());
+-            if (!result || !emit(op, args, *result))
++            t->storage = StorageKind::OutputDirect;
++            outNames.push_back(t->name);
++            outShapes.push_back({static_cast<int32_t>(t->fullSize)});
++            outDtypes.push_back(MlirTypeToMlxDtype(t->type.getElementType()));
++            cg.mapOutputs.emplace(ToKey(body.getArgument(i)), *t);
++            bodyEnv.emplace(ToKey(body.getArgument(i)), *t);
++        } else {
++            auto in = cg.captureInput(op->getOperand(i));
++            if (!in)
+                 return std::nullopt;
+-            env.insert_or_assign(ToKey(op.getResult(0)), *result);
++            bodyEnv.emplace(ToKey(body.getArgument(i)), *in);
++        }
++    }
++
++    // Emit body directly for `iteration` (IsSimpleCounterCond already verified cond has no effects).
++    auto next = cg.emitBlock(body, std::move(bodyEnv), {});
++    if (!next || next->size() != op.getNumOperands())
++        return std::nullopt;
++
++    if (2 * cg.directInputs.size() + outNames.size() > 31)
++        return std::nullopt;
++
++    std::string src = cg.source.str();
++    std::string kname = MakeKernelName("phydrax_region_map", src, cg.directInputs, outDtypes);
++    auto kernel = mlx::core::fast::metal_kernel(kname, cg.directInputNames, outNames, src,
++                                                RegionMslHeader(), false, false, {});
++    int gridX = static_cast<int>(trips);
++    auto kernelOut = kernel(cg.directInputs, outShapes, outDtypes, {gridX, 1, 1},
++                            {std::min(gridX, 256), 1, 1}, {}, std::nullopt, false,
++                            mlx::core::Device::gpu);
++
++    std::vector<mlx::core::array> results;
++    results.reserve(op.getNumOperands());
++    size_t outCursor = 0;
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (i == counterIndex) {
++            auto dt = MlirTypeToMlxDtype(counterType.getElementType());
++            if (dt == mlx::core::int64)
++                results.push_back(mlx::core::array(initialCounter + trips, dt));
++            else if (dt == mlx::core::uint64)
++                results.push_back(mlx::core::array(static_cast<uint64_t>(initialCounter + trips), dt));
++            else if (dt == mlx::core::uint32)
++                results.push_back(mlx::core::array(static_cast<uint32_t>(initialCounter + trips), dt));
++            else
++                results.push_back(mlx::core::array(static_cast<int32_t>(initialCounter + trips), dt));
++        } else if (mapSet.count(i)) {
++            auto rTy = mlir::cast<mlir::RankedTensorType>(op.getResult(i).getType());
++            results.push_back(mlx::core::reshape(kernelOut[outCursor++], GetShape(rTy)));
++        } else {
++            results.push_back(values.at(ToKey(op->getOperand(i))));
++        }
++    }
++    return results;
++}
++
++// ============================================================================
++// Mode 2A: LeadingLaneParallel (e.g. searchsorted / vmap(searchsorted))
++// ============================================================================
++std::optional<std::vector<mlx::core::array>> TryEmitLeadingLaneParallel(
++    mlir::stablehlo::WhileOp op, size_t counterIndex, int64_t trips, const ValueMap& values,
++    mlir::ModuleOp module) {
++    if (trips <= 0 || trips > kMaxSequentialTrips || op.getNumOperands() > 24)
++        return std::nullopt;
++    auto& cond = op.getCond().front();
++    auto& body = op.getBody().front();
++    auto* ret = body.getTerminator();
++    if (!IsSimpleCounterCond(cond, counterIndex))
++        return std::nullopt;
++
++    // Discover common leading lane shape across all mutated non-scalar carries.
++    std::vector<int64_t> laneShape;
++    bool foundNonScalar = false;
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (i == counterIndex || ret->getOperand(i) == body.getArgument(i))
++            continue;
++        auto ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++        if (!ty || !ty.hasStaticShape())
++            return std::nullopt;
++        if (ty.getRank() == 0)
++            continue;
++        if (!foundNonScalar) {
++            laneShape.assign(ty.getShape().begin(), ty.getShape().end());
++            foundNonScalar = true;
++        } else {
++            size_t common = 0;
++            while (common < laneShape.size() && common < static_cast<size_t>(ty.getRank()) &&
++                   laneShape[common] == ty.getDimSize(common))
++                ++common;
++            laneShape.resize(common);
+         }
++    }
++    if (!foundNonScalar || laneShape.empty())
+         return std::nullopt;
++    int64_t laneCount = 1;
++    for (int64_t d : laneShape) {
++        if (d <= 0 || laneCount > (1 << 20) / d)
++            return std::nullopt;
++        laneCount *= d;
+     }
++    if (laneCount < 2)
++        return std::nullopt;
+ 
+-    std::ostringstream source;
+-    std::vector<mlx::core::array> inputs;
+-    std::vector<std::string> inputNames;
++    RegionCodegen cg(values, module, RegionMode::LeadingLaneParallel, trips, laneCount, laneShape, 1);
++    cg.source << "uint lane_id = thread_position_in_grid.x;\n";
++    cg.source << "if (lane_id >= " << laneCount << "u) return;\n";
+ 
+-private:
+-    bool emit(mlir::Operation& op, const std::vector<Tensor>& a, const Tensor& r) {
+-        auto name = op.getName().getStringRef();
+-        auto each = [&](const std::string& expression) {
+-            source << "for (uint e=0; e<" << r.size << "; ++e) " << r.at("e") << "=" << expression
+-                   << ";\n";
+-            return true;
+-        };
+-        if (auto constant = mlir::dyn_cast<mlir::stablehlo::ConstantOp>(op)) {
+-            auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(constant.getValue());
+-            if (!dense)
+-                return false;
+-            std::vector<std::string> literals;
+-            if (r.type.getElementType().isF32()) {
+-                for (auto value : dense.getValues<llvm::APFloat>()) {
+-                    literals.push_back("as_type<float>(uint(" +
+-                                       std::to_string(value.bitcastToAPInt().getZExtValue()) +
+-                                       "u))");
+-                    if (dense.isSplat())
+-                        break;
+-                }
+-            } else {
+-                for (auto value : dense.getValues<llvm::APInt>()) {
+-                    literals.push_back(MetalType(r.type.getElementType()) + "(" +
+-                                       std::to_string(value.getZExtValue()) + "ul)");
+-                    if (dense.isSplat())
+-                        break;
+-                }
+-            }
+-            if (dense.isSplat())
+-                return each(literals.front());
+-            for (size_t i = 0; i < literals.size(); ++i)
+-                source << r.at(std::to_string(i)) << "=" << literals[i] << ";\n";
+-            return true;
++    Bindings bodyEnv, condEnv;
++    std::vector<Tensor> state;
++    std::vector<size_t> changed;
++    std::unordered_set<void*> inPlace;
++
++    // Detect if any gather reads operand[i] or an external capture (haystack) -> must NOT be lane-sliced.
++    std::unordered_set<void*> gatherHaystacks;
++    body.walk([&](mlir::stablehlo::GatherOp g) {
++        mlir::Value hop = g.getOperand();
++        gatherHaystacks.insert(ToKey(hop));
++        if (values.count(ToKey(hop)))
++            cg.captureInput(hop, false);
++    });
++
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        bool inv = (ret->getOperand(i) == body.getArgument(i));
++        bool sliceIn = !gatherHaystacks.count(ToKey(body.getArgument(i)));
++        auto initial = cg.captureInput(op->getOperand(i), sliceIn);
++        if (!initial)
++            return std::nullopt;
++        auto cur = cg.allocateState(op->getOperand(i).getType(), *initial, !inv);
++        if (!cur)
++            return std::nullopt;
++        if (!inv) {
++            changed.push_back(i);
++            inPlace.insert(ToKey(body.getArgument(i)));
+         }
+-        if (name == "stablehlo.reshape") {
+-            if (a.size() != 1 || a[0].size != r.size)
+-                return false;
+-            copy(r, a[0]);
+-            return true;
++        state.push_back(*cur);
++        bodyEnv.emplace(ToKey(body.getArgument(i)), *cur);
++        condEnv.emplace(ToKey(cond.getArgument(i)), *cur);
++    }
++    if (changed.size() < 2)
++        return std::nullopt;
++
++    cg.source << "for (uint iteration = 0u; iteration < " << trips << "u; ++iteration) {\n";
++    auto condRes = cg.emitBlock(cond, std::move(condEnv), {});
++    if (!condRes || condRes->size() != 1 || (*condRes)[0].size != 1 || (*condRes)[0].laneSliced)
++        return std::nullopt;
++    cg.source << "if (!" << (*condRes)[0].at("0u") << ") break;\n";
++    auto next = cg.emitBlock(body, std::move(bodyEnv), inPlace);
++    if (!next || next->size() != state.size())
++        return std::nullopt;
++
++    std::vector<Tensor> assigned;
++    for (size_t i : changed) {
++        const auto& val = (*next)[i];
++        bool aliases = std::any_of(changed.begin(), changed.end(), [&](size_t j) {
++            return j != i && val.name == state[j].name;
++        });
++        if (aliases) {
++            auto snap = cg.allocateTemp(state[i].type, state[i].laneSliced);
++            if (!snap)
++                return std::nullopt;
++            cg.emitCopy(*snap, val);
++            assigned.push_back(*snap);
++        } else {
++            assigned.push_back(val);
+         }
+-        if (auto broadcast = mlir::dyn_cast<mlir::stablehlo::BroadcastInDimOp>(op)) {
+-            if (a.size() != 1)
+-                return false;
+-            auto dims = broadcast.getBroadcastDimensions();
+-            if (dims.size() != static_cast<size_t>(a[0].type.getRank()))
+-                return false;
+-            std::string index = "0";
+-            for (size_t d = 0; d < dims.size(); ++d) {
+-                int64_t size = a[0].type.getDimSize(d);
+-                index = "(" + index + "*" + std::to_string(size) + "+" +
+-                        (size == 1 ? "0" : Coordinate(r, dims[d], "e")) + ")";
++    }
++    for (size_t j = 0; j < changed.size(); ++j) {
++        if (state[changed[j]].name != assigned[j].name)
++            cg.emitCopy(state[changed[j]], assigned[j]);
++    }
++    cg.source << "}\n";
++
++    std::vector<std::string> outNames;
++    std::vector<mlx::core::Shape> outShapes;
++    std::vector<mlx::core::Dtype> outDtypes;
++    for (size_t j = 0; j < changed.size(); ++j) {
++        size_t i = changed[j];
++        std::string name = "output" + std::to_string(j);
++        outNames.push_back(name);
++        outShapes.push_back({static_cast<int32_t>(state[i].fullSize)});
++        outDtypes.push_back(MlirTypeToMlxDtype(state[i].type.getElementType()));
++        if (state[i].laneSliced) {
++            if (state[i].size == 1) {
++                cg.source << name << "[lane_id] = " << state[i].at("0u") << ";\n";
++            } else {
++                cg.source << "for (uint e = 0u; e < " << state[i].size << "u; ++e) " << name
++                          << "[lane_id * " << state[i].size << "u + e] = " << state[i].at("e")
++                          << ";\n";
+             }
+-            return each(a[0].at(index));
++        } else {
++            cg.source << "if (lane_id == 0u) { for (uint e = 0u; e < " << state[i].size
++                      << "u; ++e) " << name << "[e] = " << state[i].at("e") << "; }\n";
+         }
+-        if (name == "stablehlo.dynamic_slice" || name == "stablehlo.dynamic_update_slice") {
+-            bool update = name == "stablehlo.dynamic_update_slice";
+-            if (a.empty())
+-                return false;
+-            int rank = a[0].type.getRank();
+-            if (a.size() != static_cast<size_t>(rank + (update ? 2 : 1)))
+-                return false;
+-            const Tensor& window = update ? a[1] : r;
+-            if (window.type.getRank() != rank)
+-                return false;
+-            std::vector<std::string> starts;
+-            for (int d = 0; d < rank; ++d) {
+-                const auto& start = a[d + (update ? 2 : 1)];
+-                auto integer = mlir::dyn_cast<mlir::IntegerType>(start.type.getElementType());
+-                if (start.size != 1 || !integer || integer.getWidth() == 1)
+-                    return false;
+-                int64_t bound = a[0].type.getDimSize(d) - window.type.getDimSize(d);
+-                if (bound < 0)
+-                    return false;
+-                std::string s = "s" + std::to_string(next_++);
+-                source << "long " << s << "=";
+-                if (integer.isUnsigned())
+-                    source << "long(min(ulong(" << start.at("0") << "),ulong(" << bound << ")))";
+-                else
+-                    source << "clamp(long(" << start.at("0") << "),0l," << bound << "l)";
+-                source << ";\n";
+-                starts.push_back(s);
++    }
++    if (2 * cg.directInputs.size() + outNames.size() > 31)
++        return std::nullopt;
++
++    std::string src = cg.source.str();
++    std::string kname = MakeKernelName("phydrax_region_lane", src, cg.directInputs, outDtypes);
++    auto kernel = mlx::core::fast::metal_kernel(kname, cg.directInputNames, outNames, src,
++                                                RegionMslHeader(), false, false, {});
++    int gridX = static_cast<int>(laneCount);
++    auto kernelOut = kernel(cg.directInputs, outShapes, outDtypes, {gridX, 1, 1},
++                            {std::min(gridX, 256), 1, 1}, {}, std::nullopt, false,
++                            mlx::core::Device::gpu);
++
++    std::vector<mlx::core::array> results;
++    size_t j = 0;
++    for (size_t i = 0; i < state.size(); ++i) {
++        if (j < changed.size() && changed[j] == i)
++            results.push_back(mlx::core::reshape(kernelOut[j++], GetShape(state[i].type)));
++        else
++            results.push_back(values.at(ToKey(op->getOperand(i))));
++    }
++    return results;
++}
++
++// ============================================================================
++// Mode 2B: TrailingChannelParallel (e.g. _sum_segments det/comp & rev _gather)
++// ============================================================================
++std::optional<std::vector<mlx::core::array>> TryEmitTrailingChannelParallel(
++    mlir::stablehlo::WhileOp op, size_t counterIndex, int64_t trips, const ValueMap& values,
++    mlir::ModuleOp module) {
++    if (trips <= 0 || trips > kMaxSequentialTrips || op.getNumOperands() > 24)
++        return std::nullopt;
++    auto& cond = op.getCond().front();
++    auto& body = op.getBody().front();
++    auto* ret = body.getTerminator();
++
++    // Pick trailing channel count C from the first mutated 2D+ carry (C in [2, 1024]).
++    int64_t channels = 0;
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (i == counterIndex || ret->getOperand(i) == body.getArgument(i))
++            continue;
++        auto ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++        if (!ty || !ty.hasStaticShape())
++            return std::nullopt;
++        if (ty.getRank() >= 2) {
++            int64_t c = ty.getDimSize(ty.getRank() - 1);
++            if (c >= 2 && c <= 1024) {
++                if (channels == 0)
++                    channels = c;
++                else if (channels != c)
++                    return std::nullopt;
+             }
+-            if (update)
+-                copy(r, a[0]);
+-            std::string index = "0";
+-            for (int d = 0; d < rank; ++d)
+-                index = "(" + index + "*" + std::to_string(a[0].type.getDimSize(d)) + "+" +
+-                        starts[d] + "+" + Coordinate(window, d, "e") + ")";
+-            if (!update)
+-                return each(a[0].at(index));
+-            source << "for (uint e=0; e<" << window.size << "; ++e) " << r.at(index) << "="
+-                   << window.at("e") << ";\n";
+-            return true;
+         }
+-        if (name == "stablehlo.select") {
+-            if (a.size() != 3 || !a[0].type.getElementType().isInteger(1) ||
+-                (a[0].size != 1 && a[0].type.getShape() != r.type.getShape()) ||
+-                a[1].type.getShape() != r.type.getShape() ||
+-                a[2].type.getShape() != r.type.getShape())
+-                return false;
+-            return each("(" + a[0].at(a[0].size == 1 ? "0" : "e") + "?" + a[1].at("e") + ":" +
+-                        a[2].at("e") + ")");
++    }
++    if (channels < 2)
++        return std::nullopt;
++
++    RegionCodegen cg(values, module, RegionMode::TrailingChannelParallel, trips, channels, {},
++                     channels);
++    cg.source << "uint lane_id = thread_position_in_grid.x;\n";
++    cg.source << "if (lane_id >= " << channels << "u) return;\n";
++
++    Bindings bodyEnv, condEnv;
++    std::vector<Tensor> state;
++    std::vector<size_t> changed;
++    std::unordered_set<void*> inPlace;
++
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        bool inv = (ret->getOperand(i) == body.getArgument(i));
++        auto ty = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(i).getType());
++        bool sliceIn = ty && ty.getRank() >= 2 && ty.getDimSize(ty.getRank() - 1) == channels;
++        auto initial = cg.captureInput(op->getOperand(i), sliceIn);
++        if (!initial)
++            return std::nullopt;
++        auto cur = cg.allocateState(op->getOperand(i).getType(), *initial, !inv);
++        if (!cur)
++            return std::nullopt;
++        if (!inv) {
++            changed.push_back(i);
++            inPlace.insert(ToKey(body.getArgument(i)));
+         }
+-        // All remaining operations are exactly shape-preserving pointwise ops.
+-        for (const auto& arg : a)
+-            if (arg.type.getShape() != r.type.getShape())
+-                return false;
+-        if (name == "stablehlo.convert") {
+-            if (a.size() != 1)
+-                return false;
+-            // Float/integer conversions have separate overflow/NaN contracts.
+-            // Do not admit them incidentally through C-style Metal casts.
+-            if (a[0].type.getElementType().isF32() != r.type.getElementType().isF32())
+-                return false;
+-            return each(MetalType(r.type.getElementType()) + "(" + a[0].at("e") + ")");
++        state.push_back(*cur);
++        bodyEnv.emplace(ToKey(body.getArgument(i)), *cur);
++        condEnv.emplace(ToKey(cond.getArgument(i)), *cur);
++    }
++    if (changed.size() < 2)
++        return std::nullopt;
++
++    cg.source << "for (uint iteration = 0u; iteration < " << trips << "u; ++iteration) {\n";
++    auto condRes = cg.emitBlock(cond, std::move(condEnv), {});
++    if (!condRes || condRes->size() != 1 || (*condRes)[0].size != 1 || (*condRes)[0].laneSliced)
++        return std::nullopt;
++    cg.source << "if (!" << (*condRes)[0].at("0u") << ") break;\n";
++    auto next = cg.emitBlock(body, std::move(bodyEnv), inPlace);
++    if (!next || next->size() != state.size())
++        return std::nullopt;
++
++    std::vector<Tensor> assigned;
++    for (size_t i : changed) {
++        const auto& val = (*next)[i];
++        bool aliases = std::any_of(changed.begin(), changed.end(), [&](size_t j) {
++            return j != i && val.name == state[j].name;
++        });
++        if (aliases) {
++            auto snap = cg.allocateTemp(state[i].type, state[i].laneSliced);
++            if (!snap)
++                return std::nullopt;
++            cg.emitCopy(*snap, val);
++            assigned.push_back(*snap);
++        } else {
++            assigned.push_back(val);
+         }
+-        if (auto compare = mlir::dyn_cast<mlir::stablehlo::CompareOp>(op)) {
+-            if (a.size() != 2)
+-                return false;
+-            auto type = compare.getCompareType();
+-            if (type && *type == mlir::stablehlo::ComparisonType::TOTALORDER)
+-                return false;
+-            std::string cast;
+-            if (mlir::isa<mlir::IntegerType>(a[0].type.getElementType())) {
+-                bool unsign =
+-                    (type && *type == mlir::stablehlo::ComparisonType::UNSIGNED) ||
+-                    ((!type || *type == mlir::stablehlo::ComparisonType::NOTYPE) &&
+-                     mlir::cast<mlir::IntegerType>(a[0].type.getElementType()).isUnsigned());
+-                cast = unsign ? (a[0].type.getElementType().isInteger(64) ? "ulong" : "uint")
+-                              : (a[0].type.getElementType().isInteger(64) ? "long" : "int");
+-            }
+-            std::string symbol;
+-            switch (compare.getComparisonDirection()) {
+-                case mlir::stablehlo::ComparisonDirection::EQ:
+-                    symbol = "==";
+-                    break;
+-                case mlir::stablehlo::ComparisonDirection::NE:
+-                    symbol = "!=";
+-                    break;
+-                case mlir::stablehlo::ComparisonDirection::LT:
+-                    symbol = "<";
+-                    break;
+-                case mlir::stablehlo::ComparisonDirection::LE:
+-                    symbol = "<=";
+-                    break;
+-                case mlir::stablehlo::ComparisonDirection::GT:
+-                    symbol = ">";
+-                    break;
+-                case mlir::stablehlo::ComparisonDirection::GE:
+-                    symbol = ">=";
+-                    break;
+-            }
+-            return each("(" + cast + "(" + a[0].at("e") + ")" + symbol + cast + "(" + a[1].at("e") +
+-                        "))");
++    }
++    for (size_t j = 0; j < changed.size(); ++j) {
++        if (state[changed[j]].name != assigned[j].name)
++            cg.emitCopy(state[changed[j]], assigned[j]);
++    }
++    cg.source << "}\n";
++
++    // Channel-sliced states already live in cg.directOutputNames (OutputDirect);
++    // append remaining uniform mutated carries as outputs written by lane_id == 0.
++    std::vector<size_t> carryOutputSlot(state.size(), SIZE_MAX);
++    size_t directIdx = 0;
++    for (size_t i : changed) {
++        if (state[i].storage == StorageKind::OutputDirect) {
++            carryOutputSlot[i] = directIdx++;
++        } else {
++            size_t slot = cg.directOutputNames.size();
++            std::string name = "output" + std::to_string(slot);
++            cg.directOutputNames.push_back(name);
++            cg.directOutputShapes.push_back({static_cast<int32_t>(state[i].fullSize)});
++            cg.directOutputDtypes.push_back(MlirTypeToMlxDtype(state[i].type.getElementType()));
++            cg.source << "if (lane_id == 0u) { for (uint e = 0u; e < " << state[i].size
++                      << "u; ++e) " << name << "[e] = " << state[i].at("e") << "; }\n";
++            carryOutputSlot[i] = slot;
+         }
+-        std::string symbol;
+-        if (name == "stablehlo.add")
+-            symbol = "+";
+-        else if (name == "stablehlo.subtract")
+-            symbol = "-";
+-        else if (name == "stablehlo.multiply")
+-            symbol = "*";
+-        else if (name == "stablehlo.and")
+-            symbol = "&";
+-        else if (name == "stablehlo.or")
+-            symbol = "|";
+-        else if (name == "stablehlo.xor")
+-            symbol = "^";
++    }
++    if (2 * cg.directInputs.size() + cg.directOutputNames.size() > 31)
++        return std::nullopt;
++
++    std::string src = cg.source.str();
++    std::string kname =
++        MakeKernelName("phydrax_region_chan", src, cg.directInputs, cg.directOutputDtypes);
++    auto kernel = mlx::core::fast::metal_kernel(kname, cg.directInputNames, cg.directOutputNames,
++                                                src, RegionMslHeader(), false, false, {});
++    int gridX = static_cast<int>(channels);
++    auto kernelOut = kernel(cg.directInputs, cg.directOutputShapes, cg.directOutputDtypes,
++                            {gridX, 1, 1}, {std::min(gridX, 256), 1, 1}, {}, std::nullopt, false,
++                            mlx::core::Device::gpu);
++
++    std::vector<mlx::core::array> results;
++    for (size_t i = 0; i < state.size(); ++i) {
++        if (carryOutputSlot[i] != SIZE_MAX)
++            results.push_back(mlx::core::reshape(kernelOut[carryOutputSlot[i]], GetShape(state[i].type)));
+         else
+-            return false;
+-        if (a.size() != 2)
+-            return false;
+-        bool floating = r.type.getElementType().isF32();
+-        if (floating && (symbol == "&" || symbol == "|" || symbol == "^"))
+-            return false;
+-        if (r.type.getElementType().isInteger(1) &&
+-            (symbol == "+" || symbol == "-" || symbol == "*"))
+-            return false;
+-        std::string left = a[0].at("e"), right = a[1].at("e");
+-        // Unsigned intermediates make signed integer overflow modular, not UB.
+-        if (!floating) {
+-            left = "ulong(" + left + ")";
+-            right = "ulong(" + right + ")";
+-        }
+-        return each(MetalType(r.type.getElementType()) + "(" + left + symbol + right + ")");
+-    }
+-
+-    const ValueMap& values_;
+-    mlir::ModuleOp module_;
+-    int64_t trips_;
+-    int64_t bytes_ = 0;
+-    int64_t work_ = 0;
+-    size_t operations_ = 0;
+-    size_t next_ = 0;
+-    Bindings captures_;
+-    std::unordered_set<mlir::Operation*> activeCalls_;
+-};
+-}  // namespace
++            results.push_back(values.at(ToKey(op->getOperand(i))));
++    }
++    return results;
++}
+ 
+-std::optional<std::vector<mlx::core::array>> TryDeviceCountedRegion(mlir::stablehlo::WhileOp op,
+-                                                                    size_t counterIndex,
+-                                                                    int64_t trips,
+-                                                                    const ValueMap& values,
+-                                                                    mlir::ModuleOp module) {
+-    if (trips < 0 || trips > kMaxTrips || !op.getBody().hasOneBlock() ||
+-        !op.getCond().hasOneBlock() || op.getNumOperands() > 32)
++// ============================================================================
++// Mode 3A: DirectSequential (lightweight single-thread fast path for tiny loops)
++// ============================================================================
++std::optional<std::vector<mlx::core::array>> TryEmitDirectSequential(
++    mlir::stablehlo::WhileOp op, size_t counterIndex, int64_t trips, const ValueMap& values,
++    mlir::ModuleOp module) {
++    if (trips < 0 || trips > kMaxSequentialTrips || op.getNumOperands() > 32)
+         return std::nullopt;
+-    auto& body = op.getBody().front();
+     auto& cond = op.getCond().front();
++    auto& body = op.getBody().front();
+     auto* ret = body.getTerminator();
+-    if (ret->getNumOperands() != op.getNumOperands())
+-        return std::nullopt;
+-    RegionEmitter emitter(values, module, trips);
++
++    RegionCodegen cg(values, module, RegionMode::DirectSequential, trips);
+     Bindings bodyEnv, condEnv;
+     std::vector<Tensor> state;
+     std::vector<size_t> changed;
++    std::unordered_set<void*> inPlace;
+     int64_t stateSize = 0;
++
+     for (size_t i = 0; i < op.getNumOperands(); ++i) {
+-        auto initial = emitter.input(op->getOperand(i));
++        auto initial = cg.captureInput(op->getOperand(i));
+         if (!initial)
+             return std::nullopt;
+-        // Loop-invariant arrays remain device input pointers, not local copies.
+-        bool invariant = ret->getOperand(i) == body.getArgument(i);
+-        Tensor current = *initial;
+-        if (!invariant) {
+-            stateSize += initial->size;
+-            if (stateSize > kMaxStateElements)
++        bool inv = (ret->getOperand(i) == body.getArgument(i));
++        std::optional<Tensor> cur;
++        if (!inv) {
++            stateSize += initial->fullSize;
++            if (stateSize > kMaxDirectStateElements)
+                 return std::nullopt;
+-            auto local = emitter.temporary(initial->type);
+-            if (!local)
+-                return std::nullopt;
+-            emitter.copy(*local, *initial);
+-            current = *local;
++            size_t slot = changed.size();
+             changed.push_back(i);
++            inPlace.insert(ToKey(body.getArgument(i)));
++            if (initial->fullSize > 16) {
++                // Keep larger mutable carries directly in their output device buffer so
++                // indexed writes never spill thread-private stack memory on Apple GPUs.
++                auto outT =
++                    DescribeTensor(op->getOperand(i).getType(), "output" + std::to_string(slot));
++                if (!outT)
++                    return std::nullopt;
++                outT->storage = StorageKind::OutputDirect;
++                cg.emitCopy(*outT, *initial);
++                cur = outT;
++            } else {
++                cur = cg.allocateState(op->getOperand(i).getType(), *initial, true);
++            }
++        } else {
++            cur = *initial;
+         }
+-        state.push_back(current);
+-        bodyEnv.emplace(ToKey(body.getArgument(i)), current);
+-        condEnv.emplace(ToKey(cond.getArgument(i)), current);
++        if (!cur)
++            return std::nullopt;
++        state.push_back(*cur);
++        bodyEnv.emplace(ToKey(body.getArgument(i)), *cur);
++        condEnv.emplace(ToKey(cond.getArgument(i)), *cur);
+     }
+     if (counterIndex >= state.size() || changed.size() < 2)
+         return std::nullopt;
+-    emitter.source << "for (uint iteration=0; iteration<" << trips << "; ++iteration) {\n";
+-    // Validate and emit the whole condition too: unused callbacks/effects cannot
+-    // hide behind a canonical compare or an apparently zero-trip loop.
+-    auto conditions = emitter.block(cond, std::move(condEnv));
+-    if (!conditions || conditions->size() != 1 || (*conditions)[0].size != 1)
++
++    cg.source << "for (uint iteration = 0u; iteration < " << trips << "u; ++iteration) {\n";
++    auto condRes = cg.emitBlock(cond, std::move(condEnv), {});
++    if (!condRes || condRes->size() != 1 || (*condRes)[0].size != 1)
+         return std::nullopt;
+-    emitter.source << "if (!" << (*conditions)[0].at("0") << ") break;\n";
+-    auto next = emitter.block(body, std::move(bodyEnv));
++    cg.source << "if (!" << (*condRes)[0].at("0u") << ") break;\n";
++    auto next = cg.emitBlock(body, std::move(bodyEnv), inPlace);
+     if (!next || next->size() != state.size())
+         return std::nullopt;
+-    // Parallel assignment of loop-carried results. Body temporaries are distinct
+-    // from current state, but a result can directly alias another carried state.
+-    std::vector<Tensor> assignments;
++
++    std::vector<Tensor> assigned;
+     for (size_t i : changed) {
+-        const auto& value = (*next)[i];
+-        bool aliasesOtherState = std::any_of(changed.begin(), changed.end(), [&](size_t j) {
+-            return j != i && value.name == state[j].name;
++        const auto& val = (*next)[i];
++        bool aliases = std::any_of(changed.begin(), changed.end(), [&](size_t j) {
++            return j != i && val.name == state[j].name;
+         });
+-        if (aliasesOtherState) {
+-            auto snapshot = emitter.temporary(state[i].type);
+-            if (!snapshot)
++        if (aliases) {
++            auto snap = cg.allocateTemp(state[i].type, false);
++            if (!snap)
+                 return std::nullopt;
+-            emitter.copy(*snapshot, value);
+-            assignments.push_back(*snapshot);
+-        } else
+-            assignments.push_back(value);
+-    }
+-    for (size_t j = 0; j < changed.size(); ++j)
+-        if (state[changed[j]].name != assignments[j].name)
+-            emitter.copy(state[changed[j]], assignments[j]);
+-    emitter.source << "}\n";
+-    // One buffer per input/output plus at most one stride buffer per input.
+-    // Refuse before dispatch if the conservative Metal argument budget is full.
+-    if (2 * emitter.inputs.size() + changed.size() > 31)
+-        return std::nullopt;
+-    std::vector<std::string> names;
+-    std::vector<mlx::core::Shape> shapes;
+-    std::vector<mlx::core::Dtype> dtypes;
++            cg.emitCopy(*snap, val);
++            assigned.push_back(*snap);
++        } else {
++            assigned.push_back(val);
++        }
++    }
++    for (size_t j = 0; j < changed.size(); ++j) {
++        if (state[changed[j]].name != assigned[j].name)
++            cg.emitCopy(state[changed[j]], assigned[j]);
++    }
++    cg.source << "}\n";
++
++    if (2 * cg.directInputs.size() + changed.size() > 31)
++        return std::nullopt;
++
++    std::vector<std::string> outNames;
++    std::vector<mlx::core::Shape> outShapes;
++    std::vector<mlx::core::Dtype> outDtypes;
+     for (size_t j = 0; j < changed.size(); ++j) {
+         size_t i = changed[j];
+         std::string name = "output" + std::to_string(j);
+-        names.push_back(name);
+-        shapes.push_back({static_cast<int32_t>(state[i].size)});
+-        dtypes.push_back(MlirTypeToMlxDtype(state[i].type.getElementType()));
+-        emitter.source << "for (uint e=0; e<" << state[i].size << "; ++e) " << name
+-                       << "[e]=" << state[i].at("e") << ";\n";
+-    }
+-    // MLX's safe-math default plus disabled FP contraction preserve explicit
+-    // event/compensation operations. This is never a reduction reassociation.
+-    std::string source = emitter.source.str();
+-    std::string identity = source;
+-    for (const auto& input : emitter.inputs)
+-        identity += ":" + std::to_string(static_cast<int>(input.dtype().val()));
+-    std::string kernelName =
+-        "phydrax_bounded_ordered_region_" + std::to_string(std::hash<std::string>{}(identity));
+-    auto kernel =
+-        mlx::core::fast::metal_kernel(kernelName, emitter.inputNames, names, source,
+-                                      "#pragma clang fp contract(off)\n", false, false, {});
+-    auto output =
+-        kernel(emitter.inputs, shapes, dtypes, {1, 1, 1}, {1, 1, 1}, {}, std::nullopt, false, {});
++        outNames.push_back(name);
++        outShapes.push_back({static_cast<int32_t>(state[i].fullSize)});
++        outDtypes.push_back(MlirTypeToMlxDtype(state[i].type.getElementType()));
++        if (state[i].storage != StorageKind::OutputDirect) {
++            cg.source << "for (uint e = 0u; e < " << state[i].size << "u; ++e) " << name
++                      << "[e] = " << state[i].at("e") << ";\n";
++        }
++    }
++
++    std::string src = cg.source.str();
++    std::string kname =
++        MakeKernelName("phydrax_bounded_ordered_region", src, cg.directInputs, outDtypes);
++    auto kernel = mlx::core::fast::metal_kernel(kname, cg.directInputNames, outNames, src,
++                                                RegionMslHeader(), false, false, {});
++    auto kernelOut = kernel(cg.directInputs, outShapes, outDtypes, {1, 1, 1}, {1, 1, 1}, {},
++                            std::nullopt, false, mlx::core::Device::gpu);
++
+     std::vector<mlx::core::array> results;
+     size_t j = 0;
+     for (size_t i = 0; i < state.size(); ++i) {
+-        if (j < changed.size() && changed[j] == i) {
+-            results.push_back(mlx::core::reshape(output[j++], GetShape(state[i].type)));
+-        } else
++        if (j < changed.size() && changed[j] == i)
++            results.push_back(mlx::core::reshape(kernelOut[j++], GetShape(state[i].type)));
++        else
+             results.push_back(values.at(ToKey(op->getOperand(i))));
+     }
+-    MPS_LOG_DEBUG("device region: %lld trips, %zu carried outputs, %lld state elements\n",
+-                  static_cast<long long>(trips), changed.size(), static_cast<long long>(stateSize));
+     return results;
+ }
++
++// ============================================================================
++// Mode 3B: CooperativeSlab + ChunkedDeviceWhilePrimitive (supports >32 operands,
++// >32 KiB device scratch, nested bounded while, and dynamic while in 256-step chunks)
++// ============================================================================
++class ChunkedDeviceWhilePrimitive : public mlx::core::Primitive {
++public:
++    using KernelFn =
++        std::function<std::vector<mlx::core::array>(const std::vector<mlx::core::array>&)>;
++
++    ChunkedDeviceWhilePrimitive(mlx::core::Stream stream, KernelFn chunkKernel, size_t nStateSlabs,
++                                size_t nExtSlabs, std::vector<mlx::core::Shape> outShapes)
++        : Primitive(stream),
++          chunkKernel_(std::move(chunkKernel)),
++          nStateSlabs_(nStateSlabs),
++          nExtSlabs_(nExtSlabs),
++          outShapes_(std::move(outShapes)) {}
++
++    void eval_cpu(const std::vector<mlx::core::array>& inputs,
++                  std::vector<mlx::core::array>& outputs) override {
++        eval_impl(inputs, outputs);
++    }
++
++    void eval_gpu(const std::vector<mlx::core::array>& inputs,
++                  std::vector<mlx::core::array>& outputs) override {
++        eval_impl(inputs, outputs);
++    }
++
++    const char* name() const override { return "ChunkedDeviceWhile"; }
++    bool is_equivalent(const mlx::core::Primitive&) const override { return false; }
++
++    std::vector<mlx::core::Shape> output_shapes(const std::vector<mlx::core::array>&) override {
++        return outShapes_;
++    }
++
++private:
++    void eval_impl(const std::vector<mlx::core::array>& inputs,
++                   std::vector<mlx::core::array>& outputs) {
++        mlx::core::synchronize(mlx::core::default_stream(mlx::core::Device::gpu));
++        std::vector<mlx::core::array> curInputs(inputs.begin(), inputs.end());
++        while (true) {
++            auto res = chunkKernel_(curInputs);
++            // res layout: [done_flag, state_out_slabs..., scratch_slabs...]
++            std::vector<mlx::core::array> toEval;
++            toEval.reserve(1 + nStateSlabs_);
++            for (size_t i = 0; i < 1 + nStateSlabs_; ++i)
++                toEval.push_back(res[i]);
++            mlx::core::eval(toEval);
++            mlx::core::scheduler::rethrow_pending_exception();
++            for (size_t i = 0; i < nStateSlabs_; ++i)
++                curInputs[i] = std::move(res[1 + i]);
++            if (toEval[0].item<bool>())
++                break;
++        }
++        for (size_t i = 0; i < nStateSlabs_; ++i)
++            outputs[i].copy_shared_buffer(curInputs[i]);
++    }
++
++    KernelFn chunkKernel_;
++    size_t nStateSlabs_;
++    size_t nExtSlabs_;
++    std::vector<mlx::core::Shape> outShapes_;
++};
++
++std::optional<std::vector<mlx::core::array>> TryEmitCooperativeSlab(
++    mlir::stablehlo::WhileOp op, std::optional<int64_t> staticTrips, const ValueMap& values,
++    mlir::ModuleOp module, ExecContext* ctxForDynamic) {
++    if (!op.getBody().hasOneBlock() || !op.getCond().hasOneBlock())
++        return std::nullopt;
++    auto& body = op.getBody().front();
++    auto& cond = op.getCond().front();
++    auto* ret = body.getTerminator();
++    if (!ret || ret->getNumOperands() != op.getNumOperands() || op.getNumOperands() == 0)
++        return std::nullopt;
++    if (RegionHasHostEffects(op.getBody()) || RegionHasHostEffects(op.getCond()))
++        return std::nullopt;
++    if (staticTrips && (*staticTrips < 0 || *staticTrips > kMaxSequentialTrips))
++        return std::nullopt;
++
++    bool isDynamic = !staticTrips.has_value();
++    int64_t maxLoopIters = isDynamic ? kDynamicChunkTrips : *staticTrips;
++
++    RegionCodegen cg(values, module, RegionMode::CooperativeSlab, maxLoopIters);
++    cg.source << "uint tid = thread_position_in_threadgroup.x;\n";
++    cg.source << "uint tg_size = threads_per_threadgroup.x;\n";
++
++    // Separate mutated carries (packed into state_in_slab / state_out_slab with matching layout!)
++    // from invariant carries & external captures (packed into in_slab_).
++    std::vector<size_t> changed;
++    std::vector<Tensor> state;
++    std::vector<Tensor> initialStateTensors;
++    Bindings bodyEnv, condEnv;
++    std::unordered_set<void*> inPlace;
++
++    SlabAllocation stateSlabs;
++    std::array<std::vector<mlx::core::array>, static_cast<size_t>(SlabDtype::Count)> stateInPieces;
++
++    std::vector<std::pair<Tensor, Tensor>> scalarStateInit;
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        bool inv = (ret->getOperand(i) == body.getArgument(i));
++        if (inv) {
++            auto cap = cg.captureInput(op->getOperand(i));
++            if (!cap)
++                return std::nullopt;
++            state.push_back(*cap);
++            bodyEnv.emplace(ToKey(body.getArgument(i)), *cap);
++            condEnv.emplace(ToKey(cond.getArgument(i)), *cap);
++            continue;
++        }
++        auto it = values.find(ToKey(op->getOperand(i)));
++        if (it == values.end())
++            return std::nullopt;
++        auto t = DescribeTensor(op->getOperand(i).getType(), "");
++        if (!t || it->second.size() != static_cast<size_t>(t->fullSize) ||
++            it->second.dtype() != MlirTypeToMlxDtype(t->type.getElementType()))
++            return std::nullopt;
++        auto cls = ClassifySlabDtype(t->type.getElementType());
++        if (!cls)
++            return std::nullopt;
++        int64_t off = 0;
++        if (!stateSlabs.allocate(t->type.getElementType(), t->fullSize, off))
++            return std::nullopt;
++        Tensor inT = *t;
++        inT.name = std::string("state_in_") + SlabSuffix(*cls);
++        inT.storage = StorageKind::SlabInput;
++        inT.slabOffset = off;
++
++        Tensor outT = *t;
++        outT.name = std::string("state_out_") + SlabSuffix(*cls);
++        outT.storage = StorageKind::SlabOutput;
++        outT.slabOffset = off;
++
++        stateInPieces[static_cast<size_t>(*cls)].push_back(
++            FlattenTo1D(it->second, t->fullSize));
++        cg.maxTensorSize = std::max(cg.maxTensorSize, t->fullSize);
++        if (outT.size == 1) {
++            scalarStateInit.emplace_back(outT, inT);
++        } else {
++            cg.emitCopy(outT, inT);
++        }
++
++        changed.push_back(i);
++        inPlace.insert(ToKey(body.getArgument(i)));
++        state.push_back(outT);
++        initialStateTensors.push_back(outT);
++        bodyEnv.emplace(ToKey(body.getArgument(i)), outT);
++        condEnv.emplace(ToKey(cond.getArgument(i)), outT);
++    }
++    if (changed.empty())
++        return std::nullopt;
++
++    if (!scalarStateInit.empty() || isDynamic) {
++        cg.source << "if (tid == 0u) {\n";
++        for (const auto& [dst, src] : scalarStateInit)
++            cg.source << dst.at("0u") << " = " << src.at("0u") << ";\n";
++        if (isDynamic)
++            cg.source << "done_flag[0] = false;\n";
++        cg.source << "}\n";
++        cg.emitBarrierIfCoop(true);
++    }
++
++    cg.source << "for (uint iteration = 0u; iteration < " << maxLoopIters << "u; ++iteration) {\n";
++    auto condRes = cg.emitBlock(cond, std::move(condEnv), {});
++    if (!condRes || condRes->size() != 1 || (*condRes)[0].size != 1)
++        return std::nullopt;
++    if (isDynamic) {
++        cg.source << "if (!" << (*condRes)[0].at("0u")
++                  << ") { if (tid == 0u) done_flag[0] = true; threadgroup_barrier(mem_flags::mem_device); break; }\n";
++    } else {
++        cg.source << "if (!" << (*condRes)[0].at("0u") << ") break;\n";
++    }
++    auto next = cg.emitBlock(body, std::move(bodyEnv), inPlace);
++    if (!next || next->size() != state.size())
++        return std::nullopt;
++
++    std::vector<Tensor> assigned;
++    for (size_t i : changed) {
++        const auto& val = (*next)[i];
++        bool aliases = std::any_of(changed.begin(), changed.end(), [&](size_t j) {
++            return j != i && val.name == state[j].name && val.slabOffset == state[j].slabOffset;
++        });
++        if (aliases) {
++            auto snap = cg.allocateTemp(state[i].type, false);
++            if (!snap)
++                return std::nullopt;
++            cg.emitCopy(*snap, val);
++            assigned.push_back(*snap);
++        } else {
++            assigned.push_back(val);
++        }
++    }
++    // Ensure all threads finish reading carries and scratch slabs before writeback
++    // and before the next iteration reuses scratch slots.
++    cg.emitBarrierIfCoop(true);
++    bool hasScalarWriteback = false;
++    for (size_t j = 0; j < changed.size(); ++j) {
++        const auto& dst = state[changed[j]];
++        const auto& src = assigned[j];
++        if (dst.name != src.name || dst.slabOffset != src.slabOffset) {
++            if (dst.size == 1) {
++                if (!hasScalarWriteback) {
++                    cg.source << "if (tid == 0u) {\n";
++                    hasScalarWriteback = true;
++                }
++                cg.source << dst.at("0u") << " = " << src.at("0u") << ";\n";
++            }
++        }
++    }
++    if (hasScalarWriteback) {
++        cg.source << "}\n";
++        cg.emitBarrierIfCoop(true);
++    }
++    bool hasVectorWriteback = false;
++    for (size_t j = 0; j < changed.size(); ++j) {
++        const auto& dst = state[changed[j]];
++        const auto& src = assigned[j];
++        if (dst.size > 1 && (dst.name != src.name || dst.slabOffset != src.slabOffset)) {
++            cg.emitCopy(dst, src);
++            hasVectorWriteback = true;
++        }
++    }
++    if (!hasScalarWriteback && !hasVectorWriteback)
++        cg.emitBarrierIfCoop(true);
++    cg.source << "}\n";
++
++    // Assemble packed MLX kernel inputs & outputs.
++    std::vector<std::string> kInNames, kOutNames;
++    std::vector<mlx::core::array> kInArrays;
++    std::vector<mlx::core::Shape> kOutShapes;
++    std::vector<mlx::core::Dtype> kOutDtypes;
++
++    std::vector<SlabDtype> activeStateDtypes;
++    std::array<size_t, static_cast<size_t>(SlabDtype::Count)> stateDtypeToOutSlot{};
++
++    // State inputs first (so ChunkedDeviceWhilePrimitive updates curInputs[0..nStateSlabs-1]).
++    for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++        if (stateSlabs.sizes[d] == 0)
++            continue;
++        auto sd = static_cast<SlabDtype>(d);
++        activeStateDtypes.push_back(sd);
++        kInNames.push_back(std::string("state_in_") + SlabSuffix(sd));
++        auto& pieces = stateInPieces[d];
++        kInArrays.push_back(pieces.size() == 1 ? pieces[0] : mlx::core::concatenate(pieces, 0));
++    }
++    size_t nStateSlabs = activeStateDtypes.size();
++
++    // External invariant input slabs.
++    size_t nExtSlabs = 0;
++    for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++        if (cg.inputSlabs.sizes[d] == 0)
++            continue;
++        auto sd = static_cast<SlabDtype>(d);
++        kInNames.push_back(std::string("in_slab_") + SlabSuffix(sd));
++        auto& pieces = cg.slabInputs[d];
++        kInArrays.push_back(pieces.size() == 1 ? pieces[0] : mlx::core::concatenate(pieces, 0));
++        ++nExtSlabs;
++    }
++
++    // Output layout: [done_flag (if dynamic)], state_out_slabs..., scratch_slabs...
++    if (isDynamic) {
++        kOutNames.push_back("done_flag");
++        kOutShapes.push_back({1});
++        kOutDtypes.push_back(mlx::core::bool_);
++    }
++    for (size_t idx = 0; idx < activeStateDtypes.size(); ++idx) {
++        auto sd = activeStateDtypes[idx];
++        size_t d = static_cast<size_t>(sd);
++        stateDtypeToOutSlot[d] = idx;
++        kOutNames.push_back(std::string("state_out_") + SlabSuffix(sd));
++        kOutShapes.push_back({static_cast<int32_t>(stateSlabs.sizes[d])});
++        kOutDtypes.push_back(SlabMlxDtype(sd));
++    }
++    for (size_t d = 0; d < static_cast<size_t>(SlabDtype::Count); ++d) {
++        if (cg.scratchSlabs.sizes[d] == 0)
++            continue;
++        auto sd = static_cast<SlabDtype>(d);
++        kOutNames.push_back(std::string("scratch_slab_") + SlabSuffix(sd));
++        kOutShapes.push_back({static_cast<int32_t>(cg.scratchSlabs.sizes[d])});
++        kOutDtypes.push_back(SlabMlxDtype(sd));
++    }
++
++    if (kInNames.size() + kOutNames.size() > 29)
++        return std::nullopt;
++    int64_t totalMemBytes = stateSlabs.totalBytes + cg.scratchSlabs.totalBytes;
++    if (totalMemBytes > kMaxSlabBytes)
++        return std::nullopt;
++
++    int tgSize =
++        (cg.maxTensorSize <= 16)
++            ? 1
++            : static_cast<int>(std::min<int64_t>(256, cg.maxTensorSize));
++    std::string src = cg.tgDecls.str() + cg.source.str();
++    std::string kname = MakeKernelName(isDynamic ? "phydrax_region_coop_dyn" : "phydrax_region_coop",
++                                       src, kInArrays, kOutDtypes);
++    auto kernel = mlx::core::fast::metal_kernel(kname, kInNames, kOutNames, src, RegionMslHeader(),
++                                                true, false, {});
++
++    std::vector<mlx::core::array> finalStateSlabs;
++    if (!isDynamic) {
++        auto out = kernel(kInArrays, kOutShapes, kOutDtypes, {tgSize, 1, 1}, {tgSize, 1, 1}, {},
++                          std::nullopt, false, mlx::core::Device::gpu);
++        finalStateSlabs.assign(out.begin(), out.begin() + static_cast<ptrdiff_t>(nStateSlabs));
++    } else {
++        auto chunkRunner = [kernel, kOutShapes, kOutDtypes, tgSize](
++                               const std::vector<mlx::core::array>& inputs) {
++            return kernel(inputs, kOutShapes, kOutDtypes, {tgSize, 1, 1}, {tgSize, 1, 1}, {},
++                          std::nullopt, false, mlx::core::Device::gpu);
++        };
++        if (ctxForDynamic && ctxForDynamic->inside_compile) {
++            ctxForDynamic->produced_control_flow = true;
++            std::vector<mlx::core::Shape> primOutShapes(
++                kOutShapes.begin() + 1, kOutShapes.begin() + 1 + static_cast<ptrdiff_t>(nStateSlabs));
++            std::vector<mlx::core::Dtype> primOutDtypes(
++                kOutDtypes.begin() + 1, kOutDtypes.begin() + 1 + static_cast<ptrdiff_t>(nStateSlabs));
++            auto cpuStream = mlx::core::default_stream(mlx::core::Device::cpu);
++            auto prim = std::make_shared<ChunkedDeviceWhilePrimitive>(
++                cpuStream, std::move(chunkRunner), nStateSlabs, nExtSlabs, primOutShapes);
++            finalStateSlabs = mlx::core::array::make_arrays(std::move(primOutShapes), primOutDtypes,
++                                                            prim, kInArrays);
++        } else {
++            auto cur = kInArrays;
++            while (true) {
++                auto out = chunkRunner(cur);
++                std::vector<mlx::core::array> toEval(out.begin(),
++                                                     out.begin() + 1 +
++                                                         static_cast<ptrdiff_t>(nStateSlabs));
++                mlx::core::eval(toEval);
++                mlx::core::scheduler::rethrow_pending_exception();
++                for (size_t i = 0; i < nStateSlabs; ++i)
++                    cur[i] = std::move(out[1 + i]);
++                if (toEval[0].item<bool>())
++                    break;
++            }
++            finalStateSlabs.assign(cur.begin(), cur.begin() + static_cast<ptrdiff_t>(nStateSlabs));
++        }
++    }
++
++    // Unpack final mutated carries from finalStateSlabs.
++    std::vector<mlx::core::array> results;
++    results.reserve(op.getNumOperands());
++    size_t cCursor = 0;
++    for (size_t i = 0; i < op.getNumOperands(); ++i) {
++        if (cCursor < changed.size() && changed[cCursor] == i) {
++            const auto& t = initialStateTensors[cCursor++];
++            auto cls = *ClassifySlabDtype(t.type.getElementType());
++            const auto& slab = finalStateSlabs[stateDtypeToOutSlot[static_cast<size_t>(cls)]];
++            auto sliced = mlx::core::contiguous(
++                mlx::core::slice(slab, {static_cast<int32_t>(t.slabOffset)},
++                                 {static_cast<int32_t>(t.slabOffset + t.fullSize)}));
++            results.push_back(mlx::core::reshape(sliced, GetShape(t.type)));
++        } else {
++            results.push_back(values.at(ToKey(op->getOperand(i))));
++        }
++    }
++    return results;
++}
++
++}  // namespace
++
++std::optional<std::vector<mlx::core::array>> TryDeviceCountedRegion(mlir::stablehlo::WhileOp op,
++                                                                    size_t counterIndex,
++                                                                    int64_t trips,
++                                                                    const ValueMap& values,
++                                                                    mlir::ModuleOp module) {
++    if (trips < 0 || trips > kMaxCountedTrips || !op.getBody().hasOneBlock() ||
++        !op.getCond().hasOneBlock())
++        return std::nullopt;
++    auto* ret = op.getBody().front().getTerminator();
++    if (!ret || ret->getNumOperands() != op.getNumOperands())
++        return std::nullopt;
++
++    if (auto initC = MatchIntConst(op->getOperand(counterIndex)); initC && *initC >= 0) {
++        if (auto res = TryEmitDataParallelMap(op, counterIndex, trips, *initC, values, module))
++            return res;
++    }
++    if (auto res = TryEmitLeadingLaneParallel(op, counterIndex, trips, values, module))
++        return res;
++    if (auto res = TryEmitTrailingChannelParallel(op, counterIndex, trips, values, module))
++        return res;
++    if (auto res = TryEmitDirectSequential(op, counterIndex, trips, values, module))
++        return res;
++    return TryEmitCooperativeSlab(op, trips, values, module, nullptr);
++}
++
++std::optional<std::vector<mlx::core::array>> TryDeviceDynamicRegion(mlir::stablehlo::WhileOp op,
++                                                                    const ValueMap& values,
++                                                                    ExecContext& ctx) {
++    return TryEmitCooperativeSlab(op, std::nullopt, values, ctx.module, &ctx);
++}
++
+ }  // namespace jax_mps
+diff --git a/src/pjrt_plugin/ops/device_regions.h b/src/pjrt_plugin/ops/device_regions.h
+index f5945cf..6aaff84 100644
+--- a/src/pjrt_plugin/ops/device_regions.h
++++ b/src/pjrt_plugin/ops/device_regions.h
+@@ -1,16 +1,30 @@
+-// Bounded, pure indexed recurrences executed by one ordered GPU invocation.
++// Bounded and dynamic pure device regions executed on GPU without host-loop sync.
+ #pragma once
+ 
+ #include "pjrt_plugin/ops/handler_utils.h"
+ #include "stablehlo/dialect/StablehloOps.h"
+ 
+ namespace jax_mps {
+-// The caller proves a canonical constant-trip loop with non-overflowing counter.
+-// Admission is otherwise entirely owned here. nullopt means use the general path;
+-// an admitted kernel failure is never caught and retried on another device.
++
++// Admits pure constant-trip loops (0 <= trips <= 65536) into the fastest
++// provably equivalent GPU schedule:
++//   1. DataParallelMap (loop-independent lax.map outputs, 1 thread per trip)
++//   2. LeadingLaneParallel (batched per-lane loops such as searchsorted)
++//   3. TrailingChannelParallel (channel-independent ordered/compensated loops)
++//   4. Direct small-state sequential or CooperativeSlab threadgroup execution
++// Returns std::nullopt to decline admission; an admitted kernel failure is
++// never caught and retried on CPU.
+ std::optional<std::vector<mlx::core::array>> TryDeviceCountedRegion(mlir::stablehlo::WhileOp op,
+                                                                     size_t counterIndex,
+                                                                     int64_t trips,
+                                                                     const ValueMap& values,
+                                                                     mlir::ModuleOp module);
++
++// Admits pure dynamic while loops (no host callbacks or tokens) into a
++// slab-packed CooperativeLoop shader executed in bounded 256-iteration GPU
++// chunks, avoiding per-step host-GPU sync without risking GPU watchdog hangs.
++std::optional<std::vector<mlx::core::array>> TryDeviceDynamicRegion(mlir::stablehlo::WhileOp op,
++                                                                    const ValueMap& values,
++                                                                    ExecContext& ctx);
++
+ }  // namespace jax_mps
